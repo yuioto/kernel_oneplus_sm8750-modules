@@ -11,8 +11,15 @@
 #include "sde_formats.h"
 #include "dsi_display.h"
 #include "sde_trace.h"
+#include "sde_vbif.h"
 #include "msm_drv.h"
 #include <drm/drm_fixed.h>
+
+u32 g_vbif_counters_enabled = 0;
+
+#ifdef OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT
+#include "oplus_onscreenfingerprint.h"
+#endif /* OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT */
 
 #define SDE_DEBUG_VIDENC(e, fmt, ...) SDE_DEBUG("enc%d intf%d " fmt, \
 		(e) && (e)->base.parent ? \
@@ -1280,6 +1287,19 @@ static void sde_encoder_phys_vid_vblank_irq(void *arg, int irq_idx)
 
 	SDE_ATRACE_BEGIN("vblank_irq");
 
+	if (get_eng_version() == FACTORY || get_eng_version() == AGING || get_eng_version() == HIGH_TEMP_AGING) {
+		if (phys_enc->sde_kms) {
+			if (!g_vbif_counters_enabled) {
+				sde_vbif_set_vbif_counters(phys_enc->sde_kms);
+				g_vbif_counters_enabled = 1;
+			} else {
+				sde_vbif_read_vbif_counters(phys_enc->sde_kms, true);
+			}
+		} else {
+			pr_err("ERROR not valid sde_kms during vblank\n");
+		}
+	}
+
 	/*
 	 * only decrement the pending flush count if we've actually flushed
 	 * hardware. due to sw irq latency, vblank may have already happened
@@ -1343,6 +1363,12 @@ not_flushed:
 
 	/* Signal any waiting atomic commit thread */
 	wake_up_all(&phys_enc->pending_kickoff_wq);
+#ifdef OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT
+	if (oplus_ofp_is_supported()) {
+		oplus_ofp_panel_hbm_status_update(phys_enc);
+		oplus_ofp_notify_uiready(phys_enc);
+	}
+#endif /* OPLUS_FEATURE_DISPLAY_ONSCREENFINGERPRINT */
 	SDE_ATRACE_END("vblank_irq");
 }
 
@@ -1392,6 +1418,21 @@ static void sde_encoder_phys_vid_underrun_irq(void *arg, int irq_idx)
 	if (phys_enc->parent_ops.handle_underrun_virt)
 		phys_enc->parent_ops.handle_underrun_virt(phys_enc->parent,
 			phys_enc);
+
+	if (get_eng_version() == FACTORY || get_eng_version() == AGING || get_eng_version() == HIGH_TEMP_AGING) {
+		if (phys_enc->sde_kms) {
+			if (g_vbif_counters_enabled) {
+				// Only access the counters once they have been initialized by vblank
+				sde_vbif_read_vbif_counters(phys_enc->sde_kms, false);
+			} else {
+				// Not an error but the underrun happened before the vsync
+				SDE_EVT32(0xbeef1);
+			}
+		} else {
+			SDE_EVT32(0xbeef2);
+			pr_err("ERROR not valid sde_kms during underrun\n");
+		}
+	}
 }
 
 static void sde_encoder_phys_vid_esync_emsync_irq(void *arg, int irq_idx)
@@ -1600,6 +1641,7 @@ static int sde_encoder_phys_vid_control_vblank_irq(
 	} else if (!enable &&
 			atomic_dec_return(&phys_enc->vblank_refcount) == 0) {
 		ret = sde_encoder_helper_unregister_irq(phys_enc, INTR_IDX_VSYNC);
+		g_vbif_counters_enabled = 0;
 		if (ret)
 			atomic_inc_return(&phys_enc->vblank_refcount);
 		if (sde_enc && sde_enc->disp_info.vrr_caps.vrr_support) {
@@ -1853,6 +1895,7 @@ static void sde_encoder_phys_vid_enable(struct sde_encoder_phys *phys_enc)
 	}
 	priv = phys_enc->parent->dev->dev_private;
 
+	g_vbif_counters_enabled = 0;
 	vid_enc = to_sde_encoder_phys_vid(phys_enc);
 	intf = phys_enc->hw_intf;
 	ctl = phys_enc->hw_ctl;
@@ -2315,6 +2358,10 @@ static int sde_encoder_phys_vid_prepare_for_kickoff(
 		SDE_ERROR_VIDENC(vid_enc, "ctl %d reset failure: %d\n",
 				ctl->idx, rc);
 
+		if (get_eng_version() == FACTORY || get_eng_version() == AGING || get_eng_version() == HIGH_TEMP_AGING) {
+			SDE_EVT32(DRMID(phys_enc->parent), SDE_EVTLOG_PANIC);
+			SDE_DBG_DUMP(SDE_DBG_BUILT_IN_ALL, "panic");
+		}
 		++vid_enc->error_count;
 
 		/* to avoid flooding, only log first time, and "dead" time */
@@ -2328,7 +2375,11 @@ static int sde_encoder_phys_vid_prepare_for_kickoff(
 				sde_encoder_helper_unregister_irq(
 					phys_enc, INTR_IDX_VSYNC);
 
-			SDE_DBG_DUMP(SDE_DBG_BUILT_IN_ALL);
+			if (get_eng_version() == FACTORY || get_eng_version() == AGING || get_eng_version() == HIGH_TEMP_AGING) {
+				SDE_DBG_DUMP(SDE_DBG_BUILT_IN_ALL, "panic");
+			} else {
+				SDE_DBG_DUMP(SDE_DBG_BUILT_IN_ALL);
+			}
 
 			if (irq_enable)
 				sde_encoder_helper_register_irq(
@@ -2571,6 +2622,7 @@ static void sde_encoder_phys_vid_disable(struct sde_encoder_phys *phys_enc)
 	sde_enc = to_sde_encoder_virt(phys_enc->parent);
 	info = &sde_enc->disp_info;
 
+	g_vbif_counters_enabled = 0;
 	vid_enc = to_sde_encoder_phys_vid(phys_enc);
 	if (!phys_enc->hw_intf || !phys_enc->hw_ctl) {
 		SDE_ERROR("invalid hw_intf %d hw_ctl %d\n",

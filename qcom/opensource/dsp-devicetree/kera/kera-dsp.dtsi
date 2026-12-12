@@ -97,6 +97,7 @@
 		qcom,fastrpc-gids = <2908>;
 		qcom,rpc-latency-us = <235>;
 		qcom,single-core-latency-vote;
+		qcom,ch-sched-rt;
 
 		compute-cb@1 {
 			compatible = "qcom,fastrpc-compute-cb";

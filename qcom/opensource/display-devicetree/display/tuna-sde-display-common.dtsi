@@ -42,10 +42,58 @@
 #include "dsi-panel-vtdr6130-qsync-dsc-fhd-plus-144hz-cmd.dtsi"
 #include "dsi-panel-vtdr6130-qsync-dsc-fhd-plus-144hz-video.dtsi"
 #include "dsi-panel-ext-bridge-1080p.dtsi"
+/* #ifdef OPLUS_FEATURE_DISPLAY */
+#include "dsi-panel-AC274-P-3-A0019-dsc-cmd-evb.dtsi"
+#include "dsi-panel-AC274-P-3-A0026-dsc-vid.dtsi"
+#include "dsi-panel-AA610-P-3-A0034-dsc-vid.dtsi"
+#include "dsi-panel-AA610-P-7-A0034-dsc-vid.dtsi"
+/* #endif */
 
 #include "tuna-sde-display-pinctrl.dtsi"
 
 &soc {
+/* #ifdef OPLUS_FEATURE_DISPLAY */
+	oplus,dsi-display-dev {
+		oplus,dsi-panel-primary = <
+			&dsi_panel_AC274_P_3_A0019_dsc_cmd_evb
+			&dsi_panel_AC274_P_3_A0026_dsc_vid
+			&dsi_panel_AA610_P_3_A0034_dsc_vid
+			&dsi_panel_AA610_P_7_A0034_dsc_vid
+		>;
+		oplus,dsi-panel-secondary = <
+		>;
+		oplus,dsi-panel-extended = <>;
+	};
+
+	oplus_dsi_panel_custom_pwr_supply: oplus_dsi_panel_custom_pwr_supply {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		qcom,panel-supply-entry@0 {
+			reg = <0>;
+			qcom,supply-name = "vddio";
+			qcom,supply-min-voltage = <1800000>;
+			qcom,supply-max-voltage = <1800000>;
+			qcom,supply-enable-load = <220000>;
+			qcom,supply-disable-load = <8000>;
+			qcom,supply-post-on-sleep = <2>;
+			qcom,supply-pre-off-sleep = <30>;
+		};
+
+		qcom,panel-supply-entry@1 {
+			reg = <1>;
+			qcom,supply-name = "vci";
+			qcom,supply-min-voltage = <3000000>;
+			qcom,supply-max-voltage = <3000000>;
+			qcom,supply-enable-load = <10000>;
+			qcom,supply-disable-load = <300>;
+			qcom,supply-pre-on-sleep = <1>;
+			qcom,supply-post-on-sleep = <12>;
+			qcom,supply-pre-off-sleep = <1>;
+		};
+	};
+/* #endif */
+
 	dsi_panel_pwr_supply_sim: dsi_panel_pwr_supply_sim {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -156,6 +204,30 @@
 		qcom,demura-panel-id = <0x0 0x0>;
 	};
 };
+
+/* #ifdef OPLUS_FEATURE_DISPLAY */
+&sde_dsi {
+	qcom,dsi-default-panel = <&dsi_panel_AC274_P_3_A0026_dsc_vid>;
+};
+
+&pm8550vs_d_gpios {
+	dsi_vddr_en_active: dsi_vddr_en_active {
+		pins = "gpio76";
+		function = "normal";
+		power-source = <1>; /* 1.8V */
+		bias-disable = <0>;   /* no pull */
+		drive-strength = <8>;  /* 8 mA */
+	};
+
+	dsi_vddr_en_suspend: dsi_vddr_en_suspend  {
+		pins = "gpio76";
+		function = "normal";
+		power-source = <1>; /* 1.8V */
+		bias-disable = <0>;   /* no pull */
+		drive-strength = <2>;  /* 2 mA */
+	};
+};
+/* #endif */
 
 /* PHY TIMINGS REVISION YYG with reduced margins */
 

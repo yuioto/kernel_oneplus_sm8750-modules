@@ -15,6 +15,13 @@
 #include "qmi.h"
 #include "genl.h"
 
+#ifdef OPLUS_FEATURE_WIFI_BDF
+//Modify for: multi projects using different bdf
+#include <soc/oplus/system/oplus_project.h>
+//Add for: select BDF by device-tree , bug id 7902090
+#include "oplus_wifi.h"
+#endif /* OPLUS_FEATURE_WIFI_BDF */
+
 #define WLFW_SERVICE_INS_ID_V01		1
 #define WLFW_CLIENT_ID			0x4b4e454c
 #define BDF_FILE_NAME_PREFIX		"bdwlan"
@@ -29,6 +36,39 @@
 #define REGDB_FILE_NAME			"regdb.bin"
 #define HDS_FILE_NAME			"hds.bin"
 #define CHIP_ID_GF_MASK			0x10
+
+#ifdef OPLUS_FEATURE_WIFI_BDF
+//Modify for: multi projects using different bdf
+#define BDF_FILE_IN		"bdwlan.b0i"
+#define BDF_FILE_EU		"bdwlan.b0e"
+#define BDF_FILE_US		"bdwlan.b0a"
+#define BDF_FILE_IN_GF		"bdwlang.b0i"
+#define BDF_FILE_EU_GF		"bdwlang.b0e"
+#define BDF_FILE_US_GF		"bdwlang.b0a"
+
+#define REG_ID_CN		1
+#define REG_ID_IN		2
+#define REG_ID_EU_US	3
+
+#define REGION_CODE_CN      "10010111"
+#define REGION_CODE_IN      "00011011"
+#define REGION_CODE_EU      "01000100"
+#define REGION_CODE_US      "10100001"
+#define REGION_CODE_ROW     "10100001"
+
+#define NV_ID_US        0xA1
+#define NV_ID_IN        0x1B
+#define NV_ID_EU        0x44
+#define NV_ID_CN        0x97
+
+
+#define REGION_CODE_US_NAME        "US"
+#define REGION_CODE_IN_NAME        "IN"
+#define REGION_CODE_EU_NAME        "EU"
+#define REGION_CODE_CN_NAME        "CN"
+
+#define ES1_CHIP_ID_MASK    0x1
+#endif /* OPLUS_FEATURE_WIFI_BDF */
 
 #define QDSS_TRACE_CONFIG_FILE		"qdss_trace_config"
 /*
@@ -373,6 +413,16 @@ static int cnss_add_ddr_range(struct wlfw_host_ddr_range_s_v01 *arr,
 	return 0;
 }
 
+#ifdef OPLUS_FEATURE_WIFI_BEAM_SWITCH
+static bool needSupportBeamSwitch(void) {
+		int project_id = get_project();
+		if (project_id == 24811) {
+			return true;
+		}
+		return false;
+}
+#endif /* OPLUS_FEATURE_WIFI_BEAM_SWITCH */
+
 static int cnss_wlfw_host_cap_send_sync(struct cnss_plat_data *plat_priv)
 {
 	struct wlfw_host_cap_req_msg_v01 *req;
@@ -406,6 +456,31 @@ static int cnss_wlfw_host_cap_send_sync(struct cnss_plat_data *plat_priv)
 		cnss_pr_dbg("WAKE MSI base data is %d\n", req->wake_msi);
 		req->wake_msi_valid = 1;
 	}
+
+	#ifdef OPLUS_FEATURE_WIFI_BEAM_SWITCH
+	if (needSupportBeamSwitch()) {
+		req->gpios_valid = 1;
+
+		/* Format of GPIO configuration -
+		 * A_UINT32 default_output_val:1, GPIO default Output value if direction is output
+		 * reserved1:7, reserved bits
+		 * sw_func:4,   GPIO pin software function selection
+		 * pull:2,      GPIO Pull, TLMM_GPIO_CFGn.GPIO_PULL
+		 * func:4,      GPIO pin function, TLMM_GPIO_CFGn.FUNC_SEL
+		 * drive:3,     GPIO Drive, TLMM_GPIO_CFGn.DRV_STRENGTH
+		 * dir:1,       GPIO pin direction: PLAT_GPIO_DIR_OUTPUT
+		 * reserved0:2, reserved bits
+		 * gpio_num:8;  GPIO pin number
+		 */
+		/* 1st GPIO */
+		req->gpios[0] = 0x47242D00;  // set GPIO 71 as output low
+
+		/* The Nth GPIO if any, and update req->gpios_len accordingly
+		* Ensure gpios_len less than QMI_WLFW_MAX_NUM_GPIO_V01
+		*/
+		req->gpios_len = 1;
+	}
+	#endif /* OPLUS_FEATURE_WIFI_BEAM_SWITCH */
 
 	req->bdf_support_valid = 1;
 	req->bdf_support = 1;
@@ -901,6 +976,116 @@ out:
 	return ret;
 }
 
+#ifdef OPLUS_FEATURE_WIFI_BDF
+static int get_regionid_from_cmdline(void)
+{
+	struct device_node *np;
+	const char *bootparams = NULL;
+	char *str;
+	int temp_region = 0;
+	int ret = 0;
+	int region_id = -1;
+
+	np = of_find_node_by_path("/chosen");
+	if (np) {
+		ret = of_property_read_string(np, "bootargs", &bootparams);
+		if (!bootparams || ret < 0) {
+			cnss_pr_dbg("failed to get bootargs property\n");
+			return region_id;
+		}
+
+		str = strstr(bootparams, "oplus_region=");
+		if (str) {
+			str += strlen("oplus_region=");
+			ret = get_option(&str, &temp_region);
+			if (ret == 1)
+				region_id = temp_region & 0xFF;
+			cnss_pr_dbg("oplus_region=0x%02x\n", region_id);
+		}
+	}
+	return region_id;
+}
+
+
+//Modify for: multi projects using different bdf
+static bool is_prj_support_region_id(void) {
+	int project_id = get_project();
+	cnss_pr_dbg("the project support region id is: %d\n", project_id);
+	if (project_id == 23821 ||
+		project_id == 23893) {
+		return true;
+	}
+	return false;
+}
+
+static bool is_prj_support_region_id_24671(void) {
+	int project_id = get_project();
+	cnss_pr_info("the project support region id is: %d\n", project_id);
+	if (project_id == 24671 || project_id == 24670) {
+		return true;
+	}
+	return false;
+}
+
+
+static void cnss_get_oplus_bdf_file_name(struct cnss_plat_data *plat_priv, char* file_name, u32 filename_len) {
+	int reg_id = get_Operator_Version();
+	int nv_id = 0;
+	nv_id = get_regionid_from_cmdline();
+	cnss_pr_info("region id: %d, nvid: 0x%02x, wcn chip_id: 0x%02x\n", reg_id, nv_id, plat_priv->chip_info.chip_id);
+
+	if (plat_priv->chip_info.chip_id & ES1_CHIP_ID_MASK) {
+		if (is_prj_support_region_id()) {
+			if (reg_id == REG_ID_IN) {
+				snprintf(file_name, filename_len, BDF_FILE_IN_GF);
+				plat_priv->region_name = REGION_CODE_IN_NAME;
+			} else if (reg_id == REG_ID_EU_US) {
+				if (nv_id == NV_ID_EU) {
+					plat_priv->region_name = REGION_CODE_EU_NAME;
+					snprintf(file_name, filename_len, BDF_FILE_EU_GF);
+				} else if (nv_id == NV_ID_US) {
+					plat_priv->region_name = REGION_CODE_US_NAME;
+					snprintf(file_name, filename_len, BDF_FILE_US_GF);
+				} else {
+					snprintf(file_name, filename_len, ELF_BDF_FILE_NAME_GF);
+				}
+			} else {
+				snprintf(file_name, filename_len, ELF_BDF_FILE_NAME_GF);
+			}
+		} else {
+			snprintf(file_name, filename_len, ELF_BDF_FILE_NAME_GF);
+		}
+	} else {
+		if (is_prj_support_region_id()) {
+			if (reg_id == REG_ID_IN) {
+				snprintf(file_name, filename_len, BDF_FILE_IN);
+				plat_priv->region_name = REGION_CODE_IN_NAME;
+			} else if (reg_id == REG_ID_EU_US) {
+				if (nv_id == NV_ID_EU) {
+					snprintf(file_name, filename_len, BDF_FILE_EU);
+					plat_priv->region_name = REGION_CODE_EU_NAME;
+				} else if (nv_id == NV_ID_US) {
+					snprintf(file_name, filename_len, BDF_FILE_US);
+					plat_priv->region_name = REGION_CODE_US_NAME;
+				} else {
+					snprintf(file_name, filename_len, ELF_BDF_FILE_NAME);
+				}
+			} else {
+				snprintf(file_name, filename_len, ELF_BDF_FILE_NAME);
+			}
+		} else if(is_prj_support_region_id_24671()) {
+			if (nv_id == NV_ID_IN) {
+				snprintf(file_name, filename_len, BDF_FILE_IN);
+			} else {
+				snprintf(file_name, filename_len, ELF_BDF_FILE_NAME);
+			}
+		} else {
+			snprintf(file_name, filename_len, ELF_BDF_FILE_NAME);
+		}
+	}
+}
+#endif /* OPLUS_FEATURE_WIFI_BDF */
+
 static char *cnss_bdf_type_to_str(enum cnss_bdf_type bdf_type)
 {
 	switch (bdf_type) {
@@ -920,6 +1105,10 @@ static int cnss_get_bdf_file_name(struct cnss_plat_data *plat_priv,
 				  u32 bdf_type, char *filename,
 				  u32 filename_len)
 {
+	#ifdef OPLUS_FEATURE_WIFI_BDF
+	//Add for: select BDF by device-tree , bug id 7902090
+	const char *bdf_filename;
+	#endif  /* OPLUS_FEATURE_WIFI_BDF */
 	char filename_tmp[MAX_FIRMWARE_NAME_LEN];
 	int ret = 0;
 
@@ -932,12 +1121,24 @@ static int cnss_get_bdf_file_name(struct cnss_plat_data *plat_priv,
 				    filename_tmp, filename_len);
 		/* Board ID will be equal or less than 0xFF in GF mask case */
 		} else if (plat_priv->board_info.board_id == 0xFF) {
+#ifndef OPLUS_FEATURE_WIFI_BDF
+//Modify for: multi projects using different bdf
 			if (plat_priv->chip_info.chip_id & CHIP_ID_GF_MASK)
 				snprintf(filename_tmp, filename_len,
 					 ELF_BDF_FILE_NAME_GF);
 			else
 				snprintf(filename_tmp, filename_len,
 					 ELF_BDF_FILE_NAME);
+#else
+			cnss_get_oplus_bdf_file_name(plat_priv, filename_tmp, filename_len);
+			//Add for: select BDF by device-tree , bug id 7902090
+			bdf_filename = get_oplus_wifi_bdf();
+			if (bdf_filename && (strlen(bdf_filename) < MAX_FIRMWARE_NAME_LEN)) {
+				strcpy(filename_tmp, bdf_filename);
+				plat_priv->bdf_name = bdf_filename;
+				plat_priv->region_name = get_oplus_wifi_region();
+			}
+#endif /* OPLUS_FEATURE_WIFI_BDF */
 		} else if (plat_priv->board_info.board_id < 0xFF) {
 			if (plat_priv->chip_info.chip_id & CHIP_ID_GF_MASK)
 				snprintf(filename_tmp, filename_len,
@@ -1122,8 +1323,19 @@ int cnss_wlfw_bdf_dnld_send_sync(struct cnss_plat_data *plat_priv,
 	temp = fw_entry->data;
 	remaining = fw_entry->size;
 
+	#ifdef OPLUS_FEATURE_WIFI_DCS_SWITCH
+	//Add for wifi switch monitor
+	if (bdf_type == CNSS_BDF_REGDB) {
+		set_bit(CNSS_LOAD_REGDB_SUCCESS, &plat_priv->loadRegdbState);
+	} else if (bdf_type == CNSS_BDF_ELF){
+		set_bit(CNSS_LOAD_BDF_SUCCESS, &plat_priv->loadBdfState);
+	}
+	cnss_pr_info("Downloading %s: %s, size: %u\n",
+		    cnss_bdf_type_to_str(bdf_type), filename, remaining);
+	#else
 	cnss_pr_dbg("Downloading %s: %s, size: %u\n",
 		    cnss_bdf_type_to_str(bdf_type), filename, remaining);
+	#endif /* OPLUS_FEATURE_WIFI_DCS_SWITCH */
 
 	while (remaining) {
 		req->valid = 1;
@@ -1246,6 +1458,14 @@ err_bdf_retry:
 err_send:
 	release_firmware(fw_entry);
 err_req_fw:
+	#ifdef OPLUS_FEATURE_WIFI_DCS_SWITCH
+	//Add for wifi switch monitor
+	if (bdf_type == CNSS_BDF_REGDB) {
+		set_bit(CNSS_LOAD_REGDB_FAIL, &plat_priv->loadRegdbState);
+	} else if (bdf_type == CNSS_BDF_ELF){
+		set_bit(CNSS_LOAD_BDF_FAIL, &plat_priv->loadBdfState);
+	}
+	#endif /* OPLUS_FEATURE_WIFI_DCS_SWITCH */
 	/* IN_REBOOT and -EAGAIN are benign; REGDB is always non-fatal. */
 	if (!(bdf_type == CNSS_BDF_REGDB ||
 	      test_bit(CNSS_IN_REBOOT, &plat_priv->driver_state) ||
@@ -1700,6 +1920,10 @@ int cnss_wlfw_wlan_mac_req_send_sync(struct cnss_plat_data *plat_priv,
 	struct wlfw_mac_addr_resp_msg_v01 resp = {0};
 	struct qmi_txn txn;
 	int ret;
+#ifdef OPLUS_FEATURE_WIFI_MAC
+        int i;
+        char revert_mac[QMI_WLFW_MAC_ADDR_SIZE_V01];
+#endif /* OPLUS_FEATURE_WIFI_MAC */
 
 	if (!plat_priv || !mac || mac_len != QMI_WLFW_MAC_ADDR_SIZE_V01)
 		return -EINVAL;
@@ -1715,8 +1939,17 @@ int cnss_wlfw_wlan_mac_req_send_sync(struct cnss_plat_data *plat_priv,
 
 		cnss_pr_dbg("Sending WLAN mac req [%pM], state: 0x%lx\n",
 			    mac, plat_priv->driver_state);
-	memcpy(req.mac_addr, mac, mac_len);
-	req.mac_addr_valid = 1;
+#ifdef OPLUS_FEATURE_WIFI_MAC
+        for (i = 0; i < QMI_WLFW_MAC_ADDR_SIZE_V01 ; i ++){
+            revert_mac[i] = mac[QMI_WLFW_MAC_ADDR_SIZE_V01 - i -1];
+        }
+            cnss_pr_dbg("Sending revert WLAN mac req [%pM], state: 0x%lx\n",
+                            revert_mac, plat_priv->driver_state);
+        memcpy(req.mac_addr, revert_mac, mac_len);
+#else
+        memcpy(req.mac_addr, mac, mac_len);
+#endif /* OPLUS_FEATURE_WIFI_MAC */
+        req.mac_addr_valid = 1;
 
 	ret = qmi_send_request(&plat_priv->qmi_wlfw, NULL, &txn,
 			       QMI_WLFW_MAC_ADDR_REQ_V01,
@@ -4169,6 +4402,28 @@ void cnss_qmi_deinit(struct cnss_plat_data *plat_priv)
 	qmi_handle_release(&plat_priv->qmi_wlfw);
 }
 
+#ifdef OPLUS_FEATURE_WIFI_MAC
+static int generate_random_mac(uint8_t* mac_address) {
+	get_random_bytes(&mac_address[1], 3);
+	mac_address[0] = 0x00;
+	mac_address[4] = 0xC1;
+	mac_address[5] = 0xE0;
+
+	return 0;
+}
+
+static bool is_need_prevent_mac_fool(void) {
+	int project_id = get_project();
+	cnss_pr_dbg("the project id is: %d\n", project_id);
+	if (project_id == 24924 ||
+		project_id == 24926 ||
+		project_id == 24976) {
+		return true;
+	}
+	return false;
+}
+#endif
+
 int cnss_qmi_get_dms_mac(struct cnss_plat_data *plat_priv)
 {
 	struct dms_get_mac_address_req_msg_v01 req;
@@ -4227,6 +4482,16 @@ int cnss_qmi_get_dms_mac(struct cnss_plat_data *plat_priv)
 
 	return 0;
 out:
+#ifdef OPLUS_FEATURE_WIFI_MAC
+	if (is_need_prevent_mac_fool() &&
+		!plat_priv->dms.mac_valid) {
+		uint8_t mac_address[QMI_WLFW_MAC_ADDR_SIZE_V01] = {0x78, 0x01, 0x02, 0x03, 0xc7, 0x02};
+		plat_priv->dms.mac_valid = true;
+		ret = generate_random_mac(mac_address);
+		memcpy(plat_priv->dms.mac, mac_address, QMI_WLFW_MAC_ADDR_SIZE_V01);
+		cnss_pr_info("Generate Random MAC: [%pM]\n", plat_priv->dms.mac);
+	}
+#endif
 	return ret;
 }
 

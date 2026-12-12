@@ -887,6 +887,7 @@ static int hdd_soc_probe(struct device *dev,
 		goto destroy_sync;
 
 	osif_psoc_sync_trans_stop(psoc_sync);
+	hdd_start_complete(0);
 
 	hdd_start_complete(0);
 
