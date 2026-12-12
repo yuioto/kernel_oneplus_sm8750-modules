@@ -928,7 +928,7 @@ static struct device_attribute *tps6128xd_attributes[] = {
 };
 #endif
 
-static void oplus_tps6128xd_retry_init_work(struct work_struct *work)
+static void __maybe_unused oplus_tps6128xd_retry_init_work(struct work_struct *work)
 {
 	struct delayed_work *dwork = to_delayed_work(work);
 	struct chip_tps6128xd *chip = container_of(
@@ -951,8 +951,10 @@ static int tps6128xd_driver_probe(struct i2c_client *client, const struct i2c_de
 	enum oplus_chg_ic_type ic_type;
 	int ic_index;
 	int rc;
+#ifdef CONFIG_OPLUS_CHG_IC_DEBUG
 	struct device_attribute **attrs;
 	struct device_attribute *attr;
+#endif
 
 	chip = devm_kzalloc(&client->dev, sizeof(struct chip_tps6128xd), GFP_KERNEL);
 	if (!chip) {

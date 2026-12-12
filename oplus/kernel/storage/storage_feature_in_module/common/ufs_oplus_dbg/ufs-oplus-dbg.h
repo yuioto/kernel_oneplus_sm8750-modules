@@ -159,7 +159,7 @@ struct ufs_transmission_status_t
 };
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
-#ifndef CONFIG_OPLUS_QCOM_UFS_DRIVER
+#if !defined(CONFIG_OPLUS_QCOM_UFS_DRIVER) && !IS_ENABLED(CONFIG_SCSI_UFS_QCOM)
 struct ufs_ioctl_query_data {
  	/*
 	 * User should select one of the opcode defined in "enum query_opcode".

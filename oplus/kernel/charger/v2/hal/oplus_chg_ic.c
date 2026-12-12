@@ -41,13 +41,13 @@ static DEFINE_MUTEX(list_lock);
 static LIST_HEAD(ic_list);
 static DEFINE_MUTEX(wait_list_lock);
 static LIST_HEAD(oplus_chg_ic_wait_list);
+#define OPLUS_CHG_IC_VIRQ_CLIENT_MAX 256
+static void oplus_chg_ic_call(struct oplus_chg_ic_dev *ic_dev);
 #ifdef CONFIG_OPLUS_CHG_IC_DEBUG
 static DEFINE_IDA(oplus_chg_ic_ida);
 #define OPLUS_CHG_IC_MAX 256
-#define OPLUS_CHG_IC_VIRQ_CLIENT_MAX 256
 static struct class oplus_chg_ic_class;
 static dev_t oplus_chg_ic_devno;
-static void oplus_chg_ic_call(struct oplus_chg_ic_dev *ic_dev);
 
 int oplus_chg_ic_get_new_minor(void)
 {
