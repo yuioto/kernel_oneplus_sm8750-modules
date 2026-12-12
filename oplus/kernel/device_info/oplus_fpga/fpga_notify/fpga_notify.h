@@ -17,11 +17,26 @@ enum fpga_notifier_tag {
 	FPGA_GEN_ERRCODE
 };
 
+#if IS_ENABLED(CONFIG_OPLUS_FPGA_NOTIFY)
 /* caller API */
 int fpga_register_notifier(struct notifier_block *nb);
 int fpga_unregister_notifier(struct notifier_block *nb);
 
 /* callee API */
 void fpga_call_notifier(unsigned long action, void *data);
+#else
+struct notifier_block;
+static inline int fpga_register_notifier(struct notifier_block *nb)
+{
+	return 0;
+}
+static inline int fpga_unregister_notifier(struct notifier_block *nb)
+{
+	return 0;
+}
+static inline void fpga_call_notifier(unsigned long action, void *data)
+{
+}
+#endif
 
 #endif /* _FPGA_NOTIFY_H */

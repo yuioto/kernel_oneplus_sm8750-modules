@@ -36,10 +36,27 @@ struct kernel_packet_info
 	unsigned char payload[];	/* Optional packet data */
 }__attribute__((packed));
 
+#if !defined(__KERNEL__) || IS_ENABLED(CONFIG_OPLUS_FEATURE_FEEDBACK)
 int fb_kevent_send_to_user(struct kernel_packet_info *userinfo);
 /*int kevent_send_to_user(struct kernel_packet_info *userinfo);*/
 int oplus_kevent_fb(fb_tag tag_id, const char *event_id,
 	unsigned char *payload);
 int oplus_kevent_fb_str(fb_tag tag_id, const char *event_id,
 	unsigned char *str);
+#else
+static inline int fb_kevent_send_to_user(struct kernel_packet_info *userinfo)
+{
+	return 0;
+}
+static inline int oplus_kevent_fb(fb_tag tag_id, const char *event_id,
+	unsigned char *payload)
+{
+	return 0;
+}
+static inline int oplus_kevent_fb_str(fb_tag tag_id, const char *event_id,
+	unsigned char *str)
+{
+	return 0;
+}
+#endif
 #endif

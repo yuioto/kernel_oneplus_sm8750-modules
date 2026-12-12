@@ -61,7 +61,14 @@ struct exception_info {
 };
 
 
+#if !defined(__KERNEL__) || IS_ENABLED(CONFIG_OPLUS_FEATURE_OLC)
 int olc_raise_exception(struct exception_info *exp);
+#else
+static inline int olc_raise_exception(struct exception_info *exp)
+{
+	return 0;
+}
+#endif
 
 #ifdef __cplusplus
 }

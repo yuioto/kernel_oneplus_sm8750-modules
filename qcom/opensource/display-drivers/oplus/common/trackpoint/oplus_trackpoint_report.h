@@ -68,7 +68,14 @@ struct trackpoint {
 	char func_line[FUNC_LINE_MAX_SIZE];
 };
 
+#if IS_ENABLED(CONFIG_OPLUS_TRACKPOINT_REPORT)
 int trackpoint_report(struct trackpoint *tp);
+#else
+static inline int trackpoint_report(struct trackpoint *tp)
+{
+	return 0;
+}
+#endif
 
 #define display_info_trackpoint_report(fmt, ...) \
 	do { \

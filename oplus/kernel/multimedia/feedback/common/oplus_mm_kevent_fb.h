@@ -160,13 +160,13 @@ void mm_fb_kevent_deinit(void);
 #define mm_fb_audio_fatal_delay(id, rate_limit_ms, delay, fmt, ...)  do {} while (0)
 #define audio_feedback_test(id, version_str, fmt, ...)  do {} while (0)
 #define mm_fb_audio_kevent_named_delay(id, rate_limit_ms, delay, fmt, ...)  do {} while (0)
-#define mm_fb_kevent(m, name, rate_limit_ms, fmt, ...)  do {} while (0)
+#define mm_fb_kevent(m, id, name, rate_limit_ms, fmt, ...)  do {} while (0)
 #define mm_fb_display_kevent(name, rate_limit_ms, fmt, ...)  do {} while (0)
 #define mm_fb_display_kevent_named(rate_limit_ms, fmt, ...)  do {} while (0)
 #define mm_fb_audio_kevent(event_id, name, rate_limit_ms, fmt, ...)  do {} while (0)
 #define mm_fb_audio_kevent_named(event_id, rate_limit_ms, fmt, ...)  do {} while (0)
 #define mm_fb_video_kevent(event_id, name, rate_limit_ms, fmt, ...)	 do {} while (0)
-#define mm_fb_video_kevent_named(rate_limit_ms, fmt, ...)			do {} while (0)
+#define mm_fb_video_kevent_named(event_id, rate_limit_ms, fmt, ...)		do {} while (0)
 #endif /*CONFIG_OPLUS_FEATURE_MM_FEEDBACK*/
 
 #endif /* _OPLUS_MM_KEVENT_FB_ */
