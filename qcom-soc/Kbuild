@@ -18,6 +18,11 @@ ccflags-y += -I$(src)/drivers/dma-buf/heaps
 ccflags-y += -I$(src)/drivers/soc/qcom/mem_buf
 ccflags-y += -I$(srctree)/drivers/pinctrl
 ccflags-y += -I$(srctree)/drivers/iommu
+ccflags-y += -I$(srctree)/drivers/thermal
+ccflags-y += -I$(srctree)/drivers/ufs/core
+ccflags-y += -I$(src)/drivers/phy/qualcomm
+ccflags-y += -I$(src)/drivers/ufs/host
+ccflags-y += -I$(src)/drivers/thermal/qcom
 ccflags-y += -I$(srctree)
 
 # Per-subdir include paths for subsystems that define their own local trace.h
@@ -188,3 +193,32 @@ qcom_dma_heaps-y := drivers/dma-buf/heaps/qcom_dma_heap.o \
 
 obj-m += mem_buf.o
 mem_buf-y := drivers/soc/qcom/mem_buf/mem-buf.o
+
+# Phase 1 - Tier 5 UFS, PHY, thermal, watchdog, and power-on modules
+obj-m += phy-qcom-ufs.o
+phy-qcom-ufs-y := drivers/phy/qualcomm/phy-qcom-ufs.o
+
+obj-m += phy-qcom-ufs-qmp-v4-sun.o
+phy-qcom-ufs-qmp-v4-sun-y := drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-sun.o
+
+obj-m += qcom_ice.o
+qcom_ice-y := drivers/soc/qcom/ice.o
+
+obj-m += ufshcd-crypto-qti.o
+ufshcd-crypto-qti-y := drivers/ufs/host/ufshcd-crypto-qti.o
+
+obj-m += ufs-qcom.o
+ufs-qcom-y := drivers/ufs/host/ufs-qcom.o
+
+obj-m += qcom_tsens.o
+qcom_tsens-y := drivers/thermal/qcom/tsens.o \
+                drivers/thermal/qcom/tsens-v2.o \
+                drivers/thermal/qcom/tsens-v1.o \
+                drivers/thermal/qcom/tsens-v0_1.o \
+                drivers/thermal/qcom/tsens-8960.o
+
+obj-m += qpnp-power-on.o
+qpnp-power-on-y := drivers/input/misc/qpnp-power-on.o
+
+obj-m += qcom_wdt_core.o
+qcom_wdt_core-y := drivers/soc/qcom/qcom_wdt_core.o
