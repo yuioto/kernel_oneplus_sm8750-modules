@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Out-of-tree Kbuild for minimal hardware-essential Oplus modules on SM8750
+# (PKR110 / hummer / 24811) against unmodified Strict GKI android18-7.3.
+#
+
+LINUXINCLUDE := -I$(src)/include -I$(src)/../qcom-soc/include -I$(src)/../qcom-soc/include/uapi $(LINUXINCLUDE)
+ccflags-y += -include $(src)/../qcom-soc/qcom_soc_config.h
+ccflags-y += -DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM=1
+ccflags-y += -I$(src)/kernel/boot/include
+ccflags-y += -I$(src)/kernel/touchpanel/touchpanel_notify
+
+# Boot cmdline parameter modules (keep exact module names so ABL bootargs match)
+obj-m += oplusboot.o
+oplusboot-y := kernel/boot/cmdline_parser/oplusboot.o
+
+obj-m += oplus_ftm_mode.o
+oplus_ftm_mode-y := kernel/boot/cmdline_parser/oplus_ftm_mode.o
+
+obj-m += oplus_charger_present.o
+oplus_charger_present-y := kernel/boot/cmdline_parser/oplus_charger_present.o
+
+obj-m += buildvariant.o
+buildvariant-y := kernel/boot/cmdline_parser/buildvariant.o
+
+obj-m += cdt_integrity.o
+cdt_integrity-y := kernel/boot/cmdline_parser/cdt_integrity.o
+
+# Hardware boot mode & SMEM OCDT project info (24811 / PCB version)
+obj-m += oplus_boot_mode.o
+oplus_boot_mode-y := kernel/boot/bootmode/boot_mode.o
+
+obj-m += oplus_project.o
+oplus_project-y := kernel/boot/oplus_projectinfo/qcom/oplus_project.o
+
+# Display <-> Touchpanel event notifier bus (FOD / HBM / touch sync)
+obj-m += oplus_bsp_tp_notify.o
+oplus_bsp_tp_notify-y := kernel/touchpanel/touchpanel_notify/touchpanel_event_notify.o

@@ -8,20 +8,9 @@
 #define __SOC_QCOM_SOCINFO_H__
 
 #include <linux/types.h>
+#include <linux/soc/qcom/socinfo.h>
 
 enum feature_code {
-	/* External feature code */
-	SOCINFO_FC_UNKNOWN = 0x0,
-	SOCINFO_FC_AA,
-	SOCINFO_FC_AB,
-	SOCINFO_FC_AC,
-	SOCINFO_FC_AD,
-	SOCINFO_FC_AE,
-	SOCINFO_FC_AF,
-	SOCINFO_FC_AG,
-	SOCINFO_FC_AH,
-	SOCINFO_FC_EXT_RESERVE,
-
 	/* LeapPart feature code */
 	SOCINFO_FC_LA = 0x9c,
 	SOCINFO_FC_LB,
