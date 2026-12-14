@@ -71,6 +71,9 @@ qcom_hwspinlock-y := drivers/hwspinlock/qcom_hwspinlock.o
 obj-m += qcom-reboot-reason.o
 qcom-reboot-reason-y := drivers/power/reset/qcom-reboot-reason.o
 
+obj-m += qcom-dload-mode.o
+qcom-dload-mode-y := drivers/power/reset/qcom-dload-mode.o
+
 # Phase 1 - Tier 1 core SoC modules (SCM, CRM, RPMH, PMIC, PDC, Socinfo, AOSS)
 obj-m += qcom-scm.o
 qcom-scm-y := drivers/firmware/qcom/qcom_scm-legacy.o \
@@ -348,6 +351,13 @@ phy-msm-m31-eusb2-y := drivers/usb/phy/phy-msm-m31-eusb2.o
 
 obj-m += phy-msm-ssusb-qmp.o
 phy-msm-ssusb-qmp-y := drivers/usb/phy/phy-msm-ssusb-qmp.o
+
+obj-m += phy-generic.o
+phy-generic-y := drivers/usb/phy/phy-generic.o
+CFLAGS_drivers/usb/phy/phy-generic.o := -DCONFIG_NOP_USB_XCEIV_MODULE=1
+
+obj-m += eud.o
+eud-y := drivers/soc/qcom/eud.o
 
 obj-m += ucsi_qti_glink.o
 ucsi_qti_glink-y := drivers/usb/typec/ucsi/ucsi_qti_glink.o

@@ -3,12 +3,14 @@
  * Copyright (c) 2017, 2020-2021, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/bitops.h>
 #include <linux/device.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/nvmem-provider.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/slab.h>
 
 #define SDAM_MEM_START			0x40
 #define REGISTER_MAP_ID			0x40
@@ -142,7 +144,8 @@ static int sdam_probe(struct platform_device *pdev)
 	sdam->sdam_config.name = "spmi_sdam";
 	sdam->sdam_config.id = NVMEM_DEVID_AUTO;
 	sdam->sdam_config.owner = THIS_MODULE;
-	sdam->sdam_config.add_legacy_fixed_of_cells = true;
+	/* Parse legacy OF cells in-driver to tolerate SM8750 DT bits overflow on 7.3 nvmem core. */
+	sdam->sdam_config.add_legacy_fixed_of_cells = false;
 	sdam->sdam_config.stride = 1;
 	sdam->sdam_config.word_size = 1;
 	sdam->sdam_config.reg_read = sdam_read;
@@ -155,6 +158,37 @@ static int sdam_probe(struct platform_device *pdev)
 			"Failed to register SDAM nvmem device rc=%ld\n",
 			PTR_ERR(nvmem));
 		return -ENXIO;
+	}
+
+	{
+		struct device_node *child;
+
+		for_each_child_of_node(pdev->dev.of_node, child) {
+			struct nvmem_cell_info info = {};
+			const __be32 *addr;
+			int len;
+
+			addr = of_get_property(child, "reg", &len);
+			if (!addr || len < 2 * sizeof(u32))
+				continue;
+			info.offset = be32_to_cpup(addr++);
+			info.bytes = be32_to_cpup(addr);
+			info.name = kasprintf(GFP_KERNEL, "%pOFn", child);
+			if (!info.name)
+				continue;
+			addr = of_get_property(child, "bits", &len);
+			if (addr && len == 2 * sizeof(u32)) {
+				info.bit_offset = be32_to_cpup(addr++);
+				info.nbits = be32_to_cpup(addr);
+				if (info.bit_offset < BITS_PER_BYTE * info.bytes &&
+				    info.bit_offset + info.nbits > BITS_PER_BYTE * info.bytes)
+					info.nbits = BITS_PER_BYTE * info.bytes - info.bit_offset;
+			}
+			info.np = of_node_get(child);
+			if (nvmem_add_one_cell(nvmem, &info))
+				of_node_put(info.np);
+			kfree(info.name);
+		}
 	}
 	dev_dbg(&pdev->dev,
 		"SDAM base=%#x size=%u registered successfully\n",
