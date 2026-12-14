@@ -3376,9 +3376,10 @@ static int __qcom_multi_smc_init(struct qcom_scm *__scm,
 				return irq;
 			}
 		}
+		/* Drop IRQF_ONESHOT for non-threaded IRQ (7.x WARN_ON_ONCE in __setup_irq). */
 		ret = devm_request_irq(__scm->dev, irq,
 				qcom_scm_irq_handler,
-				IRQF_ONESHOT, "qcom-scm", __scm);
+				0, "qcom-scm", __scm);
 		if (ret < 0) {
 			dev_err(__scm->dev, "Failed to request qcom-scm irq: %d\n", ret);
 			return ret;
