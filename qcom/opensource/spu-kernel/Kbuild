@@ -1,13 +1,29 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 
+SPU_ROOT ?= $(src)
+QCOM_SOC_ROOT := $(abspath $(src)/../../../qcom-soc)
+
 ifeq ($(CONFIG_QCOM_SPSS), m)
         include $(SPU_ROOT)/config/gki_spu.conf
-        LINUXINCLUDE += -include $(SPU_ROOT)/config/gki_spuconf.h
+        LINUXINCLUDE := -I$(QCOM_SOC_ROOT)/include \
+                        -I$(QCOM_SOC_ROOT)/include/uapi \
+                        -I$(SPU_ROOT)/include \
+                        -I$(SPU_ROOT)/include/uapi \
+                        -I$(SPU_ROOT)/include/uapi/linux \
+                        $(LINUXINCLUDE) \
+                        -include $(SPU_ROOT)/config/gki_spuconf.h
+else
+        LINUXINCLUDE := -I$(QCOM_SOC_ROOT)/include \
+                        -I$(QCOM_SOC_ROOT)/include/uapi \
+                        -I$(SPU_ROOT)/include \
+                        -I$(SPU_ROOT)/include/uapi \
+                        -I$(SPU_ROOT)/include/uapi/linux \
+                        $(LINUXINCLUDE)
 endif
 
-SPU_VENDOR_TOP := $(if $(wildcard $(srctree)/vendor/qcom/opensource/spu-kernel),$(srctree)/vendor,$(srctree)/../../vendor)
-LINUXINCLUDE += -I$(SPU_VENDOR_TOP)/qcom/opensource/spu-kernel/include/uapi
+ccflags-y += -include $(QCOM_SOC_ROOT)/qcom_soc_config.h
+ccflags-y += -I$(SPU_ROOT)/drivers
 
 
 obj-$(CONFIG_MSM_SPCOM) += drivers/spcom.o
