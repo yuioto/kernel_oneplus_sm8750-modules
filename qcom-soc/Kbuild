@@ -12,6 +12,8 @@ LINUXINCLUDE := -I$(src)/include -I$(src)/include/uapi $(LINUXINCLUDE)
 ccflags-y += -include $(src)/qcom_soc_config.h
 ccflags-y += -I$(src)/drivers/soc/qcom
 ccflags-y += -I$(src)/drivers/firmware/qcom
+ccflags-y += -I$(src)/drivers/clk/qcom
+ccflags-y += -I$(srctree)/drivers/pinctrl
 ccflags-y += -I$(srctree)
 
 # Phase 1 - Tier 0 leaf modules (zero inter-module QCOM deps)
@@ -70,3 +72,52 @@ socinfo-y := drivers/soc/qcom/socinfo.o
 
 obj-m += qcom_aoss.o
 qcom_aoss-y := drivers/soc/qcom/qcom_aoss.o
+
+# Phase 1 - Tier 2 pinctrl & clock modules
+obj-m += pinctrl-msm.o
+pinctrl-msm-y := drivers/pinctrl/qcom/pinctrl-msm.o
+
+obj-m += pinctrl-sun.o
+pinctrl-sun-y := drivers/pinctrl/qcom/pinctrl-sun.o
+
+obj-m += pinctrl-spmi-gpio.o
+pinctrl-spmi-gpio-y := drivers/pinctrl/qcom/pinctrl-spmi-gpio.o
+
+obj-m += icc-clk.o
+icc-clk-y := drivers/interconnect/icc-clk.o
+
+obj-m += gdsc-regulator.o
+gdsc-regulator-y := drivers/clk/qcom/gdsc-regulator.o
+
+obj-m += clk-qcom.o
+clk-qcom-y := drivers/clk/qcom/clk-alpha-pll.o \
+              drivers/clk/qcom/clk-branch.o \
+              drivers/clk/qcom/clk-debug.o \
+              drivers/clk/qcom/clk-hfpll.o \
+              drivers/clk/qcom/clk-opp.o \
+              drivers/clk/qcom/clk-pll.o \
+              drivers/clk/qcom/clk-pm.o \
+              drivers/clk/qcom/clk-rcg.o \
+              drivers/clk/qcom/clk-rcg2.o \
+              drivers/clk/qcom/clk-regmap-divider.o \
+              drivers/clk/qcom/clk-regmap-mux-div.o \
+              drivers/clk/qcom/clk-regmap-mux.o \
+              drivers/clk/qcom/clk-regmap-phy-mux.o \
+              drivers/clk/qcom/clk-regmap.o \
+              drivers/clk/qcom/common.o \
+              drivers/clk/qcom/gdsc.o \
+              drivers/clk/qcom/gdsc-debug.o \
+              drivers/clk/qcom/reset.o \
+              drivers/clk/qcom/vdd-class.o
+
+obj-m += clk-dummy.o
+clk-dummy-y := drivers/clk/qcom/clk-dummy.o
+
+obj-m += clk-rpmh.o
+clk-rpmh-y := drivers/clk/qcom/clk-rpmh.o
+
+obj-m += gcc-sun.o
+gcc-sun-y := drivers/clk/qcom/gcc-sun.o
+
+obj-m += tcsrcc-sun.o
+tcsrcc-sun-y := drivers/clk/qcom/tcsrcc-sun.o
