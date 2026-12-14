@@ -10,6 +10,18 @@
 #include <linux/types.h>
 
 enum feature_code {
+	/* External feature code */
+	SOCINFO_FC_UNKNOWN = 0x0,
+	SOCINFO_FC_AA,
+	SOCINFO_FC_AB,
+	SOCINFO_FC_AC,
+	SOCINFO_FC_AD,
+	SOCINFO_FC_AE,
+	SOCINFO_FC_AF,
+	SOCINFO_FC_AG,
+	SOCINFO_FC_AH,
+	SOCINFO_FC_EXT_RESERVE,
+
 	/* LeapPart feature code */
 	SOCINFO_FC_LA = 0x9c,
 	SOCINFO_FC_LB,
@@ -163,39 +175,39 @@ static inline const char *socinfo_get_id_string(void)
 {
 	return "N/A";
 }
-int socinfo_get_feature_code(void)
+static inline int socinfo_get_feature_code(void)
 {
 	return -EINVAL;
 }
-int socinfo_get_pcode(void)
+static inline int socinfo_get_pcode(void)
 {
 	return -EINVAL;
 }
-const char *socinfo_get_partinfo_part_name(unsigned int part_id)
+static inline const char *socinfo_get_partinfo_part_name(unsigned int part_id)
 {
 	return NULL;
 }
-uint32_t socinfo_get_partinfo_chip_id(unsigned int part_id)
+static inline uint32_t socinfo_get_partinfo_chip_id(unsigned int part_id)
 {
 	return 0;
 }
-uint32_t socinfo_get_partinfo_vulkan_id(unsigned int part_id)
+static inline uint32_t socinfo_get_partinfo_vulkan_id(unsigned int part_id)
 {
 	return 0;
 }
-uint32_t socinfo_get_cluster_info(void)
+static inline uint32_t socinfo_get_cluster_info(void)
 {
 	return 0;
 }
-bool socinfo_get_part_info(enum subset_part_type part)
+static inline bool socinfo_get_part_info(enum subset_part_type part)
 {
 	return false;
 }
-int socinfo_get_part_count(enum subset_part_type part)
+static inline int socinfo_get_part_count(enum subset_part_type part)
 {
 	return -EINVAL;
 }
-int socinfo_get_subpart_info(enum subset_part_type part,
+static inline int socinfo_get_subpart_info(enum subset_part_type part,
 		u32 *part_info,
 		u32 num_parts)
 {

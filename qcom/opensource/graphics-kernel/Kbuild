@@ -6,6 +6,13 @@ ifeq ($(KGSL_PATH),)
 KGSL_PATH=$(src)
 endif
 
+LINUXINCLUDE := -I$(KGSL_PATH)/../../../qcom-soc/include -I$(KGSL_PATH)/../../../qcom-soc/include/uapi $(LINUXINCLUDE)
+ccflags-y += -include $(KGSL_PATH)/../../../qcom-soc/qcom_soc_config.h
+CONFIG_ARM_SMMU ?= y
+CONFIG_DEVFREQ_GOV_QCOM_ADRENO_TZ ?= y
+CONFIG_DEVFREQ_GOV_QCOM_GPUBW_MON ?= y
+ccflags-y += -DCONFIG_DEVFREQ_GOV_QCOM_ADRENO_TZ=1 -DCONFIG_DEVFREQ_GOV_QCOM_GPUBW_MON=1
+
 # If we're not GVM and not in an Android tree, select KGSL config
 ifeq ($(CONFIG_QTI_QUIN_GVM),)
 	ifeq ($(ANDROID_BUILD_TOP),)
@@ -86,7 +93,7 @@ ifeq ($(CONFIG_ARCH_KERA), y)
 	subdir-ccflags-y += $(LE_EXTRA_CFLAGS)
 endif
 
-ccflags-y += -I$(KGSL_PATH) -I$(KGSL_PATH)/include/linux -I$(KGSL_PATH)/include -I$(KERNEL_SRC)/drivers/devfreq -I$(KERNEL_SRC)/mm/oplus_mm
+ccflags-y += -I$(KGSL_PATH) -I$(KGSL_PATH)/include/linux -I$(KGSL_PATH)/include -I$(KGSL_PATH)/../mm-drivers/hw_fence/include -I$(srctree)/drivers/devfreq -I$(KERNEL_SRC)/drivers/devfreq -I$(KERNEL_SRC)/mm/oplus_mm
 
 obj-$(CONFIG_QCOM_KGSL) += msm_kgsl.o
 

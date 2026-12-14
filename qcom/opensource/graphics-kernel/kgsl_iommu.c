@@ -2547,10 +2547,11 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
 	dev_set_drvdata(&pdev->dev, &context->adreno_smmu);
 
 	/* Create a new context */
-	context->domain = iommu_domain_alloc(&platform_bus_type);
-	if (!context->domain) {
-		/*FIXME: Put back the pdev here? */
-		return -ENODEV;
+	context->domain = iommu_paging_domain_alloc(&pdev->dev);
+	if (IS_ERR(context->domain)) {
+		ret = PTR_ERR(context->domain);
+		context->domain = NULL;
+		return ret;
 	}
 
 	qcom_iommu_set_fault_model(context->domain, QCOM_IOMMU_FAULT_MODEL_NON_FATAL);
@@ -2691,10 +2692,11 @@ static int iommu_probe_secure_context(struct kgsl_device *device,
 	context->pdev = pdev;
 	ratelimit_default_init(&context->ratelimit);
 
-	context->domain = iommu_domain_alloc(&platform_bus_type);
-	if (!context->domain) {
-		/* FIXME: put away the device */
-		return -ENODEV;
+	context->domain = iommu_paging_domain_alloc(&pdev->dev);
+	if (IS_ERR(context->domain)) {
+		ret = PTR_ERR(context->domain);
+		context->domain = NULL;
+		return ret;
 	}
 
 	ret = qcom_iommu_set_secure_vmid(context->domain, secure_vmid);
