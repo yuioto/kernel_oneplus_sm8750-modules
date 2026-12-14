@@ -1,8 +1,22 @@
-LINUXINCLUDE += -I$(SSG_MODULE_ROOT)/ \
+SSG_MODULE_ROOT ?= $(src)
+QCOM_SOC_ROOT := $(abspath $(src)/../../../qcom-soc)
+
+LINUXINCLUDE := -I$(QCOM_SOC_ROOT)/include \
+                -I$(QCOM_SOC_ROOT)/include/uapi \
+                -I$(SSG_MODULE_ROOT)/ \
                 -I$(SSG_MODULE_ROOT)/linux/ \
+                -I$(SSG_MODULE_ROOT)/include/ \
                 -I$(SSG_MODULE_ROOT)/include/linux/ \
                 -I$(SSG_MODULE_ROOT)/include/uapi/ \
-                -I$(SSG_MODULE_ROOT)/include/uapi/linux/
+                -I$(SSG_MODULE_ROOT)/include/uapi/linux/ \
+                $(LINUXINCLUDE)
+
+ccflags-y += -include $(QCOM_SOC_ROOT)/qcom_soc_config.h
+ccflags-y += -I$(SSG_MODULE_ROOT)/smcinvoke
+ccflags-y += -I$(SSG_MODULE_ROOT)/hdcp
+ccflags-y += -I$(SSG_MODULE_ROOT)/qseecom
+ccflags-y += -I$(SSG_MODULE_ROOT)/crypto-qti
+ccflags-y += -I$(SSG_MODULE_ROOT)/smmu-proxy
 
 ifneq ($(CONFIG_ARCH_QTI_VM), y)
     LINUXINCLUDE += -include $(SSG_MODULE_ROOT)/config/sec-kernel_defconfig.h

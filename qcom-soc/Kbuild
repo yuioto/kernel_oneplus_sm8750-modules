@@ -387,3 +387,23 @@ qcom-hv-haptics-y := drivers/input/misc/qcom-hv-haptics.o
 
 obj-m += panel_event_notifier.o
 panel_event_notifier-y := drivers/soc/qcom/panel_event_notifier.o
+
+# Phase 3 prep - Tier 9 (SI-Core, QSEECOM proxy, SPSS remoteproc)
+obj-m += si_core_module.o
+si_core_module-y := drivers/firmware/qcom/si_core/qcom_scm_invoke.o \
+                    drivers/firmware/qcom/si_core/si_core_async.o \
+                    drivers/firmware/qcom/si_core/si_core.o \
+                    drivers/firmware/qcom/si_core/si_core_adci.o \
+                    drivers/firmware/qcom/si_core/si_core_wq.o
+
+obj-m += mem_object.o
+mem_object-y := drivers/firmware/qcom/si_core/xts/mem-object.o
+
+obj-m += qseecom_proxy.o
+qseecom_proxy-y := drivers/misc/qseecom_proxy.o
+
+obj-m += qcom_spss.o
+qcom_spss-y := drivers/remoteproc/qcom_spss.o
+
+obj-m += qcom_dynamic_ramoops.o
+qcom_dynamic_ramoops-y := drivers/soc/qcom/qcom_dynamic_ramoops.o

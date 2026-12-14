@@ -37,8 +37,18 @@ KBUILD_CPPFLAGS += -DCONFIG_DSP_MONACO=1
 ccflags-y += -DCONFIG_DSP_MONACO=1
 endif
 
-LINUXINCLUDE += -I$(DSP_ROOT)/include/linux
-LINUXINCLUDE += -I$(DSP_ROOT)/include/uapi
+DSP_ROOT ?= $(src)
+QCOM_SOC_ROOT := $(abspath $(src)/../../../qcom-soc)
+
+LINUXINCLUDE := -I$(QCOM_SOC_ROOT)/include \
+                -I$(QCOM_SOC_ROOT)/include/uapi \
+                -I$(DSP_ROOT)/include \
+                -I$(DSP_ROOT)/include/linux \
+                -I$(DSP_ROOT)/include/uapi \
+                $(LINUXINCLUDE)
+
+ccflags-y += -include $(QCOM_SOC_ROOT)/qcom_soc_config.h
+ccflags-y += -I$(DSP_ROOT)/dsp -DDSP_TRACE_INCLUDE_PATH=.
 
 frpc-adsprpc-y := dsp/fastrpc.o	\
 			 dsp/fastrpc_rpmsg.o \

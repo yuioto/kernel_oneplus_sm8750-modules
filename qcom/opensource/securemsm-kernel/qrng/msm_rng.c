@@ -370,7 +370,7 @@ err_exit:
 	return error;
 }
 
-static int msm_rng_remove(struct platform_device *pdev)
+static void msm_rng_remove(struct platform_device *pdev)
 {
 	struct msm_rng_device *msm_rng_dev = platform_get_drvdata(pdev);
 
@@ -388,7 +388,6 @@ static int msm_rng_remove(struct platform_device *pdev)
 
 	kfree_sensitive(msm_rng_dev);
 	msm_rng_dev_cached = NULL;
-	return 0;
 }
 
 static int qrng_get_random(struct crypto_rng *tfm, const u8 *src,
@@ -502,12 +501,14 @@ static int __init msm_rng_init(void)
 			__func__, ret);
 		goto err_exit;
 	}
+#if IS_ENABLED(CONFIG_CRYPTO_RNG)
 	ret = crypto_register_rngs(rng_algs, ARRAY_SIZE(rng_algs));
 	if (ret) {
 		pr_err("%s: crypto_register_algs error:%d\n",
 			__func__, ret);
 		goto err_exit;
 	}
+#endif
 
 err_exit:
 	return ret;
@@ -517,7 +518,9 @@ module_init(msm_rng_init);
 
 static void __exit msm_rng_exit(void)
 {
+#if IS_ENABLED(CONFIG_CRYPTO_RNG)
 	crypto_unregister_rngs(rng_algs, ARRAY_SIZE(rng_algs));
+#endif
 	platform_driver_unregister(&rng_driver);
 }
 
