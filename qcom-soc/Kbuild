@@ -22,11 +22,13 @@ ccflags-y += -I$(srctree)/drivers/thermal
 ccflags-y += -I$(srctree)/drivers/ufs/core
 ccflags-y += -I$(srctree)/drivers/rpmsg
 ccflags-y += -I$(srctree)/drivers/remoteproc
+ccflags-y += -I$(srctree)/drivers/dma
 ccflags-y += -I$(src)/drivers/phy/qualcomm
 ccflags-y += -I$(src)/drivers/ufs/host
 ccflags-y += -I$(src)/drivers/thermal/qcom
 ccflags-y += -I$(src)/drivers/rpmsg
 ccflags-y += -I$(src)/drivers/remoteproc
+ccflags-y += -I$(src)/drivers/dma/qcom
 ccflags-y += -I$(src)/net/qrtr
 ccflags-y += -I$(src)/kernel/trace
 ccflags-y += -I$(srctree)
@@ -36,6 +38,13 @@ CFLAGS_drivers/clk/qcom/clk-debug.o += -I$(src)/drivers/clk/qcom
 CFLAGS_drivers/clk/qcom/gdsc-regulator.o += -I$(src)/drivers/clk/qcom
 CFLAGS_drivers/clk/qcom/reset.o += -I$(src)/drivers/clk/qcom
 CFLAGS_drivers/interconnect/qcom/bcm-voter.o += -I$(src)/drivers/interconnect/qcom
+CFLAGS_drivers/i2c/busses/i2c-msm-geni.o += -I$(src)/drivers/i2c/busses
+CFLAGS_drivers/spi/spi-msm-geni.o += -I$(src)/drivers/spi
+CFLAGS_drivers/tty/serial/msm_geni_serial.o += -I$(src)/drivers/tty/serial
+CFLAGS_drivers/usb/typec/ucsi/ucsi_qti_glink.o += -I$(srctree)/drivers/usb/typec/ucsi
+CFLAGS_drivers/usb/dwc3/debug_ipc.o += -I$(src)/drivers/usb/dwc3 -I$(srctree)/drivers/usb/dwc3
+CFLAGS_drivers/usb/dwc3/dwc3-msm-core.o += -I$(src)/drivers/usb/dwc3 -I$(srctree)/drivers/usb/dwc3
+CFLAGS_drivers/usb/dwc3/dwc3-msm-ops.o += -I$(src)/drivers/usb/dwc3 -I$(srctree)/drivers/usb/dwc3
 
 # Phase 1 - Tier 0 leaf modules (zero inter-module QCOM deps)
 obj-m += cmd-db.o
@@ -308,3 +317,42 @@ qti_pmic_glink-y := drivers/soc/qcom/qti_pmic_glink.o
 
 obj-m += altmode-glink.o
 altmode-glink-y := drivers/soc/qcom/altmode-glink.o
+
+# Phase 1b - Tier 7 GENI DMA/I2C/SPI/UART and USB Type-C/PHY/DWC3-MSM
+obj-m += msm_gpi.o
+msm_gpi-y := drivers/dma/qcom/msm_gpi.o
+
+obj-m += i2c-msm-geni.o
+i2c-msm-geni-y := drivers/i2c/busses/i2c-msm-geni.o
+
+obj-m += spi-msm-geni.o
+spi-msm-geni-y := drivers/spi/spi-msm-geni.o
+
+obj-m += msm_geni_serial.o
+msm_geni_serial-y := drivers/tty/serial/msm_geni_serial.o
+
+obj-m += repeater.o
+repeater-y := drivers/usb/repeater/repeater.o
+
+obj-m += repeater-qti-pmic-eusb2.o
+repeater-qti-pmic-eusb2-y := drivers/usb/repeater/repeater-qti-pmic-eusb2.o
+
+obj-m += redriver.o
+redriver-y := drivers/usb/redriver/redriver.o
+
+obj-m += nb7vpq904m.o
+nb7vpq904m-y := drivers/usb/redriver/nb7vpq904m.o
+
+obj-m += phy-msm-m31-eusb2.o
+phy-msm-m31-eusb2-y := drivers/usb/phy/phy-msm-m31-eusb2.o
+
+obj-m += phy-msm-ssusb-qmp.o
+phy-msm-ssusb-qmp-y := drivers/usb/phy/phy-msm-ssusb-qmp.o
+
+obj-m += ucsi_qti_glink.o
+ucsi_qti_glink-y := drivers/usb/typec/ucsi/ucsi_qti_glink.o
+
+obj-m += dwc3-msm.o
+dwc3-msm-y := drivers/usb/dwc3/debug_ipc.o \
+              drivers/usb/dwc3/dwc3-msm-core.o \
+              drivers/usb/dwc3/dwc3-msm-ops.o
