@@ -611,7 +611,7 @@ static int msm_smmu_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int msm_smmu_remove(struct platform_device *pdev)
+static void msm_smmu_remove(struct platform_device *pdev)
 {
 	struct msm_smmu_client *client;
 	struct msm_smmu_client *curr, *next;
@@ -627,8 +627,6 @@ static int msm_smmu_remove(struct platform_device *pdev)
 		}
 	}
 	mutex_unlock(&smmu_list_lock);
-
-	return 0;
 }
 
 static struct platform_driver msm_smmu_driver = {
@@ -660,5 +658,5 @@ void __exit msm_smmu_driver_cleanup(void)
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("MSM SMMU driver");
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
-MODULE_IMPORT_NS(DMA_BUF);
+MODULE_IMPORT_NS("DMA_BUF");
 #endif

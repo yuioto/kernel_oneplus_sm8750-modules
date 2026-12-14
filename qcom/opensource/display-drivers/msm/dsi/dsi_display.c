@@ -696,9 +696,9 @@ free_aspace_cb:
 	msm_gem_address_space_unregister_cb(display->aspace,
 			dsi_display_aspace_cb_locked, display);
 free_gem:
-	mutex_lock(&display->drm_dev->struct_mutex);
+	mutex_lock(&((struct msm_drm_private *)display->drm_dev->dev_private)->struct_mutex);
 	msm_gem_free_object(display->tx_cmd_buf);
-	mutex_unlock(&display->drm_dev->struct_mutex);
+	mutex_unlock(&((struct msm_drm_private *)display->drm_dev->dev_private)->struct_mutex);
 error:
 	return rc;
 }
@@ -6669,21 +6669,21 @@ end:
 	return rc;
 }
 
-int dsi_display_dev_remove(struct platform_device *pdev)
+void dsi_display_dev_remove(struct platform_device *pdev)
 {
-	int rc = 0, i = 0;
+	int i = 0;
 	struct dsi_display *display;
 	struct dsi_display_ctrl *ctrl;
 
 	if (!pdev) {
 		DSI_ERR("Invalid device\n");
-		return -EINVAL;
+		return;
 	}
 
 	display = platform_get_drvdata(pdev);
 	if (!display || !display->panel_node) {
 		DSI_ERR("invalid display\n");
-		return -EINVAL;
+		return;
 	}
 
 #if defined(CONFIG_PXLW_IRIS)
@@ -6714,7 +6714,6 @@ int dsi_display_dev_remove(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, NULL);
 	devm_kfree(&pdev->dev, display);
-	return rc;
 }
 
 int dsi_display_get_num_of_displays(struct drm_device *dev)
@@ -6907,7 +6906,7 @@ static enum drm_mode_status dsi_display_drm_ext_mode_valid(
 
 static int dsi_display_drm_ext_atomic_check(struct drm_connector *connector,
 		void *disp,
-		struct drm_atomic_state *state)
+		struct drm_atomic_commit *state)
 {
 	struct dsi_display *display = disp;
 	struct drm_connector_state *c_state;
@@ -9983,7 +9982,12 @@ static void dsi_display_handle_poms_te(struct work_struct *work)
 	}
 
 	dsi = &panel->mipi_device;
-	rc = mipi_dsi_dcs_set_tear_off(dsi);
+	{
+		struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
+
+		mipi_dsi_dcs_set_tear_off_multi(&dsi_ctx);
+		rc = dsi_ctx.accum_err;
+	}
 
 error:
 	mutex_unlock(&panel->panel_lock);

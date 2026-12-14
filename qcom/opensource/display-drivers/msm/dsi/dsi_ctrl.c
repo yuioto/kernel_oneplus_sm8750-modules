@@ -2190,9 +2190,9 @@ static int dsi_ctrl_buffer_deinit(struct dsi_ctrl *dsi_ctrl)
 
 		msm_gem_put_iova(dsi_ctrl->tx_cmd_buf, aspace);
 
-		mutex_lock(&dsi_ctrl->drm_dev->struct_mutex);
+		mutex_lock(&((struct msm_drm_private *)dsi_ctrl->drm_dev->dev_private)->struct_mutex);
 		msm_gem_free_object(dsi_ctrl->tx_cmd_buf);
-		mutex_unlock(&dsi_ctrl->drm_dev->struct_mutex);
+		mutex_unlock(&((struct msm_drm_private *)dsi_ctrl->drm_dev->dev_private)->struct_mutex);
 		dsi_ctrl->tx_cmd_buf = NULL;
 	}
 
@@ -2399,7 +2399,7 @@ fail:
 	return rc;
 }
 
-static int dsi_ctrl_dev_remove(struct platform_device *pdev)
+static void dsi_ctrl_dev_remove(struct platform_device *pdev)
 {
 	int rc = 0;
 	struct dsi_ctrl *dsi_ctrl;
@@ -2441,7 +2441,7 @@ static int dsi_ctrl_dev_remove(struct platform_device *pdev)
 	devm_kfree(&pdev->dev, dsi_ctrl);
 
 	platform_set_drvdata(pdev, NULL);
-	return 0;
+	return;
 }
 
 static struct platform_driver dsi_ctrl_driver = {

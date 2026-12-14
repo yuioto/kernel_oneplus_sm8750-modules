@@ -855,10 +855,28 @@ static unsigned long dsi_pll_pclk_recalc_rate(struct clk_hw *hw,
 	return pclk_rate;
 }
 
+static int dsi_pll_byteclk_round_rate_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
+{
+	long r = dsi_pll_byteclk_round_rate(hw, req->rate, &req->best_parent_rate);
+	if (r < 0)
+		return r;
+	req->rate = r;
+	return 0;
+}
+
+static int dsi_pll_pclk_round_rate_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
+{
+	long r = dsi_pll_pclk_round_rate(hw, req->rate, &req->best_parent_rate);
+	if (r < 0)
+		return r;
+	req->rate = r;
+	return 0;
+}
+
 static const struct clk_ops pll_byteclk_ops = {
 	.recalc_rate = dsi_pll_byteclk_recalc_rate,
 	.set_rate = dsi_pll_set_rate_stub,
-	.round_rate = dsi_pll_byteclk_round_rate,
+	.determine_rate = dsi_pll_byteclk_round_rate_determine_rate,
 	.prepare = dsi_pll_prepare_stub,
 	.unprepare = dsi_pll_unprepare_stub,
 };
@@ -866,7 +884,7 @@ static const struct clk_ops pll_byteclk_ops = {
 static const struct clk_ops pll_pclk_ops = {
 	.recalc_rate = dsi_pll_pclk_recalc_rate,
 	.set_rate = dsi_pll_set_rate_stub,
-	.round_rate = dsi_pll_pclk_round_rate,
+	.determine_rate = dsi_pll_pclk_round_rate_determine_rate,
 	.prepare = dsi_pll_prepare_stub,
 	.unprepare = dsi_pll_unprepare_stub,
 };
