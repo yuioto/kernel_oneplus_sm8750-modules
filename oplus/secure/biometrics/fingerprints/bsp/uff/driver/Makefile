@@ -26,7 +26,8 @@ ccflags-y += -DQCOM_PLATFORM
 
 ifeq ($(CONFIG_OPLUS_FINGERPRINT_GKI_ENABLE),y)
 #tp for gki
-ccflags-y += -I$(srctree)/../../vendor/oplus/kernel/touchpanel/oplus_touchscreen_v2/touchpanel_notify
+UFF_VENDOR_TOP := $(if $(wildcard $(srctree)/vendor/oplus),$(srctree)/vendor,$(srctree)/../../vendor)
+ccflags-y += -I$(UFF_VENDOR_TOP)/oplus/kernel/touchpanel/touchpanel_notify
 endif
 
 obj-$(CONFIG_UFF_FINGERPRINT) += uff_fp_driver.o

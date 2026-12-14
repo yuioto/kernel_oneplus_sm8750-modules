@@ -181,8 +181,8 @@ config OPLUS_CPUFREQ_IOWAIT_PROTECT
 
 config OPLUS_SCHED_GROUP_OPT
 	bool "Oplus sched group optimization"
-	depends on FAIR_GROUP_SCHED
-	default FAIR_GROUP_SCHED
+	depends on FAIR_GROUP_SCHED && OPLUS_FEATURE_SCHED_ASSIST
+	default n
 
 config OPLUS_FEATURE_CEILING_FREE
 	tristate "ceiling free"
