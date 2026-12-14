@@ -145,4 +145,8 @@ static inline const char *qcom_clk_hw_get_name(const struct clk_hw *hw)
 	return hw->init ? hw->init->name : clk_hw_get_name(hw);
 }
 
+#ifndef CLK_DONT_HOLD_STATE
+#define CLK_DONT_HOLD_STATE 0
+#endif
+
 #endif
