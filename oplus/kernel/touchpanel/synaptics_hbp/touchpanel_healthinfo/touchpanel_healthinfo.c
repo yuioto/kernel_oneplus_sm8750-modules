@@ -185,7 +185,7 @@ int update_value_count_list(struct list_head *list, void *value,
 			vc->value = kzalloc(sizeof(char) * (strlen(value_str) + 1), GFP_KERNEL);
 
 			if (vc->value) {
-				strncpy((char *)vc->value, value_str, strlen(value_str) + 1);
+				strscpy((char *)vc->value, value_str, strlen(value_str) + 1);
 				vc->value_type = value_type;
 				vc->count = 1;
 				list_add_tail(&vc->head, list);
@@ -335,7 +335,7 @@ char *print_as_matrix(struct seq_file *s, void *value, int len, int linebreak,
 			TPD_DETAIL("%s\n", tmp_str);
 
 			if (tmp_str_feedback && (i / linebreak == 0)) {
-				strncpy(tmp_str_feedback, tmp_str, strlen(tmp_str));
+				strscpy(tmp_str_feedback, tmp_str, strlen(tmp_str));
 			}
 
 			memset(tmp_str, 0, linebreak * DEFAULT_CHILD_STR_LEN);
@@ -350,7 +350,7 @@ char *print_as_matrix(struct seq_file *s, void *value, int len, int linebreak,
 		TPD_DETAIL("%s\n", tmp_str);
 
 		if (tmp_str_feedback && (i / linebreak == 0)) {
-			strncpy(tmp_str_feedback, tmp_str, strlen(tmp_str));
+			strscpy(tmp_str_feedback, tmp_str, strlen(tmp_str));
 		}
 	}
 

@@ -784,7 +784,7 @@ static ssize_t proc_algo_version_write(struct file *file,
 	TP_INFO(tcm->tp_index, "%s:algo_version=%s\n", __func__,  tcm->algo_version);
 
 	memset(tcm->panel_data.manufacture_info.version, 0, MAX_DEVICE_VERSION_LENGTH);
-	strncpy(tcm->panel_data.manufacture_info.version, tcm->tcm_dev->config_id, MAX_DEVICE_VERSION_LENGTH);
+	strscpy(tcm->panel_data.manufacture_info.version, tcm->tcm_dev->config_id, MAX_DEVICE_VERSION_LENGTH);
 	strncat(tcm->panel_data.manufacture_info.version, " & algo ", MAX_DEVICE_VERSION_LENGTH - strlen(tcm->panel_data.manufacture_info.version));
 	strncat(tcm->panel_data.manufacture_info.version, tcm->algo_version, MAX_DEVICE_VERSION_LENGTH - strlen(tcm->panel_data.manufacture_info.version));
 	tcm->panel_data.manufacture_info.version[MAX_DEVICE_VERSION_LENGTH - 1] = '\0';
@@ -1097,7 +1097,7 @@ static int tp_health_monitor_read_func(struct seq_file *s, void *v)
 
 	if (monitor_data->fw_version) {
 		memset(monitor_data->fw_version, 0, MAX_DEVICE_VERSION_LENGTH);
-		strncpy(monitor_data->fw_version, tcm->panel_data.manufacture_info.version,
+		strscpy(monitor_data->fw_version, tcm->panel_data.manufacture_info.version,
 			strlen(tcm->panel_data.manufacture_info.version));
 	}
 

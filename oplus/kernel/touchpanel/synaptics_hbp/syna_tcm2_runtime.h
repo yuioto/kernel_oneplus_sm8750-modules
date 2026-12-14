@@ -698,7 +698,7 @@ static inline int syna_pal_str_cpy(char *dest, unsigned int dest_size,
 		return -1;
 	}
 
-	strncpy(dest, src, num);
+	strscpy(dest, src, num);
 
 	return 0;
 }

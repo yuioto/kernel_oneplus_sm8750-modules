@@ -1599,7 +1599,7 @@ static int syna_dev_set_up_app_fw(struct syna_tcm *tcm)
 	}
 
 	memset(tcm->panel_data.manufacture_info.version, 0, MAX_DEVICE_VERSION_LENGTH);
-	strncpy(tcm->panel_data.manufacture_info.version, tcm_dev->config_id, MAX_DEVICE_VERSION_LENGTH);
+	strscpy(tcm->panel_data.manufacture_info.version, tcm_dev->config_id, MAX_DEVICE_VERSION_LENGTH);
 	strncat(tcm->panel_data.manufacture_info.version, " & algo ", MAX_DEVICE_VERSION_LENGTH - strlen(tcm->panel_data.manufacture_info.version));
 	strncat(tcm->panel_data.manufacture_info.version, tcm->algo_version, MAX_DEVICE_VERSION_LENGTH - strlen(tcm->panel_data.manufacture_info.version));
 	tcm->panel_data.manufacture_info.version[MAX_DEVICE_VERSION_LENGTH - 1] = '\0';
@@ -2929,13 +2929,13 @@ static struct drm_panel *syna_dev_get_panel(struct device_node *of_node)
 		LOGI("[oplus,dsi-display-dev] is missing, try to find [panel] node \n");
 		np = of_node;
 		LOGI("np full name = %s \n", np->full_name);
-		strncpy(disp_node, "panel", sizeof("panel"));
+		strscpy(disp_node, "panel", sizeof("panel"));
 	} else {
 		LOGI("[oplus,dsi-display-dev] node found \n");
 		/* for primary panel */
-		strncpy(disp_node, "oplus,dsi-panel-primary", sizeof("oplus,dsi-panel-primary"));
+		strscpy(disp_node, "oplus,dsi-panel-primary", sizeof("oplus,dsi-panel-primary"));
 		/* for secondary panel later... */
-		//strncpy(disp_node, "oplus,dsi-panel-secondary", sizeof("oplus,dsi-panel-secondary"));
+		//strscpy(disp_node, "oplus,dsi-panel-secondary", sizeof("oplus,dsi-panel-secondary"));
 	}
 	LOGI("disp_node = %s \n", disp_node);
 
@@ -3325,8 +3325,8 @@ static int tp_paneldata_init(struct syna_tcm *pdata)
 	/*step8 : touchpanel vendor*/
 	tp_util_get_vendor(&tcm->hw_res, &tcm->panel_data);
 
-	/*strncpy(tcm->panel_data.manufacture_info.fw_path, FW_IMAGE_NAME, MAX_FW_NAME_LENGTH - 1);
-	strncpy(tcm->panel_data.manufacture_info.manufacture, "BOE_HBP", 8);*/
+	/*strscpy(tcm->panel_data.manufacture_info.fw_path, FW_IMAGE_NAME, MAX_FW_NAME_LENGTH - 1);
+	strscpy(tcm->panel_data.manufacture_info.manufacture, "BOE_HBP", 8);*/
 	strlcat(tcm->panel_data.manufacture_info.manufacture, hbp_postfix, MAX_DEVICE_MANU_LENGTH);
 	tcm->monitor_data.vendor = tcm->panel_data.manufacture_info.manufacture;
 
@@ -3695,8 +3695,7 @@ static int syna_dev_probe(struct platform_device *pdev)
 			create_singlethread_workqueue("sp_resume0");
 	INIT_WORK(&tcm->speed_up_work, syna_speedup_resume);
 
-	hrtimer_init(&tcm->insert_timestamp_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	tcm->insert_timestamp_timer.function = set_insert_timestamp;
+	hrtimer_setup(&tcm->insert_timestamp_timer, set_insert_timestamp, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	/* syna_tcm_enable_predict_reading */
 	syna_tcm_enable_predict_reading(tcm->tcm_dev, true);
 
