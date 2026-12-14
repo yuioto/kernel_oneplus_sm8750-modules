@@ -7,7 +7,7 @@
 # Prepend OOT Qualcomm headers before core $(srctree)/include so downstream
 # SoC headers (llcc-qcom.h, cmd-db.h, qcom_scm.h, etc.) resolve cleanly
 # without modifying a single file in ack-7.3.
-LINUXINCLUDE := -I$(src)/include $(LINUXINCLUDE)
+LINUXINCLUDE := -I$(src)/include -I$(src)/include/uapi $(LINUXINCLUDE)
 
 ccflags-y += -include $(src)/qcom_soc_config.h
 ccflags-y += -I$(src)/drivers/soc/qcom
@@ -38,3 +38,35 @@ qcom_hwspinlock-y := drivers/hwspinlock/qcom_hwspinlock.o
 
 obj-m += qcom-reboot-reason.o
 qcom-reboot-reason-y := drivers/power/reset/qcom-reboot-reason.o
+
+# Phase 1 - Tier 1 core SoC modules (SCM, CRM, RPMH, PMIC, PDC, Socinfo, AOSS)
+obj-m += qcom-scm.o
+qcom-scm-y := drivers/firmware/qcom/qcom_scm-legacy.o \
+              drivers/firmware/qcom/qcom_scm-smc.o \
+              drivers/firmware/qcom/qcom_scm.o \
+              drivers/firmware/qcom/qtee_shmbridge.o
+
+obj-m += crm-v2.o
+crm-v2-y := drivers/soc/qcom/crm-v2.o
+
+obj-m += qcom_rpmh.o
+qcom_rpmh-y := drivers/soc/qcom/rpmh-rsc.o \
+               drivers/soc/qcom/rpmh.o
+
+obj-m += proxy-consumer.o
+proxy-consumer-y := drivers/regulator/proxy-consumer.o
+
+obj-m += rpmh-regulator.o
+rpmh-regulator-y := drivers/regulator/rpmh-regulator.o
+
+obj-m += qcom-spmi-pmic.o
+qcom-spmi-pmic-y := drivers/mfd/qcom-spmi-pmic.o
+
+obj-m += qcom-pdc.o
+qcom-pdc-y := drivers/irqchip/qcom-pdc.o
+
+obj-m += socinfo.o
+socinfo-y := drivers/soc/qcom/socinfo.o
+
+obj-m += qcom_aoss.o
+qcom_aoss-y := drivers/soc/qcom/qcom_aoss.o
