@@ -20,9 +20,15 @@ ccflags-y += -I$(srctree)/drivers/pinctrl
 ccflags-y += -I$(srctree)/drivers/iommu
 ccflags-y += -I$(srctree)/drivers/thermal
 ccflags-y += -I$(srctree)/drivers/ufs/core
+ccflags-y += -I$(srctree)/drivers/rpmsg
+ccflags-y += -I$(srctree)/drivers/remoteproc
 ccflags-y += -I$(src)/drivers/phy/qualcomm
 ccflags-y += -I$(src)/drivers/ufs/host
 ccflags-y += -I$(src)/drivers/thermal/qcom
+ccflags-y += -I$(src)/drivers/rpmsg
+ccflags-y += -I$(src)/drivers/remoteproc
+ccflags-y += -I$(src)/net/qrtr
+ccflags-y += -I$(src)/kernel/trace
 ccflags-y += -I$(srctree)
 
 # Per-subdir include paths for subsystems that define their own local trace.h
@@ -222,3 +228,83 @@ qpnp-power-on-y := drivers/input/misc/qpnp-power-on.o
 
 obj-m += qcom_wdt_core.o
 qcom_wdt_core-y := drivers/soc/qcom/qcom_wdt_core.o
+
+# Phase 1b - Tier 6 IPC, GLINK, QRTR, QMI, PDR, Remoteproc, PMIC-GLINK
+obj-m += qcom_ipc_logging.o
+qcom_ipc_logging-y := kernel/trace/ipc_logging.o \
+                      kernel/trace/ipc_logging_debug.o \
+                      kernel/trace/ipc_logging_cdev.o
+
+obj-m += nvmem_qcom-spmi-sdam.o
+nvmem_qcom-spmi-sdam-y := drivers/nvmem/qcom-spmi-sdam.o
+
+obj-m += rtc-pm8xxx.o
+rtc-pm8xxx-y := drivers/rtc/rtc-pm8xxx.o
+
+obj-m += stub-regulator.o
+stub-regulator-y := drivers/regulator/stub-regulator.o
+
+obj-m += mdt_loader.o
+mdt_loader-y := drivers/soc/qcom/mdt_loader.o
+
+obj-m += qcom_pil_info.o
+qcom_pil_info-y := drivers/remoteproc/qcom_pil_info.o
+
+obj-m += smp2p.o
+smp2p-y := drivers/soc/qcom/smp2p.o
+
+obj-m += smp2p_sleepstate.o
+smp2p_sleepstate-y := drivers/soc/qcom/smp2p_sleepstate.o
+
+obj-m += qcom_glink.o
+qcom_glink-y := drivers/rpmsg/qcom_glink_memshare.o \
+                drivers/rpmsg/qcom_glink_native.o \
+                drivers/rpmsg/qcom_glink_ssr.o
+
+obj-m += qcom_glink_smem.o
+qcom_glink_smem-y := drivers/rpmsg/qcom_glink_smem.o
+
+obj-m += qcom_glink_spss.o
+qcom_glink_spss-y := drivers/rpmsg/qcom_glink_spss.o
+
+obj-m += glink_pkt.o
+glink_pkt-y := drivers/rpmsg/glink_pkt.o
+
+obj-m += qcom_smd.o
+qcom_smd-y := drivers/rpmsg/qcom_smd.o
+
+obj-m += qrtr.o
+qrtr-y := net/qrtr/af_qrtr.o \
+          net/qrtr/ns.o
+
+obj-m += qrtr-smd.o
+qrtr-smd-y := net/qrtr/smd.o
+
+obj-m += qrtr-tun.o
+qrtr-tun-y := net/qrtr/tun.o
+
+obj-m += qmi_helpers.o
+qmi_helpers-y := drivers/soc/qcom/qmi_encdec.o \
+                 drivers/soc/qcom/qmi_interface.o
+
+obj-m += qcom_pdr_msg.o
+qcom_pdr_msg-y := drivers/soc/qcom/qcom_pdr_msg.o
+
+obj-m += pdr_interface.o
+pdr_interface-y := drivers/soc/qcom/pdr_interface.o
+
+obj-m += rproc_qcom_common.o
+rproc_qcom_common-y := drivers/remoteproc/qcom_common.o \
+                       drivers/remoteproc/qcom_tracepoints.o
+
+obj-m += qcom_q6v5.o
+qcom_q6v5-y := drivers/remoteproc/qcom_q6v5.o
+
+obj-m += qcom_q6v5_pas.o
+qcom_q6v5_pas-y := drivers/remoteproc/qcom_q6v5_pas.o
+
+obj-m += qti_pmic_glink.o
+qti_pmic_glink-y := drivers/soc/qcom/qti_pmic_glink.o
+
+obj-m += altmode-glink.o
+altmode-glink-y := drivers/soc/qcom/altmode-glink.o
