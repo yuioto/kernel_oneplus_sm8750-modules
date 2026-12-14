@@ -172,29 +172,10 @@ static int __dcvs_tuning_scm_entry(struct adreno_device *adreno_dev, u32 param, 
 }
 #endif
 
-#if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
-static int __dcvs_boost_scm_entry(struct adreno_device *adreno_dev, bool val)
-{
-	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
-	int ret;
-
-	if (!mutex_trylock(&adreno_dev->dcvs_tuning_mutex))
-		return -EDEADLK;
-
-	ret = msm_adreno_tz_set_dcvs_boost(pwrscale->devfreqptr, val);
-	if (ret == 0)
-		adreno_dev->dcvs_boost = val;
-	mutex_unlock(&adreno_dev->dcvs_tuning_mutex);
-
-	return ret;
-}
-#else
 static int __dcvs_boost_scm_entry(struct adreno_device *adreno_dev, bool val)
 {
 	return -EOPNOTSUPP;
 }
-#endif
 
 static int _dcvs_tuning_mingap_store(struct adreno_device *adreno_dev,
 		unsigned int val)

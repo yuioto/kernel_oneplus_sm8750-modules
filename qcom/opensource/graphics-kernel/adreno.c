@@ -1445,7 +1445,7 @@ int adreno_device_probe(struct platform_device *pdev,
 	if (kgsl_mmu_has_feature(device, KGSL_MMU_IO_COHERENT) &&
 		(adreno_is_gen8_0_0(adreno_dev) || adreno_is_gen8_0_1(adreno_dev)) &&
 		IS_ENABLED(CONFIG_QCOM_KGSL_IOCOHERENCY_DEFAULT))
-		device->dev->dma_coherent = true;
+		dev_set_dma_coherent(device->dev);
 
 	adreno_fence_trace_array_init(device);
 
@@ -3796,11 +3796,9 @@ static int adreno_probe(struct platform_device *pdev)
 			&adreno_ops, match);
 }
 
-static int adreno_remove(struct platform_device *pdev)
+static void adreno_remove(struct platform_device *pdev)
 {
 	component_master_del(&pdev->dev, &adreno_ops);
-
-	return 0;
 }
 
 #if IS_ENABLED(CONFIG_QCOM_KGSL_HIBERNATION)
@@ -4080,5 +4078,5 @@ MODULE_DESCRIPTION("3D Graphics driver");
 MODULE_LICENSE("GPL v2");
 MODULE_SOFTDEP("pre: arm_smmu nvmem_qfprom socinfo governor_msm_adreno_tz governor_gpubw_mon");
 #if (KERNEL_VERSION(5, 18, 0) <= LINUX_VERSION_CODE)
-MODULE_IMPORT_NS(DMA_BUF);
+MODULE_IMPORT_NS("DMA_BUF");
 #endif

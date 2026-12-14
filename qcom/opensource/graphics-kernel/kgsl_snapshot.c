@@ -875,7 +875,7 @@ static ssize_t snapshot_control_store(struct kgsl_device *device,
 static ssize_t snapshot_hashid_show(struct kgsl_device *device, char *buf) {
 	if (device->snapshot == NULL)
 		return 0;
-	return strlcpy(buf, device->snapshot->snapshot_hashid, PAGE_SIZE);
+	return strscpy(buf, device->snapshot->snapshot_hashid, PAGE_SIZE);
 }
 
 static ssize_t minidump_test_store(struct kgsl_device *device,
@@ -903,7 +903,7 @@ static ssize_t minidump_test_store(struct kgsl_device *device,
 
 /* Dump the sysfs binary data to the user */
 static ssize_t snapshot_show(struct file *filep, struct kobject *kobj,
-	struct bin_attribute *attr, char *buf, loff_t off,
+	const struct bin_attribute *attr, char *buf, loff_t off,
 	size_t count)
 {
 	struct kgsl_device *device = kobj_to_device(kobj);

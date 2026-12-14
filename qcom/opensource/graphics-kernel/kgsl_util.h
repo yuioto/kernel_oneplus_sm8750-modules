@@ -260,6 +260,6 @@ void isdb_write(void __iomem *base, u32 offset);
 #if (KERNEL_VERSION(6, 16, 0) <= LINUX_VERSION_CODE)
 #define kgsl_timer_container_of timer_container_of
 #else
-#define kgsl_timer_container_of from_timer
+#define kgsl_timer_container_of timer_container_of
 #endif
 #endif
