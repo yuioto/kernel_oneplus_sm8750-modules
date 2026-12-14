@@ -119,7 +119,7 @@ static void msm_fb_output_poll_changed(struct drm_device *dev)
 	priv = dev->dev_private;
 
 	if (priv->fbdev)
-		drm_fb_helper_hotplug_event(priv->fbdev);
+		DRM_DEBUG("fbdev hotplug ignored\n");
 }
 
 static void msm_drm_display_thread_priority_worker(struct kthread_work *work)
@@ -157,7 +157,7 @@ static void msm_drm_display_thread_priority_worker(struct kthread_work *work)
  * Zero for success or -errorno.
  */
 int msm_atomic_check(struct drm_device *dev,
-			    struct drm_atomic_state *state)
+			    struct drm_atomic_commit *state)
 {
 	struct msm_drm_private *priv;
 
@@ -171,7 +171,6 @@ int msm_atomic_check(struct drm_device *dev,
 
 static const struct drm_mode_config_funcs mode_config_funcs = {
 	.fb_create = msm_framebuffer_create,
-	.output_poll_changed = msm_fb_output_poll_changed,
 	.atomic_check = msm_atomic_check,
 	.atomic_commit = msm_atomic_commit,
 	.atomic_state_alloc = msm_atomic_state_alloc,
@@ -597,6 +596,25 @@ static int get_mdp_ver(struct platform_device *pdev)
 	return KMS_MDP4;
 }
 
+static int msm_check_device_iommu_mapped(struct device *dev, void *data)
+{
+	if (!dev || !data)
+		return -EINVAL;
+	if (device_iommu_mapped(dev)) {
+		*(bool *)data = true;
+		return 1;
+	}
+	return 0;
+}
+
+bool msm_iommu_present_on_bus(const struct bus_type *bus)
+{
+	bool present = false;
+
+	bus_for_each_dev(bus, NULL, &present, msm_check_device_iommu_mapped);
+	return present;
+}
+
 static int msm_init_vram(struct drm_device *dev)
 {
 	struct msm_drm_private *priv = dev->dev_private;
@@ -635,7 +653,7 @@ static int msm_init_vram(struct drm_device *dev)
 		 * Grab the entire CMA chunk carved out in early startup in
 		 * mach-msm:
 		 */
-	} else if (!iommu_present(&platform_bus_type)) {
+	} else if (!msm_iommu_present_on_bus(&platform_bus_type)) {
 		u32 vram_size;
 
 		ret = of_property_read_u32(dev->dev->of_node,
@@ -865,6 +883,7 @@ static int msm_drm_device_init(struct platform_device *pdev,
 
 	ddev->dev_private = priv;
 	priv->dev = ddev;
+	mutex_init(&priv->struct_mutex);
 
 	ret = sde_power_resource_init(pdev, &priv->phandle);
 	if (ret) {
@@ -1025,6 +1044,7 @@ static int msm_drm_component_init(struct device *dev)
 		priv->fbdev = msm_fbdev_init(ddev);
 #endif /* CONFIG_DRM_FBDEV_EMULATION */
 
+#if IS_ENABLED(CONFIG_DRM_CLIENT)
 	/* create drm client only when fbdev is not supported */
 	if (!priv->fbdev) {
 		ret = drm_client_init(ddev, &kms->client, "kms_client", NULL);
@@ -1036,6 +1056,7 @@ static int msm_drm_component_init(struct device *dev)
 
 		drm_client_register(&kms->client);
 	}
+#endif
 
 	ret = sde_dbg_debugfs_register(dev);
 	if (ret) {
@@ -1157,10 +1178,10 @@ static void msm_postclose(struct drm_device *dev, struct drm_file *file)
 	if (kms->funcs && kms->funcs->postclose)
 		kms->funcs->postclose(kms, file);
 
-	mutex_lock(&dev->struct_mutex);
+	mutex_lock(&priv->struct_mutex);
 	if (ctx == priv->lastctx)
 		priv->lastctx = NULL;
-	mutex_unlock(&dev->struct_mutex);
+	mutex_unlock(&priv->struct_mutex);
 
 	mutex_lock(&ctx->power_lock);
 	if (ctx->enable_refcnt) {
@@ -1207,7 +1228,7 @@ static void msm_lastclose(struct drm_device *dev)
 		struct drm_vblank_crtc *vblank = &dev->vblank[i];
 		struct timer_list *disable_timer = &vblank->disable_timer;
 
-		if (del_timer_sync(disable_timer))
+		if (timer_delete_sync(disable_timer))
 			disable_timer->function(disable_timer);
 	}
 
@@ -1223,15 +1244,13 @@ static void msm_lastclose(struct drm_device *dev)
 
 	msm_atomic_flush_display_threads(priv);
 
-	if (priv->fbdev) {
-		rc = drm_fb_helper_restore_fbdev_mode_unlocked(priv->fbdev);
-		if (rc)
-			DRM_ERROR("restore FBDEV mode failed: %d\n", rc);
-	} else if (kms && kms->client.dev) {
+#if IS_ENABLED(CONFIG_DRM_CLIENT)
+	if (kms && kms->client.dev) {
 		rc = drm_client_modeset_commit_locked(&kms->client);
 		if (rc)
 			DRM_ERROR("client modeset commit failed: %d\n", rc);
 	}
+#endif
 
 	/* wait again, before kms driver does it's lastclose commit */
 	msm_wait_event_timeout(priv->pending_crtcs_event, !priv->pending_crtcs,
@@ -1324,7 +1343,7 @@ static int msm_ioctl_gem_madvise(struct drm_device *dev, void *data,
 		return -EINVAL;
 	}
 
-	ret = mutex_lock_interruptible(&dev->struct_mutex);
+	ret = mutex_lock_interruptible(&((struct msm_drm_private *)dev->dev_private)->struct_mutex);
 	if (ret)
 		return ret;
 
@@ -1343,7 +1362,7 @@ static int msm_ioctl_gem_madvise(struct drm_device *dev, void *data,
 	drm_gem_object_put(obj);
 
 unlock:
-	mutex_unlock(&dev->struct_mutex);
+	mutex_unlock(&((struct msm_drm_private *)dev->dev_private)->struct_mutex);
 	return ret;
 }
 
@@ -1923,7 +1942,6 @@ static const struct file_operations fops = {
 	.compat_ioctl       = drm_compat_ioctl,
 	.poll               = drm_poll,
 	.read               = drm_read,
-	.llseek             = no_llseek,
 	.mmap               = msm_gem_mmap,
 };
 
@@ -1934,7 +1952,6 @@ static struct drm_driver msm_driver = {
 				DRIVER_MODESET,
 	.open               = msm_open,
 	.postclose          = msm_postclose,
-	.lastclose          = msm_lastclose,
 	.release	    = msm_drm_release,
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0))
 	.irq_handler        = msm_irq,
@@ -1964,7 +1981,6 @@ static struct drm_driver msm_driver = {
 	.fops               = &fops,
 	.name               = "msm_drm",
 	.desc               = "MSM Snapdragon DRM",
-	.date               = "20130625",
 	.major              = MSM_VERSION_MAJOR,
 	.minor              = MSM_VERSION_MINOR,
 	.patchlevel         = MSM_VERSION_PATCHLEVEL,
@@ -2137,7 +2153,7 @@ static int add_components_mdp(struct device *mdp_dev,
 	return 0;
 }
 
-static int compare_name_mdp(struct device *dev, void *data)
+static int compare_name_mdp(struct device *dev, const void *data)
 {
 	return (strnstr(dev_name(dev), "mdp", strlen("mdp")) != NULL);
 }
@@ -2269,7 +2285,7 @@ msm_gem_smmu_address_space_get(struct drm_device *dev,
 	const struct msm_kms_funcs *funcs;
 	struct msm_gem_address_space *aspace;
 
-	if (!iommu_present(&platform_bus_type))
+	if (!msm_iommu_present_on_bus(&platform_bus_type))
 		return ERR_PTR(-ENODEV);
 
 	if ((!dev) || (!dev->dev_private))
@@ -2415,12 +2431,10 @@ static int msm_pdev_probe(struct platform_device *pdev)
 	return component_master_add_with_match(&pdev->dev, &msm_drm_ops, match);
 }
 
-static int msm_pdev_remove(struct platform_device *pdev)
+static void msm_pdev_remove(struct platform_device *pdev)
 {
 	component_master_del(&pdev->dev, &msm_drm_ops);
 	of_platform_depopulate(&pdev->dev);
-
-	return 0;
 }
 
 static void msm_pdev_shutdown(struct platform_device *pdev)

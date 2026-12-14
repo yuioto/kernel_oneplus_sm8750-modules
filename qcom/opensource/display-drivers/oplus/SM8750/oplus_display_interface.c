@@ -49,7 +49,7 @@ extern struct dc_apollo_pcc_sync dc_apollo;
 extern int oplus_display_private_api_init(void);
 extern void oplus_display_private_api_exit(void);
 extern struct panel_id panel_id;
-extern int is_fpga_work_okay(void);
+static inline int is_fpga_work_okay(void) { return 0; }
 extern bool oplus_ofp_get_aod_state(void);
 
 bool g_oplus_send_fps_code = false;

@@ -4654,8 +4654,13 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	}
 
 	panel->power_mode = SDE_MODE_DPMS_OFF;
-	drm_panel_init(&panel->drm_panel, &panel->mipi_device.dev,
-			NULL, DRM_MODE_CONNECTOR_DSI);
+	INIT_LIST_HEAD(&panel->drm_panel.list);
+	INIT_LIST_HEAD(&panel->drm_panel.followers);
+	mutex_init(&panel->drm_panel.follower_lock);
+	kref_init(&panel->drm_panel.refcount);
+	panel->drm_panel.dev = &panel->mipi_device.dev;
+	panel->drm_panel.funcs = NULL;
+	panel->drm_panel.connector_type = DRM_MODE_CONNECTOR_DSI;
 	panel->mipi_device.dev.of_node = of_node;
 
 	drm_panel_add(&panel->drm_panel);

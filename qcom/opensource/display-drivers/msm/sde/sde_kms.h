@@ -287,7 +287,7 @@ struct sde_kms {
 	struct sde_core_perf perf;
 
 	/* saved atomic state during system suspend */
-	struct drm_atomic_state *suspend_state;
+	struct drm_atomic_commit *suspend_state;
 	bool suspend_block;
 
 	struct sde_rm rm;
@@ -763,7 +763,7 @@ int sde_kms_get_io_resources(struct sde_kms *kms, struct msm_io_res *io_res);
  * return: 0 on success; error code otherwise
  */
 int sde_kms_vm_trusted_resource_init(struct sde_kms *sde_kms,
-		struct drm_atomic_state *state);
+		struct drm_atomic_commit *state);
 
 /**
  * sde_kms_vm_trusted_resource_deinit - release the HW/SW resources
@@ -779,7 +779,7 @@ void sde_kms_vm_trusted_resource_deinit(struct sde_kms *sde_kms);
  * @state: current frames atomic commit state
  */
 int sde_kms_vm_trusted_post_commit(struct sde_kms *sde_kms,
-	struct drm_atomic_state *state);
+	struct drm_atomic_commit *state);
 
 /**
  * sde_kms_vm_primary_post_commit - function to prepare the VM after the
@@ -789,7 +789,7 @@ int sde_kms_vm_trusted_post_commit(struct sde_kms *sde_kms,
  * @state: current frames atomic commit state
  */
 int sde_kms_vm_primary_post_commit(struct sde_kms *sde_kms,
-	struct drm_atomic_state *state);
+	struct drm_atomic_commit *state);
 
 /**
  * sde_kms_vm_trusted_prepare_commit - function to prepare the VM before the
@@ -799,7 +799,7 @@ int sde_kms_vm_primary_post_commit(struct sde_kms *sde_kms,
  * @state: current frame's atomic commit state
  */
 int sde_kms_vm_trusted_prepare_commit(struct sde_kms *sde_kms,
-					   struct drm_atomic_state *state);
+					   struct drm_atomic_commit *state);
 /**
  * sde_kms_vm_primary_prepare_commit - function to prepare the VM before the
  *				       the first commit after the reclaming
@@ -808,7 +808,7 @@ int sde_kms_vm_trusted_prepare_commit(struct sde_kms *sde_kms,
  * @state: current frame's atomic commit state
  */
 int sde_kms_vm_primary_prepare_commit(struct sde_kms *sde_kms,
-					   struct drm_atomic_state *state);
+					   struct drm_atomic_commit *state);
 
 void sde_kms_add_data_to_minidump_va(struct sde_kms *sde_kms);
 #endif /* __sde_kms_H__ */

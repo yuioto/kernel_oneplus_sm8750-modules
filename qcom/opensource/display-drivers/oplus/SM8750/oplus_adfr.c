@@ -216,14 +216,14 @@ int oplus_adfr_init(void *dsi_panel)
 			ADFR_INFO("[%s] oplus,adfr-test-te-gpio is %d\n", panel->name, p_oplus_adfr_params->test_te.gpio);
 
 			/* test te timer init */
-			hrtimer_init(&p_oplus_adfr_params->test_te.timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-			p_oplus_adfr_params->test_te.timer.function = oplus_adfr_test_te_timer_handler;
+			hrtimer_setup(&p_oplus_adfr_params->test_te.timer, oplus_adfr_test_te_timer_handler,
+				CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 		}
 
 		if (oplus_adfr_oa_bl_mutual_exclusion_is_enabled(p_oplus_adfr_params)) {
 			/* osync mode timer init */
-			hrtimer_init(&p_oplus_adfr_params->osync_mode_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-			p_oplus_adfr_params->osync_mode_timer.function = oplus_adfr_osync_mode_timer_handler;
+			hrtimer_setup(&p_oplus_adfr_params->osync_mode_timer, oplus_adfr_osync_mode_timer_handler,
+				CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 		}
 	}
 
@@ -2220,7 +2220,7 @@ int oplus_adfr_temperature_detection_handle(void *dsi_display, int ntc_temp, int
 /* test te timer */
 enum hrtimer_restart oplus_adfr_test_te_timer_handler(struct hrtimer *timer)
 {
-	struct oplus_adfr_test_te_params *p_oplus_adfr_test_te_params = from_timer(p_oplus_adfr_test_te_params, timer, timer);
+	struct oplus_adfr_test_te_params *p_oplus_adfr_test_te_params = timer_container_of(p_oplus_adfr_test_te_params, timer, timer);
 	struct oplus_adfr_params *p_oplus_adfr_params = NULL;
 
 	ADFR_DEBUG("start\n");
@@ -3412,7 +3412,7 @@ int oplus_adfr_osync_backlight_updated(void *sde_connector, bool osync_backlight
 /* restore osync mode after the backlight is no longer updated */
 enum hrtimer_restart oplus_adfr_osync_mode_timer_handler(struct hrtimer *timer)
 {
-	struct oplus_adfr_params *p_oplus_adfr_params = from_timer(p_oplus_adfr_params, timer, osync_mode_timer);
+	struct oplus_adfr_params *p_oplus_adfr_params = timer_container_of(p_oplus_adfr_params, timer, osync_mode_timer);
 
 	ADFR_DEBUG("start\n");
 

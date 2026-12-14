@@ -207,8 +207,8 @@ int oplus_display_panel_get_vendor(void *buf)
 	vendor = (char *)display->panel->oplus_panel.vendor_name;
 	manu_name = (char *)display->panel->oplus_panel.manufacture_name;
 
-	strncpy(p_info->version, vendor, sizeof(p_info->version));
-	strncpy(p_info->manufacture, manu_name, sizeof(p_info->manufacture));
+	strscpy(p_info->version, vendor, sizeof(p_info->version));
+	strscpy(p_info->manufacture, manu_name, sizeof(p_info->manufacture));
 
 	return 0;
 }
@@ -216,7 +216,7 @@ int oplus_display_panel_get_vendor(void *buf)
 int oplus_display_get_brightness_time(void *data) {
 	struct panel_brightness_time *p_time = data;
 
-	strncpy(p_time->brightness_time, brightness_time, sizeof(p_time->brightness_time));
+	strscpy(p_time->brightness_time, brightness_time, sizeof(p_time->brightness_time));
 
 	OPLUS_DSI_INFO("get brightness time: brightness_time[%s] l\n", p_time->brightness_time);
 	return 0;

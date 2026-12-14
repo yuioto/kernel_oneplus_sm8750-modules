@@ -38,7 +38,7 @@ extern bool g_oplus_send_fps_code;
 
 extern int oplus_display_private_api_init(void);
 extern void  oplus_display_private_api_exit(void);
-extern int is_fpga_work_okay(void);
+static inline int is_fpga_work_okay(void) { return 0; }
 extern int oplus_sync_power_state;
 
 #define REFRESH_RATE_FPS_60HZ 60
