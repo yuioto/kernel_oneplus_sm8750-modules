@@ -9,6 +9,13 @@ ccflags-y += -include $(src)/../qcom-soc/qcom_soc_config.h
 ccflags-y += -DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM=1
 ccflags-y += -I$(src)/kernel/boot/include
 ccflags-y += -I$(src)/kernel/touchpanel/touchpanel_notify
+ccflags-y += -I$(src)/kernel/touchpanel/kernelFwUpdate
+ccflags-y += -I$(src)/kernel/touchpanel/oplus_touchscreen_v2
+ccflags-y += -I$(src)/kernel/touchpanel/oplus_touchscreen_v2/touch_custom
+ccflags-y += -I$(src)/kernel/touchpanel/synaptics_hbp
+ccflags-y += -I$(src)/kernel/touchpanel/synaptics_hbp/tcm
+ccflags-y += -I$(src)/kernel/touchpanel/synaptics_hbp/touchpanel_healthinfo
+ccflags-y += -DCONFIG_TOUCHPANEL_NOTIFY=1 -DCONFIG_TOUCHPANEL_OPLUS_MODULE=1 -DBUILD_BY_BAZEL=1 -DCONFIG_QCOM_PANEL_EVENT_NOTIFIER=1
 
 # Boot cmdline parameter modules (keep exact module names so ABL bootargs match)
 obj-m += oplusboot.o
@@ -36,3 +43,30 @@ oplus_project-y := kernel/boot/oplus_projectinfo/qcom/oplus_project.o
 # Display <-> Touchpanel event notifier bus (FOD / HBM / touch sync)
 obj-m += oplus_bsp_tp_notify.o
 oplus_bsp_tp_notify-y := kernel/touchpanel/touchpanel_notify/touchpanel_event_notify.o
+
+# Touchpanel firmware update helper & board matcher (hummer / 24811)
+obj-m += oplus_bsp_fw_update.o
+oplus_bsp_fw_update-y := kernel/touchpanel/kernelFwUpdate/kernelFwUpdate.o
+
+obj-m += oplus_bsp_tp_custom.o
+oplus_bsp_tp_custom-y := kernel/touchpanel/oplus_touchscreen_v2/touch_custom/touch.o
+
+# hummer (24811) active touchscreen driver (compatible = "synaptics,tcm-spi-hbp")
+obj-m += oplus_bsp_synaptics_tcm2.o
+oplus_bsp_synaptics_tcm2-y := \
+	kernel/touchpanel/synaptics_hbp/syna_tcm2.o \
+	kernel/touchpanel/synaptics_hbp/tcm/synaptics_touchcom_core_v1.o \
+	kernel/touchpanel/synaptics_hbp/tcm/synaptics_touchcom_core_v2.o \
+	kernel/touchpanel/synaptics_hbp/tcm/synaptics_touchcom_func_base.o \
+	kernel/touchpanel/synaptics_hbp/tcm/synaptics_touchcom_func_touch.o \
+	kernel/touchpanel/synaptics_hbp/tcm/synaptics_touchcom_func_reflash.o \
+	kernel/touchpanel/synaptics_hbp/tcm/synaptics_touchcom_func_romboot.o \
+	kernel/touchpanel/synaptics_hbp/syna_tcm2_platform_spi.o \
+	kernel/touchpanel/synaptics_hbp/syna_tcm2_sysfs.o \
+	kernel/touchpanel/synaptics_hbp/syna_tcm2_testing.o \
+	kernel/touchpanel/synaptics_hbp/synaptics_common.o \
+	kernel/touchpanel/synaptics_hbp/touchpanel_proc.o \
+	kernel/touchpanel/synaptics_hbp/touch_comon_api/touch_comon_api.o \
+	kernel/touchpanel/synaptics_hbp/touchpanel_autotest/touchpanel_autotest.o \
+	kernel/touchpanel/synaptics_hbp/touchpanel_healthinfo/touchpanel_healthinfo.o \
+	kernel/touchpanel/synaptics_hbp/touchpanel_healthinfo/touchpanel_exception.o
