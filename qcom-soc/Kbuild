@@ -356,3 +356,31 @@ obj-m += dwc3-msm.o
 dwc3-msm-y := drivers/usb/dwc3/debug_ipc.o \
               drivers/usb/dwc3/dwc3-msm-core.o \
               drivers/usb/dwc3/dwc3-msm-ops.o
+
+# Phase 2 prep - Tier 8 SM8750 subsystem clocks, CPUFreq, and HV-Haptics
+obj-m += dispcc-sun.o
+dispcc-sun-y := drivers/clk/qcom/dispcc-sun.o
+
+obj-m += gpucc-sun.o
+gpucc-sun-y := drivers/clk/qcom/gpucc-sun.o
+
+obj-m += camcc-sun.o
+camcc-sun-y := drivers/clk/qcom/camcc-sun.o
+
+obj-m += cambistmclkcc-sun.o
+cambistmclkcc-sun-y := drivers/clk/qcom/cambistmclkcc-sun.o
+
+obj-m += videocc-sun.o
+videocc-sun-y := drivers/clk/qcom/videocc-sun.o
+
+obj-m += evacc-sun.o
+evacc-sun-y := drivers/clk/qcom/evacc-sun.o
+
+obj-m += qcom-cpufreq-hw.o
+qcom-cpufreq-hw-y := drivers/cpufreq/qcom-cpufreq-hw.o
+
+obj-m += qcom-cpufreq-thermal.o
+qcom-cpufreq-thermal-y := drivers/cpufreq/qcom-cpufreq-thermal.o
+
+obj-m += qcom-hv-haptics.o
+qcom-hv-haptics-y := drivers/input/misc/qcom-hv-haptics.o
