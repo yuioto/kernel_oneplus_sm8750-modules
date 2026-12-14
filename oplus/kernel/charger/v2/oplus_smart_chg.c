@@ -1428,7 +1428,7 @@ int oplus_smart_chg_set_bcc_debug_parameters(const char *buf)
 
 #ifdef BCC_SET_DEBUG_PARMS
 	if (strlen(buf) <= BCC_PAGE_SIZE) {
-		if (strncpy(temp_buf, buf, 7)) {
+		if (strscpy(temp_buf, buf, 7)) {
 			chg_info("temp_buf:%s\n", temp_buf);
 		}
 		if (!strncmp(temp_buf, "Y_DEBUG", 7)) {
@@ -1438,7 +1438,7 @@ int oplus_smart_chg_set_bcc_debug_parameters(const char *buf)
 			bcc_debug_mode = BCC_N_DEBUG;
 			chg_info("BCC_N_DEBUG:%d\n", bcc_debug_mode);
 		}
-		strncpy(bcc_debug_buf, buf + 8, strlen(buf) - 8);
+		strscpy(bcc_debug_buf, buf + 8, strlen(buf) - 8);
 		chg_info("bcc_debug_buf:%s, temp_buf:%s\n",
 			 bcc_debug_buf, temp_buf);
 		return ret;

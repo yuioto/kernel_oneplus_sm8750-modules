@@ -884,7 +884,7 @@ static int oplus_set_bcc_debug_parameters(struct oplus_chg_ic_dev *ic_dev, const
 
 #ifdef BCC_SET_DEBUG_PARMS
 	if (strlen(buf) <= BCC_PAGE_SIZE) {
-		if (strncpy(temp_buf, buf, 7)) {
+		if (strscpy(temp_buf, buf, 7)) {
 			chg_info("temp_buf:%s\n", temp_buf);
 		}
 		if (!strncmp(temp_buf, "Y_DEBUG", 7)) {
@@ -894,7 +894,7 @@ static int oplus_set_bcc_debug_parameters(struct oplus_chg_ic_dev *ic_dev, const
 			bcc_debug_mode = BCC_N_DEBUG;
 			chg_info("BCC_N_DEBUG:%d\n", bcc_debug_mode);
 		}
-		strncpy(bcc_debug_buf, buf + BCC_DEBUG_PARAM_SIZE, BCC_PAGE_SIZE);
+		strscpy(bcc_debug_buf, buf + BCC_DEBUG_PARAM_SIZE, BCC_PAGE_SIZE);
 		chg_info("bcc_debug_buf:%s, temp_buf:%s\n", bcc_debug_buf, temp_buf);
 		return ret;
 	}
@@ -4261,7 +4261,7 @@ __maybe_unused static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 	int rc;
 
 	psy_cfg.drv_data = bcdev;
-	psy_cfg.of_node = bcdev->dev->of_node;
+	psy_cfg.fwnode = dev_fwnode(bcdev->dev);
 	bcdev->psy_list[PSY_TYPE_BATTERY].psy =
 		devm_power_supply_register(bcdev->dev, &batt_psy_desc,
 						&psy_cfg);
@@ -15357,7 +15357,7 @@ static int oplus_sm8350_ic_register(struct battery_chg_dev *bcdev)
 	return 0;
 }
 
-static int dev_is_pm8550b(struct device *dev, void *name)
+static int dev_is_pm8550b(struct device *dev, const void *name)
 {
 	if (dev->of_node != NULL && !strcmp(dev->of_node->name, name))
 		return 1;

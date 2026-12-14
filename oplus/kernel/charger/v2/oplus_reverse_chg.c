@@ -1152,7 +1152,7 @@ PARSE_RESULT parse_numbers(const char *str, int *num1, int *num2, int *num3)
 	char buffer[32] = {0};
 	int parsed  = 0;
 	char verify[8] = {0};
-	strncpy(buffer, str, sizeof(buffer) - 1);
+	strscpy(buffer, str, sizeof(buffer) - 1);
 
 	parsed = sscanf(buffer, "%7d,%7d,%7d", num1, num2, num3);
 	if (parsed != MAX_DIGITS_NUM) {
@@ -1288,7 +1288,7 @@ int oplus_reverse_chg_info_show(char *buf)
 		return -1;
 	}
 
-	strncpy(buf, str_buf, str_len);
+	strscpy(buf, str_buf, str_len);
 	buf[str_len] = '\0';
 
 	chg_info("buf data  %s\n", buf);

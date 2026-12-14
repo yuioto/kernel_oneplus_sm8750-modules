@@ -5658,7 +5658,7 @@ ssize_t oplus_chg_wls_bt_info_store(struct oplus_mms *mms, const char *buf, size
 	if (name_str) {
 		name_str = name_str + strlen("btname=");
 		memset(wls_dev->bt_info.name, '\0', sizeof(wls_dev->bt_info.name));
-		strncpy(wls_dev->bt_info.name, name_str, sizeof(wls_dev->bt_info.name) - 1);
+		strscpy(wls_dev->bt_info.name, name_str, sizeof(wls_dev->bt_info.name) - 1);
 	}
 	chg_info("connect[%d], incar[%d], car+[%d], bttype[%d], name[%s]\n", wls_dev->bt_info.connect, wls_dev->bt_info.incar,
 		wls_dev->bt_info.carlink, wls_dev->bt_info.bttype, wls_dev->bt_info.name);
@@ -16283,8 +16283,7 @@ static int oplus_chg_wls_driver_probe(struct platform_device *pdev)
 	wls_dev->ploss_interval_jiffies = jiffies;
 	oplus_chg_wls_wlspen_info_init(wls_dev);
 
-	hrtimer_init(&wls_dev->wls_status.wls_adapter_curve_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	wls_dev->wls_status.wls_adapter_curve_timer.function = &wls_adapter_curve_timer_callback;
+	hrtimer_setup(&wls_dev->wls_status.wls_adapter_curve_timer, wls_adapter_curve_timer_callback, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	wls_dev->wls_status.wls_adapter_curve_gear_cnt = 0;
 
 #ifndef CONFIG_DISABLE_OPLUS_FUNCTION

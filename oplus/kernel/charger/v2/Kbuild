@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Out-of-tree Kbuild for Oplus Charger v2 stack scoped strictly to
+# OnePlus Ace 5 Pro (PKR110 / hummer / 24811) on Strict GKI android18-7.3.
+#
+
+CHG_ROOT := $(src)
+
+LINUXINCLUDE := \
+	-I$(CHG_ROOT)/include \
+	-I$(CHG_ROOT)/ufcs/include \
+	-I$(CHG_ROOT)/ufcs/include/internal \
+	-I$(CHG_ROOT)/../../../include \
+	-I$(CHG_ROOT)/../../../../qcom-soc/include \
+	-I$(CHG_ROOT)/../../../../qcom-soc/include/uapi \
+	$(LINUXINCLUDE)
+
+ccflags-y += -include $(CHG_ROOT)/../../../../qcom-soc/qcom_soc_config.h
+ccflags-y += \
+	-I$(obj)/generated \
+	-I$(CHG_ROOT) \
+	-I$(CHG_ROOT)/include \
+	-I$(CHG_ROOT)/../gauge_i2c_rst \
+	-I$(CHG_ROOT)/../test-kit \
+	-I$(CHG_ROOT)/../debug-kit \
+	-I$(CHG_ROOT)/ufcs/include \
+	-I$(CHG_ROOT)/ufcs/include/internal \
+	-DOPLUS_CHG_KO_BUILD=1 \
+	-DOPLUS_FEATURE_CHG_BASIC=1 \
+	-DCONFIG_OPLUS_CHG_V2=1 \
+	-DCONFIG_OPLUS_UFCS_CLASS=1 \
+	-DCONFIG_OPLUS_ADSP_CHARGER=1 \
+	-DCONFIG_OPLUS_CHG_AP_VOOCPHY=1 \
+	-DCONFIG_OPLUS_CHG_ADSP_VOOCPHY=1 \
+	-DCONFIG_OPLUS_CHG_VOOCPHY_CHGLIB=1 \
+	-DCONFIG_OPLUS_VOOCPHY_SC8517=1 \
+	-DCONFIG_OPLUS_STATE_RETENTION=1 \
+	-DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM=1 \
+	-DCONFIG_QCOM_PANEL_EVENT_NOTIFIER=1 \
+	-DCONFIG_OPLUS_CHG_DRM_PANEL_NOTIFY=1 \
+	-DCONFIG_QTI_BATTERY_CHARGER_MODULE=1
+
+# UFCS protocol class module
+obj-m += ufcs_class.o
+ufcs_class-y := \
+	ufcs/ufcs_core.o \
+	ufcs/ufcs_event.o \
+	ufcs/ufcs_event_ctrl.o \
+	ufcs/ufcs_event_data.o \
+	ufcs/ufcs_event_vendor.o \
+	ufcs/ufcs_intf.o \
+	ufcs/ufcs_notify.o \
+	ufcs/ufcs_policy_engine.o \
+	ufcs/ufcs_pe_cable.o \
+	ufcs/ufcs_pe_vendor.o \
+	ufcs/ufcs_pe_test.o \
+	ufcs/ufcs_sha256.o \
+	ufcs/ufcs_timer.o
+
+# Oplus Charger v2 module (hummer / 24811 hardware subset)
+obj-m += oplus_chg_v2.o
+LDFLAGS_oplus_chg_v2.ko += -T $(CHG_ROOT)/oplus_chg_module.lds
+
+oplus_chg_v2-y := \
+	oplus_chg_core.o \
+	oplus_battery_log.o \
+	oplus_chg_gki.o \
+	oplus_chg_voter.o \
+	oplus_chg_wired.o \
+	oplus_chg_comm.o \
+	oplus_chg_plc.o \
+	oplus_chg_vooc.o \
+	oplus_configfs.o \
+	oplus_chg_dual_chan.o \
+	oplus_chg_cpa.o \
+	oplus_impedance_check.o \
+	oplus_chg_ufcs.o \
+	oplus_chg_wls.o \
+	oplus_smart_chg.o \
+	oplus_chg_pps.o \
+	oplus_batt_bal.o \
+	oplus_chg_mutual.o \
+	oplus_reverse_chg.o \
+	oplus_dischg_boost.o \
+	oplus_gamepad.o \
+	oplus_chg_dual_cells_protection.o \
+	oplus_chg_quirks.o \
+	oplus_chg_state_retention.o \
+	hal/oplus_chg_ic.o \
+	hal/oplus_virtual_buck.o \
+	hal/oplus_virtual_asic.o \
+	hal/oplus_virtual_gauge.o \
+	hal/oplus_virtual_voocphy.o \
+	hal/oplus_virtual_cp.o \
+	hal/oplus_virtual_rx.o \
+	hal/oplus_hal_wls.o \
+	hal/oplus_hal_vooc.o \
+	hal/oplus_virtual_dpdm_switch.o \
+	hal/oplus_virtual_pps.o \
+	hal/oplus_virtual_ufcs.o \
+	hal/oplus_virtual_platufcs.o \
+	hal/oplus_virtual_batt_bal.o \
+	hal/oplus_virtual_level_shift.o \
+	hal/oplus_virtual_reverse_chg.o \
+	hal/oplus_virtual_boost.o \
+	mms/oplus_mms.o \
+	mms/oplus_msg_filter.o \
+	mms/oplus_mms_gauge.o \
+	mms/oplus_mms_wired.o \
+	mms/gauge/oplus_sili.o \
+	mms/sec/oplus_sec.o \
+	strategy/oplus_strategy.o \
+	strategy/oplus_strategy_cgcl.o \
+	strategy/oplus_strategy_inr_switch.o \
+	strategy/oplus_strategy_pps_ufcs_curve.o \
+	strategy/oplus_strategy_low_curr_full.o \
+	strategy/oplus_strategy_pps_ufcs_curve_v2.o \
+	strategy/oplus_strategy_ddrc.o \
+	strategy/oplus_strategy_ddrc_v2.o \
+	strategy/oplus_strategy_battery_smooth.o \
+	strategy/oplus_strategy_volt_fastchg_allow.o \
+	strategy/oplus_strategy_pcc.o \
+	strategy/oplus_strategy_pcc_v2.o \
+	strategy/oplus_strategy_cycle_current_derating.o \
+	monitor/oplus_monitor_core.o \
+	monitor/oplus_chg_track.o \
+	monitor/oplus_chg_exception.o \
+	plat_ufcs/plat_ufcs_notify.o \
+	charger_ic/oplus_hal_adsp.o \
+	gauge_ic/oplus_hal_bq27541.o \
+	voocphy/oplus_ap_voocphy.o \
+	voocphy/oplus_adsp_voocphy.o \
+	voocphy/chglib/oplus_chglib.o \
+	voocphy/phy/oplus_sc8517.o

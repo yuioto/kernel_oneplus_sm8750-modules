@@ -1965,7 +1965,7 @@ int oplus_chg_track_set_app_info(const char *buf)
 	p_app_status = &(track_chip->track_status.app_status);
 	mutex_lock(&p_app_status->app_lock);
 	if (charger_exist)
-		strncpy(p_app_status->curr_top_name,
+		strscpy(p_app_status->curr_top_name,
 			buf, TRACK_APP_REAL_NAME_LEN - 1);
 	mutex_unlock(&p_app_status->app_lock);
 	return 0;
@@ -3027,7 +3027,7 @@ static int oplus_chg_track_set_bcc_si(
 	}
 
 	bcc_si->bcc_si.type = cmd->cmd;
-	strncpy(bcc_si->bcc_si.data_buf, cmd->data_buf, sizeof(bcc_si->bcc_si.data_buf) - 1);
+	strscpy(bcc_si->bcc_si.data_buf, cmd->data_buf, sizeof(bcc_si->bcc_si.data_buf) - 1);
 	mutex_unlock(&bcc_si->bcc_si_lock);
 
 	schedule_delayed_work(&bcc_si->bcc_si_load_trigger_work, 0);
@@ -3142,7 +3142,7 @@ static int oplus_chg_track_set_eis(
 	}
 
 	eis->eis.type = cmd->cmd;
-	strncpy(eis->eis.data_buf, cmd->data_buf, sizeof(eis->eis.data_buf) - 1);
+	strscpy(eis->eis.data_buf, cmd->data_buf, sizeof(eis->eis.data_buf) - 1);
 	mutex_unlock(&eis->eis_lock);
 
 	schedule_delayed_work(&eis->eis_load_trigger_work, 0);
@@ -3372,7 +3372,7 @@ static int oplus_chg_track_set_voocphy_name(struct oplus_chg_track *track_chip)
 	for (i = 0; i < ARRAY_SIZE(voocphy_info_table); i++) {
 		if (voocphy_info_table[i].voocphy_type ==
 		    track_chip->track_cfg.voocphy_type) {
-			strncpy(track_chip->voocphy_name,
+			strscpy(track_chip->voocphy_name,
 				voocphy_info_table[i].name,
 				OPLUS_CHG_TRACK_VOOCPHY_NAME_LEN - 1);
 			break;
@@ -3380,7 +3380,7 @@ static int oplus_chg_track_set_voocphy_name(struct oplus_chg_track *track_chip)
 	}
 
 	if (i == ARRAY_SIZE(voocphy_info_table))
-		strncpy(track_chip->voocphy_name, voocphy_info_table[0].name,
+		strscpy(track_chip->voocphy_name, voocphy_info_table[0].name,
 			OPLUS_CHG_TRACK_VOOCPHY_NAME_LEN - 1);
 
 	return 0;
@@ -3394,7 +3394,7 @@ static int oplus_chg_track_get_wired_type_info(int charge_type,
 
 	for (i = 0; i < ARRAY_SIZE(wired_type_table); i++) {
 		if (wired_type_table[i].type == charge_type) {
-			strncpy(track_status->power_info.wired_info.adapter_type,
+			strscpy(track_status->power_info.wired_info.adapter_type,
 				wired_type_table[i].name,
 				OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 			track_status->power_info.wired_info.power =
@@ -3406,7 +3406,7 @@ static int oplus_chg_track_get_wired_type_info(int charge_type,
 	for (i = 0; i < ARRAY_SIZE(wired_vbus_vol_type_table); i++) {
 		if (wired_vbus_vol_type_table[i].type == charge_type &&
 		    wired_vbus_vol_type_table[i].vbus_vol_type == vbus_vol_type) {
-			strncpy(track_status->power_info.wired_info.adapter_type,
+			strscpy(track_status->power_info.wired_info.adapter_type,
 				wired_vbus_vol_type_table[i].name, OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 			track_status->power_info.wired_info.power = wired_vbus_vol_type_table[i].power;
 			break;
@@ -3425,7 +3425,7 @@ oplus_chg_track_get_vooc_type_info(int vooc_type,
 
 	for (i = 0; i < ARRAY_SIZE(vooc_type_table); i++) {
 		if (vooc_type_table[i].chg_type == vooc_type) {
-			strncpy(track_status->power_info.wired_info.adapter_type,
+			strscpy(track_status->power_info.wired_info.adapter_type,
 				vooc_type_table[i].name,
 				OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 			track_status->power_info.wired_info.power =
@@ -3449,10 +3449,10 @@ static void oplus_chg_track_get_ufcs_type_info(struct oplus_chg_track_status *tr
 		return;
 
 	if (is_oplus)
-		strncpy(track_status->power_info.wired_info.adapter_type, "ufcs_oplus",
+		strscpy(track_status->power_info.wired_info.adapter_type, "ufcs_oplus",
 			OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 	else
-		strncpy(track_status->power_info.wired_info.adapter_type, "ufcs_third",
+		strscpy(track_status->power_info.wired_info.adapter_type, "ufcs_third",
 			OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 
 	track_status->power_info.wired_info.adapter_id = id;
@@ -3469,7 +3469,7 @@ __maybe_unused static int oplus_chg_track_get_wls_adapter_type_info(
 
 	for (i = 0; i < ARRAY_SIZE(wls_adapter_type_table); i++) {
 		if (wls_adapter_type_table[i].type == charge_type) {
-			strncpy(track_status->power_info.wls_info.adapter_type,
+			strscpy(track_status->power_info.wls_info.adapter_type,
 				wls_adapter_type_table[i].name,
 				OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 			track_status->power_info.wls_info.power =
@@ -3490,7 +3490,7 @@ __maybe_unused static int oplus_chg_track_get_wls_dock_type_info(
 
 	for (i = 0; i < ARRAY_SIZE(wls_dock_type_table); i++) {
 		if (wls_dock_type_table[i].type == charge_type) {
-			strncpy(track_status->power_info.wls_info.dock_type,
+			strscpy(track_status->power_info.wls_info.dock_type,
 				wls_dock_type_table[i].name,
 				OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 			charge_index = i;
@@ -3509,7 +3509,7 @@ static int oplus_chg_track_get_batt_full_reason_info(
 
 	for (i = 0; i < ARRAY_SIZE(batt_full_reason_table); i++) {
 		if (batt_full_reason_table[i].notify_flag == notify_flag) {
-			strncpy(track_status->batt_full_reason,
+			strscpy(track_status->batt_full_reason,
 				batt_full_reason_table[i].reason,
 				OPLUS_CHG_TRACK_BATT_FULL_REASON_LEN - 1);
 			charge_index = i;
@@ -3566,14 +3566,14 @@ int oplus_chg_track_get_gague_err_reason(int err_type, char *err_reason, int len
 
 	for (i = 0; i < ARRAY_SIZE(gague_err_reason_table); i++) {
 		if (gague_err_reason_table[i].err_type == err_type) {
-			strncpy(err_reason, gague_err_reason_table[i].err_name, len);
+			strscpy(err_reason, gague_err_reason_table[i].err_name, len);
 			charge_index = i;
 			break;
 		}
 	}
 
 	if (i == ARRAY_SIZE(gague_err_reason_table))
-		strncpy(err_reason, "unknow_err", len);
+		strscpy(err_reason, "unknow_err", len);
 
 	return charge_index;
 }
@@ -3982,10 +3982,10 @@ oplus_chg_track_record_charger_info(struct oplus_monitor *monitor,
 
 	if (track_status->power_info.power_type == TRACK_CHG_TYPE_WIRE) {
 		if (monitor->track->track_cfg.track_ver >= TRACK_VER_4_0 && track_status->chg_speed_is_slow)
-			strncpy(adapter_type,
+			strscpy(adapter_type,
 				monitor->track->slowchg_info.first_adapter_type, OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 		else
-			strncpy(adapter_type,
+			strscpy(adapter_type,
 				track_status->power_info.wired_info.adapter_type, OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 		index += scnprintf(&(p_trigger_data->crux_info[index]),
 			OPLUS_CHG_TRACK_CURX_INFO_LEN - index, "$$adapter_t@@%s", adapter_type);
@@ -5718,7 +5718,7 @@ static int oplus_chg_track_init(struct oplus_chg_track *track_dev)
 
 	chip->track_status.app_status.app_cal = false;
 	chip->track_status.app_status.curr_top_index = TRACK_APP_TOP_INDEX_DEFAULT;
-	strncpy(chip->track_status.app_status.curr_top_name,
+	strscpy(chip->track_status.app_status.curr_top_name,
 		TRACK_APP_REAL_NAME_DEFAULT, TRACK_APP_REAL_NAME_LEN - 1);
 	chip->track_status.once_mmi_chg = false;
 	chip->track_status.once_chg_cycle_status = CHG_CYCLE_VOTER__NONE;
@@ -5868,7 +5868,7 @@ static int oplus_chg_track_get_type_tag(int type_reason, char *type_reason_tag)
 
 	for (i = 0; i < ARRAY_SIZE(track_type_reason_table); i++) {
 		if (track_type_reason_table[i].type_reason == type_reason) {
-			strncpy(type_reason_tag,
+			strscpy(type_reason_tag,
 				track_type_reason_table[i].type_reason_tag,
 				OPLUS_CHG_TRIGGER_REASON_TAG_LEN - 1);
 			break;
@@ -5883,7 +5883,7 @@ static int oplus_chg_track_get_flag_tag(int flag_reason, char *flag_reason_tag)
 
 	for (i = 0; i < ARRAY_SIZE(track_flag_reason_table); i++) {
 		if (track_flag_reason_table[i].flag_reason == flag_reason) {
-			strncpy(flag_reason_tag,
+			strscpy(flag_reason_tag,
 				track_flag_reason_table[i].flag_reason_tag,
 				OPLUS_CHG_TRIGGER_REASON_TAG_LEN - 1);
 			break;
@@ -6013,7 +6013,7 @@ static int oplus_chg_track_upload_trigger_data(oplus_chg_track_trigger *data)
 	memset(&chip->trigger_data, 0, sizeof(oplus_chg_track_trigger));
 	chip->trigger_data.type_reason = trigger_info->type_reason;
 	chip->trigger_data.flag_reason = trigger_info->flag_reason;
-	strncpy(chip->trigger_data.crux_info, trigger_info->crux_info,
+	strscpy(chip->trigger_data.crux_info, trigger_info->crux_info,
 		OPLUS_CHG_TRACK_CURX_INFO_LEN - 1);
 	kfree(trigger_info);
 	chg_info("type_reason:%d, flag_reason:%d, crux_info[%s]\n",
@@ -6141,14 +6141,14 @@ int oplus_chg_track_get_bidirect_cp_err_reason(int err_type, char *err_reason, i
 
 	for (i = 0; i < ARRAY_SIZE(bidirect_cp_err_reason_table); i++) {
 		if (bidirect_cp_err_reason_table[i].err_type == err_type) {
-			strncpy(err_reason, bidirect_cp_err_reason_table[i].err_name, len);
+			strscpy(err_reason, bidirect_cp_err_reason_table[i].err_name, len);
 			charge_index = i;
 			break;
 		}
 	}
 
 	if (i == ARRAY_SIZE(bidirect_cp_err_reason_table))
-		strncpy(err_reason, "unknow_err", len);
+		strscpy(err_reason, "unknow_err", len);
 
 	return charge_index;
 }
@@ -6471,7 +6471,7 @@ int oplus_chg_track_handle_wired_type_info(
 	}
 
 	if (monitor->pd_svooc && !strcmp(track_status->power_info.wired_info.adapter_type, "svooc"))
-		strncpy(track_status->power_info.wired_info.adapter_type,
+		strscpy(track_status->power_info.wired_info.adapter_type,
 			"pd_svooc", OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 
 	chg_info("power_mode:%s, type:%s, adapter_id:0x%0x, power:%d, emark_power:%d\n",
@@ -6955,7 +6955,7 @@ oplus_chg_track_cal_app_stats(struct oplus_monitor *monitor,
 		   monitor->batt_status != POWER_SUPPLY_STATUS_CHARGING);
 	if (chg_start || (!track_status->led_on && monitor->led_on) ||
 	    (track_status->prop_status != POWER_SUPPLY_STATUS_CHARGING)) {
-		strncpy(track_status->app_status.pre_top_name,
+		strscpy(track_status->app_status.pre_top_name,
 			track_status->app_status.curr_top_name,
 			TRACK_APP_REAL_NAME_LEN - 1);
 		track_status->app_status.pre_top_name[TRACK_APP_REAL_NAME_LEN - 1] = '\0';
@@ -6980,7 +6980,7 @@ oplus_chg_track_cal_app_stats(struct oplus_monitor *monitor,
 				curr_time - track_status->app_status.change_t;
 		}
 		track_status->app_status.change_t = curr_time;
-		strncpy(track_status->app_status.pre_top_name,
+		strscpy(track_status->app_status.pre_top_name,
 			track_status->app_status.curr_top_name,
 			TRACK_APP_REAL_NAME_LEN - 1);
 		track_status->app_status.pre_top_name[TRACK_APP_REAL_NAME_LEN - 1] = '\0';
@@ -7469,7 +7469,7 @@ static int oplus_chg_track_match_mcu_voocphy_break_reason(
 	for (i = 0; i < ARRAY_SIZE(mcu_voocphy_break_table); i++) {
 		if (mcu_voocphy_break_table[i].code ==
 		    track_status->fastchg_break_info.code) {
-			strncpy(track_status->fastchg_break_info.name,
+			strscpy(track_status->fastchg_break_info.name,
 				mcu_voocphy_break_table[i].name,
 				OPLUS_CHG_TRACK_FASTCHG_BREAK_REASON_LEN - 1);
 			break;
@@ -7487,7 +7487,7 @@ static int oplus_chg_track_match_adsp_voocphy_break_reason(
 	for (i = 0; i < ARRAY_SIZE(adsp_voocphy_break_table); i++) {
 		if (adsp_voocphy_break_table[i].code ==
 		    track_status->fastchg_break_info.code) {
-			strncpy(track_status->fastchg_break_info.name,
+			strscpy(track_status->fastchg_break_info.name,
 				adsp_voocphy_break_table[i].name,
 				OPLUS_CHG_TRACK_FASTCHG_BREAK_REASON_LEN - 1);
 			break;
@@ -7505,7 +7505,7 @@ static int oplus_chg_track_match_ap_voocphy_break_reason(
 	for (i = 0; i < ARRAY_SIZE(ap_voocphy_break_table); i++) {
 		if (ap_voocphy_break_table[i].code ==
 		    track_status->fastchg_break_info.code) {
-			strncpy(track_status->fastchg_break_info.name,
+			strscpy(track_status->fastchg_break_info.name,
 				ap_voocphy_break_table[i].name,
 				OPLUS_CHG_TRACK_FASTCHG_BREAK_REASON_LEN - 1);
 			break;
@@ -7802,7 +7802,7 @@ static int oplus_chg_track_cp_abnormal_type_vector_ele_add(char *err_reason)
 
 	if (len > OPLUS_CHG_TRACK_DEVICE_NAME_LEN - 1)
 		len = OPLUS_CHG_TRACK_DEVICE_NAME_LEN - 1;
-	strncpy(err_type_vector, str, len);
+	strscpy(err_type_vector, str, len);
 
 	cp_abnormal_info = &g_track_chip->cp_abnormal_info;
 	mutex_lock(&cp_abnormal_info->lock);
@@ -7813,7 +7813,7 @@ static int oplus_chg_track_cp_abnormal_type_vector_ele_add(char *err_reason)
 		return ret;
 	}
 
-	strncpy(cp_abnormal_info->err_type_vector[cp_abnormal_info->record_cnt],
+	strscpy(cp_abnormal_info->err_type_vector[cp_abnormal_info->record_cnt],
 		err_type_vector, OPLUS_CHG_TRACK_DEVICE_ERR_NAME_LEN);
 	cp_abnormal_info->record_cnt++;
 
@@ -7999,7 +7999,7 @@ static int oplus_chg_track_update_mul_break_single_ele(struct oplus_chg_track *t
 			record_ele->wls_type.dock_type, record_ele->wls_type.adapter_type);
 	} else {
 		record_ele->break_jiffies = jiffies / HZ;
-		strncpy(record_ele->reason, track_status->fastchg_break_info.name,
+		strscpy(record_ele->reason, track_status->fastchg_break_info.name,
 			OPLUS_CHG_TRACK_FASTCHG_BREAK_REASON_LEN - 1);
 		memcpy(&(record_ele->wired_type), &(power_info->wired_info), sizeof(struct oplus_chg_track_wired_type));
 
@@ -8040,7 +8040,7 @@ static int oplus_chg_track_update_mul_break_wired_info(
 	}
 
 	if (mul_break_info->reason[0] == '\0' && temp_buffer->reason[0] != '\0') {
-		strncpy(mul_break_info->reason, temp_buffer->reason, OPLUS_CHG_TRACK_FASTCHG_BREAK_REASON_LEN - 1);
+		strscpy(mul_break_info->reason, temp_buffer->reason, OPLUS_CHG_TRACK_FASTCHG_BREAK_REASON_LEN - 1);
 		mul_break_info->reason[OPLUS_CHG_TRACK_FASTCHG_BREAK_REASON_LEN - 1] = '\0';
 	}
 
@@ -8072,7 +8072,7 @@ static int oplus_chg_track_update_mul_break_info(struct oplus_chg_track *track_c
 				mul_break_info->ele_vector[i].wired_type.adapter_id,
 				mul_break_info->ele_vector[i].wired_type.adapter_type);
 			oplus_chg_track_update_mul_break_wired_info(mul_break_info, &mul_break_info->ele_vector[i]);
-			strncpy(track_chip->slowchg_info.first_adapter_type,
+			strscpy(track_chip->slowchg_info.first_adapter_type,
 				mul_break_info->wired_type.adapter_type, OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 		} else if (!strcmp(chg_type, "wireless")) {
 			chg_info("break_jiffies:%ld, wls_type_info:%d,%s,%s\n",
@@ -8381,7 +8381,7 @@ int oplus_chg_track_check_wired_mul_break_stat(int vbus_rising)
 			}
 		}
 		track_chip->mul_break_info.ui_online_check_status = TRACK_UI_ONLINE_CHECK_END;
-		strncpy(track_chip->slowchg_info.last_fastchg_break_reason,
+		strscpy(track_chip->slowchg_info.last_fastchg_break_reason,
 		track_status->fastchg_break_info.name, OPLUS_CHG_TRACK_FASTCHG_BREAK_REASON_LEN - 1);
 		memset(&(track_status->fastchg_break_info), 0, sizeof(track_status->fastchg_break_info));
 		memset(&(track_status->power_info), 0, sizeof(track_status->power_info));
@@ -8395,9 +8395,9 @@ int oplus_chg_track_check_wired_mul_break_stat(int vbus_rising)
 		oplus_chg_track_handle_wired_type_info(monitor, TRACK_CHG_GET_LAST_TIME_TYPE);
 		vooc_user_exit = oplus_chg_track_check_vooc_user_exit(&(track_status->power_info));
 		power_info = track_status->power_info;
-		strncpy(track_chip->mul_break_info.last_wired_adapter_type,
+		strscpy(track_chip->mul_break_info.last_wired_adapter_type,
 			power_info.wired_info.adapter_type, OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
-		strncpy(track_chip->slowchg_info.last_adapter_type,
+		strscpy(track_chip->slowchg_info.last_adapter_type,
 			power_info.wired_info.adapter_type, OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 		if (track_chip->mul_break_info.break_cnt)
 			schedule_delayed_work(&track_chip->wired_mul_break_trigger_work,
@@ -8461,14 +8461,14 @@ static void oplus_chg_track_check_wls_mul_break_info_update(struct oplus_chg_tra
 
 	adapter_type = power_info->wls_info.adapter_type;
 	if (adapter_type && strcmp(adapter_type, "unknow") && power_info->wls_info.adapter_type[0] != '\0') {
-		strncpy(wls_mul_break_info->wls_type.adapter_type,
+		strscpy(wls_mul_break_info->wls_type.adapter_type,
 			power_info->wls_info.adapter_type, OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 		wls_mul_break_info->wls_type.adapter_type[OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1] = '\0';
 	}
 
 	dock_type = power_info->wls_info.dock_type;
 	if (dock_type && strcmp(dock_type, "model_0") && power_info->wls_info.dock_type[0] != '\0') {
-		strncpy(wls_mul_break_info->wls_type.dock_type,
+		strscpy(wls_mul_break_info->wls_type.dock_type,
 			power_info->wls_info.dock_type, OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 		wls_mul_break_info->wls_type.dock_type[OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1] = '\0';
 	}
@@ -8478,7 +8478,7 @@ static void oplus_chg_track_check_wls_mul_break_info_update(struct oplus_chg_tra
 
 	if (!strcmp(wls_mul_break_info->wls_type.first_wls_adapter_type, "unknow") &&
 	    wls_mul_break_info->wls_type.adapter_type[0] != '\0') {
-		strncpy(wls_mul_break_info->wls_type.first_wls_adapter_type,
+		strscpy(wls_mul_break_info->wls_type.first_wls_adapter_type,
 			wls_mul_break_info->wls_type.adapter_type, OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 		wls_mul_break_info->wls_type.first_wls_adapter_type[OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1] = '\0';
 	}
@@ -10691,7 +10691,7 @@ static int oplus_chg_track_update_device_id(struct oplus_chg_track *chip)
 				temp_str = strstr(str, "oplus,");
 				if (temp_str)
 					str = temp_str + strlen("oplus,");
-				strncpy(chip->device_ic_name[device_name[i].index], str,
+				strscpy(chip->device_ic_name[device_name[i].index], str,
 					OPLUS_CHG_TRACK_DEVICE_NAME_LEN - 1);
 				chg_debug("str=%s, index=%d\n", str, device_name[i].index);
 				break;
@@ -10902,7 +10902,7 @@ static int oplus_chg_track_upload_shutdown_vol_info(struct oplus_chg_track *chip
 
 	trigger->type_reason = TRACK_NOTIFY_TYPE_GENERAL_RECORD;
 	trigger->flag_reason = TRACK_NOTIFY_FLAG_SHUTDOWN_VOL;
-	strncpy(trigger->crux_info, data.strval, OPLUS_CHG_TRACK_CURX_INFO_LEN - 1);
+	strscpy(trigger->crux_info, data.strval, OPLUS_CHG_TRACK_CURX_INFO_LEN - 1);
 	trigger->crux_info[OPLUS_CHG_TRACK_CURX_INFO_LEN - 1] = '\0';
 
 	oplus_chg_track_upload_trigger_data(trigger);
@@ -11582,7 +11582,7 @@ oplus_chg_track_status_reset(struct oplus_chg_track_status *track_status)
 	track_status->app_status.app_cal = false;
 	track_status->app_status.curr_top_index = TRACK_APP_TOP_INDEX_DEFAULT;
 	mutex_lock(&track_status->app_status.app_lock);
-	strncpy(track_status->app_status.curr_top_name,
+	strscpy(track_status->app_status.curr_top_name,
 		TRACK_APP_REAL_NAME_DEFAULT, TRACK_APP_REAL_NAME_LEN - 1);
 	mutex_unlock(&track_status->app_status.app_lock);
 	oplus_chg_track_clear_app_time();
@@ -11629,7 +11629,7 @@ static int oplus_chg_track_status_reset_when_plugin(
 		&track_status->chg_plugin_rtc_t);
 	oplus_chg_track_cal_period_chg_capaticy(g_track_chip);
 	track_status->prop_status = monitor->batt_status;
-	strncpy(track_status->app_status.pre_top_name,
+	strscpy(track_status->app_status.pre_top_name,
 		track_status->app_status.curr_top_name, TRACK_APP_REAL_NAME_LEN - 1);
 	track_status->app_status.pre_top_name[TRACK_APP_REAL_NAME_LEN - 1] = '\0';
 	track_status->app_status.change_t = track_status->chg_start_time;
@@ -11817,7 +11817,7 @@ record_continue:
 	oplus_chg_track_no_record_reason(monitor, track_status);
 	if(!strcmp(g_track_chip->slowchg_info.first_adapter_type, "unknow") &&
 	    track_recording_time >= TRACK_CYCLE_RECORDIING_TIME_90S)
-		strncpy(g_track_chip->slowchg_info.first_adapter_type,
+		strscpy(g_track_chip->slowchg_info.first_adapter_type,
 			track_status->power_info.wired_info.adapter_type, OPLUS_CHG_TRACK_POWER_TYPE_LEN - 1);
 	track_status->prop_status = monitor->batt_status;
 	if (!track_record_charger_info &&
