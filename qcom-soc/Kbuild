@@ -14,6 +14,8 @@ ccflags-y += -I$(src)/drivers/soc/qcom
 ccflags-y += -I$(src)/drivers/firmware/qcom
 ccflags-y += -I$(src)/drivers/iommu
 ccflags-y += -I$(src)/drivers/iommu/arm/arm-smmu
+ccflags-y += -I$(src)/drivers/dma-buf/heaps
+ccflags-y += -I$(src)/drivers/soc/qcom/mem_buf
 ccflags-y += -I$(srctree)/drivers/pinctrl
 ccflags-y += -I$(srctree)/drivers/iommu
 ccflags-y += -I$(srctree)
@@ -163,3 +165,26 @@ arm_smmu-y := drivers/iommu/arm/arm-smmu/arm-smmu-impl.o \
               drivers/iommu/arm/arm-smmu/arm-smmu.o \
               drivers/iommu/arm/arm-smmu/arm-smmu-qcom.o \
               drivers/iommu/arm/arm-smmu/arm-smmu-qcom-pm.o
+
+# Phase 1 - Tier 4 DMA-Heaps & MemBuf modules
+obj-m += deferred-free-helper.o
+deferred-free-helper-y := drivers/dma-buf/heaps/deferred-free-helper.o
+
+obj-m += mem_buf_dev.o
+mem_buf_dev-y := drivers/soc/qcom/mem_buf/mem-buf-dev.o \
+                 drivers/soc/qcom/mem_buf/mem-buf-ids.o \
+                 drivers/soc/qcom/mem_buf/mem_buf_dma_buf.o
+
+obj-m += qcom_dma_heaps.o
+qcom_dma_heaps-y := drivers/dma-buf/heaps/qcom_dma_heap.o \
+                    drivers/dma-buf/heaps/qcom_dt_parser.o \
+                    drivers/dma-buf/heaps/qcom_sg_ops.o \
+                    drivers/dma-buf/heaps/qcom_system_heap.o \
+                    drivers/dma-buf/heaps/qcom_dynamic_page_pool.o \
+                    drivers/dma-buf/heaps/qcom_secure_system_heap.o \
+                    drivers/dma-buf/heaps/qcom_dma_heap_secure_utils.o \
+                    drivers/dma-buf/heaps/qcom_cma_heap.o \
+                    drivers/dma-buf/heaps/qcom_carveout_heap.o
+
+obj-m += mem_buf.o
+mem_buf-y := drivers/soc/qcom/mem_buf/mem-buf.o
