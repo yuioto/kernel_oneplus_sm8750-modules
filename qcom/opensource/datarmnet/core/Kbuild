@@ -1,5 +1,18 @@
+QCOM_SOC_ROOT := $(src)/../../../../qcom-soc
+QCOM_COMPAT_ROOT := $(src)/../../../../qcom-gki-compat
+DATAIPA_ROOT := $(src)/../../dataipa
+RMNET_MEM_ROOT := $(src)/../../datarmnet-ext/mem
+
+LINUXINCLUDE := -I$(QCOM_SOC_ROOT)/include -I$(QCOM_SOC_ROOT)/include/uapi -I$(QCOM_COMPAT_ROOT)/include $(LINUXINCLUDE)
+ccflags-y += -include $(QCOM_SOC_ROOT)/qcom_soc_config.h
+ccflags-y += -I$(src)
+ccflags-y += -I$(DATAIPA_ROOT)/drivers/platform/msm/include
+ccflags-y += -I$(DATAIPA_ROOT)/drivers/platform/msm/include/uapi
+ccflags-y += -I$(RMNET_MEM_ROOT)
+ccflags-y += -DRMNET_TRACE_INCLUDE_PATH=$(src)
+
 ifneq (, $(filter y, $(CONFIG_ARCH_PINEAPPLE) $(CONFIG_ARCH_SUN) $(CONFIG_ARCH_PARROT) $(CONFIG_ARCH_MONACO)))
-ccflags-y	+= -DRMNET_LA_PLATFORM
+ccflags-y	+= -DRMNET_LA_PLATFORM -DCONFIG_RMNET_LA_PLATFORM=1
 endif
 
 obj-m += rmnet_core.o
