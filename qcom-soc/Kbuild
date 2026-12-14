@@ -12,9 +12,17 @@ LINUXINCLUDE := -I$(src)/include -I$(src)/include/uapi $(LINUXINCLUDE)
 ccflags-y += -include $(src)/qcom_soc_config.h
 ccflags-y += -I$(src)/drivers/soc/qcom
 ccflags-y += -I$(src)/drivers/firmware/qcom
-ccflags-y += -I$(src)/drivers/clk/qcom
+ccflags-y += -I$(src)/drivers/iommu
+ccflags-y += -I$(src)/drivers/iommu/arm/arm-smmu
 ccflags-y += -I$(srctree)/drivers/pinctrl
+ccflags-y += -I$(srctree)/drivers/iommu
 ccflags-y += -I$(srctree)
+
+# Per-subdir include paths for subsystems that define their own local trace.h
+CFLAGS_drivers/clk/qcom/clk-debug.o += -I$(src)/drivers/clk/qcom
+CFLAGS_drivers/clk/qcom/gdsc-regulator.o += -I$(src)/drivers/clk/qcom
+CFLAGS_drivers/clk/qcom/reset.o += -I$(src)/drivers/clk/qcom
+CFLAGS_drivers/interconnect/qcom/bcm-voter.o += -I$(src)/drivers/interconnect/qcom
 
 # Phase 1 - Tier 0 leaf modules (zero inter-module QCOM deps)
 obj-m += cmd-db.o
@@ -121,3 +129,37 @@ gcc-sun-y := drivers/clk/qcom/gcc-sun.o
 
 obj-m += tcsrcc-sun.o
 tcsrcc-sun-y := drivers/clk/qcom/tcsrcc-sun.o
+
+# Phase 1 - Tier 3 interconnect, secure_buffer, and SMMU/IOMMU modules
+obj-m += icc-bcm-voter.o
+icc-bcm-voter-y := drivers/interconnect/qcom/bcm-voter.o
+
+obj-m += icc-rpmh.o
+icc-rpmh-y := drivers/interconnect/qcom/icc-rpmh.o
+
+obj-m += qnoc-qos.o
+qnoc-qos-y := drivers/interconnect/qcom/qnoc-qos.o
+
+obj-m += qnoc-sun.o
+qnoc-sun-y := drivers/interconnect/qcom/sun.o
+
+obj-m += secure_buffer.o
+secure_buffer-y := drivers/soc/qcom/secure_buffer.o
+
+obj-m += msm_dma_iommu_mapping.o
+msm_dma_iommu_mapping-y := drivers/iommu/msm_dma_iommu_mapping.o
+
+obj-m += qcom_iommu_util.o
+qcom_iommu_util-y := drivers/iommu/qcom-iommu-util.o \
+                     drivers/iommu/qcom-dma-iommu-generic.o \
+                     drivers/iommu/io-pgtable-fast.o \
+                     drivers/iommu/dma-mapping-fast.o \
+                     drivers/iommu/qcom-io-pgtable-arm.o \
+                     drivers/iommu/qcom-io-pgtable-alloc.o
+
+obj-m += arm_smmu.o
+arm_smmu-y := drivers/iommu/arm/arm-smmu/arm-smmu-impl.o \
+              drivers/iommu/arm/arm-smmu/arm-smmu-nvidia.o \
+              drivers/iommu/arm/arm-smmu/arm-smmu.o \
+              drivers/iommu/arm/arm-smmu/arm-smmu-qcom.o \
+              drivers/iommu/arm/arm-smmu/arm-smmu-qcom-pm.o
