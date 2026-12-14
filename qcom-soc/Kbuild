@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Out-of-tree Kbuild for Qualcomm SM8750 (sun) SoC base modules on android18-7.3
+# Built cleanly against an unmodified Strict GKI ack-7.3 kernel tree.
+#
+
+# Prepend OOT Qualcomm headers before core $(srctree)/include so downstream
+# SoC headers (llcc-qcom.h, cmd-db.h, qcom_scm.h, etc.) resolve cleanly
+# without modifying a single file in ack-7.3.
+LINUXINCLUDE := -I$(src)/include $(LINUXINCLUDE)
+
+ccflags-y += -include $(src)/qcom_soc_config.h
+ccflags-y += -I$(src)/drivers/soc/qcom
+ccflags-y += -I$(src)/drivers/firmware/qcom
+ccflags-y += -I$(srctree)
+
+# Phase 1 - Tier 0 leaf modules (zero inter-module QCOM deps)
+obj-m += cmd-db.o
+cmd-db-y := drivers/soc/qcom/cmd-db.o
+
+obj-m += smem.o
+smem-y := drivers/soc/qcom/smem.o
+
+obj-m += llcc-qcom.o
+llcc-qcom-y := drivers/soc/qcom/llcc-qcom.o
+
+obj-m += spmi-pmic-arb.o
+spmi-pmic-arb-y := drivers/spmi/spmi-pmic-arb.o
+
+obj-m += qcom_tzmem.o
+qcom_tzmem-y := drivers/firmware/qcom/qcom_tzmem.o
+
+obj-m += qcom-ipcc.o
+qcom-ipcc-y := drivers/mailbox/qcom-ipcc.o
+
+obj-m += qcom_hwspinlock.o
+qcom_hwspinlock-y := drivers/hwspinlock/qcom_hwspinlock.o
+
+obj-m += qcom-reboot-reason.o
+qcom-reboot-reason-y := drivers/power/reset/qcom-reboot-reason.o
