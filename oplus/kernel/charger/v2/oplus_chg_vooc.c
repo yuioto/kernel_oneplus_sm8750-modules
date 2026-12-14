@@ -1797,7 +1797,7 @@ static void oplus_qc_check_status(unsigned long data)
 #else
 static void oplus_qc_check_status(struct timer_list *t)
 {
-	struct oplus_chg_vooc *chip = from_timer(chip, t, watchdog);
+	struct oplus_chg_vooc *chip = timer_container_of(chip, t, watchdog);
 #endif
 
 	chip->qc_check_status = false;
@@ -1807,7 +1807,7 @@ static void oplus_qc_check_status(struct timer_list *t)
 static void oplus_qc_check_timer_del(struct oplus_chg_vooc *chip)
 {
 	chip->qc_check_status = false;
-	del_timer(&chip->qc_check_status_timer);
+	timer_delete(&chip->qc_check_status_timer);
 }
 
 static void oplus_qc_check_timer_init(struct oplus_chg_vooc *chip)
@@ -1829,7 +1829,7 @@ static void oplus_qc_check_setup_timer(struct oplus_chg_vooc *chip,
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0))
 	mod_timer(&chip->qc_check_status_timer, jiffies + msecs_to_jiffies(ms));
 #else
-	del_timer(&chip->qc_check_status_timer);
+	timer_delete(&chip->qc_check_status_timer);
 	chip->qc_check_status_timer.expires = jiffies + msecs_to_jiffies(ms);
 	add_timer(&chip->qc_check_status_timer);
 #endif
@@ -1843,7 +1843,7 @@ static void oplus_vooc_watchdog(unsigned long data)
 #else
 static void oplus_vooc_watchdog(struct timer_list *t)
 {
-	struct oplus_chg_vooc *chip = from_timer(chip, t, watchdog);
+	struct oplus_chg_vooc *chip = timer_container_of(chip, t, watchdog);
 #endif
 
 	chg_err("watchdog bark: cannot receive mcu data\n");
@@ -1863,7 +1863,7 @@ static void oplus_vooc_init_watchdog_timer(struct oplus_chg_vooc *chip)
 
 static void oplus_vooc_del_watchdog_timer(struct oplus_chg_vooc *chip)
 {
-	del_timer(&chip->watchdog);
+	timer_delete(&chip->watchdog);
 }
 
 static void oplus_vooc_setup_watchdog_timer(struct oplus_chg_vooc *chip,
@@ -1872,7 +1872,7 @@ static void oplus_vooc_setup_watchdog_timer(struct oplus_chg_vooc *chip,
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0))
 	mod_timer(&chip->watchdog, jiffies + msecs_to_jiffies(25000));
 #else
-	del_timer(&chip->watchdog);
+	timer_delete(&chip->watchdog);
 	chip->watchdog.expires = jiffies + msecs_to_jiffies(ms);
 	add_timer(&chip->watchdog);
 #endif

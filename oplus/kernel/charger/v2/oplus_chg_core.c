@@ -819,5 +819,6 @@ static void __exit oplus_chg_class_exit(void)
 subsys_initcall(oplus_chg_class_init);
 module_exit(oplus_chg_class_exit);
 
+MODULE_IMPORT_NS("IIO_CONSUMER");
 MODULE_DESCRIPTION("oplus charge management subsystem");
 MODULE_LICENSE("GPL");

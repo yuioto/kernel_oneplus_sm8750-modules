@@ -961,7 +961,7 @@ static ssize_t historic_soh_date_store(struct device *dev,
 		chg_err("sizeof(set_soh_data) > 128 failed\n");
 		return 0;
 	}
-	strncpy((char *)original_data, set_soh_data, SOH_BUFFER_SIZE - 1);
+	strscpy((char *)original_data, set_soh_data, SOH_BUFFER_SIZE - 1);
 	original_data[SOH_BUFFER_SIZE - 1] = '\0';
 
 	chg_err("write digital signature %s\n", original_data);
@@ -4198,8 +4198,8 @@ int oplus_update_chg_up_limit_parms(struct oplus_configfs_device *chip, const ch
 		chg_info("buf:%s\n", buf);
 		return -ENOMEM;
 	}
-	strncpy(temp_buf, buf, strlen(buf));
-	strncpy(chg_up_buf, buf, strlen(buf));
+	strscpy(temp_buf, buf, strlen(buf));
+	strscpy(chg_up_buf, buf, strlen(buf));
 
 	while ((*buf_temp != '\0') && (n < 10)) {
 		if (n >= PARMS_LEN) {
@@ -4229,7 +4229,7 @@ int oplus_update_chg_up_limit_parms(struct oplus_configfs_device *chip, const ch
 			return -ENOMEM;
 		}
 
-		strncpy(buf_atoi, buf_to_int_begian, (lenth_before - lenth_after - 1));
+		strscpy(buf_atoi, buf_to_int_begian, (lenth_before - lenth_after - 1));
 		if (kstrtos32(buf_atoi, 0, &parms[n])) {
 			chg_err("buf_atoi[%d] error\n", n);
 		}
