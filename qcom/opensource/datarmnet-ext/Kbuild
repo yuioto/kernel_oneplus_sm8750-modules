@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Out-of-tree Kbuild for SM8750 (sun) datarmnet-ext modules on Strict GKI android18-7.3.
+# Note: datarmnet-ext/mem is built prior to dataipa and datarmnet.
+
+QCOM_SOC_ROOT := $(src)/../../../qcom-soc
+QCOM_COMPAT_ROOT := $(src)/../../../qcom-gki-compat
+DATAIPA_ROOT := $(src)/../dataipa
+RMNET_CORE_INC_DIR := $(src)/../datarmnet/core
+RMNET_MEM_ROOT := $(src)/mem
+
+export RMNET_CORE_INC_DIR
+
+subdir-ccflags-y += -I$(QCOM_SOC_ROOT)/include -I$(QCOM_SOC_ROOT)/include/uapi -I$(QCOM_COMPAT_ROOT)/include
+subdir-ccflags-y += -include $(QCOM_SOC_ROOT)/qcom_soc_config.h
+subdir-ccflags-y += -I$(RMNET_CORE_INC_DIR)
+subdir-ccflags-y += -I$(RMNET_MEM_ROOT)
+subdir-ccflags-y += -I$(DATAIPA_ROOT)/drivers/platform/msm/include
+subdir-ccflags-y += -I$(DATAIPA_ROOT)/drivers/platform/msm/include/uapi
+subdir-ccflags-y += -DRMNET_TRACE_INCLUDE_PATH=$(RMNET_CORE_INC_DIR)
+subdir-ccflags-y += -DRMNET_LA_PLATFORM -DCONFIG_RMNET_LA_PLATFORM=1
+
+obj-y += shs/
+obj-y += offload/
+obj-y += perf/
+obj-y += perf_tether/
+obj-y += sch/
+obj-y += aps/
+obj-y += wlan/
