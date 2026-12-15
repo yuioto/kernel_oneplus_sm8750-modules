@@ -93,7 +93,7 @@ ifeq ($(CONFIG_ARCH_KERA), y)
 	subdir-ccflags-y += $(LE_EXTRA_CFLAGS)
 endif
 
-ccflags-y += -I$(KGSL_PATH) -I$(KGSL_PATH)/include/linux -I$(KGSL_PATH)/include -I$(KGSL_PATH)/../mm-drivers/hw_fence/include -I$(srctree)/drivers/devfreq -I$(KERNEL_SRC)/drivers/devfreq -I$(KERNEL_SRC)/mm/oplus_mm
+ccflags-y += -I$(KGSL_PATH) -I$(KGSL_PATH)/include/linux -I$(KGSL_PATH)/include -I$(KGSL_PATH)/../mm-drivers/hw_fence/include -I$(KGSL_PATH)/../synx-kernel/msm/synx -I$(KGSL_PATH)/../synx-kernel/include -I$(KGSL_PATH)/../synx-kernel/include/uapi -I$(KGSL_PATH)/../synx-kernel/include/uapi/synx/media -I$(srctree)/drivers/devfreq -I$(KERNEL_SRC)/drivers/devfreq -I$(KERNEL_SRC)/mm/oplus_mm
 
 obj-$(CONFIG_QCOM_KGSL) += msm_kgsl.o
 

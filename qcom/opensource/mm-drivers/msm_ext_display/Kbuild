@@ -1,7 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+MSM_EXT_DISPLAY_ROOT ?= $(src)/..
+QCOM_SOC_ROOT ?= $(MSM_EXT_DISPLAY_ROOT)/../../../qcom-soc
+QCOM_COMPAT_ROOT ?= $(MSM_EXT_DISPLAY_ROOT)/../../../qcom-gki-compat
+
 include $(MSM_EXT_DISPLAY_ROOT)/config/kalamammdrivers.conf
-LINUXINCLUDE += -include $(MSM_EXT_DISPLAY_ROOT)/config/kalamammdriversconf.h
+LINUXINCLUDE := \
+	-I$(MSM_EXT_DISPLAY_ROOT)/msm_ext_display/include \
+	-I$(QCOM_SOC_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include/uapi \
+	-I$(QCOM_COMPAT_ROOT)/include \
+	-include $(MSM_EXT_DISPLAY_ROOT)/config/kalamammdriversconf.h \
+	$(LINUXINCLUDE)
 
 obj-m += msm_ext_display.o
 

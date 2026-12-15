@@ -448,7 +448,7 @@ int sde_fence_register_hw_fences_wait(struct sde_hw_ctl *hw_ctl, struct dma_fenc
 
 		seqno = data->hw_fence_array_seqno++;
 		temp_array = dma_fence_array_create(fence_list_index, fence_list,
-				data->dma_context, seqno, 0);
+				data->dma_context, seqno);
 		if (!temp_array) {
 			SDE_ERROR("unable to create fence array, cant register for wait\n");
 			_cleanup_fences_refcount(fences, num_fences);

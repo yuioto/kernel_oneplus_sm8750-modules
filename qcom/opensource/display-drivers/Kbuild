@@ -38,6 +38,17 @@ ccflags-y += \
 	-I$(DISPLAY_ROOT)/../mm-drivers/hw_fence/include \
 	-I$(DISPLAY_ROOT)/../mm-drivers/msm_ext_display/include \
 	-I$(DISPLAY_ROOT)/../mm-drivers/sync_fence/include \
+	-I$(DISPLAY_ROOT)/../synx-kernel/msm/synx \
+	-I$(DISPLAY_ROOT)/../synx-kernel/include \
+	-I$(DISPLAY_ROOT)/../synx-kernel/include/uapi \
+	-I$(DISPLAY_ROOT)/../synx-kernel/include/uapi/synx/media \
+	-I$(DISPLAY_ROOT)/../mmrm-driver/driver/inc \
+	-I$(DISPLAY_ROOT)/../securemsm-kernel \
+	-I$(DISPLAY_ROOT)/../securemsm-kernel/hdcp \
+	-I$(DISPLAY_ROOT)/../securemsm-kernel/smmu-proxy \
+	-I$(DISPLAY_ROOT)/../securemsm-kernel/smmu-proxy/include/uapi \
+	-I$(DISPLAY_ROOT)/../securemsm-kernel/include/linux \
+	-I$(DISPLAY_ROOT)/../securemsm-kernel/include/uapi \
 	-I$(DISPLAY_ROOT)/../../../qcom-soc/drivers/clk/qcom \
 	-I$(srctree)/drivers/clk/qcom \
 	-DANI_LITTLE_BYTE_ENDIAN \

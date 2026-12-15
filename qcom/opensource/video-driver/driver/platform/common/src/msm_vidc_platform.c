@@ -25,8 +25,6 @@
 #if defined(CONFIG_MSM_VIDC_SUN)
 #include "msm_vidc_sun.h"
 #include "msm_vidc_iris35.h"
-#include "msm_vidc_tuna.h"
-#include "msm_vidc_kera.h"
 #include "msm_vidc_iris33.h"
 #endif
 #if defined(CONFIG_MSM_VIDC_PINEAPPLE)
@@ -120,7 +118,6 @@ static struct v4l2_ioctl_ops msm_v4l2_ioctl_ops_enc = {
 	.vidioc_dqbuf                   = msm_v4l2_dqbuf,
 	.vidioc_streamon                = msm_v4l2_streamon,
 	.vidioc_streamoff               = msm_v4l2_streamoff,
-	.vidioc_queryctrl               = msm_v4l2_queryctrl,
 	.vidioc_querymenu               = msm_v4l2_querymenu,
 	.vidioc_subscribe_event         = msm_v4l2_subscribe_event,
 	.vidioc_unsubscribe_event       = msm_v4l2_unsubscribe_event,
@@ -162,7 +159,6 @@ static struct v4l2_ioctl_ops msm_v4l2_ioctl_ops_dec = {
 	.vidioc_dqbuf                   = msm_v4l2_dqbuf,
 	.vidioc_streamon                = msm_v4l2_streamon,
 	.vidioc_streamoff               = msm_v4l2_streamoff,
-	.vidioc_queryctrl               = msm_v4l2_queryctrl,
 	.vidioc_querymenu               = msm_v4l2_querymenu,
 	.vidioc_subscribe_event         = msm_v4l2_subscribe_event,
 	.vidioc_unsubscribe_event       = msm_v4l2_unsubscribe_event,
@@ -232,21 +228,6 @@ static const struct msm_vidc_compat_handle compat_handle[] = {
 		.compat                     = "qcom,sm8750-vidc-v3",
 		.init_platform              = msm_vidc_init_platform_sun,
 		.init_iris                  = msm_vidc_init_iris35,
-	},
-	{
-		.compat                     = "qcom,tuna-vidc",
-		.init_platform              = msm_vidc_init_platform_tuna,
-		.init_iris                  = msm_vidc_init_iris33,
-	},
-	{
-		.compat                     = "qcom,kera-vidc",
-		.init_platform              = msm_vidc_init_platform_kera,
-		.init_iris                  = msm_vidc_init_iris33,
-	},
-	{
-		.compat                     = "qcom,kera-vidc-v2",
-		.init_platform              = msm_vidc_init_platform_kera,
-		.init_iris                  = msm_vidc_init_iris33,
 	},
 #endif
 };

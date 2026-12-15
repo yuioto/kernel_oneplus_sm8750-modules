@@ -12,6 +12,7 @@ LINUXINCLUDE := \
 	-I$(src)/oplus/qcom/oplus_speaker_manager \
 	-I$(src)/oplus/oplus_audio_daemon \
 	-I$(src)/oplus/oplus_audio_netlink \
+	-I$(src)/../mm-drivers/msm_ext_display/include \
 	-I$(QCOM_SOC_ROOT)/include \
 	-I$(QCOM_SOC_ROOT)/include/uapi \
 	-I$(QCOM_COMPAT_ROOT)/include \
@@ -46,6 +47,8 @@ AUDIO_SUN_DEFINES := \
 	-DCONFIG_SND_SOC_SWR_DMIC=1 \
 	-DCONFIG_SND_SWR_HAPTICS=1 \
 	-DCONFIG_SND_SOC_MSM_STUB=1 \
+	-DCONFIG_SND_SOC_MSM_HDMI_CODEC_RX=1 \
+	-DCONFIG_MSM_EXT_DISPLAY=1 \
 	-DCONFIG_LPASS_BT_SWR=1 \
 	-DCONFIG_AUDIO_BTFM_PROXY=1 \
 	-DCONFIG_SND_SOC_LPASS_CDC=1 \
@@ -135,6 +138,9 @@ swr_haptics_dlkm-y := asoc/codecs/swr-haptics.o
 
 obj-m += stub_dlkm.o
 stub_dlkm-y := asoc/codecs/msm_stub.o
+
+obj-m += hdmi_dlkm.o
+hdmi_dlkm-y := asoc/codecs/msm_hdmi_codec_rx.o
 
 obj-m += lpass_bt_swr_dlkm.o
 lpass_bt_swr_dlkm-y := asoc/codecs/lpass-bt-swr.o
