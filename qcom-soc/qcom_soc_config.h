@@ -154,4 +154,7 @@
 #define CONFIG_MHI_SATELLITE_MODULE 1
 #define CONFIG_QRTR_MHI_MODULE 1
 
+/* Phase 3d prep - Tier 11 (WCD939x USB-C Audio Switch) */
+#define CONFIG_QCOM_WCD_USBSS_I2C_MODULE 1
+
 #endif /* __QCOM_SOC_CONFIG_H__ */

@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Out-of-tree Kbuild for Oplus UFF fingerprint driver (oplus,fp_spi) on SM8750 (sun) / android18-7.3
+
+QCOM_SOC_ROOT ?= $(src)/../../../../../../../qcom-soc
+QCOM_COMPAT_ROOT ?= $(src)/../../../../../../../qcom-gki-compat
+OPLUS_ROOT ?= $(src)/../../../../../../../oplus
+
+LINUXINCLUDE := \
+	-I$(src) \
+	-I$(src)/include \
+	-I$(OPLUS_ROOT)/include \
+	-I$(OPLUS_ROOT)/kernel/touchpanel/oplus_touchscreen_v2/touchpanel_notify \
+	-I$(OPLUS_ROOT)/kernel/touchpanel/touchpanel_notify \
+	-I$(OPLUS_ROOT)/kernel/touchpanel/oplus_touchscreen_v2 \
+	-I$(QCOM_SOC_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include/uapi \
+	-I$(QCOM_COMPAT_ROOT)/include \
+	$(LINUXINCLUDE)
+
+ccflags-y += -DQCOM_PLATFORM -DCONFIG_OPLUS_FINGERPRINT_GKI_ENABLE=1 -DCONFIG_TOUCHPANEL_NOTIFY=1
+
+obj-m += oplus_bsp_uff_fp_driver.o
+oplus_bsp_uff_fp_driver-y := \
+	fp_driver.o \
+	fp_platform.o \
+	fingerprint_event.o \
+	fp_health.o \
+	fp_netlink.o

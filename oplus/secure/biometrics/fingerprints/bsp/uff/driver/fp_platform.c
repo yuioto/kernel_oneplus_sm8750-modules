@@ -246,13 +246,13 @@ int fp_parse_pwr_list(struct fp_dev *fp_dev) {
                 }
                 pr_info("gpio poweron level: %d\n", pwr_list[child_node_index].poweron_level);
 
-                ret = devm_gpio_request(dev, pwr_list[child_node_index].pwr_gpio, node_name);
+                ret = devm_gpio_request_one(dev, pwr_list[child_node_index].pwr_gpio,
+                    (pwr_list[child_node_index].poweron_level == 0 ? GPIOF_OUT_INIT_HIGH : GPIOF_OUT_INIT_LOW),
+                    node_name);
                 if (ret) {
                     pr_err("failed to request %s gpio, ret = %d\n", node_name, ret);
                     goto exit;
                 }
-                gpio_direction_output(pwr_list[child_node_index].pwr_gpio,
-                    (pwr_list[child_node_index].poweron_level == 0 ? 1 : 0));
                 pr_err("set uff_pwr %u output %d \n", child_node_index,
                     pwr_list[child_node_index].poweron_level);
                 break;
@@ -435,13 +435,12 @@ int fp_parse_dts(struct fp_dev *fp_dev) {
     if (fp_dev->gpio_intr3 < 0) {
         pr_err("falied to get intr3 gpio!\n");
     } else {
-        rc_intr3 = devm_gpio_request(dev, fp_dev->gpio_intr3, "gpio_intr3");
+        rc_intr3 = devm_gpio_request_one(dev, fp_dev->gpio_intr3, GPIOF_OUT_INIT_LOW, "gpio_intr3");
         if (rc_intr3) {
             pr_err("failed to request intr3 gpio, rc = %d\n", rc);
             goto err_intr3;
         } else {
             fp_dev->gpio_intr3_available = true;
-            gpio_direction_output(fp_dev->gpio_intr3, 0);
         }
     }
 
@@ -451,12 +450,11 @@ int fp_parse_dts(struct fp_dev *fp_dev) {
         return fp_dev->reset_gpio;
     }
 
-    rc = devm_gpio_request(dev, fp_dev->reset_gpio, "uff_reset");
+    rc = devm_gpio_request_one(dev, fp_dev->reset_gpio, GPIOF_OUT_INIT_LOW, "uff_reset");
     if (rc) {
         pr_err("failed to request reset gpio, rc = %d\n", rc);
         goto err_reset;
     }
-    gpio_direction_output(fp_dev->reset_gpio, 0);
     if (0 == fp_dev->optical_irq_disable_flag) {
         fp_dev->irq_gpio = of_get_named_gpio(np, "uff,gpio_irq", 0);
         if (fp_dev->irq_gpio < 0) {
@@ -464,12 +462,11 @@ int fp_parse_dts(struct fp_dev *fp_dev) {
             return fp_dev->irq_gpio;
         }
 
-        rc = devm_gpio_request(dev, fp_dev->irq_gpio, "uff_irq");
+        rc = devm_gpio_request_one(dev, fp_dev->irq_gpio, GPIOF_IN, "uff_irq");
         if (rc) {
             pr_err("failed to request irq gpio, rc = %d\n", rc);
             goto err_irq;
         }
-        gpio_direction_input(fp_dev->irq_gpio);
     }
 
     rc = fp_parse_pwr_list(fp_dev);

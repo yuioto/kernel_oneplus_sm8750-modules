@@ -9,6 +9,7 @@ LINUXINCLUDE := \
 	-I$(QCOM_SOC_ROOT)/include/uapi \
 	-I$(QCOM_COMPAT_ROOT)/include \
 	-I$(WLAN_PLATFORM_INC) \
+	-I$(BT_ROOT)/btfmcodec \
 	-I$(AUDIO_KERNEL_ROOT)/include \
 	-I$(AUDIO_KERNEL_ROOT)/include/uapi \
 	$(LINUXINCLUDE)

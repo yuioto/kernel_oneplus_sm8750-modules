@@ -1,29 +1,37 @@
 #Makefile for qti nfc drivers
 
+NFC_ROOT ?= $(src)
+QCOM_SOC_ROOT ?= $(NFC_ROOT)/../../../qcom-soc
+QCOM_COMPAT_ROOT ?= $(NFC_ROOT)/../../../qcom-gki-compat
+SECUREMSM_ROOT ?= $(NFC_ROOT)/../../../qcom/opensource/securemsm-kernel
+
 include $(NFC_ROOT)/config/gki_nfc.conf
 
-LINUXINCLUDE    += -I$(NFC_ROOT)/include/uapi/linux/nfc
-
-LINUXINCLUDE   += -include $(NFC_ROOT)/config/gki_nfc_conf.h
-
-LINUXINCLUDE   += -I$(NFC_ROOT)/../../../qcom/opensource/securemsm-kernel/smcinvoke/
-LINUXINCLUDE   += -I$(NFC_ROOT)/../../../qcom/opensource/securemsm-kernel/linux/
-LINUXINCLUDE   += -I$(NFC_ROOT)/../../../qcom/opensource/securemsm-kernel/include/linux/
+LINUXINCLUDE := \
+	-I$(NFC_ROOT)/include/uapi/linux/nfc \
+	-I$(NFC_ROOT)/nfc \
+	-I$(SECUREMSM_ROOT)/smcinvoke \
+	-I$(SECUREMSM_ROOT)/linux \
+	-I$(SECUREMSM_ROOT)/include/linux \
+	-I$(SECUREMSM_ROOT)/include/uapi \
+	-I$(QCOM_SOC_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include/uapi \
+	-I$(QCOM_COMPAT_ROOT)/include \
+	-include $(NFC_ROOT)/config/gki_nfc_conf.h \
+	$(LINUXINCLUDE)
 
 obj-$(CONFIG_NXP_NFC_I2C) += nxp-nci.o
 
 #source files
-nxp-nci-objs += nfc/ese_cold_reset.o \
+nxp-nci-objs := nfc/ese_cold_reset.o \
                 nfc/common.o \
-		nfc/common_nxp.o \
-		nfc/common_qcom.o \
-		nfc/i2c_drv.o\
-#ifdef CONFIG_NXP_NFC_VBAT_MONITOR
-               nfc_vbat_monitor.o
-#endif
- 
-ccflags-y += -DDYNAMIC_DEBUG_MODULE
-#ifdef CONFIG_NXP_NFC_VBAT_MONITOR
-ccflags-y += -DCONFIG_NXP_NFC_VBAT_MONITOR
-#endif
+                nfc/common_nxp.o \
+                nfc/common_qcom.o \
+                nfc/i2c_drv.o \
+                nfc/nfc_vbat_monitor.o
+
+ccflags-y += -DDYNAMIC_DEBUG_MODULE -DCONFIG_NXP_NFC_VBAT_MONITOR
+ifeq ($(CONFIG_ARCH_SUN),y)
+ccflags-y += -DNFC_SECURE_PERIPHERAL_ENABLED
+endif
 
