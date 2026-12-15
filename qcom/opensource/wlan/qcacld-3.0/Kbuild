@@ -17,6 +17,23 @@ ifeq ($(KERNEL_BUILD), y)
 	WLAN_PROFILE := default
 endif
 
+WLAN_ROOT ?= $(src)
+QCOM_SOC_ROOT := $(WLAN_ROOT)/../../../../qcom-soc
+QCOM_COMPAT_ROOT := $(WLAN_ROOT)/../../../../qcom-gki-compat
+
+LINUXINCLUDE := \
+	-I$(QCOM_SOC_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include/uapi \
+	-I$(QCOM_COMPAT_ROOT)/include \
+	-I$(WLAN_ROOT)/../platform/inc \
+	-I$(WLAN_ROOT)/../../dataipa/drivers/platform/msm/include \
+	-I$(WLAN_ROOT)/../../dataipa/drivers/platform/msm/include/uapi \
+	$(LINUXINCLUDE)
+
+KBUILD_CPPFLAGS += -DCONFIG_IPA3_MODULE=1 -DCFG80211_KEY_INSTALL_SUPPORT_ON_WDEV=1
+CFLAGS_cmn/qdf/linux/src/qdf_mem.o += -DCONFIG_ARM_SMMU_MODULE=1 -DCONFIG_QCOM_IOMMU_UTIL_MODULE=1 -include linux/qcom-iommu-util.h
+CFLAGS_core/cds/src/cds_api.o += -DCONFIG_ARM_SMMU_MODULE=1 -DCONFIG_QCOM_IOMMU_UTIL_MODULE=1 -include linux/qcom-iommu-util.h
+
 WLAN_COMMON_ROOT ?= cmn
 WLAN_COMMON_INC ?= $(WLAN_ROOT)/$(WLAN_COMMON_ROOT)
 WLAN_FW_API ?= $(WLAN_ROOT)/../fw-api/
@@ -24,7 +41,7 @@ WLAN_PROFILE ?= default
 CONFIG_QCA_CLD_WLAN_PROFILE ?= $(WLAN_PROFILE)
 DEVNAME ?= wlan
 WLAN_PLATFORM_INC ?= $(WLAN_ROOT)/../platform/inc
-DATA_IPA_INC ?= $(WLAN_ROOT)/../dataipa/drivers/platform/msm/include
+DATA_IPA_INC ?= $(WLAN_ROOT)/../../dataipa/drivers/platform/msm/include
 DATA_IPA_UAPI_INC ?= $(DATA_IPA_INC)/uapi
 
 ifeq ($(KERNEL_BUILD), n)
@@ -44,6 +61,11 @@ endif
 endif
 
 include $(WLAN_ROOT)/configs/$(CONFIG_QCA_CLD_WLAN_PROFILE)_defconfig
+
+# Map Bazel composite monitor flag to Kbuild flag so monitor/2.0 and LPC build consistently.
+ifeq ($(CONFIG_WIFI_MONITOR_SUPPORT_Y_WLAN_TX_MON_2_0), y)
+CONFIG_WLAN_TX_MON_2_0 := y
+endif
 
 # add configurations in WLAN_CFG_OVERRIDE
 $(foreach cfg, $(WLAN_CFG_OVERRIDE), \

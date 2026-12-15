@@ -23891,7 +23891,7 @@ int send_oplus_uevent(const char *src) {
 	qdf_device_t qdf_dev;
 
 	/*send uevent*/
-	strlcpy(event_string, src, sizeof(event_string));
+	strscpy(event_string, src, sizeof(event_string));
 	qdf_dev = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
 	envp[0] = (char *)&event_string;
 	envp[1] = (char *)&match_string;

@@ -221,9 +221,9 @@ static void btfm_i2s_dai_shutdown(void *dai, int id)
 
 static int btfm_i2s_dai_set_channel_map(void *dai,
 					 unsigned int tx_num,
-					 unsigned int *tx_slot,
+					 const unsigned int *tx_slot,
 					 unsigned int rx_num,
-					 unsigned int *rx_slot)
+					 const unsigned int *rx_slot)
 {
 	BTFMI2S_DBG("set_channel_map: tx_num=%u tx_slot=0x%x rx_num=%u rx_slot=0x%x",
 		    tx_num, tx_slot ? *tx_slot : 0,

@@ -151,6 +151,10 @@ void osif_vdev_sync_assert_trans_protected(struct net_device *net_dev);
 #define osif_vdev_sync_op_start(net_dev, out_vdev_sync) \
 	__osif_vdev_sync_op_start(net_dev, out_vdev_sync, __func__)
 
+#define osif_vdev_sync_wdev_op_start(wdev, out_vdev_sync) \
+	__osif_vdev_sync_op_start((wdev) ? (wdev)->netdev : NULL, \
+				  out_vdev_sync, __func__)
+
 qdf_must_check int
 __osif_vdev_sync_op_start(struct net_device *net_dev,
 			  struct osif_vdev_sync **out_vdev_sync,

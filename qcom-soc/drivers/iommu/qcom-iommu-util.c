@@ -781,6 +781,19 @@ static initcall_t init_table[] __initdata = {
 	NULL
 };
 
+int qcom_iommu_set_fault_handler_irq(struct iommu_domain *domain,
+	fault_handler_irq_t handler_irq, void *token)
+{
+	struct qcom_iommu_ops *ops = to_qcom_iommu_ops(domain->ops);
+
+	if (unlikely(!ops || !ops->set_fault_handler_irq))
+		return -EINVAL;
+
+	ops->set_fault_handler_irq(domain, handler_irq, token);
+	return 0;
+}
+EXPORT_SYMBOL(qcom_iommu_set_fault_handler_irq);
+
 static exitcall_t exit_table[] = {
 	NULL, /* dma_mapping_fast_exit */
 	qcom_dma_iommu_generic_driver_exit,

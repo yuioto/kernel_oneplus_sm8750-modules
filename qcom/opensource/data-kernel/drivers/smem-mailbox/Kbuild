@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+QCOM_SOC_ROOT := $(src)/../../../../../qcom-soc
+QCOM_COMPAT_ROOT := $(src)/../../../../../qcom-gki-compat
+
+LINUXINCLUDE := \
+	-I$(QCOM_SOC_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include/uapi \
+	-I$(QCOM_COMPAT_ROOT)/include \
+	-I$(src)/include \
+	$(LINUXINCLUDE)
+
+obj-m := smem-mailbox.o

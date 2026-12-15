@@ -17,6 +17,7 @@
 #include <linux/sched.h>
 #include <linux/version.h>
 #include <linux/nmi.h>
+#include <linux/qcom-iommu-util.h>
 #include <linux/stacktrace.h>
 #ifdef CONFIG_DMA_CMA
 #define cnss_dev_get_cma_area(dev) ((dev)->cma_area)

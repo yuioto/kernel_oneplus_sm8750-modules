@@ -141,4 +141,6 @@ static inline int __init qcom_arm_lpae_do_selftests(void)
 	return 0;
 }
 #endif
+int qcom_iommu_set_fault_handler_irq(struct iommu_domain *domain,
+	fault_handler_irq_t handler_irq, void *token);
 #endif /* __QCOM_IOMMU_UTIL_H */
