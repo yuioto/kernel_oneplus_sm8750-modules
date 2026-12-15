@@ -63,9 +63,7 @@ qdf_declare_param(qdf_log_flush_timer_period, uint);
 #include "wlan_cp_stats_chipset_stats.h"
 #endif
 
-//#ifdef OPLUS_FEATURE_WIFI_MINIDUMP
-#include <soc/oplus/system/oplus_project.h>
-//#endif /* OPLUS_FEATURE_WIFI_MINIDUMP */
+/* Removed Oplus-only oplus_project.h include for generic AOSP */
 
 /* Global qdf print id */
 
@@ -4456,15 +4454,7 @@ qdf_export_symbol(qdf_get_pidx);
 #ifdef CONFIG_SLUB_DEBUG
 void __qdf_bug(void)
 {
-//#ifdef OPLUS_FEATURE_WIFI_MINIDUMP
-//	BUG();
-//#else /* OPLUS_FEATURE_WIFI_MINIDUMP */
-	if (AGING == get_eng_version()) {
-		BUG();
-	} else {
-		WARN_ON(1);
-	}
-//#endif /* OPLUS_FEATURE_WIFI_MINIDUMP */
+	WARN_ON(1);
 }
 qdf_export_symbol(__qdf_bug);
 #endif /* CONFIG_SLUB_DEBUG */

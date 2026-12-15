@@ -584,7 +584,7 @@ static int cnss_pci_smmu_fault_handler(struct iommu_domain *domain,
 }
 
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0))
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)) && 0
 static
 void cnss_register_iommu_fault_handler(struct cnss_pci_data *pci_priv)
 {

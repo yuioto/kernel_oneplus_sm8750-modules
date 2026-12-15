@@ -107,11 +107,7 @@ extern enum log_level cnss_ipc_log_level;
 		if (!(_condition)) {					\
 			cnss_pr_err("ASSERT at line %d\n",		\
 				    __LINE__);				\
-			if ((FACTORY == get_eng_version()) || (AGING == get_eng_version())) {	\
-				BUG();					\
-			} else {					\
-				WARN_ON(1);				\
-			}						\
+			WARN_ON(1);					\
 		}							\
 	} while (0)
 //#endif /* OPLUS_FEATURE_WIFI_DCS_SWITCH */

@@ -417,3 +417,28 @@ qcom_spss-y := drivers/remoteproc/qcom_spss.o
 
 obj-m += qcom_dynamic_ramoops.o
 qcom_dynamic_ramoops-y := drivers/soc/qcom/qcom_dynamic_ramoops.o
+
+# Phase 3c prep - Tier 10 (PCIe-MSM, PCIe-PDC, MHI, QRTR-MHI)
+obj-m += pcie-pdc.o
+pcie-pdc-y := drivers/soc/qcom/pcie-pdc.o
+
+obj-m += pci-msm-drv.o
+pci-msm-drv-y := drivers/pci/controller/pci-msm.o \
+                 drivers/pci/controller/pci-msm-msi.o
+
+obj-m += mhi.o
+mhi-y := drivers/bus/mhi/host/init.o \
+         drivers/bus/mhi/host/main.o \
+         drivers/bus/mhi/host/pm.o \
+         drivers/bus/mhi/host/boot.o \
+         drivers/bus/mhi/host/misc.o \
+         drivers/bus/mhi/host/debugfs.o
+
+obj-m += mhi_dev_uci.o
+mhi_dev_uci-y := drivers/bus/mhi/devices/mhi_uci.o
+
+obj-m += mhi_dev_satellite.o
+mhi_dev_satellite-y := drivers/bus/mhi/devices/mhi_satellite.o
+
+obj-m += qrtr-mhi.o
+qrtr-mhi-y := net/qrtr/mhi.o

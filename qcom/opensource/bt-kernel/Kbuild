@@ -1,3 +1,18 @@
+BT_ROOT ?= $(src)
+QCOM_SOC_ROOT := $(BT_ROOT)/../../../qcom-soc
+QCOM_COMPAT_ROOT := $(BT_ROOT)/../../../qcom-gki-compat
+WLAN_PLATFORM_INC := $(BT_ROOT)/../wlan/platform/inc
+AUDIO_KERNEL_ROOT := $(BT_ROOT)/../audio-kernel
+
+LINUXINCLUDE := \
+	-I$(QCOM_SOC_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include/uapi \
+	-I$(QCOM_COMPAT_ROOT)/include \
+	-I$(WLAN_PLATFORM_INC) \
+	-I$(AUDIO_KERNEL_ROOT)/include \
+	-I$(AUDIO_KERNEL_ROOT)/include/uapi \
+	$(LINUXINCLUDE)
+
 ifeq ($(CONFIG_MSM_BT_POWER),m)
 KBUILD_CPPFLAGS += -DCONFIG_MSM_BT_POWER
 endif
