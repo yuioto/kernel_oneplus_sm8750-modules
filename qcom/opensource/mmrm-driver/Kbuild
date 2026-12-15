@@ -1,6 +1,17 @@
 
+MMRM_ROOT ?= $(src)
+QCOM_SOC_ROOT ?= $(MMRM_ROOT)/../../../qcom-soc
+QCOM_COMPAT_ROOT ?= $(MMRM_ROOT)/../../../qcom-gki-compat
+
 include $(MMRM_ROOT)/config/waipiommrm.conf
-LINUXINCLUDE += -include $(MMRM_ROOT)/config/waipiommrmconf.h
+LINUXINCLUDE := \
+	-I$(MMRM_ROOT)/driver/inc \
+	-I$(MMRM_ROOT)/driver/src \
+	-I$(QCOM_SOC_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include/uapi \
+	-I$(QCOM_COMPAT_ROOT)/include \
+	-include $(MMRM_ROOT)/config/waipiommrmconf.h \
+	$(LINUXINCLUDE)
 
 ifneq ($(CONFIG_ARCH_QTI_VM), y)
 

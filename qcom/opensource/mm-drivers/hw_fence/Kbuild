@@ -1,9 +1,27 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-KDIR := $(TOP)/kernel_platform/msm-kernel
+MSM_HW_FENCE_ROOT ?= $(src)/..
+QCOM_SOC_ROOT ?= $(MSM_HW_FENCE_ROOT)/../../../qcom-soc
+QCOM_COMPAT_ROOT ?= $(MSM_HW_FENCE_ROOT)/../../../qcom-gki-compat
+SYNX_ROOT ?= $(MSM_HW_FENCE_ROOT)/../synx-kernel
+
 include $(MSM_HW_FENCE_ROOT)/config/kalamammdrivers.conf
-LINUXINCLUDE += -include $(MSM_HW_FENCE_ROOT)/config/kalamammdriversconf.h \
-		-I$(MSM_HW_FENCE_ROOT)hw_fence/include/
+ifeq ($(CONFIG_ARCH_SUN),y)
+CONFIG_QTI_HW_FENCE_USE_SYNX := y
+ccflags-y += -DCONFIG_QTI_HW_FENCE_USE_SYNX=1
+endif
+
+LINUXINCLUDE := \
+	-I$(MSM_HW_FENCE_ROOT)/hw_fence/include \
+	-I$(SYNX_ROOT)/include \
+	-I$(SYNX_ROOT)/include/uapi \
+	-I$(SYNX_ROOT)/include/uapi/synx/media \
+	-I$(SYNX_ROOT)/msm/synx \
+	-I$(QCOM_SOC_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include/uapi \
+	-I$(QCOM_COMPAT_ROOT)/include \
+	-include $(MSM_HW_FENCE_ROOT)/config/kalamammdriversconf.h \
+	$(LINUXINCLUDE)
 
 ifdef CONFIG_QTI_HW_FENCE
 obj-m += msm_hw_fence.o
@@ -15,6 +33,9 @@ msm_hw_fence-y := src/msm_hw_fence.o \
 		src/hw_fence_drv_ipc.o
 
 msm_hw_fence-$(CONFIG_DEBUG_FS) += src/hw_fence_ioctl.o
+msm_hw_fence-$(CONFIG_QTI_HW_FENCE_USE_SYNX) += \
+		src/msm_hw_fence_synx_translation.o \
+		src/hw_fence_drv_interop.o
 
 CDEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
 endif

@@ -1,9 +1,18 @@
-LINUXINCLUDE    += -I$(SYNX_ROOT)/include \
-                   -I$(SYNX_ROOT)/include/uapi \
-		   -I$(SYNX_ROOT)/include/uapi/synx/media \
-		   -I$(SYNX_ROOT)/../mm-drivers/hw_fence/include/
+SYNX_ROOT ?= $(src)/..
+QCOM_SOC_ROOT ?= $(SYNX_ROOT)/../../../qcom-soc
+QCOM_COMPAT_ROOT ?= $(SYNX_ROOT)/../../../qcom-gki-compat
 
-ccflags-y += -I$(SYNX_ROOT)/msm/synx/
+LINUXINCLUDE := \
+	-I$(SYNX_ROOT)/include \
+	-I$(SYNX_ROOT)/include/uapi \
+	-I$(SYNX_ROOT)/include/uapi/synx/media \
+	-I$(SYNX_ROOT)/../mm-drivers/hw_fence/include \
+	-I$(QCOM_SOC_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include/uapi \
+	-I$(QCOM_COMPAT_ROOT)/include \
+	$(LINUXINCLUDE)
+
+ccflags-y += -I$(SYNX_ROOT)/msm/synx/ -DTARGET_SYNX_ENABLE=1 -DCONFIG_QTI_HW_FENCE=1
 
 # add flag to compile mmrm actual implementatio instead of stub version.
 # to follow up with mmrm team if techpack users need to define this for long term?
@@ -45,4 +54,3 @@ obj-m += synx/ipclite.o
 synx-driver-objs := synx/synx.o synx/synx_global.o synx/synx_util.o synx/synx_debugfs.o \
 			synx/synx_compat.o
 synx-driver-$(CONFIG_DEBUG_FS) += synx/synx_debugfs_util.o
-obj-m += synx/test/ipclite_test.o

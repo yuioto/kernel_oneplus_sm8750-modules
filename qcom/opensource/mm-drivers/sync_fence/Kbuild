@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-KDIR := $(TOP)/kernel_platform/msm-kernel
-LINUXINCLUDE    += -I$(SYNC_FENCE_ROOT)sync_fence/include/
+SYNC_FENCE_ROOT ?= $(src)/..
+QCOM_SOC_ROOT ?= $(SYNC_FENCE_ROOT)/../../../qcom-soc
+QCOM_COMPAT_ROOT ?= $(SYNC_FENCE_ROOT)/../../../qcom-gki-compat
+
 include $(SYNC_FENCE_ROOT)/config/kalamammdrivers.conf
-LINUXINCLUDE += -include $(SYNC_FENCE_ROOT)/config/kalamammdriversconf.h
+LINUXINCLUDE := \
+	-I$(SYNC_FENCE_ROOT)/sync_fence/include \
+	-I$(QCOM_SOC_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include/uapi \
+	-I$(QCOM_COMPAT_ROOT)/include \
+	-include $(SYNC_FENCE_ROOT)/config/kalamammdriversconf.h \
+	$(LINUXINCLUDE)
 
 ifdef CONFIG_QCOM_SPEC_SYNC
 obj-m += sync_fence.o

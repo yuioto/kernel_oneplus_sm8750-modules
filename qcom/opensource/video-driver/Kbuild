@@ -1,1 +1,72 @@
+ifeq ($(CONFIG_ARCH_SUN),y)
+
+VIDEO_ROOT ?= $(src)
+QCOM_SOC_ROOT ?= $(VIDEO_ROOT)/../../../qcom-soc
+QCOM_COMPAT_ROOT ?= $(VIDEO_ROOT)/../../../qcom-gki-compat
+OPLUS_ROOT ?= $(VIDEO_ROOT)/../../../oplus
+
+include $(VIDEO_ROOT)/config/sun_video.conf
+
+LINUXINCLUDE := \
+	-I$(VIDEO_ROOT)/driver/platform/sun/inc \
+	-I$(VIDEO_ROOT)/driver/variant/iris35/inc \
+	-I$(VIDEO_ROOT)/driver/platform/tuna/inc \
+	-I$(VIDEO_ROOT)/driver/platform/kera/inc \
+	-I$(VIDEO_ROOT)/driver/variant/iris33/inc \
+	-I$(VIDEO_ROOT)/driver/platform/common/inc \
+	-I$(VIDEO_ROOT)/driver/variant/common/inc \
+	-I$(VIDEO_ROOT)/driver/vidc/inc \
+	-I$(VIDEO_ROOT)/include/uapi/vidc \
+	-I$(VIDEO_ROOT)/include/uapi/vidc/media \
+	-I$(VIDEO_ROOT)/../mm-drivers/hw_fence/include \
+	-I$(VIDEO_ROOT)/../mmrm-driver/driver/inc \
+	-I$(VIDEO_ROOT)/../synx-kernel/msm/synx \
+	-I$(VIDEO_ROOT)/../synx-kernel/include \
+	-I$(VIDEO_ROOT)/../synx-kernel/include/uapi \
+	-I$(VIDEO_ROOT)/../synx-kernel/include/uapi/synx/media \
+	-I$(OPLUS_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include/uapi \
+	-I$(QCOM_COMPAT_ROOT)/include \
+	-include $(VIDEO_ROOT)/config/sun_video.h \
+	$(LINUXINCLUDE)
+
+ccflags-y += -DCONFIG_MSM_MMRM=1 -DCONFIG_QTI_HW_FENCE=1 -DTARGET_SYNX_ENABLE=1
+
+obj-m += msm_video.o
+msm_video-y := \
+	driver/platform/sun/src/msm_vidc_sun.o \
+	driver/variant/iris35/src/msm_vidc_buffer_iris35.o \
+	driver/variant/iris35/src/msm_vidc_power_iris35.o \
+	driver/variant/iris35/src/msm_vidc_bus_iris35.o \
+	driver/variant/iris35/src/msm_vidc_clock_iris35.o \
+	driver/variant/iris35/src/msm_vidc_iris35.o \
+	driver/platform/common/src/msm_vidc_platform.o \
+	driver/platform/common/src/msm_vidc_platform_ext.o \
+	driver/variant/common/src/msm_vidc_variant.o \
+	driver/vidc/src/msm_vidc_v4l2.o \
+	driver/vidc/src/msm_vidc_vb2.o \
+	driver/vidc/src/msm_vidc.o \
+	driver/vidc/src/msm_vdec.o \
+	driver/vidc/src/msm_venc.o \
+	driver/vidc/src/msm_vidc_driver.o \
+	driver/vidc/src/msm_vidc_state.o \
+	driver/vidc/src/msm_vidc_control.o \
+	driver/vidc/src/msm_vidc_buffer.o \
+	driver/vidc/src/msm_vidc_power.o \
+	driver/vidc/src/msm_vidc_probe.o \
+	driver/vidc/src/resources.o \
+	driver/vidc/src/resources_ext.o \
+	driver/vidc/src/firmware.o \
+	driver/vidc/src/msm_vidc_debug.o \
+	driver/vidc/src/msm_vidc_memory.o \
+	driver/vidc/src/msm_vidc_memory_ext.o \
+	driver/vidc/src/msm_vidc_fence.o \
+	driver/vidc/src/venus_hfi.o \
+	driver/vidc/src/venus_hfi_queue.o \
+	driver/vidc/src/hfi_packet.o \
+	driver/vidc/src/venus_hfi_response.o
+
+else
 obj-m := msm_video/ video/
+endif

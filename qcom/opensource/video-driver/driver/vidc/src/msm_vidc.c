@@ -688,7 +688,7 @@ int msm_vidc_dqevent(struct msm_vidc_inst *inst, struct v4l2_event *event)
 	return rc;
 }
 
-void *msm_vidc_open(struct msm_vidc_core *core, u32 session_type)
+void *msm_vidc_open(struct msm_vidc_core *core, u32 session_type, struct file *filp)
 {
 	int rc = 0;
 	struct msm_vidc_inst *inst = NULL;
@@ -718,6 +718,7 @@ void *msm_vidc_open(struct msm_vidc_core *core, u32 session_type)
 	}
 
 	inst->core = core;
+	inst->filp = filp;
 	inst->domain = session_type;
 	inst->session_id = hash32_ptr(inst);
 	msm_vidc_update_state(inst, MSM_VIDC_OPEN, __func__);
