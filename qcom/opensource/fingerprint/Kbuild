@@ -1,1 +1,11 @@
+QCOM_SOC_ROOT ?= $(src)/../../../qcom-soc
+QCOM_COMPAT_ROOT ?= $(src)/../../../qcom-gki-compat
+
+LINUXINCLUDE := \
+	-I$(src) \
+	-I$(QCOM_SOC_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include/uapi \
+	-I$(QCOM_COMPAT_ROOT)/include \
+	$(LINUXINCLUDE)
+
 obj-m := qbt_handler.o

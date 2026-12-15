@@ -442,3 +442,10 @@ mhi_dev_satellite-y := drivers/bus/mhi/devices/mhi_satellite.o
 
 obj-m += qrtr-mhi.o
 qrtr-mhi-y := net/qrtr/mhi.o
+
+# Phase 3d prep - Tier 11 (WCD939x USB-C Audio Switch)
+obj-m += wcd_usbss_i2c.o
+wcd_usbss_i2c-y := drivers/soc/qcom/wcd-usbss-regmap.o \
+                   drivers/soc/qcom/wcd-usbss-tables.o \
+                   drivers/soc/qcom/wcd-usbss-utils.o \
+                   drivers/soc/qcom/wcd939x-i2c.o

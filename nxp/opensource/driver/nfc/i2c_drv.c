@@ -51,7 +51,6 @@
 #include <linux/compat.h>
 #endif
 #include "common.h"
-#include <soc/oplus/boot/boot_mode.h>
 //#if IS_ENABLED(CONFIG_NXP_NFC_VBAT_MONITOR)
 #include "nfc_vbat_monitor.h"
 //#endif CONFIG_NXP_NFC_VBAT_MONITOR
@@ -353,7 +352,6 @@ ssize_t nfc_i2c_dev_write(struct file *filp, const char __user *buf,
 
 static const struct file_operations nfc_i2c_dev_fops = {
 	.owner = THIS_MODULE,
-	.llseek = no_llseek,
 	.read = nfc_i2c_dev_read,
 	.write = nfc_i2c_dev_write,
 	.open = nfc_dev_open,
@@ -389,21 +387,6 @@ static int nxp_nfc_read_id_properties(struct device_node *np, u32 id_count, stru
         }
     }
     pr_info("nxp_nfc_read_id_properties success");
-    return 0;
-}
-
-#if 0
-static int nxp_nfc_get_gpio_value(struct device_node *np, int *gpio_value)
-{
-    int gpio_num = of_get_named_gpio(np, "id-gpio", 0);
-
-    if (!gpio_is_valid(gpio_num)) {
-        pr_err("id-gpio is not valid\n");
-        return -EINVAL;
-    }
-
-    *gpio_value = gpio_get_value(gpio_num);
-    pr_info("%s, id gpio value is %d", __func__, *gpio_value);
     return 0;
 }
 
@@ -529,7 +512,6 @@ free_gpio:
 
     return ret;
 }
-#endif
 
 static int checkNfcChip(struct device *dev)
 {
@@ -598,22 +580,7 @@ static int checkNfcChip(struct device *dev)
                 case 2:
                     fallthrough;
                 case 3:
-                    gpio_value = get_nfc_id();
-                    pr_info("%s, final gpio_value = %d\n", __func__, gpio_value);
-                    if (gpio_value == INVALID_ID) {
-                        for (int delay = 0; delay < 6; delay++) {
-                            msleep(500);
-                            gpio_value = get_nfc_id();
-                            if(gpio_value != INVALID_ID) {
-                                pr_info("retry times = %d\n",delay);
-                                break;
-                            }
-                        }
-                        if(gpio_value == INVALID_ID) {
-                            err = -EINVAL;
-                        }
-                    }
-                    //err = nxp_nfc_get_gpio_value_three(dev, &gpio_value);
+                    err = nxp_nfc_get_gpio_value_three(dev, &gpio_value);
                     break;
                 default:
                     pr_err("Unexpected id_count value: %u\n", id_count);
@@ -794,12 +761,6 @@ int nfc_i2c_dev_probe(struct i2c_client *client, const struct i2c_device_id *id)
 	i2c_set_clientdata(client, nfc_dev);
 	i2c_dev->irq_wake_up = false;
 	nfc_dev->is_ese_session_active = false;
-
-	dev_err(&client->dev,"%s: get boot mode = %d \n", __func__, get_boot_mode());
-	if(get_boot_mode() == MSM_BOOT_MODE__FACTORY){
-		dev_err(&client->dev,"%s: enter ftm mode, set ven = 0\n", __func__);
-		gpio_set_ven(nfc_dev, 0);
-	}
 
 	pr_info("NxpDrv: %s: probing nfc i2c success\n", __func__);
 	return 0;
