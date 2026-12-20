@@ -449,3 +449,176 @@ wcd_usbss_i2c-y := drivers/soc/qcom/wcd-usbss-regmap.o \
                    drivers/soc/qcom/wcd-usbss-tables.o \
                    drivers/soc/qcom/wcd-usbss-utils.o \
                    drivers/soc/qcom/wcd939x-i2c.o
+
+# PMIC PON/keys, VADC/temp-alarm/GLINK-ADC, flash LED, fixed regulator, I3C, I2C-PMIC
+obj-m += reboot-mode.o
+reboot-mode-y := drivers/power/reset/reboot-mode.o
+
+obj-m += qcom-pon.o
+qcom-pon-y := drivers/power/reset/qcom-pon.o
+
+obj-m += pm8941-pwrkey.o
+pm8941-pwrkey-y := drivers/input/misc/pm8941-pwrkey.o
+
+obj-m += qcom-vadc-common.o
+qcom-vadc-common-y := drivers/iio/adc/qcom-vadc-common.o
+
+obj-m += qcom-spmi-adc5-gen3.o
+qcom-spmi-adc5-gen3-y := drivers/iio/adc/qcom-spmi-adc5-gen3.o
+
+obj-m += qti-glink-adc.o
+qti-glink-adc-y := drivers/iio/adc/qti-glink-adc.o
+
+obj-m += qcom-spmi-temp-alarm.o
+qcom-spmi-temp-alarm-y := drivers/thermal/qcom/qcom-spmi-temp-alarm.o
+
+obj-m += leds-qti-flash.o
+leds-qti-flash-y := drivers/leds/leds-qti-flash.o
+
+obj-m += qti-fixed-regulator.o
+qti-fixed-regulator-y := drivers/regulator/qti-fixed-regulator.o
+
+obj-m += i3c-master-msm-geni.o
+i3c-master-msm-geni-y := drivers/i3c/master/i3c-master-msm-geni.o
+CFLAGS_drivers/i3c/master/i3c-master-msm-geni.o := -I$(src)/drivers/i3c/master
+
+obj-m += qcom-i2c-pmic.o
+qcom-i2c-pmic-y := drivers/mfd/qcom-i2c-pmic.o
+
+# Sleep / LPM / CPUSS stats
+obj-m += qcom_lpm.o
+qcom_lpm-y := drivers/cpuidle/governors/qcom-cluster-lpm.o \
+              drivers/cpuidle/governors/qcom-lpm-sysfs.o \
+              drivers/cpuidle/governors/qcom-lpm.o
+CFLAGS_drivers/cpuidle/governors/qcom-cluster-lpm.o += -I$(src)/drivers/cpuidle/governors
+CFLAGS_drivers/cpuidle/governors/qcom-lpm-sysfs.o += -I$(src)/drivers/cpuidle/governors
+CFLAGS_drivers/cpuidle/governors/qcom-lpm.o += -I$(src)/drivers/cpuidle/governors
+
+obj-m += qcom_stats.o
+qcom_stats-y := drivers/soc/qcom/qcom_stats.o
+
+obj-m += qcom_cpuss_sleep_stats_v4.o
+qcom_cpuss_sleep_stats_v4-y := drivers/soc/qcom/qcom_cpuss_sleep_stats_v4.o
+
+# CPUCP, SCMI, DCVS, BWMON, MEMLAT, DDR cooling
+obj-m += qcom_cpucp.o
+qcom_cpucp-y := drivers/soc/qcom/qcom_cpucp.o
+
+obj-m += cpucp_fast.o
+cpucp_fast-y := drivers/soc/qcom/cpucp_fast.o
+
+obj-m += cpucp_log.o
+cpucp_log-y := drivers/soc/qcom/cpucp_log.o
+
+obj-m += qcom_scmi_vendor.o
+qcom_scmi_vendor-y := drivers/firmware/arm_scmi/qcom_scmi_vendor.o
+CFLAGS_drivers/firmware/arm_scmi/qcom_scmi_vendor.o += -I$(srctree)/drivers/firmware/arm_scmi
+
+obj-m += clk-scmi.o
+clk-scmi-y := drivers/clk/clk-scmi.o drivers/clk/clk-scmi-oem.o
+CFLAGS_drivers/clk/clk-scmi.o += -I$(srctree)/drivers/clk
+CFLAGS_drivers/clk/clk-scmi-oem.o += -I$(srctree)/drivers/clk
+
+obj-m += qcom_scmi_client.o
+qcom_scmi_client-y := drivers/soc/qcom/dcvs/qcom_scmi_client.o
+
+obj-m += qcom-dcvs.o
+qcom-dcvs-y := drivers/soc/qcom/dcvs/dcvs.o \
+               drivers/soc/qcom/dcvs/dcvs_epss.o \
+               drivers/soc/qcom/dcvs/dcvs_icc.o \
+               drivers/soc/qcom/dcvs/trace-dcvs.o
+CFLAGS_drivers/soc/qcom/dcvs/dcvs.o += -I$(src)/drivers/soc/qcom/dcvs
+CFLAGS_drivers/soc/qcom/dcvs/dcvs_epss.o += -I$(src)/drivers/soc/qcom/dcvs
+CFLAGS_drivers/soc/qcom/dcvs/dcvs_icc.o += -I$(src)/drivers/soc/qcom/dcvs
+CFLAGS_drivers/soc/qcom/dcvs/trace-dcvs.o += -I$(src)/drivers/soc/qcom/dcvs
+
+obj-m += dcvs_fp.o
+dcvs_fp-y := drivers/soc/qcom/dcvs/dcvs_fp.o
+CFLAGS_drivers/soc/qcom/dcvs/dcvs_fp.o += -I$(src)/drivers/soc/qcom/dcvs
+
+obj-m += bwmon.o
+bwmon-y := drivers/soc/qcom/dcvs/bwmon.o
+CFLAGS_drivers/soc/qcom/dcvs/bwmon.o += -I$(src)/drivers/soc/qcom/dcvs
+
+obj-m += qcom-pmu-lib.o
+qcom-pmu-lib-y := drivers/soc/qcom/dcvs/pmu_lib.o
+CFLAGS_drivers/soc/qcom/dcvs/pmu_lib.o += -I$(src)/drivers/soc/qcom/dcvs
+
+obj-m += memlat.o
+memlat-y := drivers/soc/qcom/dcvs/memlat.o
+CFLAGS_drivers/soc/qcom/dcvs/memlat.o += -I$(src)/drivers/soc/qcom/dcvs
+
+obj-m += ddr_cdev.o
+ddr_cdev-y := drivers/thermal/qcom/ddr_cdev.o
+
+# BCL, OCP notifier, QMI thermal sensors & cooling devices
+obj-m += bcl_pmic5.o
+bcl_pmic5-y := drivers/thermal/qcom/bcl_pmic5.o
+
+obj-m += bcl_soc.o
+bcl_soc-y := drivers/thermal/qcom/bcl_soc.o
+
+obj-m += qti-ocp-notifier.o
+qti-ocp-notifier-y := drivers/regulator/qti-ocp-notifier.o
+
+obj-m += qti_qmi_cdev.o
+qti_qmi_cdev-y := drivers/thermal/qcom/qmi_cooling.o \
+                  drivers/thermal/qcom/thermal_mitigation_device_service_v01.o
+
+obj-m += qti_qmi_sensor_v2.o
+qti_qmi_sensor_v2-y := drivers/thermal/qcom/qmi_sensors_v2.o \
+                       drivers/thermal/qcom/thermal_sensor_service_v02.o
+
+obj-m += qti_cpufreq_cdev.o
+qti_cpufreq_cdev-y := drivers/thermal/qcom/qti_cpufreq_cdev.o
+
+obj-m += qti_devfreq_cdev.o
+qti_devfreq_cdev-y := drivers/thermal/qcom/qti_devfreq_cdev.o
+
+# GPU devfreq governors
+obj-m += governor_msm_adreno_tz.o
+governor_msm_adreno_tz-y := drivers/devfreq/governor_msm_adreno_tz.o
+CFLAGS_drivers/devfreq/governor_msm_adreno_tz.o += -I$(srctree)/drivers/devfreq
+
+obj-m += governor_gpubw_mon.o
+governor_gpubw_mon-y := drivers/devfreq/governor_gpubw_mon.o
+CFLAGS_drivers/devfreq/governor_gpubw_mon.o += -I$(srctree)/drivers/devfreq
+
+# Subsystem sharedmem, sysmon, CDSPRM, QFPROM, TRNG
+obj-m += heap_mem_ext_v01.o
+heap_mem_ext_v01-y := drivers/soc/qcom/memshare/heap_mem_ext_v01.o
+
+obj-m += msm_memshare.o
+msm_memshare-y := drivers/soc/qcom/memshare/msm_memshare.o
+CFLAGS_drivers/soc/qcom/memshare/msm_memshare.o += -I$(src)/drivers/soc/qcom/memshare
+
+obj-m += msm_sharedmem.o
+msm_sharedmem-y := drivers/uio/msm_sharedmem/msm_sharedmem.o
+
+obj-m += qcom_sysmon.o
+qcom_sysmon-y := drivers/remoteproc/qcom_sysmon.o
+
+obj-m += sysmon_subsystem_stats.o
+sysmon_subsystem_stats-y := drivers/soc/qcom/sysmon_subsystem_stats.o
+
+obj-m += cdsprm.o
+cdsprm-y := drivers/soc/qcom/cdsprm.o
+
+obj-m += nvmem_qfprom.o
+nvmem_qfprom-y := drivers/nvmem/qfprom.o
+
+obj-m += qfprom-sys.o
+qfprom-sys-y := drivers/soc/qcom/qfprom-sys.o
+
+obj-m += qcom-rng.o
+qcom-rng-y := drivers/crypto/qcom-rng.o
+
+# HDMI codec & USB audio QMI offload
+obj-m += snd-soc-hdmi-codec.o
+snd-soc-hdmi-codec-y := sound/soc/codecs/hdmi-codec.o
+
+obj-m += snd-usb-audio-qmi.o
+snd-usb-audio-qmi-y := sound/usb/usb_audio_qmi_svc.o \
+                       sound/usb/usb_audio_qmi_v01.o
+CFLAGS_sound/usb/usb_audio_qmi_svc.o += -I$(srctree)/sound/usb -I$(src)/sound/usb
+CFLAGS_sound/usb/usb_audio_qmi_v01.o += -I$(src)/sound/usb

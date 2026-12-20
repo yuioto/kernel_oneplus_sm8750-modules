@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Out-of-tree Kbuild for Qualcomm USB GSI gadget function (usb_f_gsi.ko)
+# Depends on dataipa (gsim.ko) and qcom-soc (qcom_glink, qcom_ipc_logging, dwc3-msm).
+
+LINUXINCLUDE := -I$(src)/../qcom-soc/include \
+                -I$(src)/../qcom-soc/include/uapi \
+                -I$(src)/../qcom/opensource/dataipa/drivers/platform/msm/include \
+                -I$(src)/../qcom/opensource/dataipa/drivers/platform/msm/include/uapi \
+                $(LINUXINCLUDE)
+
+ccflags-y += -include $(src)/../qcom-soc/qcom_soc_config.h
+ccflags-y += -I$(srctree)/drivers/usb/gadget -I$(srctree)/drivers/usb/gadget/function
+ccflags-y += -I$(src)/../qcom-soc/drivers/usb/dwc3
+ccflags-y += -DCONFIG_USB_F_GSI_MODULE=1 -DCONFIG_IPA3_MODULE=1
+
+obj-m += usb_f_gsi.o
+usb_f_gsi-y := f_gsi.o rndis.o
