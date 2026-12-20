@@ -72,7 +72,9 @@ fi
 
 # Strict GKI graded OOT warning flags: core tree stays CONFIG_WERROR=y;
 # OOT modules allow harmless legacy warnings while blocking pointer, implicit-decl, and bounds bugs.
-KCFLAGS_OOT="${KCFLAGS_OOT:--Wno-error -Werror=incompatible-pointer-types -Werror=implicit-function-declaration -Werror=array-bounds}"
+# Always force-include qcom_soc_config.h so qcom-soc/include/*.h IS_ENABLED(CONFIG_QCOM_*)
+# prototypes resolve to real exported symbols instead of silently degrading to inline stubs.
+KCFLAGS_OOT="${KCFLAGS_OOT:--include $MODS/qcom-soc/qcom_soc_config.h -Wno-error -Werror=incompatible-pointer-types -Werror=implicit-function-declaration -Werror=array-bounds}"
 
 # Prefer Android DTC 1.6.0 / fdtoverlay / fdtoverlaymerge / mkdtboimg from AOSP
 # kernel-build-tools (or an optional OPLUS_HOST_REF tree) before falling back to PATH.

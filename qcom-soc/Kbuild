@@ -59,9 +59,6 @@ llcc-qcom-y := drivers/soc/qcom/llcc-qcom.o
 obj-m += spmi-pmic-arb.o
 spmi-pmic-arb-y := drivers/spmi/spmi-pmic-arb.o
 
-obj-m += qcom_tzmem.o
-qcom_tzmem-y := drivers/firmware/qcom/qcom_tzmem.o
-
 obj-m += qcom-ipcc.o
 qcom-ipcc-y := drivers/mailbox/qcom-ipcc.o
 
@@ -79,6 +76,7 @@ obj-m += qcom-scm.o
 qcom-scm-y := drivers/firmware/qcom/qcom_scm-legacy.o \
               drivers/firmware/qcom/qcom_scm-smc.o \
               drivers/firmware/qcom/qcom_scm.o \
+              drivers/firmware/qcom/qcom_tzmem.o \
               drivers/firmware/qcom/qtee_shmbridge.o
 
 obj-m += crm-v2.o

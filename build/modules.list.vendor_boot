@@ -27,7 +27,6 @@ qcom_glink.ko
 qcom_glink_smem.ko
 qcom_glink_spss.ko
 qcom-scm.ko
-qcom_tzmem.ko
 mdt_loader.ko
 qcom_pdr_msg.ko
 pdr_interface.ko

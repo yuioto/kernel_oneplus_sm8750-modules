@@ -474,7 +474,3 @@ int qcom_tzmem_enable(struct device *dev)
 	return qcom_tzmem_init();
 }
 EXPORT_SYMBOL_GPL(qcom_tzmem_enable);
-
-MODULE_DESCRIPTION("TrustZone memory allocator for Qualcomm firmware drivers");
-MODULE_AUTHOR("Bartosz Golaszewski <bartosz.golaszewski@linaro.org>");
-MODULE_LICENSE("GPL");
