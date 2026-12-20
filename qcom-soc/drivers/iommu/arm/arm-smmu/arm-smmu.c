@@ -2650,6 +2650,132 @@ static int arm_smmu_of_xlate(struct device *dev,
 	return iommu_fwspec_add_ids(dev, &fwid, 1);
 }
 
+/* Safe DT iommu-addresses parser avoiding 7.3 of_iommu_get_resv_regions NULL-deref */
+static void arm_smmu_of_cells_for_node(struct device_node *np, int *na, int *ns)
+{
+	struct device_node *p;
+	u32 val;
+
+	*na = 1;
+	*ns = 1;
+	for (p = of_get_parent(np); p; p = of_get_next_parent(p)) {
+		if (!of_property_read_u32(p, "#address-cells", &val)) {
+			*na = val;
+			of_node_put(p);
+			break;
+		}
+	}
+	for (p = of_get_parent(np); p; p = of_get_next_parent(p)) {
+		if (!of_property_read_u32(p, "#size-cells", &val)) {
+			*ns = val;
+			of_node_put(p);
+			break;
+		}
+	}
+}
+
+static void arm_smmu_of_get_resv_regions(struct device *dev, struct list_head *list)
+{
+	struct of_phandle_iterator it;
+	int err;
+
+	of_for_each_phandle(&it, err, dev->of_node, "memory-region", NULL, 0) {
+		const __be32 *maps, *end;
+		struct resource phys;
+		int size;
+
+		memset(&phys, 0, sizeof(phys));
+
+		if (of_property_present(it.node, "reg")) {
+			err = of_address_to_resource(it.node, 0, &phys);
+			if (err < 0) {
+				dev_err(dev, "failed to parse memory region %pOF: %d\n",
+					it.node, err);
+				continue;
+			}
+		}
+
+		maps = of_get_property(it.node, "iommu-addresses", &size);
+		if (!maps)
+			continue;
+
+		end = maps + size / sizeof(__be32);
+
+		while (maps && maps < end) {
+			struct device_node *np;
+			u32 phandle;
+			int na, ns;
+
+			phandle = be32_to_cpup(maps++);
+			np = of_find_node_by_phandle(phandle);
+			if (!np)
+				continue;
+
+			arm_smmu_of_cells_for_node(np, &na, &ns);
+			if (na <= 0 || ns <= 0 || maps + na + ns > end) {
+				of_node_put(np);
+				break;
+			}
+
+			if (np == dev->of_node) {
+				struct device_node *parent = of_get_parent(np);
+				const __be32 *next = NULL;
+				int prot = IOMMU_READ | IOMMU_WRITE;
+				struct iommu_resv_region *region;
+				enum iommu_resv_type type;
+				phys_addr_t iova = 0;
+				size_t length = 0;
+
+				if (of_dma_is_coherent(dev->of_node))
+					prot |= IOMMU_CACHE;
+
+				if (parent &&
+				    of_property_present(parent, "#address-cells") &&
+				    of_property_present(parent, "#size-cells"))
+					next = of_translate_dma_region(np, maps, &iova, &length);
+				of_node_put(parent);
+
+				if (next) {
+					maps = next;
+				} else {
+					iova = (na == 3) ? of_read_number(maps + 1, 2)
+							 : of_read_number(maps, na);
+					length = of_read_number(maps + na, ns);
+					maps += na + ns;
+				}
+
+				if (length == 0) {
+					dev_warn(dev, "Cannot reserve IOVA region of 0 size\n");
+					of_node_put(np);
+					continue;
+				}
+
+				if (phys.start >= phys.end) {
+					type = IOMMU_RESV_RESERVED;
+				} else if (iova == phys.start &&
+					   (iova + length - 1) == phys.end) {
+					type = IOMMU_RESV_DIRECT;
+				} else {
+					phys_addr_t iova_end = iova + length - 1;
+
+					dev_warn(dev,
+						 "treating non-direct mapping [%pr] -> [%pap-%pap] as reservation\n",
+						 &phys, &iova, &iova_end);
+					type = IOMMU_RESV_RESERVED;
+				}
+
+				region = iommu_alloc_resv_region(iova, length, prot,
+								 type, GFP_KERNEL);
+				if (region)
+					list_add_tail(&region->list, list);
+			} else {
+				maps += na + ns;
+			}
+			of_node_put(np);
+		}
+	}
+}
+
 static void arm_smmu_get_resv_regions(struct device *dev,
 				      struct list_head *head)
 {
@@ -2665,6 +2791,8 @@ static void arm_smmu_get_resv_regions(struct device *dev,
 		if (of_property_present(np, "qcom,iommu-dma-addr-pool"))
 			WARN(1, "%s: qcom,iommu-dma-addr-pool is deprecated. Switch to using iommu-addresses.",
 				dev_name(dev));
+		if (np != dev->of_node)
+			of_node_put(np);
 	}
 
 	region = iommu_alloc_resv_region(MSI_IOVA_BASE, MSI_IOVA_LENGTH,
@@ -2674,7 +2802,10 @@ static void arm_smmu_get_resv_regions(struct device *dev,
 
 	list_add_tail(&region->list, head);
 
-	iommu_dma_get_resv_regions(dev, head);
+	if (dev->of_node)
+		arm_smmu_of_get_resv_regions(dev, head);
+	else
+		iommu_dma_get_resv_regions(dev, head);
 }
 
 static int arm_smmu_def_domain_type(struct device *dev)
