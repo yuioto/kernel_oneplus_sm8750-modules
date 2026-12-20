@@ -289,7 +289,7 @@ int nfc_vbat_monitor_init(struct nfc_dev *nfc_dev,
 		nfc_dev->nfc_vbat_monitor.vbat_monitor_status = false;
 		ret = request_irq(nfc_dev->nfc_vbat_monitor.irq_num,
 				nfc_vbat_monitor_irq_handler,
-				IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+				IRQF_TRIGGER_FALLING,
 				nfc_dev->i2c_dev.client->name, nfc_dev);
 		if (ret) {
 			pr_err("%s: irq request failed\n", __func__);

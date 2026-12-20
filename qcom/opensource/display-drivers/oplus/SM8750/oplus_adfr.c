@@ -2671,10 +2671,10 @@ int oplus_adfr_register_test_te_irq(void *dsi_display)
 	/* detect test te rising edge */
 	if (!strcmp(display->display_type, "primary")) {
 		rc = devm_request_irq(dev, test_te_irq, oplus_adfr_test_te_irq_handler,
-								IRQF_TRIGGER_RISING | IRQF_ONESHOT, "TEST_TE_GPIO_0", display);
+								IRQF_TRIGGER_RISING, "TEST_TE_GPIO_0", display);
 	} else {
 		rc = devm_request_irq(dev, test_te_irq, oplus_adfr_test_te_irq_handler,
-								IRQF_TRIGGER_RISING | IRQF_ONESHOT, "TEST_TE_GPIO_1", display);
+								IRQF_TRIGGER_RISING, "TEST_TE_GPIO_1", display);
 	}
 
 	if (rc) {

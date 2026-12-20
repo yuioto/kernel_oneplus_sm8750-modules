@@ -899,7 +899,7 @@ static int m1120_set_detection_mode_1(u8 mode)
 			/* request irq */
 			TRI_KEY_LOG("m1120 down enter irq handler\n");
 			if (request_irq(p_m1120_data->irq, &m1120_down_irq_handler,
-				IRQ_TYPE_EDGE_FALLING | IRQF_ONESHOT, "hall_m1120_down",
+				IRQ_TYPE_EDGE_FALLING, "hall_m1120_down",
 					(void *)p_m1120_data->client)) {
 				TRI_KEY_ERR("IRQ LINE NOT AVAILABLE!!\n");
 				return -EINVAL;
