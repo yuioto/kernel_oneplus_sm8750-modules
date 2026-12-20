@@ -176,8 +176,13 @@ for m in vboot_load:
     bad_sys = [d for d in deps[m] if d in sys_set]
     assert not bad_sys, f"vendor_boot module {m} depends on system_dlkm modules {bad_sys}"
 
-# Official SM8750 (sun) GKI system_dlkm blocklist (matches modules.systemdlkm_blocklist.msm.sun)
-sys_blocklist_names = ["can-bcm", "can-gw", "can-raw", "kheaders", "ptp_kvm"]
+# SM8750 (sun) GKI system_dlkm blocklist (matches official sun blocklist plus unused/unsafe debug/non-HW GKI modules)
+sys_blocklist_names = [
+    "can-bcm", "can-gw", "can-raw", "kheaders", "ptp_kvm",
+    "coresight", "coresight-etm4x", "coresight-funnel",
+    "coresight-replicator", "coresight-trbe",
+    "vcpu_stall_detector", "cctrng", "wonder",
+]
 sys_blocklist_set = {f"{n}.ko" for n in sys_blocklist_names}
 sys_blocklist_text = "\n".join(f"blocklist {n}" for n in sys_blocklist_names) + "\n"
 
