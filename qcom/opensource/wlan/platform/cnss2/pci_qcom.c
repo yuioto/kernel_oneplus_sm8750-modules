@@ -602,13 +602,57 @@ void cnss_register_iommu_fault_handler(struct cnss_pci_data *pci_priv)
 #endif
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0))
+/* Safe iommu-addresses translator when parent omits #address-cells/#size-cells in 7.3 */
+static const __be32 *cnss_of_translate_dma_region(struct device_node *np,
+						  const __be32 *maps,
+						  const __be32 *end,
+						  phys_addr_t *iova,
+						  size_t *length)
+{
+	struct device_node *parent = of_get_parent(np);
+	struct device_node *p;
+	const __be32 *next = NULL;
+	int na = 1, ns = 1;
+	u32 val;
+
+	if (parent &&
+	    of_property_present(parent, "#address-cells") &&
+	    of_property_present(parent, "#size-cells"))
+		next = of_translate_dma_region(np, maps, iova, length);
+	of_node_put(parent);
+	if (next)
+		return next;
+
+	for (p = of_get_parent(np); p; p = of_get_next_parent(p)) {
+		if (!of_property_read_u32(p, "#address-cells", &val)) {
+			na = val;
+			of_node_put(p);
+			break;
+		}
+	}
+	for (p = of_get_parent(np); p; p = of_get_next_parent(p)) {
+		if (!of_property_read_u32(p, "#size-cells", &val)) {
+			ns = val;
+			of_node_put(p);
+			break;
+		}
+	}
+	if (na <= 0 || ns <= 0 || maps + na + ns > end)
+		return NULL;
+
+	*iova = (na == 3) ? of_read_number(maps + 1, 2)
+			  : of_read_number(maps, na);
+	*length = of_read_number(maps + na, ns);
+	return maps + na + ns;
+}
+
 int cnss_pci_get_iommu_addr(struct cnss_pci_data *pci_priv,
 			    struct device_node *iommu_group_node)
 {
 	struct pci_dev *pci_dev = pci_priv->pci_dev;
 	struct device_node *of_node;
-	const u32 *maps;
-	const u32 *end;
+	const __be32 *maps;
+	const __be32 *end;
 	int size, ret;
 	char iommu_name[CNSS_IOMMU_NODE_NAME_MAX_LEN];
 
@@ -650,9 +694,9 @@ int cnss_pci_get_iommu_addr(struct cnss_pci_data *pci_priv,
 
 	pci_priv->smmu_iova_start = 0;
 
-	while (maps < end) {
-		phys_addr_t iova;
-		size_t length;
+	while (maps && maps < end) {
+		phys_addr_t iova = 0;
+		size_t length = 0;
 
 		/*
 		 * Skip the device phandle and if required later, we can
@@ -660,8 +704,10 @@ int cnss_pci_get_iommu_addr(struct cnss_pci_data *pci_priv,
 		 */
 		maps++;
 
-		maps = of_translate_dma_region(pci_dev->dev.of_node, maps,
-					       &iova, &length);
+		maps = cnss_of_translate_dma_region(pci_dev->dev.of_node, maps,
+						    end, &iova, &length);
+		if (!maps)
+			break;
 
 		/*
 		 * Assuming a single contiguous DMA address range

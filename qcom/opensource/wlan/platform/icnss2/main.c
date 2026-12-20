@@ -6275,13 +6275,49 @@ static int icnss_dt_parse_iommu_address(struct device *dev, u32 *addr_win)
 	addr_win[0] = 0;
 	addr_win[1] = 0;
 
-	while (maps < end) {
-		phys_addr_t iova;
-		size_t length;
+	while (maps && maps < end) {
+		phys_addr_t iova = 0;
+		size_t length = 0;
+		struct device_node *parent = of_get_parent(of_node);
+		const __be32 *next = NULL;
 
 		maps++;
-		maps = of_translate_dma_region(of_node, maps,
-					       &iova, &length);
+		if (parent &&
+		    of_property_present(parent, "#address-cells") &&
+		    of_property_present(parent, "#size-cells"))
+			next = of_translate_dma_region(of_node, maps,
+						       &iova, &length);
+		of_node_put(parent);
+		if (next) {
+			maps = next;
+		} else {
+			struct device_node *p;
+			int na = 1, ns = 1;
+			u32 val;
+
+			for (p = of_get_parent(of_node); p;
+			     p = of_get_next_parent(p)) {
+				if (!of_property_read_u32(p, "#address-cells", &val)) {
+					na = val;
+					of_node_put(p);
+					break;
+				}
+			}
+			for (p = of_get_parent(of_node); p;
+			     p = of_get_next_parent(p)) {
+				if (!of_property_read_u32(p, "#size-cells", &val)) {
+					ns = val;
+					of_node_put(p);
+					break;
+				}
+			}
+			if (na <= 0 || ns <= 0 || maps + na + ns > end)
+				break;
+			iova = (na == 3) ? of_read_number(maps + 1, 2)
+					 : of_read_number(maps, na);
+			length = of_read_number(maps + na, ns);
+			maps += na + ns;
+		}
 
 		/*
 		 * Assuming a single contiguous DMA address range

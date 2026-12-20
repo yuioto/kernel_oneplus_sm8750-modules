@@ -414,9 +414,11 @@ int cnss_pci_get_iommu_addr(struct cnss_pci_data *pci_priv,
 
 	pci_priv->smmu_iova_start = 0;
 
-	while (maps < end) {
-		phys_addr_t iova;
-		size_t length;
+	while (maps && maps < end) {
+		phys_addr_t iova = 0;
+		size_t length = 0;
+		struct device_node *parent = of_get_parent(pci_dev->dev.of_node);
+		const __be32 *next = NULL;
 
 		/*
 		 * Skip the device phandle and if required later, we can
@@ -424,8 +426,42 @@ int cnss_pci_get_iommu_addr(struct cnss_pci_data *pci_priv,
 		 */
 		maps++;
 
-		maps = of_translate_dma_region(pci_dev->dev.of_node, maps,
-					       &iova, &length);
+		if (parent &&
+		    of_property_present(parent, "#address-cells") &&
+		    of_property_present(parent, "#size-cells"))
+			next = of_translate_dma_region(pci_dev->dev.of_node,
+						       maps, &iova, &length);
+		of_node_put(parent);
+		if (next) {
+			maps = next;
+		} else {
+			struct device_node *p;
+			int na = 1, ns = 1;
+			u32 val;
+
+			for (p = of_get_parent(pci_dev->dev.of_node); p;
+			     p = of_get_next_parent(p)) {
+				if (!of_property_read_u32(p, "#address-cells", &val)) {
+					na = val;
+					of_node_put(p);
+					break;
+				}
+			}
+			for (p = of_get_parent(pci_dev->dev.of_node); p;
+			     p = of_get_next_parent(p)) {
+				if (!of_property_read_u32(p, "#size-cells", &val)) {
+					ns = val;
+					of_node_put(p);
+					break;
+				}
+			}
+			if (na <= 0 || ns <= 0 || maps + na + ns > end)
+				break;
+			iova = (na == 3) ? of_read_number(maps + 1, 2)
+					 : of_read_number(maps, na);
+			length = of_read_number(maps + na, ns);
+			maps += na + ns;
+		}
 
 		/*
 		 * Assuming a single contiguous DMA address range
