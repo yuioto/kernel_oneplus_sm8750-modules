@@ -28,12 +28,14 @@ cp -f "$KOUT/arch/arm64/boot/Image" "$DIST/Image"
 cp -f "$KOUT/System.map" "$DIST/System.map"
 cp -f "$KOUT/Module.symvers" "$DIST/Module.symvers"
 
-# 2. DTB / DTBO artifacts
+# 2. DTB / DTBO artifacts (keep $DIST/dtbs/ strictly limited to SoC base DTBs so
+#    standard AOSP $(wildcard $(BOARD_PREBUILT_DTBIMAGE_DIR)/*.dtb) never mixes in
+#    pre-overlaid verification DTBs)
 cp -f "$DTBOUT/merged/dtb.img" "$DIST/dtb.img"
 if [[ -f "$DTBOUT/merged/dtbo.img" ]]; then
   cp -f "$DTBOUT/merged/dtbo.img" "$DIST/dtbo.img"
 fi
-cp -f "$DTBOUT/merged/"*.dtb "$DIST/dtbs/"
+cp -f "$DTBOUT/merged/sun-soc.dtb" "$DTBOUT/merged/sun-v2-soc.dtb" "$DIST/dtbs/"
 if compgen -G "$DTBOUT/merged/*.dtbo" >/dev/null; then
   cp -f "$DTBOUT/merged/"*.dtbo "$DIST/dtbs/"
 fi
@@ -275,13 +277,14 @@ TARGET_KERNEL_DIR ?= $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
 
 BOARD_BOOT_HEADER_VERSION := 4
 BOARD_INCLUDE_DTB_IN_BOOTIMG := true
-BOARD_PREBUILT_DTBIMAGE_DIR := $(TARGET_KERNEL_DIR)
+BOARD_PREBUILT_DTBIMAGE_DIR := $(TARGET_KERNEL_DIR)/dtbs
 BOARD_PREBUILT_DTBOIMAGE := $(TARGET_KERNEL_DIR)/dtbo.img
 TARGET_PREBUILT_KERNEL := $(TARGET_KERNEL_DIR)/Image
 
 # GKI system_dlkm modules (from unmodified ACK android18-7.3)
 BOARD_SYSTEM_KERNEL_MODULES := $(wildcard $(TARGET_KERNEL_DIR)/system_dlkm/lib/modules/*.ko)
 BOARD_SYSTEM_KERNEL_MODULES_LOAD := $(strip $(shell cat $(TARGET_KERNEL_DIR)/system_dlkm/lib/modules/modules.load))
+BOARD_SYSTEM_KERNEL_MODULES_BLOCKLIST_FILE := $(TARGET_KERNEL_DIR)/system_dlkm/lib/modules/modules.blocklist
 
 # Stage-1 vendor_boot ramdisk modules (qcom-gki-compat.ko pinned first)
 BOARD_VENDOR_RAMDISK_KERNEL_MODULES := $(wildcard $(TARGET_KERNEL_DIR)/vendor_boot/lib/modules/*.ko)
