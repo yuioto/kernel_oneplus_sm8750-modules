@@ -47,6 +47,7 @@ videocc-sun.ko
 proxy-consumer.ko
 rpmh-regulator.ko
 stub-regulator.ko
+qti-fixed-regulator.ko
 llcc-qcom.ko
 icc-bcm-voter.ko
 icc-clk.ko
@@ -64,27 +65,47 @@ mem_buf.ko
 mem_buf_dev.ko
 qcom_dma_heaps.ko
 
-# Pinctrl, SPMI, PMIC, RTC, power key, watchdog, thermal, CPUfreq, reboot
+# Pinctrl, SPMI, PMIC, RTC, physical keys, VADC, watchdog, thermal, CPUfreq, reboot
 pinctrl-msm.ko
 pinctrl-sun.ko
 spmi-pmic-arb.ko
 qcom-spmi-pmic.ko
+qcom-i2c-pmic.ko
 pinctrl-spmi-gpio.ko
 nvmem_qcom-spmi-sdam.ko
+nvmem_qfprom.ko
 rtc-pm8xxx.ko
+reboot-mode.ko
+qcom-pon.ko
+pm8941-pwrkey.ko
 qpnp-power-on.ko
+qcom-vadc-common.ko
+qcom-spmi-adc5-gen3.ko
+qti-glink-adc.ko
+qcom-spmi-temp-alarm.ko
+bcl_pmic5.ko
+bcl_soc.ko
+qti-ocp-notifier.ko
 qcom_wdt_core.ko
 qcom-dload-mode.ko
 qcom-reboot-reason.ko
 qcom_tsens.ko
 qcom-cpufreq-hw.ko
 qcom-cpufreq-thermal.ko
+qcom_lpm.ko
+qcom_stats.ko
+qcom_cpucp.ko
+qcom_scmi_vendor.ko
+clk-scmi.ko
+qcom_scmi_client.ko
+qcom-dcvs.ko
 
-# Serial, I2C, SPI, GPI (needed for early console, PMIC/USB peripherals, recovery)
+# Serial, I2C, SPI, I3C, GPI (needed for early console, PMIC/USB peripherals, recovery)
 msm_gpi.ko
 msm_geni_serial.ko
 i2c-msm-geni.ko
 spi-msm-geni.ko
+i3c-master-msm-geni.ko
 
 # UFS storage & inline crypto (Stage-1 rootfs / super mount)
 phy-qcom-ufs.ko
@@ -115,3 +136,14 @@ buildvariant.ko
 cdt_integrity.ko
 oplus_boot_mode.ko
 oplus_project.ko
+
+# Recovery display, touchscreen, and off-mode charging (transitive deps auto-promoted)
+panel_event_notifier.ko
+drm_display_helper.ko
+msm_drm.ko
+oplus_bsp_tp_notify.ko
+oplus_bsp_fw_update.ko
+oplus_bsp_tp_custom.ko
+oplus_bsp_synaptics_tcm2.ko
+ufcs_class.ko
+oplus_chg_v2.ko

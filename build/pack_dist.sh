@@ -174,6 +174,11 @@ for m in vboot_load:
     bad_sys = [d for d in deps[m] if d in sys_set]
     assert not bad_sys, f"vendor_boot module {m} depends on system_dlkm modules {bad_sys}"
 
+# Official SM8750 (sun) GKI system_dlkm blocklist (matches modules.systemdlkm_blocklist.msm.sun)
+sys_blocklist_names = ["can-bcm", "can-gw", "can-raw", "kheaders", "ptp_kvm"]
+sys_blocklist_set = {f"{n}.ko" for n in sys_blocklist_names}
+sys_blocklist_text = "\n".join(f"blocklist {n}" for n in sys_blocklist_names) + "\n"
+
 for part, src_dir, load_list in [
     ("system_dlkm", sys_dir, sys_load),
     ("vendor_boot", extra_dir, vboot_load),
@@ -182,11 +187,13 @@ for part, src_dir, load_list in [
     mod_dir = dist_dir / part / "lib" / "modules"
     for m in load_list:
         shutil.copy2(src_dir / m, mod_dir / m)
-    content = "\n".join(load_list) + "\n"
-    (mod_dir / "modules.load").write_text(content)
-    (mod_dir / "modules.order").write_text(content)
-    (mod_dir / "modules.blocklist").write_text("")
-    (dist_dir / part / "modules.load").write_text(content)
+    eff_load = [m for m in load_list if not (part == "system_dlkm" and m in sys_blocklist_set)]
+    load_content = "\n".join(eff_load) + "\n"
+    order_content = "\n".join(load_list) + "\n"
+    (mod_dir / "modules.load").write_text(load_content)
+    (mod_dir / "modules.order").write_text(order_content)
+    (mod_dir / "modules.blocklist").write_text(sys_blocklist_text if part == "system_dlkm" else "")
+    (dist_dir / part / "modules.load").write_text(load_content)
 
 print(f"AOSP GKI 3-partition module summary:")
 print(f"  system_dlkm (GKI):     {len(sys_load)} modules")

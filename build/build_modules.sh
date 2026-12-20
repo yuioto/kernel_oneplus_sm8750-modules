@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Build all 31 out-of-tree Kbuild stages (224 .ko modules) for SM8750 (sun / hummer-24811)
+# Build all 32 out-of-tree Kbuild stages for SM8750 (sun / hummer-24811)
 # against unmodified Strict GKI android18-7.3.
 set -euo pipefail
 umask 022
 
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/common.sh"
 
 mkdir -p "$CCACHE_DIR" \
   "$MOUT/qcom-gki-compat" "$MOUT/qcom-soc" "$MOUT/oplus" "$MOUT/drm-display-helper" \
   "$MOUT/securemsm-kernel" "$MOUT/dsp-kernel" "$MOUT/spu-kernel" \
   "$MOUT/mm-hw-fence" "$MOUT/mm-sync-fence" "$MOUT/mm-ext-display" "$MOUT/mmrm-driver" "$MOUT/synx-kernel" \
   "$MOUT/graphics-kernel" "$MOUT/display-drivers" "$MOUT/oplus-charger/generated" \
-  "$MOUT/datarmnet-ext-mem" "$MOUT/dataipa" "$MOUT/datarmnet" "$MOUT/datarmnet-ext" \
+  "$MOUT/datarmnet-ext-mem" "$MOUT/dataipa" "$MOUT/qcom-usb-gsi" "$MOUT/datarmnet" "$MOUT/datarmnet-ext" \
   "$MOUT/smem-mailbox" "$MOUT/wlan-platform" "$MOUT/qcacld-3.0-peach-v2" \
   "$MOUT/audio-kernel" "$MOUT/bt-kernel" "$MOUT/nxp-nfc" "$MOUT/qcom-fingerprint" "$MOUT/oplus-uff-fp" \
   "$MOUT/video-driver" "$MOUT/eva-kernel" \
@@ -25,7 +25,7 @@ run_kbuild() {
   local out="$4"
   local extra_syms="$5"
   shift 5
-  echo "==> [$idx/31] Building $label"
+  echo "==> [$idx/32] Building $label"
   local args=(
     -j"$JOBS" -C "$KSRC" O="$KOUT"
     M="$src" MO="$out"
@@ -208,6 +208,11 @@ run_kbuild 30 "camera-kernel (camera)" \
 run_kbuild 31 "oplus-camera (camera_extension)" \
   "$MODS/oplus/kernel/camera" "$MOUT/oplus-camera" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/oplus/Module.symvers $MOUT/camera-kernel/Module.symvers" \
+  KCFLAGS="$KCFLAGS_OOT"
+
+run_kbuild 32 "qcom-usb-gsi (usb_f_gsi)" \
+  "$MODS/qcom-usb-gsi" "$MOUT/qcom-usb-gsi" \
+  "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/dataipa/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT"
 
 echo "==> Built OOT modules: $(find "$MOUT" -name '*.ko' | wc -l)"
