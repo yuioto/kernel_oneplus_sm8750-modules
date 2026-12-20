@@ -456,7 +456,7 @@ static struct msm_cvp_platform_data sm8650_data = {
 
 static struct msm_cvp_platform_data sm8750_data = {
 	.common_data = sm8750_common_data,
-	.common_data_length = ARRAY_SIZE(sm8650_common_data),
+	.common_data_length = ARRAY_SIZE(sm8750_common_data),
 	.sku_version = 0,
 	.vpu_ver = VPU_VERSION_5,
 	.ubwc_config = kona_ubwc_data,	/*Reuse Kona setting*/
