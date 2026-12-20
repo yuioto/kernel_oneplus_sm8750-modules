@@ -121,27 +121,32 @@ run_kbuild 16 "datarmnet-ext/mem" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT" CONFIG_ARCH_SUN=y
 
-run_kbuild 17 "dataipa" \
+run_kbuild 17 "qcom-usb-gsi (usb_f_gsi)" \
+  "$MODS/qcom-usb-gsi" "$MOUT/qcom-usb-gsi" \
+  "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers" \
+  KCFLAGS="$KCFLAGS_OOT"
+
+run_kbuild 18 "dataipa" \
   "$MODS/qcom/opensource/dataipa" "$MOUT/dataipa" \
-  "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/datarmnet-ext-mem/Module.symvers" \
+  "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/datarmnet-ext-mem/Module.symvers $MOUT/qcom-usb-gsi/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT" CONFIG_ARCH_SUN=y
 
-run_kbuild 18 "datarmnet" \
+run_kbuild 19 "datarmnet" \
   "$MODS/qcom/opensource/datarmnet/core" "$MOUT/datarmnet" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/datarmnet-ext-mem/Module.symvers $MOUT/dataipa/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT" CONFIG_ARCH_SUN=y
 
-run_kbuild 19 "datarmnet-ext" \
+run_kbuild 20 "datarmnet-ext" \
   "$MODS/qcom/opensource/datarmnet-ext" "$MOUT/datarmnet-ext" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/datarmnet-ext-mem/Module.symvers $MOUT/dataipa/Module.symvers $MOUT/datarmnet/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT" CONFIG_ARCH_SUN=y
 
-run_kbuild 20 "smem-mailbox" \
+run_kbuild 21 "smem-mailbox" \
   "$MODS/qcom/opensource/data-kernel/drivers/smem-mailbox" "$MOUT/smem-mailbox" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT"
 
-run_kbuild 21 "wlan-platform (CNSS2)" \
+run_kbuild 22 "wlan-platform (CNSS2)" \
   "$MODS/qcom/opensource/wlan/platform" "$MOUT/wlan-platform" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/securemsm-kernel/Module.symvers $MOUT/smem-mailbox/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT" \
@@ -154,7 +159,7 @@ run_kbuild 21 "wlan-platform (CNSS2)" \
   CONFIG_CNSS_GENL=m CONFIG_CNSS_UTILS=m CONFIG_FEATURE_SMEM_MAILBOX=y \
   CONFIG_PCI_MSM=m
 
-run_kbuild 22 "qcacld-3.0 (qca_cld3_peach_v2)" \
+run_kbuild 23 "qcacld-3.0 (qca_cld3_peach_v2)" \
   "$MODS/qcom/opensource/wlan/qcacld-3.0" "$MOUT/qcacld-3.0-peach-v2" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/dataipa/Module.symvers $MOUT/wlan-platform/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT" \
@@ -163,56 +168,51 @@ run_kbuild 22 "qcacld-3.0 (qca_cld3_peach_v2)" \
   WLAN_PROFILE=sun_gki_peach-v2 \
   WLAN_CFG_OVERRIDE="CONFIG_QCA_CLD_WLAN=m"
 
-run_kbuild 23 "audio-kernel + Oplus sia91xx (sipa) + hdmi_dlkm" \
+run_kbuild 24 "audio-kernel + Oplus sia91xx (sipa) + hdmi_dlkm" \
   "$MODS/qcom/opensource/audio-kernel" "$MOUT/audio-kernel" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/oplus/Module.symvers $MOUT/mm-ext-display/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT" CONFIG_ARCH_SUN=y
 
-run_kbuild 24 "bt-kernel (btpower, btfmcodec, btfm_i2s, bt_fm_swr)" \
+run_kbuild 25 "bt-kernel (btpower, btfmcodec, btfm_i2s, bt_fm_swr)" \
   "$MODS/qcom/opensource/bt-kernel" "$MOUT/bt-kernel" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/wlan-platform/Module.symvers $MOUT/audio-kernel/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT" \
   BT_ROOT="$MODS/qcom/opensource/bt-kernel" \
   CONFIG_MSM_BT_POWER=m CONFIG_BTFM_CODEC=m CONFIG_BTFM_I2S=m CONFIG_BTFM_SWR=m CONFIG_FMD_ENABLE=y
 
-run_kbuild 25 "nxp-nfc (nxp-nci / qcom,sn-nci)" \
+run_kbuild 26 "nxp-nfc (nxp-nci / qcom,sn-nci)" \
   "$MODS/nxp/opensource/driver" "$MOUT/nxp-nfc" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/securemsm-kernel/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT" CONFIG_ARCH_SUN=y
 
-run_kbuild 26 "qcom-fingerprint (qbt_handler)" \
+run_kbuild 27 "qcom-fingerprint (qbt_handler)" \
   "$MODS/qcom/opensource/fingerprint" "$MOUT/qcom-fingerprint" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT"
 
-run_kbuild 27 "oplus-uff-fp (oplus_bsp_uff_fp_driver)" \
+run_kbuild 28 "oplus-uff-fp (oplus_bsp_uff_fp_driver)" \
   "$MODS/oplus/secure/biometrics/fingerprints/bsp/uff/driver" "$MOUT/oplus-uff-fp" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/oplus/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT"
 
-run_kbuild 28 "video-driver (msm_video)" \
+run_kbuild 29 "video-driver (msm_video)" \
   "$MODS/qcom/opensource/video-driver" "$MOUT/video-driver" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/mm-hw-fence/Module.symvers $MOUT/mmrm-driver/Module.symvers $MOUT/synx-kernel/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT" CONFIG_ARCH_SUN=y
 
-run_kbuild 29 "eva-kernel (msm-eva)" \
+run_kbuild 30 "eva-kernel (msm-eva)" \
   "$MODS/qcom/opensource/eva-kernel" "$MOUT/eva-kernel" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/dsp-kernel/Module.symvers $MOUT/mmrm-driver/Module.symvers $MOUT/synx-kernel/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT" CONFIG_ARCH_SUN=y
 
-run_kbuild 30 "camera-kernel (camera)" \
+run_kbuild 31 "camera-kernel (camera)" \
   "$MODS/qcom/opensource/camera-kernel" "$MOUT/camera-kernel" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/oplus/Module.symvers $MOUT/securemsm-kernel/Module.symvers $MOUT/mmrm-driver/Module.symvers $MOUT/synx-kernel/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT" CONFIG_ARCH_SUN=y
 
-run_kbuild 31 "oplus-camera (camera_extension)" \
+run_kbuild 32 "oplus-camera (camera_extension)" \
   "$MODS/oplus/kernel/camera" "$MOUT/oplus-camera" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/oplus/Module.symvers $MOUT/camera-kernel/Module.symvers" \
-  KCFLAGS="$KCFLAGS_OOT"
-
-run_kbuild 32 "qcom-usb-gsi (usb_f_gsi)" \
-  "$MODS/qcom-usb-gsi" "$MOUT/qcom-usb-gsi" \
-  "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/dataipa/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT"
 
 echo "==> Built OOT modules: $(find "$MOUT" -name '*.ko' | wc -l)"
