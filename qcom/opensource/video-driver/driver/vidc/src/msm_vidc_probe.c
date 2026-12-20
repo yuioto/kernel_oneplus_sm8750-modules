@@ -732,10 +732,13 @@ static void msm_vidc_remove(struct platform_device *pdev)
 	 * after core_deinit(). It return immediately after completing
 	 * sub-device remove.
 	 */
-	if (is_video_device(&pdev->dev))
+	if (is_video_device(&pdev->dev)) {
+		msm_vidc_remove_video_device(pdev);
 		return;
-	else if (is_video_context_bank_device(&pdev->dev))
+	} else if (is_video_context_bank_device(&pdev->dev)) {
+		msm_vidc_remove_context_bank(pdev);
 		return;
+	}
 
 	/* How did we end up here? */
 	WARN_ON(1);

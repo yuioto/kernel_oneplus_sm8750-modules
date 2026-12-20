@@ -1288,7 +1288,7 @@ int oplus_reverse_chg_info_show(char *buf)
 		return -1;
 	}
 
-	strscpy(buf, str_buf, str_len);
+	strscpy(buf, str_buf, str_len + 1);
 	buf[str_len] = '\0';
 
 	chg_info("buf data  %s\n", buf);

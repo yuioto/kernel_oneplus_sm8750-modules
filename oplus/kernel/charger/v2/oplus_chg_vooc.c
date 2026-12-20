@@ -1797,7 +1797,7 @@ static void oplus_qc_check_status(unsigned long data)
 #else
 static void oplus_qc_check_status(struct timer_list *t)
 {
-	struct oplus_chg_vooc *chip = timer_container_of(chip, t, watchdog);
+	struct oplus_chg_vooc *chip = timer_container_of(chip, t, qc_check_status_timer);
 #endif
 
 	chip->qc_check_status = false;

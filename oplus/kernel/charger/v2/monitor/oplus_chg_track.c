@@ -7802,7 +7802,7 @@ static int oplus_chg_track_cp_abnormal_type_vector_ele_add(char *err_reason)
 
 	if (len > OPLUS_CHG_TRACK_DEVICE_NAME_LEN - 1)
 		len = OPLUS_CHG_TRACK_DEVICE_NAME_LEN - 1;
-	strscpy(err_type_vector, str, len);
+	strscpy(err_type_vector, str, min_t(size_t, len + 1, sizeof(err_type_vector)));
 
 	cp_abnormal_info = &g_track_chip->cp_abnormal_info;
 	mutex_lock(&cp_abnormal_info->lock);

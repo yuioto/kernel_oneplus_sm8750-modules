@@ -4194,12 +4194,12 @@ int oplus_update_chg_up_limit_parms(struct oplus_configfs_device *chip, const ch
 		return -ENOMEM;
 	}
 
-	if (strlen(buf) > CHG_UP_PAGE_SIZE) {
+	if (strlen(buf) >= CHG_UP_PAGE_SIZE) {
 		chg_info("buf:%s\n", buf);
 		return -ENOMEM;
 	}
-	strscpy(temp_buf, buf, strlen(buf));
-	strscpy(chg_up_buf, buf, strlen(buf));
+	strscpy(temp_buf, buf, sizeof(temp_buf));
+	strscpy(chg_up_buf, buf, sizeof(chg_up_buf));
 
 	while ((*buf_temp != '\0') && (n < 10)) {
 		if (n >= PARMS_LEN) {
@@ -4229,7 +4229,7 @@ int oplus_update_chg_up_limit_parms(struct oplus_configfs_device *chip, const ch
 			return -ENOMEM;
 		}
 
-		strscpy(buf_atoi, buf_to_int_begian, (lenth_before - lenth_after - 1));
+		strscpy(buf_atoi, buf_to_int_begian, min_t(size_t, lenth_before - lenth_after, sizeof(buf_atoi)));
 		if (kstrtos32(buf_atoi, 0, &parms[n])) {
 			chg_err("buf_atoi[%d] error\n", n);
 		}

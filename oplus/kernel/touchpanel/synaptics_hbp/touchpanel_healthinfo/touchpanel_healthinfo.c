@@ -335,7 +335,7 @@ char *print_as_matrix(struct seq_file *s, void *value, int len, int linebreak,
 			TPD_DETAIL("%s\n", tmp_str);
 
 			if (tmp_str_feedback && (i / linebreak == 0)) {
-				strscpy(tmp_str_feedback, tmp_str, strlen(tmp_str));
+				strscpy(tmp_str_feedback, tmp_str, linebreak * DEFAULT_CHILD_STR_LEN);
 			}
 
 			memset(tmp_str, 0, linebreak * DEFAULT_CHILD_STR_LEN);
@@ -350,7 +350,7 @@ char *print_as_matrix(struct seq_file *s, void *value, int len, int linebreak,
 		TPD_DETAIL("%s\n", tmp_str);
 
 		if (tmp_str_feedback && (i / linebreak == 0)) {
-			strscpy(tmp_str_feedback, tmp_str, strlen(tmp_str));
+			strscpy(tmp_str_feedback, tmp_str, linebreak * DEFAULT_CHILD_STR_LEN);
 		}
 	}
 

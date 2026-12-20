@@ -884,9 +884,8 @@ static int oplus_set_bcc_debug_parameters(struct oplus_chg_ic_dev *ic_dev, const
 
 #ifdef BCC_SET_DEBUG_PARMS
 	if (strlen(buf) <= BCC_PAGE_SIZE) {
-		if (strscpy(temp_buf, buf, 7)) {
-			chg_info("temp_buf:%s\n", temp_buf);
-		}
+		strscpy(temp_buf, buf, 8);
+		chg_info("temp_buf:%s\n", temp_buf);
 		if (!strncmp(temp_buf, "Y_DEBUG", 7)) {
 			bcc_debug_mode = BCC_Y_DEBUG;
 			chg_info("BCC_Y_DEBUG:%d\n", bcc_debug_mode);
@@ -894,7 +893,10 @@ static int oplus_set_bcc_debug_parameters(struct oplus_chg_ic_dev *ic_dev, const
 			bcc_debug_mode = BCC_N_DEBUG;
 			chg_info("BCC_N_DEBUG:%d\n", bcc_debug_mode);
 		}
-		strscpy(bcc_debug_buf, buf + BCC_DEBUG_PARAM_SIZE, BCC_PAGE_SIZE);
+		if (strlen(buf) > BCC_DEBUG_PARAM_SIZE)
+			strscpy(bcc_debug_buf, buf + BCC_DEBUG_PARAM_SIZE, sizeof(bcc_debug_buf));
+		else
+			bcc_debug_buf[0] = '\0';
 		chg_info("bcc_debug_buf:%s, temp_buf:%s\n", bcc_debug_buf, temp_buf);
 		return ret;
 	}

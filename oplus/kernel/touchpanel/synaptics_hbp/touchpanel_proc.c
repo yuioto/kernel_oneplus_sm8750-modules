@@ -1098,7 +1098,7 @@ static int tp_health_monitor_read_func(struct seq_file *s, void *v)
 	if (monitor_data->fw_version) {
 		memset(monitor_data->fw_version, 0, MAX_DEVICE_VERSION_LENGTH);
 		strscpy(monitor_data->fw_version, tcm->panel_data.manufacture_info.version,
-			strlen(tcm->panel_data.manufacture_info.version));
+			MAX_DEVICE_VERSION_LENGTH);
 	}
 
 	tp_healthinfo_read(s, monitor_data);

@@ -81,8 +81,12 @@ struct dma_fence *kgsl_timelines_to_fence_array(struct kgsl_device *device,
 	array = dma_fence_array_create(count, fences,
 		dma_fence_context_alloc(1), 0);
 
-	if (array)
+	if (array) {
+		/* Preserve signal_on_any semantics removed from 7.3 signature */
+		if (any)
+			atomic_set(&array->num_pending, 1);
 		return &array->base;
+	}
 
 	ret = -ENOMEM;
 err:

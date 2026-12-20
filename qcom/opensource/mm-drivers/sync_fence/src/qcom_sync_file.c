@@ -263,6 +263,10 @@ static int spec_sync_create_array(struct fence_create_data *f)
 		goto error_args;
 	}
 
+	/* Preserve signal_on_any semantics removed from 7.3 signature */
+	if (signal_any)
+		atomic_set(&fence_array->num_pending, 1);
+
 	/* Set the enable signal such that signalling is not done during wait*/
 	set_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, &fence_array->base.flags);
 	set_bit(SPEC_FENCE_FLAG_FENCE_ARRAY, &fence_array->base.flags);
