@@ -5,6 +5,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/vmalloc.h>
 #include <linux/types.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>

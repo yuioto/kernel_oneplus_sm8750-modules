@@ -1,4 +1,5 @@
 #include "cam_sensor_custom.h"
+#include <linux/vmalloc.h>
 #include "cam_debug.h"
 
 #include "tmf8806_driver.h"

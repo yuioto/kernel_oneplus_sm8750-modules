@@ -24,6 +24,7 @@
 
 #include "cam_io_util.h"
 #include "cam_debug_util.h"
+#include "cam_gpio_compat.h"
 #include <media/cam_defs.h>
 
 #if IS_REACHABLE(CONFIG_MSM_MMRM)

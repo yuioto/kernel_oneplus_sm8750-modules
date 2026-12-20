@@ -413,12 +413,10 @@ static int32_t cam_tof_pltf_probe(
 	return rc;
 }
 
-static int cam_tof_pltf_remove(struct platform_device *pdev)
+static void cam_tof_pltf_remove(struct platform_device *pdev)
 {
 	//component_del(&pdev->dev, &cam_tof_component_ops);
 	cam_tof_component_unbind(&pdev->dev,NULL,NULL);
-
-	return 0;
 }
 
 static const struct of_device_id tof8801_pltf_dt_match[] = {

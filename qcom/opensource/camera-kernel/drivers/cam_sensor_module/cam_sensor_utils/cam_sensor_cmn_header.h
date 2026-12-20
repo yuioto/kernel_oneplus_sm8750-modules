@@ -15,6 +15,7 @@
 #include <linux/timer.h>
 #include <linux/delay.h>
 #include <linux/list.h>
+#include "cam_gpio_compat.h"
 
 #include <dt-bindings/msm-camera.h>
 #include <media/cam_sensor.h>

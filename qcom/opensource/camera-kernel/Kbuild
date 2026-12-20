@@ -1,11 +1,61 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+CAMERA_KERNEL_ROOT ?= $(src)
+KERNEL_ROOT ?= $(srctree)
+QCOM_SOC_ROOT := $(CAMERA_KERNEL_ROOT)/../../../qcom-soc
+QCOM_COMPAT_ROOT := $(CAMERA_KERNEL_ROOT)/../../../qcom-gki-compat
+OPLUS_ROOT := $(CAMERA_KERNEL_ROOT)/../../../oplus
+
 ifeq ($(CONFIG_QCOM_CAMERA_DEBUG), y)
 $(info "CAMERA_KERNEL_ROOT is: $(CAMERA_KERNEL_ROOT)")
 $(info "KERNEL_ROOT is: $(KERNEL_ROOT)")
 endif
 
 # Include Architecture configurations
+ifeq ($(CONFIG_ARCH_SUN), y)
+CONFIG_SPECTRA_ISP := y
+CONFIG_SPECTRA_ICP := y
+CONFIG_SPECTRA_JPEG := y
+CONFIG_SPECTRA_SENSOR := y
+CONFIG_SPECTRA_USE_CLK_CRM_API := y
+CONFIG_SPECTRA_USE_RPMH_DRV_API := y
+CONFIG_SPECTRA_LLCC_STALING := y
+TARGET_SYNX_ENABLE := y
+CONFIG_TARGET_SYNX_ENABLE := y
+CONFIG_MSM_MMRM := y
+CONFIG_INTERCONNECT_QCOM := y
+CONFIG_DOMAIN_ID_SECURE_CAMERA := y
+CONFIG_DYNAMIC_FD_PORT_CONFIG := y
+CONFIG_SECURE_CAMERA_25 := y
+CONFIG_SPECTRA_OPLUS := y
+CONFIG_SPECTRA_SECURE_DYN_PORT_CFG := y
+CONFIG_SPECTRA_SECURE_CAMNOC_REG_UPDATE := y
+
+ccflags-y += \
+	-DCONFIG_SPECTRA_ISP=1 \
+	-DCONFIG_SPECTRA_ICP=1 \
+	-DCONFIG_SPECTRA_JPEG=1 \
+	-DCONFIG_SPECTRA_SENSOR=1 \
+	-DCONFIG_SPECTRA_USE_CLK_CRM_API=1 \
+	-DCONFIG_SPECTRA_USE_RPMH_DRV_API=1 \
+	-DCONFIG_SPECTRA_LLCC_STALING=1 \
+	-DCONFIG_TARGET_SYNX_ENABLE=1 \
+	-DCONFIG_MSM_MMRM=1 \
+	-DCONFIG_INTERCONNECT_QCOM=1 \
+	-DCONFIG_DOMAIN_ID_SECURE_CAMERA=1 \
+	-DCONFIG_DYNAMIC_FD_PORT_CONFIG=1 \
+	-DCONFIG_SECURE_CAMERA_25=1 \
+	-DCONFIG_SPECTRA_OPLUS=1 \
+	-DCONFIG_SPECTRA_SECURE_DYN_PORT_CFG=1 \
+	-DCONFIG_SPECTRA_SECURE_CAMNOC_REG_UPDATE=1 \
+	-DOPLUS_FEATURE_CAMERA_COMMON \
+	-DFEATURE_ENABLE=1 \
+	-DCAMERA_COMPILE_BY=\"yukire\" \
+	-DCAMERA_COMPILE_HOST=\"aosp\" \
+	-DCAMERA_COMPILE_TIME=\"android18-7.3\" \
+	-include $(QCOM_SOC_ROOT)/qcom_soc_config.h
+endif
+
 ifeq ($(CONFIG_ARCH_PINEAPPLE), y)
 ifeq ($(CONFIG_ARCH_QTI_VM), y)
 include $(CAMERA_KERNEL_ROOT)/config/pineapple_tuivm.mk
@@ -63,17 +113,27 @@ include $(KBUILD_EXTRA_CONFIGS)
 endif
 
 # List of all camera-kernel headers
-cam_include_dirs := $(shell dirname `find $(CAMERA_KERNEL_ROOT) -name '*.h'` | uniq)
+cam_include_dirs := $(shell find $(CAMERA_KERNEL_ROOT) -name '*.h' -exec dirname {} + | sort -u)
 
 # Include UAPI headers
 USERINCLUDE +=                              \
 	-I$(CAMERA_KERNEL_ROOT)/include/uapi/
-# Include Kernel headers
-LINUXINCLUDE +=                                 \
-	-I$(KERNEL_ROOT)                            \
+# Prepend OOT headers ahead of in-tree ACK headers
+LINUXINCLUDE :=                                 \
 	$(addprefix -I,$(cam_include_dirs))         \
 	-I$(CAMERA_KERNEL_ROOT)/include/uapi/camera \
-	-I$(CAMERA_KERNEL_ROOT)/
+	-I$(CAMERA_KERNEL_ROOT)/include/uapi/camera/media \
+	-I$(CAMERA_KERNEL_ROOT)/                    \
+	-I$(CAMERA_KERNEL_ROOT)/../synx-kernel/include/uapi/synx/media \
+	-I$(CAMERA_KERNEL_ROOT)/../synx-kernel/msm/synx \
+	-I$(CAMERA_KERNEL_ROOT)/../securemsm-kernel \
+	-I$(CAMERA_KERNEL_ROOT)/../securemsm-kernel/include \
+	-I$(CAMERA_KERNEL_ROOT)/../mmrm-driver/include \
+	-I$(QCOM_SOC_ROOT)/include                  \
+	-I$(QCOM_SOC_ROOT)/include/uapi             \
+	-I$(QCOM_COMPAT_ROOT)/include               \
+	-I$(OPLUS_ROOT)/include                     \
+	$(LINUXINCLUDE)
 # Optional include directories
 SYNXVENDORDIR=$(CAMERA_KERNEL_ROOT)/../synx-kernel
 ccflags-$(CONFIG_MSM_GLOBAL_SYNX) += -I$(KERNEL_ROOT)/drivers/media/platform/msm/synx
@@ -316,6 +376,15 @@ camera-$(CONFIG_SPECTRA_VMRM) += \
 	drivers/cam_vmrm/qrtr/cam_qrtr_comms.o \
 	drivers/cam_vmrm/cam_vmrm.o \
 	drivers/cam_vmrm/cam_vmrm_gh_wrapper.o
+
+camera-$(CONFIG_SPECTRA_OPLUS) += \
+	drivers/oplus/cam_sensor_module/cam_module_utils/cam_kevent_fb_custom.o \
+	drivers/oplus/cam_sensor_module/cam_module_utils/cam_trace_custom.o \
+	drivers/oplus/cam_sensor_module/cam_link/oplus_cam_eeprom.o \
+	drivers/oplus/cam_sensor_module/cam_link/oplus_cam_sensor.o \
+	drivers/oplus/cam_sensor_module/cam_link/oplus_cam_ois.o \
+	drivers/oplus/cam_sensor_module/cam_link/oplus_cam_actuator.o \
+	drivers/oplus/cam_sensor_module/cam_link/oplus_cam_insensor_eeprom.o
 
 camera-y += drivers/camera_main.o
 

@@ -224,13 +224,11 @@ free_epd:
 	return ret;
 }
 
-static int camera_extension_remove(struct platform_device *plat_dev)
+static void camera_extension_remove(struct platform_device *plat_dev)
 {
 	struct camera_extension_data *plat_priv = platform_get_drvdata(plat_dev);
 
 	misc_deregister(&plat_priv->dev);
-
-	return 0;
 }
 
 
@@ -321,6 +319,7 @@ static void __exit camera_extension_exit(void)
 	CAM_EXT_INFO(CAM_EXT_CORE, "%s, done.\n", __func__);
 }
 
+MODULE_IMPORT_NS("IIO_CONSUMER");
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Camera Extension Linux Kernel module");
 

@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+CAM_EXT_ROOT ?= $(src)
+CAMERA_KERNEL_ROOT := $(CAM_EXT_ROOT)/../../../qcom/opensource/camera-kernel
+QCOM_SOC_ROOT := $(CAM_EXT_ROOT)/../../../qcom-soc
+QCOM_COMPAT_ROOT := $(CAM_EXT_ROOT)/../../../qcom-gki-compat
+OPLUS_ROOT := $(CAM_EXT_ROOT)/../../../oplus
+
+cam_include_dirs := $(shell find $(CAMERA_KERNEL_ROOT) -name '*.h' -exec dirname {} + | sort -u)
+cam_ext_include_dirs := $(shell find $(CAM_EXT_ROOT) -name '*.h' -exec dirname {} + | sort -u)
+
+LINUXINCLUDE := \
+	$(addprefix -I,$(cam_ext_include_dirs)) \
+	-I$(CAM_EXT_ROOT) \
+	$(addprefix -I,$(cam_include_dirs)) \
+	-I$(CAMERA_KERNEL_ROOT)/include/uapi/camera \
+	-I$(CAMERA_KERNEL_ROOT)/include/uapi/camera/media \
+	-I$(CAMERA_KERNEL_ROOT) \
+	-I$(CAMERA_KERNEL_ROOT)/../synx-kernel/include/uapi/synx/media \
+	-I$(CAMERA_KERNEL_ROOT)/../synx-kernel/msm/synx \
+	-I$(CAMERA_KERNEL_ROOT)/../securemsm-kernel \
+	-I$(CAMERA_KERNEL_ROOT)/../securemsm-kernel/include \
+	-I$(CAMERA_KERNEL_ROOT)/../mmrm-driver/include \
+	-I$(QCOM_SOC_ROOT)/include \
+	-I$(QCOM_SOC_ROOT)/include/uapi \
+	-I$(QCOM_COMPAT_ROOT)/include \
+	-I$(OPLUS_ROOT)/include \
+	$(LINUXINCLUDE)
+
+ccflags-y += \
+	-DOPLUS_FEATURE_CAMERA_COMMON \
+	-DFEATURE_ENABLE=1 \
+	-DCONFIG_SPECTRA_OPLUS=1 \
+	-DCONFIG_SPECTRA_SENSOR=1 \
+	-DCAMERA_COMPILE_BY=\"yukire\" \
+	-DCAMERA_COMPILE_HOST=\"aosp\" \
+	-DCAMERA_COMPILE_TIME=\"android18-7.3\" \
+	-include $(QCOM_SOC_ROOT)/qcom_soc_config.h
+
+camera_extension-y := \
+	camera_extension/cam_sensor_module/cam_actuator/cam_actuator_custom.o \
+	camera_extension/cam_sensor_module/cam_sensor_io/cam_sensor_io_custom.o \
+	camera_extension/cam_sensor_module/cam_sensor_io/cam_sensor_util_custom.o \
+	camera_extension/cam_sensor_module/cam_eeprom/cam_eeprom_custom.o \
+	camera_extension/cam_sensor_module/cam_sensor/cam_sensor_custom.o \
+	camera_extension/cam_sensor_module/cam_ois/cam_ois_custom.o \
+	camera_extension/cam_sensor_module/cam_ois/fw_download_interface.o \
+	camera_extension/cam_sensor_module/cam_ois/SEM1217S/sem1217_fw.o \
+	camera_extension/cam_sensor_module/cam_ois/BU24721/bu24721_fw.o \
+	camera_extension/cam_sensor_module/cam_ois/DW9786/dw9786_fw.o \
+	camera_extension/cam_monitor/cam_monitor.o \
+	camera_extension/cam_utils/cam_debug.o \
+	camera_extension/main.o \
+	camera_extension/cam_sensor_module/cam_tof/cam_tof8801/tof8801_driver.o \
+	camera_extension/cam_sensor_module/cam_tof/cam_tof8801/tof8801_bootloader.o \
+	camera_extension/cam_sensor_module/cam_tof/cam_tof8801/tof_hex_interpreter.o \
+	camera_extension/cam_sensor_module/cam_tof/cam_tof8801/tof8801_app0.o \
+	camera_extension/cam_sensor_module/cam_tof/cam_tof8806/ams_i2c.o \
+	camera_extension/cam_sensor_module/cam_tof/cam_tof8806/tmf8806_driver.o \
+	camera_extension/cam_sensor_module/cam_tof/cam_tof8806/tmf8806_hex_interpreter.o \
+	camera_extension/cam_sensor_module/cam_tof/cam_tof8806/tmf8806_shim.o \
+	camera_extension/cam_sensor_module/cam_tof/cam_tof8806/tmf8806.o \
+	camera_extension/cam_sensor_module/cam_tof/cam_tof8806/tmf8806_image.o \
+	camera_extension/cam_sensor_module/cam_tof/cam_tof_common/tof_pdrv.o
+
+obj-m += camera_extension.o
