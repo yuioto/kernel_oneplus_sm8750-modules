@@ -968,12 +968,7 @@ static int ufs_qcom_host_reset(struct ufs_hba *hba)
 		reenable_intr = hba->is_irq_enabled;
 		ufshcd_disable_irq(hba);
 
-		/*
-		 * Refer to the PHY programming guide.
-		 * 1. Assert the BCR reset.
-		 * 2. Power on the PHY regulators and GDSC.
-		 * 3. Release the BCR reset.
-		 */
+		/* Release BCR reset before enabling PHY ref_aux_clk (gated by GCC_UFS_PHY_BCR) */
 		ret = reset_control_assert(host->core_reset);
 		if (ret) {
 			dev_err(hba->dev, "%s: core_reset assert failed, err = %d\n",
@@ -981,16 +976,27 @@ static int ufs_qcom_host_reset(struct ufs_hba *hba)
 			goto out;
 		}
 
-		/*
-		 * If the PHY has already been powered, the ufs_qcom_phy_power_on()
-		 * would be a nop because the flag is_phy_pwr_on would be true.
-		 */
+		usleep_range(200, 210);
+
+		ret = reset_control_deassert(host->core_reset);
+		if (ret) {
+			dev_err(hba->dev, "%s: core_reset deassert failed, err = %d\n",
+					 __func__, ret);
+			goto out;
+		}
+
+		usleep_range(1000, 1100);
+
 		ret = ufs_qcom_phy_power_on(hba);
 		if (ret) {
 			dev_err(hba->dev, "%s: phy power on failed, ret = %d\n",
 				__func__, ret);
 			goto out;
 		}
+
+		if (reenable_intr)
+			ufshcd_enable_irq(hba);
+		goto out;
 	} else {
 		/*
 		 * Power on the PHY before resetting the UFS host controller
