@@ -50,7 +50,7 @@ static int horae_get_shell_temp(struct thermal_zone_device *tz,
 	if (!temp || !tz)
 		return -EINVAL;
 
-	hst = tz->devdata;
+	hst = thermal_zone_device_priv(tz);
 	*temp = shell_temp[hst->shell_id];
 	return 0;
 }
@@ -79,7 +79,7 @@ static int horae_shell_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 
-	result = ida_simple_get(&shell_temp_ida, 0, 0, GFP_KERNEL);
+	result = ida_alloc(&shell_temp_ida, GFP_KERNEL);
 	if (result < 0) {
 		pr_err("genernal horae id failed\n");
 		ret = -EINVAL;
@@ -107,23 +107,22 @@ static int horae_shell_probe(struct platform_device *pdev)
 	return 0;
 
 err_remove_id:
-	ida_simple_remove(&shell_temp_ida, result);
+	ida_free(&shell_temp_ida, result);
 err_free_mem:
 	kfree(hst);
 	return ret;
 }
 
-static int horae_shell_remove(struct platform_device *pdev)
+static void horae_shell_remove(struct platform_device *pdev)
 {
 	struct horae_shell_temp *hst = platform_get_drvdata(pdev);
 
 	if (hst) {
 		platform_set_drvdata(pdev, NULL);
 		thermal_zone_device_unregister(hst->tzd);
+		ida_free(&shell_temp_ida, hst->shell_id);
 		kfree(hst);
 	}
-
-	return 0;
 }
 
 static struct platform_driver horae_shell_platdrv = {

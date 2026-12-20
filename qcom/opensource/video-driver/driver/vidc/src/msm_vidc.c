@@ -892,6 +892,10 @@ int msm_vidc_close(struct msm_vidc_inst *inst)
 	inst->max_input_data_size = 0;
 	msm_vidc_scale_clocks(inst);
 	msm_vidc_scale_buses(inst);
+	if (inst->fh.vdev && inst->filp) {
+		v4l2_fh_del(&inst->fh, inst->filp);
+		inst->filp = NULL;
+	}
 	inst_unlock(inst, __func__);
 	client_unlock(inst, __func__);
 	cancel_stability_work_sync(inst);

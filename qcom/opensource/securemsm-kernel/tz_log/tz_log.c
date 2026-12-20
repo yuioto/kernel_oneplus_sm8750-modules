@@ -462,7 +462,7 @@ struct tzbsp_encr_log_t {
 	/* Tag to be used for Validation */
 	uint8_t tag[TZBSP_TAG_LEN];
 	/* Encrypted log buffer */
-	uint8_t log_buf[1];
+	uint8_t log_buf[];
 };
 
 struct encrypted_log_info {

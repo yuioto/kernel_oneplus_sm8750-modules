@@ -162,11 +162,11 @@ struct epcs_frm {
 	uint8_t dialog_token;
 	union {
 		struct {
-			uint8_t bytes[0];
+			DECLARE_FLEX_ARRAY(uint8_t, bytes);
 		} req;
 		struct {
 			uint8_t status_code[2];
-			uint8_t bytes[0];
+			uint8_t bytes[];
 		} resp;
 	};
 };

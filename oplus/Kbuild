@@ -15,7 +15,14 @@ ccflags-y += -I$(src)/kernel/touchpanel/oplus_touchscreen_v2/touch_custom
 ccflags-y += -I$(src)/kernel/touchpanel/synaptics_hbp
 ccflags-y += -I$(src)/kernel/touchpanel/synaptics_hbp/tcm
 ccflags-y += -I$(src)/kernel/touchpanel/synaptics_hbp/touchpanel_healthinfo
-ccflags-y += -DCONFIG_TOUCHPANEL_NOTIFY=1 -DCONFIG_TOUCHPANEL_OPLUS_MODULE=1 -DBUILD_BY_BAZEL=1 -DCONFIG_QCOM_PANEL_EVENT_NOTIFIER=1
+ccflags-y += -I$(src)/kernel/device_info/tri_state_key
+ccflags-y += -I$(src)/sensor/kernel/oplus_consumer_ir
+ccflags-y += -I$(src)/kernel/cpu/thermal
+ccflags-y += -I$(src)/kernel/vibrator/haptic_feedback
+ccflags-y += -I$(src)/kernel/dft/include
+ccflags-y += -I$(src)/sensor/kernel/qcom/sensor
+ccflags-y += -I$(src)/sensor/kernel/qcom/sensor/oplus_ssc_interact
+ccflags-y += -DCONFIG_TOUCHPANEL_NOTIFY=1 -DCONFIG_TOUCHPANEL_OPLUS_MODULE=1 -DBUILD_BY_BAZEL=1 -DCONFIG_QCOM_PANEL_EVENT_NOTIFIER=1 -DCONFIG_OPLUS_SENSOR_DRM_PANEL_NOTIFY=1
 
 # Boot cmdline parameter modules (keep exact module names so ABL bootargs match)
 obj-m += oplusboot.o
@@ -70,3 +77,39 @@ oplus_bsp_synaptics_tcm2-y := \
 	kernel/touchpanel/synaptics_hbp/touchpanel_autotest/touchpanel_autotest.o \
 	kernel/touchpanel/synaptics_hbp/touchpanel_healthinfo/touchpanel_healthinfo.o \
 	kernel/touchpanel/synaptics_hbp/touchpanel_healthinfo/touchpanel_exception.o
+
+# hummer (24811) Alert Slider (tri-state key + AK09970 digital hall sensor)
+obj-m += oplus_bsp_tri_key.o
+oplus_bsp_tri_key-y := \
+	kernel/device_info/tri_state_key/oplus_tri_key.o \
+	kernel/device_info/tri_state_key/tri_key_exception.o \
+	kernel/device_info/tri_state_key/tri_key_healthinfo.o \
+	kernel/device_info/tri_state_key/tri_key_common_api.o
+
+obj-m += oplus_ak09970.o
+oplus_ak09970-y := kernel/device_info/tri_state_key/digital_hall_ic/oplus_ak09970.o
+
+# hummer (24811) IR blaster (compatible = "oplus,kookong_ir_core" / "oplus,kookong_ir_spi")
+obj-m += oplus_bsp_ir_core.o
+oplus_bsp_ir_core-y := sensor/kernel/oplus_consumer_ir/oplus_ir_core.o
+
+obj-m += oplus_bsp_kookong_ir_spi.o
+oplus_bsp_kookong_ir_spi-y := sensor/kernel/oplus_consumer_ir/oplus_ir_spi.o
+
+# hummer (24811) shell temperature thermal zones (compatible = "oplus,shell-temp")
+obj-m += horae_shell_temp.o
+horae_shell_temp-y := kernel/cpu/thermal/horae_shell_temp.o
+
+# hummer (24811) haptic feedback device (compatible = "oplus,haptic-feedback")
+obj-m += oplus_bsp_haptic_feedback.o
+oplus_bsp_haptic_feedback-y := kernel/vibrator/haptic_feedback/haptic_feedback.o
+
+# hummer (24811) QCOM ADSP sensor devinfo & SSC interactive bridge
+obj-m += oplus_sensor.o
+oplus_sensor-y := \
+	sensor/kernel/qcom/sensor/oplus_sensor_devinfo.o \
+	sensor/kernel/qcom/sensor/oplus_press_cali_info.o \
+	sensor/kernel/qcom/sensor/oplus_pad_als_info.o
+
+obj-m += ssc_interact.o
+ssc_interact-y := sensor/kernel/qcom/sensor/oplus_ssc_interact/oplus_ssc_interact.o

@@ -184,7 +184,7 @@ struct ipa_lnx_clock_stats {
 	uint32_t scale_thresh_tur;
 	uint32_t aggr_bw;
 	uint32_t curr_clk_vote;
-	struct pm_client_stats pm_clnt_stats[0];
+	struct pm_client_stats pm_clnt_stats[];
 };
 
 /* Generic instance structures */

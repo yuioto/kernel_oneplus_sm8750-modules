@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Stage-1 (vendor_boot) module seed list for SM8750 (sun) / PKR110 (hummer-24811)
+# on Strict GKI android18-7.3.
+#
+# pack_dist.sh pins qcom-gki-compat.ko first, automatically promotes any
+# transitive depmod dependency of these modules into vendor_boot, and
+# topologically orders both vendor_boot/modules.load and vendor_dlkm/modules.load.
+
+# Mandatory Strict GKI compatibility shim (must load first)
+qcom-gki-compat.ko
+
+# Early logging, ramoops, IPC, RPMh, clocks, power domains, interconnects
+qcom_ipc_logging.ko
+qcom_dynamic_ramoops.ko
+qcom-pdc.ko
+qcom_hwspinlock.ko
+qcom-ipcc.ko
+qcom_aoss.ko
+cmd-db.ko
+crm-v2.ko
+qcom_rpmh.ko
+smem.ko
+socinfo.ko
+smp2p.ko
+smp2p_sleepstate.ko
+qcom_glink.ko
+qcom_glink_smem.ko
+qcom_glink_spss.ko
+qcom-scm.ko
+qcom_tzmem.ko
+mdt_loader.ko
+qcom_pdr_msg.ko
+pdr_interface.ko
+qrtr.ko
+clk-dummy.ko
+clk-qcom.ko
+clk-rpmh.ko
+gdsc-regulator.ko
+gcc-sun.ko
+tcsrcc-sun.ko
+camcc-sun.ko
+cambistmclkcc-sun.ko
+dispcc-sun.ko
+evacc-sun.ko
+gpucc-sun.ko
+videocc-sun.ko
+proxy-consumer.ko
+rpmh-regulator.ko
+stub-regulator.ko
+llcc-qcom.ko
+icc-bcm-voter.ko
+icc-clk.ko
+icc-rpmh.ko
+qnoc-sun.ko
+qnoc-qos.ko
+
+# SMMU, DMA heaps, mem_buf, secure buffer
+arm_smmu.ko
+qcom_iommu_util.ko
+msm_dma_iommu_mapping.ko
+deferred-free-helper.ko
+secure_buffer.ko
+mem_buf.ko
+mem_buf_dev.ko
+qcom_dma_heaps.ko
+
+# Pinctrl, SPMI, PMIC, RTC, power key, watchdog, thermal, CPUfreq, reboot
+pinctrl-msm.ko
+pinctrl-sun.ko
+spmi-pmic-arb.ko
+qcom-spmi-pmic.ko
+pinctrl-spmi-gpio.ko
+nvmem_qcom-spmi-sdam.ko
+rtc-pm8xxx.ko
+qpnp-power-on.ko
+qcom_wdt_core.ko
+qcom-dload-mode.ko
+qcom-reboot-reason.ko
+qcom_tsens.ko
+qcom-cpufreq-hw.ko
+qcom-cpufreq-thermal.ko
+
+# Serial, I2C, SPI, GPI (needed for early console, PMIC/USB peripherals, recovery)
+msm_gpi.ko
+msm_geni_serial.ko
+i2c-msm-geni.ko
+spi-msm-geni.ko
+
+# UFS storage & inline crypto (Stage-1 rootfs / super mount)
+phy-qcom-ufs.ko
+phy-qcom-ufs-qmp-v4-sun.ko
+qcom_ice.ko
+ufshcd-crypto-qti.ko
+ufs-qcom.ko
+
+# USB / Type-C / EUD (Stage-1 recovery & fastbootd ADB)
+phy-generic.ko
+phy-msm-m31-eusb2.ko
+phy-msm-ssusb-qmp.ko
+repeater.ko
+repeater-qti-pmic-eusb2.ko
+redriver.ko
+nb7vpq904m.ko
+eud.ko
+qti_pmic_glink.ko
+altmode-glink.ko
+ucsi_qti_glink.ko
+dwc3-msm.ko
+
+# Oplus bootargs / OCDT project info (required by Stage-1 & Stage-2 Oplus drivers)
+oplusboot.ko
+oplus_ftm_mode.ko
+oplus_charger_present.ko
+buildvariant.ko
+cdt_integrity.ko
+oplus_boot_mode.ko
+oplus_project.ko

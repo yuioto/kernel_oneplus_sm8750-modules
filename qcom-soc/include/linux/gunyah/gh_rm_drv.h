@@ -249,7 +249,7 @@ struct gh_rm_notif_vm_exited_payload {
 	gh_vmid_t vmid;
 	u16 exit_type;
 	u32 exit_reason_size;
-	u32 exit_reason[0];
+	u32 exit_reason[];
 } __packed;
 
 struct gh_rm_notif_vm_shutdown_payload {
@@ -323,7 +323,7 @@ static inline int gh_arch_validate_vm_exited_notif(size_t payload_size,
 struct gh_rm_notif_vm_console_chars {
 	gh_vmid_t vmid;
 	u16 num_bytes;
-	u8 bytes[0];
+	u8 bytes[];
 } __packed;
 
 struct gh_vm_status {

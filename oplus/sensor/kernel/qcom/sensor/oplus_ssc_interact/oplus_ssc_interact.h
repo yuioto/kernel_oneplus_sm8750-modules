@@ -20,13 +20,14 @@
 #include <linux/param.h>
 #include <linux/notifier.h>
 
-#if IS_ENABLED(CONFIG_OPLUS_SENSOR_FB_QC)
 enum {
 	SCREEN_INIT = 0,
 	SCREEN_ON = 1,
 	SCREEN_OFF = 2,
 	SCREEN_LP = 3,
 };
+
+#if IS_ENABLED(CONFIG_OPLUS_SENSOR_FB_QC)
 extern void ssc_fb_set_screen_status(int status);
 #endif
 

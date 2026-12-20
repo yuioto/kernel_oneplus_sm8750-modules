@@ -84,7 +84,7 @@ static ssize_t red_max_lux_write_proc(struct file *file, const char __user *buf,
 
     *off += count;
 
-    strncpy(gdata->red_max_lux, page, PAD_ALS_NODE_LEN);
+    strscpy(gdata->red_max_lux, page, sizeof(gdata->red_max_lux));
 
     return count;
 }
@@ -141,7 +141,7 @@ static ssize_t white_max_lux_write_proc(struct file *file, const char __user *bu
 
     *off += count;
 
-    strncpy(gdata->white_max_lux, page, PAD_ALS_NODE_LEN);
+    strscpy(gdata->white_max_lux, page, sizeof(gdata->white_max_lux));
 
     return count;
 }
@@ -198,7 +198,7 @@ static ssize_t blue_max_lux_write_proc(struct file *file, const char __user *buf
 
     *off += count;
 
-    strncpy(gdata->blue_max_lux, page, PAD_ALS_NODE_LEN);
+    strscpy(gdata->blue_max_lux, page, sizeof(gdata->blue_max_lux));
 
     return count;
 }
@@ -255,7 +255,7 @@ static ssize_t green_max_lux_write_proc(struct file *file, const char __user *bu
 
     *off += count;
 
-    strncpy(gdata->green_max_lux, page, PAD_ALS_NODE_LEN);
+    strscpy(gdata->green_max_lux, page, sizeof(gdata->green_max_lux));
 
     return count;
 }
@@ -312,7 +312,7 @@ static ssize_t cali_coe_write_proc(struct file *file, const char __user *buf,
 
     *off += count;
 
-    strncpy(gdata->cali_coe, page, PAD_ALS_NODE_LEN);
+    strscpy(gdata->cali_coe, page, sizeof(gdata->cali_coe));
 
     return count;
 }
@@ -369,7 +369,7 @@ static ssize_t row_coe_write_proc(struct file *file, const char __user *buf,
 
     *off += count;
 
-    strncpy(gdata->row_coe, page, PAD_ALS_NODE_LEN);
+    strscpy(gdata->row_coe, page, sizeof(gdata->row_coe));
 
     return count;
 }
@@ -463,7 +463,7 @@ int pad_als_data_init(void)
     }
 
     gdata = data;
-    strncpy(gdata->row_coe, "110 110", PAD_ALS_NODE_LEN);
+    strscpy(gdata->row_coe, "110 110", sizeof(gdata->row_coe));
 
     if (gdata->proc_pad_als) {
         printk("proc_oplus_press has alread inited\n");

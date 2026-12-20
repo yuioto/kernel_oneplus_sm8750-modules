@@ -2057,14 +2057,14 @@ struct drm_panel *trikey_dev_get_panel(struct device_node *of_node, int panel_id
 		TRI_KEY_LOG("[oplus,dsi-display-dev] is missing, try to find [panel] node \n");
 		np = of_node;
 		TRI_KEY_LOG("np full name = %s \n", np->full_name);
-		strncpy(disp_node, "panel", sizeof("panel"));
+		strscpy(disp_node, "panel", sizeof(disp_node));
 	} else {
 		TRI_KEY_LOG("[oplus,dsi-display-dev] node found \n");
 		/* for primary panel */
 		if (!panel_id) {
-			strncpy(disp_node, "oplus,dsi-panel-primary", sizeof("oplus,dsi-panel-primary"));
+			strscpy(disp_node, "oplus,dsi-panel-primary", sizeof(disp_node));
 		} else {
-			strncpy(disp_node, "oplus,dsi-panel-secondary", sizeof("oplus,dsi-panel-secondary"));
+			strscpy(disp_node, "oplus,dsi-panel-secondary", sizeof(disp_node));
 		}
 	}
 	TRI_KEY_LOG("disp_node = %s \n", disp_node);
@@ -2123,7 +2123,7 @@ int oplus_hall_register_notifier(void)
 		g_the_chip->active_panel_sec = g_hall_dev->active_panel_sec;
 		if (g_the_chip->active_panel_sec) {
 			cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_SECONDARY,
-					PANEL_EVENT_NOTIFIER_CLIENT_TRI_STATE_KEY_FOR_SEC, g_the_chip->active_panel_sec,
+					PANEL_EVENT_NOTIFIER_CLIENT_TRI_STATE_KEY, g_the_chip->active_panel_sec,
 					&trikey_panel_notifier_callback, g_the_chip);
 			if (!cookie) {
 				TRI_KEY_LOG("Unable to register fb_notifier: %d\n", ret);
@@ -3028,8 +3028,7 @@ static void register_tri_key_dev_work(struct work_struct *work)
 	}
 
 	INIT_WORK(&chip->dwork, tri_key_dev_work);
-	hrtimer_init(&tri_key_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	tri_key_timer.function = tri_key_status_timeout;
+	hrtimer_setup(&tri_key_timer, tri_key_status_timeout, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	INIT_WORK(&tri_key_timeout_work, tri_key_timeout_work_func);
 /*get data when reboot*/
 	if (g_the_chip->threeaxis_hall_support) {

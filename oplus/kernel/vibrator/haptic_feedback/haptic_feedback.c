@@ -25,7 +25,7 @@
 #include <linux/platform_device.h>
 #endif
 #include "haptic_feedback.h"
-#include <soc/oplus/dft/kernel_fb.h>
+#include <kernel_fb.h>
 
 static struct oplus_haptic_track *g_haptic_track_chip;
 
@@ -128,10 +128,8 @@ static int oplus_haptic_event_payload_pack(struct haptic_fb_detail *fb_info)
 	len = strlen(chip->dcs_info->payload);
 
 	chip->dcs_info->type = 1;
-	strncpy(chip->dcs_info->log_tag, log_tag, MAX_HAPTIC_EVENT_TAG_LEN);
-	chip->dcs_info->log_tag[MAX_HAPTIC_EVENT_TAG_LEN - 1] = '\0';
-	strncpy(chip->dcs_info->event_id, event_id, MAX_HAPTIC_EVENT_ID_LEN);
-	chip->dcs_info->event_id[MAX_HAPTIC_EVENT_ID_LEN - 1] = '\0';
+	strscpy(chip->dcs_info->log_tag, log_tag, sizeof(chip->dcs_info->log_tag));
+	strscpy(chip->dcs_info->event_id, event_id, sizeof(chip->dcs_info->event_id));
 	chip->dcs_info->payload_length = len + 1;
 
 	return TRACK_CMD_ACK_OK;
@@ -250,7 +248,7 @@ int oplus_haptic_track_uvlo(uint32_t track_type, uint32_t reg_value, char *fail_
 
 	track_event->uvlo_mode_event.track_type = track_type;
 	track_event->uvlo_mode_event.reg_value = reg_value;
-	strncpy(track_event->uvlo_mode_event.fail_info, fail_info, MAX_FAIL_INFO_LEN - 1);
+	strscpy(track_event->uvlo_mode_event.fail_info, fail_info, sizeof(track_event->uvlo_mode_event.fail_info));
 	track_event->uvlo_mode_event.fail_info[MAX_FAIL_INFO_LEN - 1] = '\0';
 	track_event->uvlo_mode_event.uvlo_report_counts++;
 
@@ -274,7 +272,7 @@ int oplus_haptic_track_fre_cail(uint32_t track_type, uint32_t cali_data, uint32_
 	track_event->fre_event.track_type = track_type;
 	track_event->fre_event.cali_data = cali_data;
 	track_event->fre_event.result_flag = result_flag;
-	strncpy(track_event->fre_event.fail_info, fail_info, MAX_FAIL_INFO_LEN - 1);
+	strscpy(track_event->fre_event.fail_info, fail_info, sizeof(track_event->fre_event.fail_info));
 	track_event->fre_event.fail_info[MAX_FAIL_INFO_LEN - 1] = '\0';
 
 	schedule_delayed_work(&track_event->track_fre_cail_load_trigger_work, 0);
@@ -301,7 +299,7 @@ int oplus_haptic_track_mem_alloc_err(uint32_t track_type, uint32_t alloc_len, co
 
 	track_event->mem_event_que[que_rear].track_type = track_type;
 	track_event->mem_event_que[que_rear].alloc_len = alloc_len;
-	strncpy(track_event->mem_event_que[que_rear].fun_name, fun_name, MAX_FUN_NAME_LEN - 1);
+	strscpy(track_event->mem_event_que[que_rear].fun_name, fun_name, sizeof(track_event->mem_event_que[que_rear].fun_name));
 	track_event->mem_event_que[que_rear].fun_name[MAX_FUN_NAME_LEN - 1] = '\0';
 	track_event->que_rear++;
 
@@ -547,7 +545,7 @@ static ssize_t dev_fre_cail_track_store(struct device *dev, struct device_attrib
 		fre_cail_node.cali_data = cali_data;
 		fre_cail_node.result_flag = result_flag;
 		memset(fre_cail_node.fail_info, 0, MAX_FAIL_INFO_LEN);
-		strncpy(fre_cail_node.fail_info, fail_info, MAX_FAIL_INFO_LEN - 1);
+		strscpy(fre_cail_node.fail_info, fail_info, sizeof(fre_cail_node.fail_info));
 		fre_cail_node.fail_info[MAX_FAIL_INFO_LEN - 1] = '\0';
 	}
 
@@ -598,7 +596,7 @@ static ssize_t dev_uvlo_mode_track_store(struct device *dev, struct device_attri
 		uvlo_mode_node.track_type = track_type;
 		uvlo_mode_node.reg_value = reg_value;
 		memset(uvlo_mode_node.fail_info, 0, MAX_FAIL_INFO_LEN);
-		strncpy(uvlo_mode_node.fail_info, fail_info, MAX_FAIL_INFO_LEN - 1);
+		strscpy(uvlo_mode_node.fail_info, fail_info, sizeof(uvlo_mode_node.fail_info));
 		uvlo_mode_node.fail_info[MAX_FAIL_INFO_LEN - 1] = '\0';
 	}
 
