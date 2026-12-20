@@ -166,10 +166,13 @@ sys_load = topo_sort(sys_set, [])
 vboot_load = topo_sort(vboot_set, seed_vboot)
 vdlkm_load = topo_sort(vdlkm_set, [])
 
-# Verify zero vendor_boot -> vendor_dlkm cross-dependencies
+# Verify Stage-1 vendor_boot is strictly self-contained (zero deps on vendor_dlkm or system_dlkm,
+# because first_stage_init loads vendor_boot before /system or /vendor_dlkm are mounted).
 for m in vboot_load:
-    bad = [d for d in deps[m] if d in vdlkm_set]
-    assert not bad, f"vendor_boot module {m} depends on vendor_dlkm modules {bad}"
+    bad_vdlkm = [d for d in deps[m] if d in vdlkm_set]
+    assert not bad_vdlkm, f"vendor_boot module {m} depends on vendor_dlkm modules {bad_vdlkm}"
+    bad_sys = [d for d in deps[m] if d in sys_set]
+    assert not bad_sys, f"vendor_boot module {m} depends on system_dlkm modules {bad_sys}"
 
 for part, src_dir, load_list in [
     ("system_dlkm", sys_dir, sys_load),
@@ -203,25 +206,24 @@ for part in system_dlkm vendor_boot vendor_dlkm; do
   cp -f "$DIST/$part/lib/modules/modules.order" "$PMOD/modules.order"
   cp -f "$KOUT/modules.builtin" "$PMOD/modules.builtin" 2>/dev/null || touch "$PMOD/modules.builtin"
   cp -f "$KOUT/modules.builtin.modinfo" "$PMOD/modules.builtin.modinfo" 2>/dev/null || touch "$PMOD/modules.builtin.modinfo"
-  if [[ "$part" == "vendor_boot" ]]; then
-    mkdir -p "$PMOD/sys_ref"
-    cp -f "$DIST/system_dlkm/lib/modules/"*.ko "$PMOD/sys_ref/"
-  elif [[ "$part" == "vendor_dlkm" ]]; then
+  if [[ "$part" == "vendor_dlkm" ]]; then
     mkdir -p "$PMOD/sys_ref" "$PMOD/vboot_ref"
     cp -f "$DIST/system_dlkm/lib/modules/"*.ko "$PMOD/sys_ref/"
     cp -f "$DIST/vendor_boot/lib/modules/"*.ko "$PMOD/vboot_ref/"
   fi
   "$DEPMOD" -a -b "$PSTAGE" -F "$KOUT/System.map" "$KREL"
-  python3 - "$part" "$PMOD/modules.dep" "$DIST/$part/lib/modules/modules.dep" <<'PY'
+  python3 - "$part" "$PMOD" "$DIST/$part/lib/modules" <<'PY'
 import pathlib, sys
-part, src, dst = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+part, pmod, dst_dir = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
 prefix = {
     "system_dlkm": "/system/lib/modules/",
     "vendor_boot": "/lib/modules/",
     "vendor_dlkm": "/vendor/lib/modules/",
 }[part]
+own_mods = {p.stem.replace("-", "_") for p in dst_dir.glob("*.ko")}
+
 out = []
-for line in src.read_text().splitlines():
+for line in (pmod / "modules.dep").read_text().splitlines():
     if not line.strip() or line.startswith("sys_ref/") or line.startswith("vboot_ref/"):
         continue
     lhs, rhs = line.split(":", 1)
@@ -230,16 +232,29 @@ for line in src.read_text().splitlines():
     for tok in rhs.split():
         name = pathlib.Path(tok.strip()).name
         if tok.startswith("sys_ref/"):
+            assert part != "vendor_boot", f"vendor_boot depmod leaked system_dlkm dep: {line}"
             d_out.append("/system/lib/modules/" + name)
         elif tok.startswith("vboot_ref/"):
             d_out.append("/lib/modules/" + name)
         else:
             d_out.append(prefix + name)
     out.append(f"{lhs_out}: {' '.join(d_out)}".rstrip())
-dst.write_text("\n".join(out) + "\n")
+(dst_dir / "modules.dep").write_text("\n".join(out) + "\n")
+
+# Filter modules.alias and modules.softdep to only modules belonging to this partition
+for meta in ("modules.alias", "modules.softdep"):
+    kept = []
+    for line in (pmod / meta).read_text().splitlines():
+        if not line.strip() or line.startswith("#"):
+            kept.append(line)
+            continue
+        toks = line.split()
+        # alias <pattern> <modname> | softdep <modname> ...
+        mod = toks[-1] if meta == "modules.alias" else (toks[1] if len(toks) > 1 else "")
+        if mod.replace("-", "_") in own_mods:
+            kept.append(line)
+    (dst_dir / meta).write_text("\n".join(kept) + "\n")
 PY
-  cp -f "$PMOD/modules.alias" "$DIST/$part/lib/modules/modules.alias"
-  cp -f "$PMOD/modules.softdep" "$DIST/$part/lib/modules/modules.softdep"
   rm -rf "$PSTAGE"
 done
 

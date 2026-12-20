@@ -6,7 +6,14 @@
 set -euo pipefail
 umask 022
 
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/common.sh"
+
+for req_var in DTC FDTOVERLAY; do
+  if [[ -z "${!req_var:-}" || ! -x "${!req_var}" ]]; then
+    echo "ERROR: $req_var not found. Install dtc/fdtoverlay or set KBT_BIN/OPLUS_HOST_REF." >&2
+    exit 1
+  fi
+done
 
 mkdir -p "$DTBOUT/base" "$DTBOUT/soc" "$DTBOUT/board" "$DTBOUT/merged"
 
@@ -59,7 +66,6 @@ compile_dts "$DT/qcom/sun-v2.dts" "$DTBOUT/base/sun-v2.dtb"
 echo "==> [2/5] Compiling SoC-level techpack overlays"
 SOC_COMMON_OVERLAYS=(
   "$MODS/qcom/opensource/audio-devicetree/sun-audio.dts:sun-audio.dtbo"
-  "$MODS/qcom/opensource/camera-devicetree/sun-camera.dts:sun-camera.dtbo"
   "$MODS/qcom/opensource/data-devicetree/sun-ipa.dts:sun-ipa.dtbo"
   "$MODS/qcom/opensource/display-devicetree/display/sun-sde.dts:sun-sde.dtbo"
   "$MODS/qcom/opensource/dsp-devicetree/sun/sun-dsp.dts:sun-dsp.dtbo"
@@ -87,20 +93,25 @@ for item in "${SOC_COMMON_OVERLAYS[@]}" "${SOC_V1_OVERLAYS[@]}" "${SOC_V2_OVERLA
 done
 
 echo "==> [3/5] Compiling hummer-24811 board overlays (T0/retail & EVB)"
-BOARD_COMMON_OVERLAYS=(
-  "$DT/oplus/hummer-24811-sun-overlay.dts:hummer-24811-sun-overlay.dtbo"
-  "$MODS/qcom/opensource/display-devicetree/oplus/hummer-24811-display-sun-overlay.dts:hummer-24811-display-sun-overlay.dtbo"
-  "$MODS/qcom/opensource/audio-devicetree/oplus/hummer-24811-audio-sun-overlay.dts:hummer-24811-audio-sun-overlay.dtbo"
+# Generic QCOM board overlays precede Oplus hummer-24811 overlays so device-specific
+# properties always take precedence; hummer-24811-sun-overlay.dtbo is passed as the
+# fdtoverlaymerge base (-i) so root metadata (model, compatible, board-id, project-id)
+# stays authoritative for Qualcomm ABL DTBO selection.
+BOARD_BASE_OVERLAY="$DT/oplus/hummer-24811-sun-overlay.dts:hummer-24811-sun-overlay.dtbo"
+BOARD_QCOM_OVERLAYS=(
   "$MODS/qcom/opensource/bt-devicetree/sun-peach-bt-v8.dts:sun-peach-bt-v8.dtbo"
-  "$MODS/qcom/opensource/wlan/wlan-devicetree/oplus/hummer_sun-peach-cnss-v8-overlay.dts:hummer_sun-peach-cnss-v8-overlay.dtbo"
   "$MODS/qcom/opensource/mm-devicetree/sun-mm-mtp-v8-overlay.dts:sun-mm-mtp-v8-overlay.dtbo"
   "$MODS/qcom/opensource/eSE-devicetree/sun-ese-mtp.dts:sun-ese-mtp.dtbo"
-  "$MODS/qcom/opensource/eSE-devicetree/sun-v2-ese-mtp.dts:sun-v2-ese-mtp.dtbo"
+)
+BOARD_OPLUS_OVERLAYS=(
+  "$MODS/qcom/opensource/display-devicetree/oplus/hummer-24811-display-sun-overlay.dts:hummer-24811-display-sun-overlay.dtbo"
+  "$MODS/qcom/opensource/audio-devicetree/oplus/hummer-24811-audio-sun-overlay.dts:hummer-24811-audio-sun-overlay.dtbo"
+  "$MODS/qcom/opensource/wlan/wlan-devicetree/oplus/hummer_sun-peach-cnss-v8-overlay.dts:hummer_sun-peach-cnss-v8-overlay.dtbo"
 )
 BOARD_CAM_T0="$MODS/qcom/opensource/camera-devicetree/oplus/hummer-camera-overlay-T0.dts:hummer-camera-overlay-T0.dtbo"
 BOARD_CAM_EVB="$MODS/qcom/opensource/camera-devicetree/oplus/hummer-camera-overlay-evb.dts:hummer-camera-overlay-evb.dtbo"
 
-for item in "${BOARD_COMMON_OVERLAYS[@]}" "$BOARD_CAM_T0" "$BOARD_CAM_EVB"; do
+for item in "$BOARD_BASE_OVERLAY" "${BOARD_QCOM_OVERLAYS[@]}" "${BOARD_OPLUS_OVERLAYS[@]}" "$BOARD_CAM_T0" "$BOARD_CAM_EVB"; do
   src="${item%%:*}"
   outname="${item##*:}"
   parent="$(dirname "$(dirname "$src")")"
@@ -124,7 +135,7 @@ done
 cat "$DTBOUT/merged/sun-soc.dtb" "$DTBOUT/merged/sun-v2-soc.dtb" > "$DTBOUT/merged/dtb.img"
 
 BOARD_TAIL=()
-for item in "${BOARD_COMMON_OVERLAYS[@]:1}"; do
+for item in "${BOARD_QCOM_OVERLAYS[@]}" "${BOARD_OPLUS_OVERLAYS[@]}"; do
   BOARD_TAIL+=("$DTBOUT/board/${item##*:}")
 done
 
@@ -132,19 +143,40 @@ if [[ -n "$FDTOVERLAYMERGE" && -x "$FDTOVERLAYMERGE" ]]; then
   "$FDTOVERLAYMERGE" \
     -i "$DTBOUT/board/hummer-24811-sun-overlay.dtbo" \
     -o "$DTBOUT/merged/hummer-24811-T0.dtbo" \
-    "$DTBOUT/board/hummer-camera-overlay-T0.dtbo" "${BOARD_TAIL[@]}"
+    "${BOARD_TAIL[@]}" "$DTBOUT/board/hummer-camera-overlay-T0.dtbo"
 
   "$FDTOVERLAYMERGE" \
     -i "$DTBOUT/board/hummer-24811-sun-overlay.dtbo" \
     -o "$DTBOUT/merged/hummer-24811-evb.dtbo" \
-    "$DTBOUT/board/hummer-camera-overlay-evb.dtbo" "${BOARD_TAIL[@]}"
+    "${BOARD_TAIL[@]}" "$DTBOUT/board/hummer-camera-overlay-evb.dtbo"
+
+  # Narrow oplus,hw-id per hardware revision matching camera-overlay-T0 vs EVB
+  if [[ -n "$FDTPUT" && -x "$FDTPUT" ]]; then
+    "$FDTPUT" -t x "$DTBOUT/merged/hummer-24811-T0.dtbo"  / oplus,hw-id 10 11 18 19 20 21 28
+    "$FDTPUT" -t x "$DTBOUT/merged/hummer-24811-evb.dtbo" / oplus,hw-id 08 09 0a
+  fi
+
+  # Verify merged DTBO root metadata required for Qualcomm ABL board matching
+  if [[ -n "$FDTGET" && -x "$FDTGET" ]]; then
+    for dtbo in "$DTBOUT/merged/hummer-24811-T0.dtbo" "$DTBOUT/merged/hummer-24811-evb.dtbo"; do
+      m="$("$FDTGET" "$dtbo" / model)"
+      c="$("$FDTGET" "$dtbo" / compatible)"
+      b="$("$FDTGET" -t x "$dtbo" / qcom,board-id)"
+      p="$("$FDTGET" -t x "$dtbo" / oplus,project-id)"
+      [[ "$m" == *"hummer"* ]]       || { echo "ERROR: $dtbo bad model: $m" >&2; exit 1; }
+      [[ "$c" == *"qcom,sun-mtp"* ]] || { echo "ERROR: $dtbo bad compatible: $c" >&2; exit 1; }
+      [[ "$c" != *"qcom, "* ]]       || { echo "ERROR: $dtbo whitespace typo in compatible: $c" >&2; exit 1; }
+      [[ "$b" == "40008 0" ]]        || { echo "ERROR: $dtbo bad qcom,board-id: $b" >&2; exit 1; }
+      [[ "$p" == "60eb" ]]           || { echo "ERROR: $dtbo bad oplus,project-id: $p" >&2; exit 1; }
+    done
+  fi
 
   # Verify merged single DTBO applies cleanly onto both sun and sun-v2 SoC DTBs
   "$FDTOVERLAY" -i "$DTBOUT/merged/sun-soc.dtb"    -o "$DTBOUT/merged/sun-hummer-24811.dtb"    "$DTBOUT/merged/hummer-24811-T0.dtbo"
   "$FDTOVERLAY" -i "$DTBOUT/merged/sun-v2-soc.dtb" -o "$DTBOUT/merged/sun-v2-hummer-24811.dtb" "$DTBOUT/merged/hummer-24811-T0.dtbo"
 else
-  "$FDTOVERLAY" -i "$DTBOUT/merged/sun-soc.dtb"    -o "$DTBOUT/merged/sun-hummer-24811.dtb"    "$DTBOUT/board/hummer-24811-sun-overlay.dtbo" "$DTBOUT/board/hummer-camera-overlay-T0.dtbo" "${BOARD_TAIL[@]}"
-  "$FDTOVERLAY" -i "$DTBOUT/merged/sun-v2-soc.dtb" -o "$DTBOUT/merged/sun-v2-hummer-24811.dtb" "$DTBOUT/board/hummer-24811-sun-overlay.dtbo" "$DTBOUT/board/hummer-camera-overlay-T0.dtbo" "${BOARD_TAIL[@]}"
+  "$FDTOVERLAY" -i "$DTBOUT/merged/sun-soc.dtb"    -o "$DTBOUT/merged/sun-hummer-24811.dtb"    "${BOARD_TAIL[@]}" "$DTBOUT/board/hummer-24811-sun-overlay.dtbo" "$DTBOUT/board/hummer-camera-overlay-T0.dtbo"
+  "$FDTOVERLAY" -i "$DTBOUT/merged/sun-v2-soc.dtb" -o "$DTBOUT/merged/sun-v2-hummer-24811.dtb" "${BOARD_TAIL[@]}" "$DTBOUT/board/hummer-24811-sun-overlay.dtbo" "$DTBOUT/board/hummer-camera-overlay-T0.dtbo"
 fi
 
 echo "==> [5/5] Packing Android dtbo.img (page_size=4096)"

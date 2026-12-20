@@ -55,9 +55,13 @@ if [[ -d "$CLANG_BIN" ]]; then
   export LIBCLANG_PATH="${LIBCLANG_PATH:-$PREBUILTS/clang-r596125/lib}"
 fi
 
-CLANG="${CLANG:-$(command -v clang)}"
-LLVM_STRIP="${LLVM_STRIP:-$(command -v llvm-strip)}"
-DEPMOD="${DEPMOD:-$(command -v depmod)}"
+CLANG="${CLANG:-$(command -v clang || true)}"
+LLVM_STRIP="${LLVM_STRIP:-$(command -v llvm-strip || true)}"
+DEPMOD="${DEPMOD:-$(command -v depmod || true)}"
+if [[ -z "$CLANG" || ! -x "$CLANG" ]]; then
+  echo "ERROR: clang not found. Place ACK prebuilt clang-r596125 under \$PREBUILTS/clang-r596125 or set CLANG_BIN/CLANG." >&2
+  exit 1
+fi
 CCACHE_BIN="$(command -v ccache || true)"
 if [[ -n "$CCACHE_BIN" && "${USE_CCACHE:-1}" == "1" ]]; then
   export CCACHE_DIR
@@ -70,16 +74,42 @@ fi
 # OOT modules allow harmless legacy warnings while blocking pointer, implicit-decl, and bounds bugs.
 KCFLAGS_OOT="${KCFLAGS_OOT:--Wno-error -Werror=incompatible-pointer-types -Werror=implicit-function-declaration -Werror=array-bounds}"
 
-# Prefer Android DTC 1.6.0 / fdtoverlaymerge / mkdtboimg from kernel build tools if present.
-OPLUS_HOST_REF="/home/yuioto/Documents/agy/pkr110-lineages/oneplusoss_sm8750"
-DTC="${DTC:-$OPLUS_HOST_REF/device/qcom/sun-kernel/host/bin/dtc}"
-[[ -x "$DTC" ]] || DTC="$(command -v dtc)"
+# Prefer Android DTC 1.6.0 / fdtoverlay / fdtoverlaymerge / mkdtboimg from AOSP
+# kernel-build-tools (or an optional OPLUS_HOST_REF tree) before falling back to PATH.
+KBT_BIN="${KBT_BIN:-$PREBUILTS/kernel-build-tools/linux-x86/bin}"
+OPLUS_HOST_REF="${OPLUS_HOST_REF:-}"
 
-FDTOVERLAY="${FDTOVERLAY:-$OPLUS_HOST_REF/kernel_platform/out/msm-kernel-sun-perf/host/bin/fdtoverlay}"
-[[ -x "$FDTOVERLAY" ]] || FDTOVERLAY="$(command -v fdtoverlay)"
+_find_tool() {
+  local cur="$1"; shift
+  if [[ -n "$cur" && -x "$cur" ]]; then
+    echo "$cur"; return 0
+  fi
+  local cand
+  for cand in "$@"; do
+    [[ -n "$cand" && -x "$cand" ]] && { echo "$cand"; return 0; }
+  done
+  return 1
+}
 
-FDTOVERLAYMERGE="${FDTOVERLAYMERGE:-$OPLUS_HOST_REF/kernel_platform/out/msm-kernel-sun-perf/host/bin/fdtoverlaymerge}"
-[[ -x "$FDTOVERLAYMERGE" ]] || FDTOVERLAYMERGE="$(command -v fdtoverlaymerge || true)"
+DTC="$(_find_tool "${DTC:-}" \
+  "$KBT_BIN/dtc" \
+  "${OPLUS_HOST_REF:+$OPLUS_HOST_REF/device/qcom/sun-kernel/host/bin/dtc}" \
+  "$(command -v dtc || true)" || true)"
 
-MKDTBOIMG="${MKDTBOIMG:-$OPLUS_HOST_REF/kernel_platform/prebuilts/kernel-build-tools/linux-x86/bin/mkdtboimg}"
-[[ -x "$MKDTBOIMG" ]] || MKDTBOIMG="$(command -v mkdtboimg || true)"
+FDTOVERLAY="$(_find_tool "${FDTOVERLAY:-}" \
+  "$KBT_BIN/fdtoverlay" \
+  "${OPLUS_HOST_REF:+$OPLUS_HOST_REF/kernel_platform/out/msm-kernel-sun-perf/host/bin/fdtoverlay}" \
+  "$(command -v fdtoverlay || true)" || true)"
+
+FDTOVERLAYMERGE="$(_find_tool "${FDTOVERLAYMERGE:-}" \
+  "$KBT_BIN/fdtoverlaymerge" \
+  "${OPLUS_HOST_REF:+$OPLUS_HOST_REF/kernel_platform/out/msm-kernel-sun-perf/host/bin/fdtoverlaymerge}" \
+  "$(command -v fdtoverlaymerge || true)" || true)"
+
+MKDTBOIMG="$(_find_tool "${MKDTBOIMG:-}" \
+  "$KBT_BIN/mkdtboimg" \
+  "${OPLUS_HOST_REF:+$OPLUS_HOST_REF/kernel_platform/prebuilts/kernel-build-tools/linux-x86/bin/mkdtboimg}" \
+  "$(command -v mkdtboimg || true)" || true)"
+
+FDTGET="${FDTGET:-$(command -v fdtget || true)}"
+FDTPUT="${FDTPUT:-$(command -v fdtput || true)}"
