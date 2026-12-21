@@ -709,6 +709,7 @@ int dp_drm_bridge_init(void *data, struct drm_encoder *encoder,
 	rc = display->request_irq(display);
 	if (rc) {
 		DP_ERR("request_irq failed, rc=%d\n", rc);
+		drm_bridge_remove(&bridge->base);
 		goto error;
 	}
 
@@ -727,8 +728,10 @@ void dp_drm_bridge_deinit(void *data)
 	struct dp_display *display = data;
 	struct dp_bridge *bridge = display->bridge;
 
-	if (bridge)
+	if (bridge) {
 		drm_bridge_remove(&bridge->base);
+		display->bridge = NULL;
+	}
 }
 
 enum drm_mode_status dp_connector_mode_valid(struct drm_connector *connector,
