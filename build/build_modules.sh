@@ -165,6 +165,7 @@ run_kbuild 23 "qcacld-3.0 (qca_cld3_peach_v2)" \
   KCFLAGS="$KCFLAGS_OOT" \
   WLAN_ROOT="$MODS/qcom/opensource/wlan/qcacld-3.0" \
   MODNAME=qca_cld3_peach_v2 \
+  CHIP_NAME=peach_v2 \
   WLAN_PROFILE=sun_gki_peach-v2 \
   WLAN_CFG_OVERRIDE="CONFIG_QCA_CLD_WLAN=m"
 
