@@ -1943,6 +1943,9 @@ static const struct file_operations fops = {
 	.poll               = drm_poll,
 	.read               = drm_read,
 	.mmap               = msm_gem_mmap,
+	/* Linux 7.3 drm_open_helper() requires FOP_UNSIGNED_OFFSET on DRM fops */
+	/* https://android.googlesource.com/kernel/common/+/refs/heads/android18-7.3/drivers/gpu/drm/drm_file.c */
+	.fop_flags          = FOP_UNSIGNED_OFFSET,
 };
 
 static struct drm_driver msm_driver = {

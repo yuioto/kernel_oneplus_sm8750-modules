@@ -105,11 +105,11 @@ static void oplus_tp_panel_power_off_rst(struct dsi_panel *panel)
 		if ((is_pd_with_guesture == true) && !panel_esd_check_failed) {
 			OPLUS_DSI_INFO("[TP] notify touch driver to set reset high, when tp gesture is enable.\n");
 			/* oplus_panel_event_notify_for_touch(panel, LCD_CTL_RST_ON); */
-			gpio_set_value(panel->reset_config.reset_gpio, 1);
+			gpio_set_value_cansleep(panel->reset_config.reset_gpio, 1);
 		} else {
 			OPLUS_DSI_INFO("[TP] notify touch driver to set reset low and disable tp irq, when tp gesture is disable.\n");
 			/* oplus_panel_event_notify_for_touch(panel, LCD_CTL_RST_OFF); */
-			gpio_set_value(panel->reset_config.reset_gpio, 0);
+			gpio_set_value_cansleep(panel->reset_config.reset_gpio, 0);
 			if(panel->oplus_panel.bl_ic_ktz8868_used) {
 				oplus_bl_ic_ktz8868_power_off(panel);
 			}
@@ -121,7 +121,7 @@ static void oplus_tp_panel_power_off_rst(struct dsi_panel *panel)
 		OPLUS_DSI_INFO("read oplus,mipi-reset-enable success.\n");
 		usleep_range(10*1000, (10*1000)+100);
 		}
-		gpio_set_value(panel->reset_config.reset_gpio, 0);
+		gpio_set_value_cansleep(panel->reset_config.reset_gpio, 0);
 	}
 }
 

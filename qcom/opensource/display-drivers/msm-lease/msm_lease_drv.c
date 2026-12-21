@@ -1015,8 +1015,10 @@ static const struct file_operations msm_lease_fops = {
 	.compat_ioctl       = msm_lease_compat_ioctl,
 	.poll               = drm_poll,
 	.read               = drm_read,
-	.llseek             = no_llseek,
 	.mmap               = msm_lease_mmap,
+	/* Linux 7.3 drm_open_helper() requires FOP_UNSIGNED_OFFSET on DRM fops */
+	/* https://android.googlesource.com/kernel/common/+/refs/heads/android18-7.3/drivers/gpu/drm/drm_file.c */
+	.fop_flags          = FOP_UNSIGNED_OFFSET,
 };
 
 static int msm_lease_notifier(struct notifier_block *nb, unsigned long action, void *data)

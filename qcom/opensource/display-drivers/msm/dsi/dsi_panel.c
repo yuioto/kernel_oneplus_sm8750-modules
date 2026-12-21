@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
 #include <linux/of_gpio.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/pwm.h>
@@ -162,6 +163,21 @@ static int dsi_panel_gpio_request(struct dsi_panel *panel)
 
 	if (gpio_is_valid(r_config->reset_gpio)) {
 		rc = gpio_request(r_config->reset_gpio, "reset_gpio");
+		/* Fallback to gpio-shared-proxy when Linux 7.3 gpiolib-shared claims multi-panel reset GPIO */
+		if (rc == -EBUSY && panel->parent && panel->panel_of_node) {
+			const char *con_id = !strcmp(panel->type, "primary") ?
+				"qcom,platform-reset" : "qcom,platform-sec-reset";
+			struct gpio_desc *desc = devm_fwnode_gpiod_get_index(
+				panel->parent, of_fwnode_handle(panel->panel_of_node),
+				con_id, 0, GPIOD_ASIS, "reset_gpio");
+			if (!IS_ERR(desc)) {
+				r_config->reset_gpiod = desc;
+				r_config->reset_gpio = desc_to_gpio(desc);
+				rc = 0;
+			} else {
+				rc = PTR_ERR(desc);
+			}
+		}
 		if (rc) {
 			DSI_ERR("request for reset_gpio failed, rc=%d\n", rc);
 #if defined(CONFIG_PXLW_IRIS)
@@ -221,8 +237,12 @@ error_release_disp_en:
 	if (gpio_is_valid(r_config->disp_en_gpio))
 		gpio_free(r_config->disp_en_gpio);
 error_release_reset:
-	if (gpio_is_valid(r_config->reset_gpio))
+	if (r_config->reset_gpiod) {
+		devm_gpiod_put(panel->parent, r_config->reset_gpiod);
+		r_config->reset_gpiod = NULL;
+	} else if (gpio_is_valid(r_config->reset_gpio)) {
 		gpio_free(r_config->reset_gpio);
+	}
 error:
 	return rc;
 }
@@ -232,8 +252,12 @@ static int dsi_panel_gpio_release(struct dsi_panel *panel)
 	int rc = 0;
 	struct dsi_panel_reset_config *r_config = &panel->reset_config;
 
-	if (gpio_is_valid(r_config->reset_gpio))
+	if (r_config->reset_gpiod) {
+		devm_gpiod_put(panel->parent, r_config->reset_gpiod);
+		r_config->reset_gpiod = NULL;
+	} else if (gpio_is_valid(r_config->reset_gpio)) {
 		gpio_free(r_config->reset_gpio);
+	}
 
 	if (gpio_is_valid(r_config->disp_en_gpio))
 		gpio_free(r_config->disp_en_gpio);
@@ -261,7 +285,7 @@ static int dsi_panel_trigger_esd_attack_sub(int reset_gpio)
 		return -EINVAL;
 	}
 
-	gpio_set_value(reset_gpio, 0);
+	gpio_set_value_cansleep(reset_gpio, 0);
 
 	SDE_EVT32(SDE_EVTLOG_FUNC_CASE1);
 	DSI_INFO("GPIO pulled low to simulate ESD\n");
@@ -363,7 +387,7 @@ static int dsi_panel_reset(struct dsi_panel *panel)
 	}
 
 	for (i = 0; i < r_config->count; i++) {
-		gpio_set_value(r_config->reset_gpio,
+		gpio_set_value_cansleep(r_config->reset_gpio,
 			       r_config->sequence[i].level);
 
 
@@ -542,7 +566,7 @@ static int dsi_panel_power_off(struct dsi_panel *panel)
 		}
 	}
 #else /* OPLUS_FEATURE_TP_BASIC */
-		gpio_set_value(panel->reset_config.reset_gpio, 0);
+		gpio_set_value_cansleep(panel->reset_config.reset_gpio, 0);
 #endif /* OPLUS_FEATURE_TP_BASIC */
 
 	if (gpio_is_valid(panel->reset_config.lcd_mode_sel_gpio))

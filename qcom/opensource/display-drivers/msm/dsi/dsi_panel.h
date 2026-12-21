@@ -188,6 +188,7 @@ struct dsi_panel_reset_config {
 	u32 count;
 
 	int reset_gpio;
+	struct gpio_desc *reset_gpiod;
 	int disp_en_gpio;
 	int lcd_mode_sel_gpio;
 	u32 mode_sel_state;

@@ -24,7 +24,8 @@
 #define CONFIG_GKI_DISPLAY 1
 #define CONFIG_MSM_EXT_DISPLAY 1
 #define CONFIG_HDCP_QSEECOM 1
-#define CONFIG_DRM_SDE_VM 1
+/* Disabled: AOSP 7.3 uses upstream gunyah without Qualcomm gh_mem_notifier/gh_msgq TVM handoff */
+/* #undef CONFIG_DRM_SDE_VM */
 #define CONFIG_QTI_HW_FENCE 1
 #define CONFIG_QCOM_SPEC_SYNC 1
 #define CONFIG_QCOM_WCD939X_I2C 1

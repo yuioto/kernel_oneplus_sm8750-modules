@@ -772,9 +772,9 @@ int oplus_panel_enable_gpio(struct dsi_panel *panel, const char *gipo_name, bool
 			rc = gpio_direction_output(gpio_cfg->panel_gpio1, 1);
 			if (rc)
 				OPLUS_DSI_ERR("unable to set dir for panel_gpio1 rc=%d\n", rc);
-			gpio_set_value(gpio_cfg->panel_gpio1, 1);
+			gpio_set_value_cansleep(gpio_cfg->panel_gpio1, 1);
 		} else {
-			gpio_set_value(gpio_cfg->panel_gpio1, 0);
+			gpio_set_value_cansleep(gpio_cfg->panel_gpio1, 0);
 		}
 	} else if (!strcmp(gipo_name, "panel_gpio2")
 			&& gpio_is_valid(gpio_cfg->panel_gpio2)) {
@@ -782,9 +782,9 @@ int oplus_panel_enable_gpio(struct dsi_panel *panel, const char *gipo_name, bool
 			rc = gpio_direction_output(gpio_cfg->panel_gpio2, 1);
 			if (rc)
 				OPLUS_DSI_ERR("unable to set dir for panel_gpio2 rc=%d\n", rc);
-			gpio_set_value(gpio_cfg->panel_gpio2, 1);
+			gpio_set_value_cansleep(gpio_cfg->panel_gpio2, 1);
 		} else {
-			gpio_set_value(gpio_cfg->panel_gpio2, 0);
+			gpio_set_value_cansleep(gpio_cfg->panel_gpio2, 0);
 		}
 	} else if (!strcmp(gipo_name, "panel_gpio3")
 			&& gpio_is_valid(gpio_cfg->panel_gpio3)) {
@@ -792,9 +792,9 @@ int oplus_panel_enable_gpio(struct dsi_panel *panel, const char *gipo_name, bool
 			rc = gpio_direction_output(gpio_cfg->panel_gpio3, 1);
 			if (rc)
 				OPLUS_DSI_ERR("unable to set dir for panel_gpio3 rc=%d\n", rc);
-			gpio_set_value(gpio_cfg->panel_gpio3, 1);
+			gpio_set_value_cansleep(gpio_cfg->panel_gpio3, 1);
 		} else {
-			gpio_set_value(gpio_cfg->panel_gpio3, 0);
+			gpio_set_value_cansleep(gpio_cfg->panel_gpio3, 0);
 		}
 	} else if (!strcmp(gipo_name, "pmic_gpio")
 			&& gpio_is_valid(gpio_cfg->pmic_gpio)) {
@@ -802,9 +802,9 @@ int oplus_panel_enable_gpio(struct dsi_panel *panel, const char *gipo_name, bool
 			rc = gpio_direction_output(gpio_cfg->pmic_gpio, 1);
 			if (rc)
 				OPLUS_DSI_ERR("unable to set dir for pmic_gpio rc=%d\n", rc);
-			gpio_set_value(gpio_cfg->pmic_gpio, 1);
+			gpio_set_value_cansleep(gpio_cfg->pmic_gpio, 1);
 		} else {
-			gpio_set_value(gpio_cfg->pmic_gpio, 0);
+			gpio_set_value_cansleep(gpio_cfg->pmic_gpio, 0);
 		}
 	} else {
 		OPLUS_DSI_ERR("Invalid gpio name or gpio_is_invalid\n");
