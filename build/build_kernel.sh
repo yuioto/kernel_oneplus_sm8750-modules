@@ -22,12 +22,16 @@ make -j"$JOBS" -C "$KSRC" O="$KOUT" \
   ARCH=arm64 LLVM=1 LLVM_IAS=1 \
   gki_defconfig
 
-# Keep core CONFIG_WERROR=y untouched; use ThinLTO + disable BTF so ARM64 image_size < 39 MiB (ABL limit).
+# Keep core CONFIG_WERROR=y untouched; use ThinLTO + disable BTF so ARM64 image_size < 39 MiB (ABL limit),
+# and enable C Android Binder IPC/binderfs (gki_defconfig enables Rust Binder which needs extra Kconfig).
 "$KSRC/scripts/config" --file "$KOUT/.config" \
   -e LTO_CLANG_THIN \
   -d LTO_CLANG_FULL \
   -d DEBUG_INFO_BTF \
-  -d DEBUG_INFO_BTF_MODULES
+  -d DEBUG_INFO_BTF_MODULES \
+  -e ANDROID_BINDER_IPC \
+  -e ANDROID_BINDERFS \
+  --set-str ANDROID_BINDER_DEVICES "binder,hwbinder,vndbinder"
 
 make -j"$JOBS" -C "$KSRC" O="$KOUT" \
   ARCH=arm64 LLVM=1 LLVM_IAS=1 \
