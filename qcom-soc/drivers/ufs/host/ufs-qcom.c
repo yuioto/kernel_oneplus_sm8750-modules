@@ -956,7 +956,7 @@ static int ufs_qcom_host_reset(struct ufs_hba *hba)
 {
 	int ret = 0;
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-	bool reenable_intr;
+	bool reenable_intr = false;
 
 	host->reset_in_progress = true;
 
@@ -994,8 +994,6 @@ static int ufs_qcom_host_reset(struct ufs_hba *hba)
 			goto out;
 		}
 
-		if (reenable_intr)
-			ufshcd_enable_irq(hba);
 		goto out;
 	} else {
 		/*
@@ -1034,10 +1032,9 @@ static int ufs_qcom_host_reset(struct ufs_hba *hba)
 
 	usleep_range(1000, 1100);
 
+out:
 	if (reenable_intr)
 		ufshcd_enable_irq(hba);
-
-out:
 	host->vdd_hba_pc = false;
 	host->reset_in_progress = false;
 	return ret;
