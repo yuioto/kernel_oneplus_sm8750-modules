@@ -10,6 +10,8 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
+#include <linux/of_gpio.h>
 #include "cam_debug_util.h"
 #include "cam_req_mgr_dev.h"
 #include "cam_res_mgr_api.h"
@@ -37,6 +39,8 @@ static void cam_res_mgr_free_res(void)
 			CAM_MEM_FREE(dev_res);
 		}
 		list_del_init(&gpio_res->list);
+		if (gpio_res->gpiod)
+			gpiod_put(gpio_res->gpiod);
 		CAM_MEM_FREE(gpio_res);
 	}
 	mutex_unlock(&cam_res->gpio_res_lock);
@@ -462,8 +466,47 @@ int cam_res_mgr_gpio_request(struct device *dev, uint gpio,
 	 * These two situations both need request gpio.
 	 */
 	if (!gpio_found) {
+		struct gpio_desc *gpiod = NULL;
+		bool shared_raw = false;
+
 		CAM_DBG(CAM_RES, "gpio: %u not found in gpio_res list", gpio);
 		rc = gpio_request_one(gpio, flags, label);
+		if (rc == -EBUSY && dev && dev->of_node) {
+			/* Fallback to gpiod_get_index() for Linux 7.3 CONFIG_GPIO_SHARED proxy GPIOs */
+			/* https://android.googlesource.com/kernel/common/+/refs/heads/android18-7.3/drivers/gpio/gpiolib-shared.c */
+			int count = of_count_phandle_with_args(dev->of_node,
+						"gpios", "#gpio-cells");
+			int idx;
+			enum gpiod_flags dflags = (flags & GPIOF_IN) ? GPIOD_IN :
+				((flags & GPIOF_OUT_INIT_HIGH) ? GPIOD_OUT_HIGH : GPIOD_OUT_LOW);
+
+			for (idx = 0; idx < count; idx++) {
+				if (of_get_named_gpio(dev->of_node, "gpios", idx) == (int)gpio) {
+					gpiod = gpiod_get_index(dev, NULL, idx, dflags);
+					if (!IS_ERR(gpiod)) {
+						rc = 0;
+					} else {
+						rc = PTR_ERR(gpiod);
+						gpiod = NULL;
+						/* gpiolib-shared lookup table only indexes idx=0 per (fwnode,con_id) */
+						if (rc == -ENOENT && idx > 0) {
+							struct gpio_desc *raw = gpio_to_desc(gpio);
+
+							if (raw) {
+								if (flags & GPIOF_IN)
+									gpiod_direction_input(raw);
+								else
+									gpiod_direction_output(raw,
+										!!(flags & GPIOF_OUT_INIT_HIGH));
+								shared_raw = true;
+								rc = 0;
+							}
+						}
+					}
+					break;
+				}
+			}
+		}
 		if (rc) {
 			CAM_ERR(CAM_RES, "gpio %d:%s request fails rc = %d",
 				gpio, label, rc);
@@ -473,11 +516,18 @@ int cam_res_mgr_gpio_request(struct device *dev, uint gpio,
 		gpio_res = CAM_MEM_ZALLOC(sizeof(struct cam_gpio_res), GFP_KERNEL);
 		if (!gpio_res) {
 			CAM_ERR(CAM_RES, "Not Enough Mem");
+			if (gpiod)
+				gpiod_put(gpiod);
+			else if (!shared_raw)
+				gpio_free(gpio);
 			rc = -ENOMEM;
 			goto end;
 		}
 
 		gpio_res->gpio = gpio;
+		gpio_res->gpiod = gpiod;
+		gpio_res->owner_dev = dev;
+		gpio_res->shared_raw = shared_raw;
 		gpio_res->power_on_count = 0;
 		INIT_LIST_HEAD(&gpio_res->list);
 		INIT_LIST_HEAD(&gpio_res->dev_list);
@@ -601,7 +651,8 @@ static void cam_res_mgr_gpio_free(struct device *dev, uint gpio)
 
 	mutex_lock(&cam_res->gpio_res_lock);
 	list_for_each_entry(gpio_res, &cam_res->gpio_res_list, list) {
-		if (gpio == gpio_res->gpio) {
+		if (gpio == gpio_res->gpio &&
+		    (cam_res->shared_gpio_enabled || gpio_res->owner_dev == dev)) {
 			gpio_found = true;
 			break;
 		}
@@ -636,8 +687,11 @@ static void cam_res_mgr_gpio_free(struct device *dev, uint gpio)
 
 		CAM_DBG(CAM_RES, "freeing gpio: %u", gpio);
 		list_del_init(&gpio_res->list);
+		if (gpio_res->gpiod)
+			gpiod_put(gpio_res->gpiod);
+		else if (!gpio_res->shared_raw)
+			gpio_free(gpio);
 		CAM_MEM_FREE(gpio_res);
-		gpio_free(gpio);
 	}
 
 	mutex_unlock(&cam_res->gpio_res_lock);
@@ -676,22 +730,32 @@ int cam_res_mgr_gpio_set_value(unsigned int gpio, int value)
 	 **/
 	if (!found) {
 		CAM_ERR(CAM_RES, "gpio: %u not found", gpio);
+		mutex_unlock(&cam_res->gpio_res_lock);
 		return -EINVAL;
 	} else if (!cam_res->shared_gpio_enabled) {
-		gpio_set_value_cansleep(gpio, value);
+		if (gpio_res->gpiod)
+			gpiod_set_value_cansleep(gpio_res->gpiod, value);
+		else
+			gpio_set_value_cansleep(gpio, value);
 		CAM_DBG(CAM_RES, "Set GPIO(%d) : %d", gpio, value);
 	} else {
 		if (value) {
 			gpio_res->power_on_count++;
 			if (gpio_res->power_on_count < 2) {
-				gpio_set_value_cansleep(gpio, value);
+				if (gpio_res->gpiod)
+					gpiod_set_value_cansleep(gpio_res->gpiod, value);
+				else
+					gpio_set_value_cansleep(gpio, value);
 				CAM_DBG(CAM_RES,
 					"Shared GPIO(%d) : HIGH", gpio);
 			}
 		} else {
 			gpio_res->power_on_count--;
 			if (gpio_res->power_on_count < 1) {
-				gpio_set_value_cansleep(gpio, value);
+				if (gpio_res->gpiod)
+					gpiod_set_value_cansleep(gpio_res->gpiod, value);
+				else
+					gpio_set_value_cansleep(gpio, value);
 				CAM_DBG(CAM_RES,
 					"Shared GPIO(%d) : LOW", gpio);
 			}

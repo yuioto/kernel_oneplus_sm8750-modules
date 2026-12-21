@@ -8,6 +8,7 @@
 
 #include <linux/list.h>
 #include <linux/leds.h>
+#include <linux/gpio/consumer.h>
 #include "cam_soc_util.h"
 #include "cam_sensor_util.h"
 
@@ -47,6 +48,9 @@ struct cam_gpio_res {
 	struct list_head list;
 	struct list_head dev_list;
 	unsigned int     gpio;
+	struct gpio_desc *gpiod;
+	struct device    *owner_dev;
+	bool             shared_raw;
 	int              power_on_count;
 };
 
