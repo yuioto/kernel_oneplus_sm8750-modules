@@ -2709,7 +2709,7 @@ static void arm_smmu_of_get_resv_regions(struct device *dev, struct list_head *l
 			phandle = be32_to_cpup(maps++);
 			np = of_find_node_by_phandle(phandle);
 			if (!np)
-				continue;
+				break;
 
 			arm_smmu_of_cells_for_node(np, &na, &ns);
 			if (na <= 0 || ns <= 0 || maps + na + ns > end) {
