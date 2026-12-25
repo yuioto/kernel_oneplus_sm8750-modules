@@ -317,7 +317,7 @@ struct gpio_desc;
 
 struct qos_cpu_group {
 	cpumask_t mask;
-	unsigned int *votes;
+	unsigned int perf_vote;
 	struct dev_pm_qos_request *qos_req;
 	bool voted;
 	struct work_struct vwork;
@@ -477,6 +477,7 @@ struct cpu_freq_info {
 	unsigned int max_cpu_scale_freq;
 	cpumask_t default_cluster_mask;
 	cpumask_t available_cluster_mask;
+	struct freq_qos_request min_freq_req;
 };
 
 struct ufs_qcom_dev_params {
