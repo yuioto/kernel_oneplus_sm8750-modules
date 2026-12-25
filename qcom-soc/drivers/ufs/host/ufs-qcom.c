@@ -3244,8 +3244,12 @@ static int ufs_qcom_config_alg1(struct ufs_hba *hba)
 	ret = of_property_read_u32(host->np, "rx-alloc-percent", &val);
 	if (ret < 0)
 		return ret;
+	if (val > 100)
+		return -ERANGE;
 
 	num_aes_cores = ufshcd_readl(hba, REG_UFS_MEM_ICE_NUM_AES_CORES);
+	if (num_aes_cores > U8_MAX)
+		return -ERANGE;
 	ufshcd_writel(hba, STATIC_ALLOC_ALG1, REG_UFS_MEM_SHARED_ICE_CONFIG);
 	/*
 	 * DTS specifies the percent allocation to rx stream
@@ -3262,38 +3266,35 @@ static int ufs_qcom_config_alg1(struct ufs_hba *hba)
 /* Floor based algorithm */
 static int ufs_qcom_config_alg2(struct ufs_hba *hba)
 {
-	int i, ret;
-	unsigned int reg = REG_UFS_MEM_SHARED_ICE_ALG2_NUM_CORE_0;
-	/* 6 values for each group, refer struct shared_ice_alg2_config */
-	unsigned int override_val[6];
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	u32 reg = REG_UFS_MEM_SHARED_ICE_ALG2_NUM_CORE_0;
+	u32 cores[ARRAY_SIZE(alg2_config)], tasks[ARRAY_SIZE(alg2_config)];
+	u32 values[6];
 	char name[8];
+	int i, j, ret;
 
-	memset(name, 0, sizeof(name));
+	for (i = 0; i < ARRAY_SIZE(alg2_config); i++) {
+		snprintf(name, sizeof(name), "g%d", i);
+		if (!host->np || !of_property_present(host->np, name)) {
+			get_alg2_grp_params(i, &cores[i], &tasks[i]);
+			continue;
+		}
+
+		ret = of_property_read_variable_u32_array(host->np, name, values, 6, 6);
+		if (ret < 0)
+			return ret;
+		for (j = 0; j < ARRAY_SIZE(values); j++)
+			if (values[j] > U8_MAX)
+				return -ERANGE;
+
+		__get_alg2_grp_params(values, &cores[i], &tasks[i]);
+	}
+
 	ufshcd_writel(hba, FLOOR_BASED_ALG2, REG_UFS_MEM_SHARED_ICE_CONFIG);
 	for (i = 0; i < ARRAY_SIZE(alg2_config); i++) {
-		int core = 0, task = 0;
-
-		if (host->np) {
-			snprintf(name, sizeof(name), "%s%d", "g", i);
-			ret = of_property_read_variable_u32_array(host->np,
-								  name,
-								  override_val,
-								  6, 6);
-			/* Some/All parameters may be overwritten */
-			if (ret > 0)
-				__get_alg2_grp_params(override_val, &core,
-						      &task);
-			else
-				get_alg2_grp_params(i, &core, &task);
-		} else {
-			get_alg2_grp_params(i, &core, &task);
-		}
-		/* Num Core and Num task are contiguous & configured for a group together */
-		ufshcd_writel(hba, core, reg);
-		reg += 4;
-		ufshcd_writel(hba, task, reg);
-		reg += 4;
+		ufshcd_writel(hba, cores[i], reg);
+		ufshcd_writel(hba, tasks[i], reg + 4);
+		reg += 8;
 	}
 
 	return 0;
@@ -3312,11 +3313,23 @@ static int ufs_qcom_config_alg3(struct ufs_hba *hba)
 	if (ret < 0)
 		return ret;
 
+	for (int i = 0; i < ARRAY_SIZE(val); i++)
+		if (val[i] > U8_MAX)
+			return -ERANGE;
+
 	ufshcd_writel(hba, INSTANTANEOUS_ALG3, REG_UFS_MEM_SHARED_ICE_CONFIG);
 	config = val[0] | (val[1] << 8) | (val[2] << 16) | (val[3] << 24);
 	ufshcd_writel(hba, config, REG_UFS_MEM_SHARED_ICE_ALG3_NUM_CORE);
 
 	return 0;
+}
+
+static void ufs_qcom_put_config_node(void *data)
+{
+	struct ufs_qcom_host *host = data;
+
+	of_node_put(host->np);
+	host->np = NULL;
 }
 
 static int ufs_qcom_parse_shared_ice_config(struct ufs_hba *hba)
@@ -3332,12 +3345,17 @@ static int ufs_qcom_parse_shared_ice_config(struct ufs_hba *hba)
 
 	/* Only 1 algo can be enabled, pick the first */
 	host->np = of_get_next_available_child(np, NULL);
+	of_node_put(np);
 	if (!host->np) {
 		dev_err(hba->dev, "Resort to default alg2\n");
 		/* No overrides, use floor based as default */
 		host->chosen_algo = FLOOR_BASED_ALG2;
 		return 0;
 	}
+
+	ret = devm_add_action_or_reset(hba->dev, ufs_qcom_put_config_node, host);
+	if (ret)
+		return ret;
 
 	ret = of_property_read_string(host->np, "alg-name", &alg_name);
 	if (ret < 0)
@@ -3791,8 +3809,10 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	ufs_qcom_advertise_quirks(hba);
 
 	err = ufs_qcom_shared_ice_init(hba);
-	if (err)
-		dev_err(hba->dev, "Shared ICE Init failed, ret=%d\n", err);
+	if (err) {
+		dev_err_probe(dev, err, "Shared ICE configuration failed\n");
+		goto out_disable_vccq_parent;
+	}
 
 	err = ufs_qcom_ice_init(host);
 	if (err)

@@ -414,13 +414,13 @@ static struct shared_ice_alg2_config alg2_config[] = {
 /**
  * Refer struct shared_ice_alg2_config
  */
-static inline void __get_alg2_grp_params(unsigned int *val, int *c, int *t)
+static inline void __get_alg2_grp_params(const u32 *val, u32 *c, u32 *t)
 {
-	*c = ((val[0] << 8) | val[1] | (1 << 31));
+	*c = ((val[0] << 8) | val[1] | BIT(31));
 	*t = ((val[2] << 24) | (val[3] << 16) | (val[4] << 8) | val[5]);
 }
 
-static inline void get_alg2_grp_params(unsigned int group, int *core, int *task)
+static inline void get_alg2_grp_params(unsigned int group, u32 *core, u32 *task)
 {
 	struct shared_ice_alg2_config *p = &alg2_config[group];
 
