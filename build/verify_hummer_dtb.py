@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Validate PKR110 power, cooling and IOMMU links on the applied device trees."""
+"""Validate PKR110 storage, power, cooling and IOMMU links on the applied device trees."""
 
 import argparse
 from pathlib import Path
@@ -39,7 +39,68 @@ class Tree:
                 raise ValueError(f"{path} is {value}")
 
 
+def check_clocks(tree, node, expected):
+    names, = tree.props([(node, "clock-names")], "s")
+    names = names.split()
+    if len(names) != len(expected) or set(names) != expected.keys():
+        raise ValueError(f"{node} unexpected clock names {names}")
+    cells, = tree.props([(node, "clocks")])
+    pos = 0
+    for name in names:
+        link = expected[name]
+        if cells[pos:pos + len(link)] != link:
+            raise ValueError(f"{node} wrong {name} clock, expected {link}")
+        pos += len(link)
+    if pos != len(cells):
+        raise ValueError(f"{node} trailing clock cells")
+
+
+def check_ufs(tree):
+    # The PHY uses the mux inputs, the host uses its gated branch outputs.
+    symbols = ("gcc", "rpmhcc", "tcsrcc", "ufs_phy_rx_symbol_0_clk",
+               "ufs_phy_rx_symbol_1_clk", "ufs_phy_tx_symbol_0_clk",
+               "pcie_0_pipe_clk", "sleep_clk", "usb3_phy_wrapper_gcc_usb30_pipe_clk")
+    providers = tree.symbols(*symbols)
+    phy, host, mem, gdsc = tree.symbols("ufsphy_mem", "ufshc_mem", "gcc_ufs_mem_phy_gdsc",
+                                        "gcc_ufs_phy_gdsc")
+    nodes = [*providers, phy, host, mem, gdsc]
+    tree.enabled(*nodes)
+    ids = tree.props([(node, "phandle") for node in nodes])
+    if len(set(ids)) != len(nodes) or any(len(p) != 1 or p[0] in (0, 0xffffffff) for p in ids):
+        raise ValueError("invalid UFS phandles")
+    widths = tree.props([(node, "#clock-cells") for node in providers])
+    if widths != [(1,)] * 3 + [(0,)] * 6:
+        raise ValueError(f"unexpected UFS clock provider widths {widths}")
+    gcc, rpmh, tcsr, rx0, rx1, tx0, pcie, sleep, usb, phy_id, host_id, phy_domain, host_domain = ids
+    wiring = tree.props([(phy, "resets"), (host, "phys"), (phy, "vdd-phy-gdsc-supply"),
+                         (host, "vdd-hba-supply"), (phy, "lanes-per-direction"),
+                         (host, "lanes-per-direction"), (host, "#reset-cells"), (phy, "#phy-cells")])
+    if wiring != [host_id + (0,), phy_id, phy_domain, host_domain, (2,), (2,), (1,), (0,)]:
+        raise ValueError(f"invalid UFS links or lanes {wiring}")
+    for domain in (mem, gdsc):
+        if "qcom,retain-regs" not in tree.read("-p", tree.path, domain):
+            raise ValueError(f"{domain} must retain UFS registers")
+    check_clocks(tree, providers[0], {
+        "bi_tcxo": rpmh + (0,), "pcie_0_pipe_clk": pcie, "sleep_clk": sleep,
+        "ufs_phy_rx_symbol_0_clk": rx0, "ufs_phy_rx_symbol_1_clk": rx1,
+        "ufs_phy_tx_symbol_0_clk": tx0, "usb3_phy_wrapper_gcc_usb30_pipe_clk": usb,
+    })
+    check_clocks(tree, phy, {
+        "ref_clk_src": rpmh + (0,), "ref_aux_clk": gcc + (144,), "qref_clk": tcsr + (1,),
+        "rx_sym0_mux_clk": gcc + (148,), "rx_sym1_mux_clk": gcc + (150,),
+        "tx_sym0_mux_clk": gcc + (152,), "rx_sym0_phy_clk": rx0,
+        "rx_sym1_phy_clk": rx1, "tx_sym0_phy_clk": tx0,
+    })
+    check_clocks(tree, host, {
+        "core_clk": gcc + (138,), "bus_aggr_clk": gcc + (1,), "iface_clk": gcc + (137,),
+        "core_clk_unipro": gcc + (153,), "core_clk_ice": gcc + (141,),
+        "ref_clk": rpmh + (4,), "tx_lane0_sync_clk": gcc + (151,),
+        "rx_lane0_sync_clk": gcc + (147,), "rx_lane1_sync_clk": gcc + (149,),
+    })
+
+
 def check(tree):
+    check_ufs(tree)
     gpu, gmu, iommu, pdc = tree.symbols("msm_gpu", "gmu", "kgsl_msm_iommu", "pcie_pdc")
     cpu_cdev = "/soc/qcom,cpufreq-cdev"
     gpu_cdev = "/soc/qcom,devfreq-cdev"
@@ -97,7 +158,7 @@ def check(tree):
         if initial >= len(levels):
             raise ValueError(f"{path} initial GPU level {initial} is out of range")
         counts.append(f"{len(freqs)}/{len(set(freqs))}")
-    print(f"{tree.path.name} CPU 6+2, GPU levels/OPPs {', '.join(counts)}, IOMMU and PDC OK")
+    print(f"{tree.path.name} CPU 6+2, GPU levels/OPPs {', '.join(counts)}, IOMMU, PDC and UFS OK")
 
 
 def main():
