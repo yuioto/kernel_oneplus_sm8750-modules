@@ -474,24 +474,25 @@ static int validate_write_reg(struct sde_reg_dma_setup_ops_cfg *cfg)
 {
 	u32 remain_len, write_len;
 
-	remain_len = BUFFER_SPACE_LEFT(cfg);
-	write_len = ops_mem_size[cfg->ops] + cfg->data_size;
-	if (remain_len < write_len) {
-		DRM_ERROR("buffer is full sz %d needs %d bytes\n",
-				remain_len, write_len);
+	if (!cfg->data || cfg->dma_buf->index > cfg->dma_buf->buffer_size)
 		return -EINVAL;
-	}
-
-	if (!cfg->data) {
-		DRM_ERROR("invalid data %pK size %d exp sz %d\n", cfg->data,
-			cfg->data_size, write_len);
-		return -EINVAL;
-	}
 	if ((SIZE_DWORD(cfg->data_size)) > MAX_DWORDS_SZ ||
 	    NOT_WORD_ALIGNED(cfg->data_size)) {
 		DRM_ERROR("Invalid data size %d max %zd align %x\n",
 			cfg->data_size, (size_t)MAX_DWORDS_SZ,
 			NOT_WORD_ALIGNED(cfg->data_size));
+		return -EINVAL;
+	}
+
+	remain_len = BUFFER_SPACE_LEFT(cfg);
+	write_len = ops_mem_size[cfg->ops];
+	if (cfg->ops != REG_SINGLE_WRITE && cfg->ops != REG_SINGLE_MODIFY)
+		write_len += cfg->data_size;
+	/* write_block_lut_reg appends three hardware padding words. */
+	if (cfg->ops == REG_BLK_LUT_WRITE)
+		write_len += 3 * sizeof(u32);
+	if (remain_len < write_len) {
+		DRM_ERROR("buffer is full sz %u needs %u bytes\n", remain_len, write_len);
 		return -EINVAL;
 	}
 
@@ -1360,15 +1361,9 @@ static int reset_reg_dma_buffer_v1(struct sde_reg_dma_buffer *lut_buf)
 
 static int validate_last_cmd(struct sde_reg_dma_setup_ops_cfg *cfg)
 {
-	u32 remain_len, write_len;
-
-	remain_len = BUFFER_SPACE_LEFT(cfg);
-	write_len = sizeof(u32);
-	if (remain_len < write_len) {
-		DRM_ERROR("buffer is full sz %d needs %d bytes\n",
-				remain_len, write_len);
+	if (!cfg->dma_buf->vaddr || cfg->dma_buf->index > cfg->dma_buf->buffer_size ||
+	    BUFFER_SPACE_LEFT(cfg) < 2 * sizeof(u32))
 		return -EINVAL;
-	}
 	return 0;
 }
 
@@ -1391,12 +1386,13 @@ static int last_cmd_v1(struct sde_hw_ctl *ctl, enum sde_reg_dma_queue q,
 		enum sde_reg_dma_last_cmd_mode mode)
 {
 	struct sde_reg_dma_setup_ops_cfg cfg;
-	struct sde_reg_dma_kickoff_cfg kick_off;
+	struct sde_reg_dma_kickoff_cfg kick_off = {};
 	struct sde_hw_blk_reg_map hw;
 	u32 val;
 	int rc;
 
-	if (!ctl || ctl->idx >= CTL_MAX || q >= DMA_CTL_QUEUE_MAX) {
+	if (!ctl || ctl->idx < CTL_0 || ctl->idx >= CTL_MAX ||
+	    ctl->dpu_idx >= DPU_MAX || q >= DMA_CTL_QUEUE_MAX) {
 		DRM_ERROR("ctl %pK q %d index %d\n", ctl, q,
 				((ctl) ? ctl->idx : -1));
 		return -EINVAL;
@@ -1405,11 +1401,6 @@ static int last_cmd_v1(struct sde_hw_ctl *ctl, enum sde_reg_dma_queue q,
 	if (!last_cmd_buf_db[ctl->idx][ctl->dpu_idx]
 		|| !last_cmd_buf_db[ctl->idx][ctl->dpu_idx]->iova) {
 		DRM_ERROR("invalid last cmd buf for idx %d\n", ctl->idx);
-		return -EINVAL;
-	}
-
-	if (ctl->dpu_idx >= DPU_MAX) {
-		DRM_ERROR("invalid dpu idx %d\n", ctl->dpu_idx);
 		return -EINVAL;
 	}
 
@@ -1503,10 +1494,11 @@ static int last_cmd_sb_v2(struct sde_hw_ctl *ctl, enum sde_reg_dma_queue q,
 		enum sde_reg_dma_last_cmd_mode mode)
 {
 	struct sde_reg_dma_setup_ops_cfg cfg;
-	struct sde_reg_dma_kickoff_cfg kick_off;
+	struct sde_reg_dma_kickoff_cfg kick_off = {};
 	int rc = 0;
 
-	if (!ctl || ctl->idx >= CTL_MAX || q >= DMA_CTL_QUEUE_MAX) {
+	if (!ctl || ctl->idx < CTL_0 || ctl->idx >= CTL_MAX ||
+	    ctl->dpu_idx >= DPU_MAX || q >= DMA_CTL_QUEUE_MAX) {
 		DRM_ERROR("ctl %pK q %d index %d\n", ctl, q,
 				((ctl) ? ctl->idx : -1));
 		return -EINVAL;
