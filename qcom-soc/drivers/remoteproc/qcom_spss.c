@@ -30,7 +30,6 @@
 #define PBL_DONE	1
 #define SPSS_WDOG_ERR	0x44554d50
 #define SPSS_TIMEOUT	5000
-#define QMP_MSG_LEN	64
 
 /* err_status definitions                       */
 #define PBL_LOG_VALUE                 (0xef000000)
@@ -121,12 +120,8 @@ static void read_sp2cl_debug_registers(struct qcom_spss *spss);
 
 int qcom_rproc_toggle_load_state(struct qmp *qmp, const char *name, bool enable)
 {
-	char buf[QMP_MSG_LEN] = {};
-
-	snprintf(buf, sizeof(buf),
-		 "{class: image, res: load_state, name: %s, val: %s}",
-		 name, enable ? "on" : "off");
-	return qmp_send(qmp, buf, sizeof(buf));
+	return qmp_send(qmp, "{class: image, res: load_state, name: %s, val: %s}",
+			name, enable ? "on" : "off");
 }
 
 static void read_sp2cl_debug_registers(struct qcom_spss *spss)

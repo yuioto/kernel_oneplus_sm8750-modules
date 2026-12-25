@@ -363,7 +363,7 @@ int qcom_stats_ddr_freqsync_msg(void)
 		return -ENODEV;
 
 	mutex_lock(&drv->lock);
-	ret = qmp_send(drv->qmp, buf, sizeof(buf));
+	ret = qmp_send(drv->qmp, "%s", buf);
 	if (ret) {
 		pr_err("Error sending qmp message: %d\n", ret);
 		mutex_unlock(&drv->lock);
@@ -651,7 +651,7 @@ int ddr_stats_get_ss_vote_info(int ss_count,
 		return -EOPNOTSUPP;
 
 	mutex_lock(&drv->lock);
-	ret = qmp_send(drv->qmp, buf, sizeof(buf));
+	ret = qmp_send(drv->qmp, "%s", buf);
 	if (ret) {
 		pr_err("Error sending qmp message: %d\n", ret);
 		mutex_unlock(&drv->lock);
@@ -732,7 +732,7 @@ int cx_stats_get_ss_vote_info(int ss_count,
 		return -EOPNOTSUPP;
 
 	mutex_lock(&drv->lock);
-	ret = qmp_send(drv->qmp, buf, sizeof(buf));
+	ret = qmp_send(drv->qmp, "%s", buf);
 	if (ret) {
 		pr_err("Error sending qmp message: %d\n", ret);
 		mutex_unlock(&drv->lock);
@@ -773,7 +773,7 @@ int ddr_stats_get_change_his(struct ddr_stats_change_his_info *ddr_his_info)
 		return -ENODEV;
 
 	mutex_lock(&drv->lock);
-	ret = qmp_send(drv->qmp, buf, sizeof(buf));
+	ret = qmp_send(drv->qmp, "%s", buf);
 	if (ret) {
 		pr_err("Error sending qmp message: %d\n", ret);
 		mutex_unlock(&drv->lock);

@@ -15,7 +15,6 @@
 #include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/ipc_logging.h>
 #include <linux/proc_fs.h>
-#include <linux/seq_file.h>
 #include <linux/suspend.h>
 
 #define CREATE_TRACE_POINTS
@@ -100,7 +99,7 @@ struct qmp {
 	struct dentry *debugfs_files[QMP_DEBUGFS_FILES];
 	struct dentry *debugfs_file;
 #endif /* CONFIG_DEBUG_FS */
-	struct proc_dir_entry *proc_file;   //<<-- add proc file
+	struct proc_dir_entry *proc_file;
 	bool ds_entry;
 };
 
@@ -263,8 +262,8 @@ int __printf(2, 3) qmp_send(struct qmp *qmp, const char *fmt, ...)
 	len = vsnprintf(buf, sizeof(buf), fmt, args);
 	va_end(args);
 
-	if (WARN_ON(len >= sizeof(buf)))
-		return -EINVAL;
+	if (len < 0 || len >= sizeof(buf))
+		return -EMSGSIZE;
 
 	mutex_lock(&qmp->tx_lock);
 
@@ -278,7 +277,7 @@ int __printf(2, 3) qmp_send(struct qmp *qmp, const char *fmt, ...)
 	/* Read back length to confirm data written in message RAM */
 	readl(qmp->msgram + qmp->offset);
 	qmp_kick(qmp);
-	AOSS_INFO("msg: %.*s\n", min_t(int, len, QMP_MSG_LEN), (char *)fmt);
+	AOSS_INFO("msg: %s\n", buf);
 
 	time_left = wait_event_interruptible_timeout(qmp->event,
 						     qmp_message_empty(qmp), HZ);
@@ -287,15 +286,14 @@ int __printf(2, 3) qmp_send(struct qmp *qmp, const char *fmt, ...)
 		ret = -ETIMEDOUT;
 
 		/* Clear message from buffer */
-		AOSS_INFO("timed out clearing msg: %.*s\n", min_t(int, len, QMP_MSG_LEN),
-			  (char *)fmt);
+		AOSS_INFO("timed out clearing msg: %s\n", buf);
 		writel(0, qmp->msgram + qmp->offset);
 	} else if (time_left < 0) {
 		dev_err(qmp->dev, "wait error %ld\n", time_left);
 		ret = time_left;
 	} else {
 		ret = 0;
-		AOSS_INFO("ack: %.*s\n", min_t(int, len, QMP_MSG_LEN), (char *)fmt);
+		AOSS_INFO("ack: %s\n", buf);
 	}
 
 	trace_aoss_send_done(buf, ret);
@@ -308,18 +306,18 @@ EXPORT_SYMBOL_GPL(qmp_send);
 
 static int qmp_qdss_clk_prepare(struct clk_hw *hw)
 {
-	static const char *buf = "{class: clock, res: qdss, val: 1}";
+	static const char buf[] = "{class: clock, res: qdss, val: 1}";
 	struct qmp *qmp = container_of(hw, struct qmp, qdss_clk);
 
-	return qmp_send(qmp, buf);
+	return qmp_send(qmp, "%s", buf);
 }
 
 static void qmp_qdss_clk_unprepare(struct clk_hw *hw)
 {
-	static const char *buf = "{class: clock, res: qdss, val: 0}";
+	static const char buf[] = "{class: clock, res: qdss, val: 0}";
 	struct qmp *qmp = container_of(hw, struct qmp, qdss_clk);
 
-	qmp_send(qmp, buf);
+	qmp_send(qmp, "%s", buf);
 }
 
 static const struct clk_ops qmp_qdss_clk_ops = {
@@ -519,6 +517,29 @@ void qmp_put(struct qmp *qmp)
 }
 EXPORT_SYMBOL_GPL(qmp_put);
 
+static ssize_t aoss_write_message(struct qmp *qmp, const char __user *src, size_t len)
+{
+	char buf[QMP_MSG_LEN] = {};
+	char *msg;
+	int ret;
+
+	if (!len || len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, src, len))
+		return -EFAULT;
+	if (memchr(buf, '\0', len - 1))
+		return -EINVAL;
+
+	msg = strim(buf);
+	if (!*msg)
+		return -EINVAL;
+
+	ret = qmp_send(qmp, "%s", msg);
+	if (ret)
+		return ret;
+	return len;
+}
+
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 struct qmp_debugfs_entry {
 	const char *name;
@@ -576,7 +597,7 @@ static ssize_t qmp_debugfs_write(struct file *file, const char __user *user_buf,
 			return -EINVAL;
 	}
 
-	ret = qmp_send(qmp, buf);
+	ret = qmp_send(qmp, "%s", buf);
 	if (ret < 0)
 		return ret;
 
@@ -608,20 +629,7 @@ static void qmp_debugfs_create(struct qmp *qmp)
 static ssize_t aoss_dbg_write(struct file *file, const char __user *userstr,
 			      size_t len, loff_t *pos)
 {
-	struct qmp *qmp = file->private_data;
-	char buf[QMP_MSG_LEN] = {};
-	int ret;
-
-	if (!len || len >= QMP_MSG_LEN)
-		return -EINVAL;
-
-	ret = copy_from_user(buf, userstr, len);
-	if (ret)
-		return -EFAULT;
-
-	ret = qmp_send(qmp, strim(buf), QMP_MSG_LEN);
-
-	return ret ? ret : len;
+	return aoss_write_message(file->private_data, userstr, len);
 }
 
 static const struct file_operations aoss_dbg_fops = {
@@ -630,37 +638,14 @@ static const struct file_operations aoss_dbg_fops = {
 };
 #endif /* CONFIG_DEBUG_FS */
 
-static int aoss_proc_open(struct inode *inode, struct file *file)
-{
-       printk(KERN_ERR "aoss_proc_open \n");
-       return single_open(file, NULL, NULL);
-}
-
 static ssize_t aoss_proc_write(struct file *file, const char __user *userstr,
-                             size_t len, loff_t *pos)
+			       size_t len, loff_t *pos)
 {
-
-       struct qmp *qmp  = (struct qmp *)pde_data(file_inode(file));
-
-       char buf[QMP_MSG_LEN] = {};
-       int ret;
-
-       if (!len || len >= QMP_MSG_LEN)
-               return -EINVAL;
-
-       ret = copy_from_user(buf, userstr, len);
-       if (ret)
-               return -EFAULT;
-       printk(KERN_ERR "aoss_proc_write qmp = %px\n",qmp);
-       ret = qmp_send(qmp, strim(buf), QMP_MSG_LEN);
-
-       return ret ? ret : len;
+	return aoss_write_message(pde_data(file_inode(file)), userstr, len);
 }
 
 static const struct proc_ops aoss_proc_ops = {
-       .proc_open      = aoss_proc_open,
-       .proc_release   = single_release,
-       .proc_write     = aoss_proc_write,
+	.proc_write = aoss_proc_write,
 };
 
 static int qmp_probe(struct platform_device *pdev)
@@ -726,7 +711,6 @@ static int qmp_probe(struct platform_device *pdev)
 			ret = -ENOMEM;
 			goto err_close_qmp;
 	}
-	dev_err(&pdev->dev, "qmp_probe qmp = %px\n",qmp);
 
 	return 0;
 

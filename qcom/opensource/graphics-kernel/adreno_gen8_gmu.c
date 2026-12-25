@@ -1760,17 +1760,12 @@ static irqreturn_t gen8_gmu_irq_handler(int irq, void *data)
 void gen8_gmu_aop_send_acd_state(struct gen8_gmu_device *gmu, bool flag)
 {
 	struct kgsl_device *device = KGSL_DEVICE(gen8_gmu_to_adreno(gmu));
-	char msg_buf[36];
-	u32 size;
 	int ret;
 
 	if (IS_ERR_OR_NULL(gmu->qmp))
 		return;
 
-	size = scnprintf(msg_buf, sizeof(msg_buf),
-			"{class: gpu, res: acd, val: %d}", flag);
-
-	ret = qmp_send(gmu->qmp, msg_buf, ALIGN((size + 1), SZ_4));
+	ret = qmp_send(gmu->qmp, "{class: gpu, res: acd, val: %d}", flag);
 	if (ret < 0)
 		dev_err(GMU_PDEV_DEV(device),
 			"AOP qmp send message failed: %d\n", ret);
