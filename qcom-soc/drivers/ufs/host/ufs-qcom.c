@@ -194,7 +194,8 @@ static const struct __ufs_qcom_bw_table {
 	[MODE_MAX][0][0]					= { 7643136,	819200 },
 };
 
-static struct ufs_qcom_host *ufs_qcom_hosts[MAX_UFS_QCOM_HOSTS];
+static DEFINE_MUTEX(ufs_qcom_host_lock);
+static struct ufs_hba *ufs_qcom_primary;
 
 static void ufs_qcom_get_default_testbus_cfg(struct ufs_qcom_host *host);
 static int ufs_qcom_core_clk_ctrl(struct ufs_hba *hba, unsigned long freq);
@@ -2790,24 +2791,6 @@ out:
 	return ret;
 }
 
-static void ufs_qcom_save_host_ptr(struct ufs_hba *hba)
-{
-	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-	int id;
-
-	if (!hba->dev->of_node)
-		return;
-
-	/* Extract platform data */
-	id = of_alias_get_id(hba->dev->of_node, "ufshc");
-	if (id <= 0)
-		dev_err(hba->dev, "Failed to get host index %d\n", id);
-	else if (id <= MAX_UFS_QCOM_HOSTS)
-		ufs_qcom_hosts[id - 1] = host;
-	else
-		dev_err(hba->dev, "invalid host index %d\n", id);
-}
-
 static struct qos_cpu_group *cpu_to_group(struct ufs_qcom_qos_req *r,
 					  unsigned int cpu)
 {
@@ -3784,7 +3767,6 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	else
 		host->uqt.curr_state = UFS_QCOM_LVL_NO_THERM;
 
-	ufs_qcom_save_host_ptr(hba);
 
 	host->ufs_ipc_log_ctx = ipc_log_context_create(UFS_QCOM_MAX_LOG_SZ,
 							"ufs-qcom", 0);
@@ -6088,59 +6070,50 @@ static int ufs_cpufreq_status(void)
 }
 #endif
 
-static bool is_bootdevice_ufs = true;
-
-static bool ufs_qcom_read_boot_config(struct platform_device *pdev)
+static int ufs_qcom_check_boot_config(struct device *dev)
 {
-	u8 *buf;
-	size_t len;
+	struct device_node *np = dev->of_node;
 	struct nvmem_cell *cell;
-	int boot_device_type, data;
-	struct device *dev = &pdev->dev;
+	u32 expected;
+	size_t len;
+	u8 *buf;
+	int ret;
+
+	if (!np)
+		return 0;
+
+	ret = of_property_match_string(np, "nvmem-cell-names", "boot_conf");
+	if (ret < 0)
+		return ret == -EINVAL || ret == -ENODATA ? 0 : ret;
+
+	ret = of_property_read_u32(np, "boot_device_type", &expected);
+	if (ret)
+		return ret;
 
 	cell = nvmem_cell_get(dev, "boot_conf");
-	if (IS_ERR(cell)) {
-		dev_dbg(dev, "nvmem cell get failed\n");
-		goto ret;
-	}
-	buf = (u8 *)nvmem_cell_read(cell, &len);
-	if (IS_ERR(buf)) {
-		dev_warn(dev, "nvmem cell read failed\n");
-		goto ret_put_nvmem;
-	}
-
-	/**
-	 *  Boot_device_type value is passed from the dtsi node
-	 */
-	if (of_property_read_u32(dev->of_node, "boot_device_type",
-				&boot_device_type)) {
-		dev_warn(dev, "boot_device_type not present\n");
-		goto ret_free_buf;
-	}
-
-	/*
-	 * Storage boot device fuse is present in QFPROM_RAW_OEM_CONFIG_ROW0_LSB
-	 * this fuse is blown by bootloader and pupulated in boot_config
-	 * register[1:5] - hence shift read data by 1 and mask it with 0x1f.
-	 */
-	data = *buf >> 1 & 0x1f;
-
-
-	/**
-	 *  The value in the boot_device_type in dtsi node should match with the
-	 * value read from the register for the probe to continue.
-	 */
-	is_bootdevice_ufs = (data == boot_device_type) ? true : false;
-	if (!is_bootdevice_ufs)
-		dev_err(dev, "boot dev in reg = 0x%x boot dev in dtsi = 0x%x\n",
-				data, boot_device_type);
-
-ret_free_buf:
-	kfree(buf);
-ret_put_nvmem:
+	if (IS_ERR(cell))
+		return PTR_ERR(cell);
+	buf = nvmem_cell_read(cell, &len);
 	nvmem_cell_put(cell);
-ret:
-	return is_bootdevice_ufs;
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	if (!len)
+		ret = -ENODATA;
+	else if (FIELD_GET(GENMASK(5, 1), buf[0]) != expected)
+		ret = -ENODEV;
+	kfree(buf);
+	return ret;
+}
+
+static bool ufs_qcom_primary_ready(void)
+{
+	bool ready;
+
+	mutex_lock(&ufs_qcom_host_lock);
+	ready = ufs_qcom_primary && READ_ONCE(ufs_qcom_primary->luns_avail) == 1;
+	mutex_unlock(&ufs_qcom_host_lock);
+	return ready;
 }
 
 /**
@@ -6157,10 +6130,9 @@ static int ufs_qcom_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct device_node *np = dev->of_node;
 
-	if (!ufs_qcom_read_boot_config(pdev)) {
-		dev_err(dev, "UFS is not boot dev.\n");
-		return err;
-	}
+	err = ufs_qcom_check_boot_config(dev);
+	if (err)
+		return dev_err_probe(dev, err, "UFS boot device check failed\n");
 
 	/**
 	 * CPUFreq driver is needed for performance reasons.
@@ -6177,11 +6149,8 @@ static int ufs_qcom_probe(struct platform_device *pdev)
 	 * Defer secondary UFS device probe if all the LUNS of
 	 * primary UFS boot device are not enumerated.
 	 */
-	if ((of_property_read_bool(np, "secondary-storage")) && (!ufs_qcom_hosts[0]
-		|| !(ufs_qcom_hosts[0]->hba->luns_avail == 1))) {
-		err = -EPROBE_DEFER;
-		return err;
-	}
+	if (of_property_read_bool(np, "secondary-storage") && !ufs_qcom_primary_ready())
+		return -EPROBE_DEFER;
 
 	/* Perform generic probe */
 	err = ufshcd_pltfrm_init(pdev, &ufs_hba_qcom_vops);
@@ -6190,6 +6159,12 @@ static int ufs_qcom_probe(struct platform_device *pdev)
 
 	hba = platform_get_drvdata(pdev);
 	host = ufshcd_get_variant(hba);
+	if (np && of_alias_get_id(np, "ufshc") == 1) {
+		mutex_lock(&ufs_qcom_host_lock);
+		ufs_qcom_primary = hba;
+		mutex_unlock(&ufs_qcom_host_lock);
+	}
+
 	host->sysfs_ready = !ufs_qcom_init_sysfs(hba);
 	host->bus_sysfs_ready = !ufs_qcom_init_bus_vote_sysfs(host);
 
@@ -6199,24 +6174,15 @@ static int ufs_qcom_probe(struct platform_device *pdev)
 	return 0;
 }
 
-/**
- * ufs_qcom_remove - set driver_data of the device to NULL
- * @pdev: pointer to platform device handle
- *
- * Always returns 0
- */
 static void ufs_qcom_remove(struct platform_device *pdev)
 {
-	struct ufs_hba *hba;
-	struct ufs_qcom_host *host;
+	struct ufs_hba *hba = platform_get_drvdata(pdev);
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
-	if (!is_bootdevice_ufs) {
-		dev_info(&pdev->dev, "UFS is not boot dev.\n");
-		return;
-	}
-
-	hba =  platform_get_drvdata(pdev);
-	host = ufshcd_get_variant(hba);
+	mutex_lock(&ufs_qcom_host_lock);
+	if (ufs_qcom_primary == hba)
+		ufs_qcom_primary = NULL;
+	mutex_unlock(&ufs_qcom_host_lock);
 
 	if (host->sysfs_ready)
 		sysfs_remove_group(&pdev->dev.kobj, &ufs_qcom_sysfs_group);
@@ -6236,16 +6202,8 @@ static void ufs_qcom_remove(struct platform_device *pdev)
 
 static void ufs_qcom_shutdown(struct platform_device *pdev)
 {
-	struct ufs_hba *hba;
-	struct ufs_qcom_host *host;
-
-	if (!is_bootdevice_ufs) {
-		dev_info(&pdev->dev, "UFS is not boot dev.\n");
-		return;
-	}
-
-	hba =  platform_get_drvdata(pdev);
-	host = ufshcd_get_variant(hba);
+	struct ufs_hba *hba = platform_get_drvdata(pdev);
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
 	ufs_qcom_log_str(host, "0xdead\n");
 	if (host->dbg_en)
@@ -6258,80 +6216,6 @@ static void ufs_qcom_shutdown(struct platform_device *pdev)
 	if (!host->bypass_pbl_rst_wa)
 		ufs_qcom_device_reset_ctrl(hba, false);
 }
-
-static int ufs_qcom_system_suspend(struct device *dev)
-{
-	struct device_node *np = dev->of_node;
-
-	if (of_property_read_bool(np, "non-removable") && !is_bootdevice_ufs) {
-		dev_info(dev, "UFS is not boot dev.\n");
-		return 0;
-	}
-
-	return ufshcd_system_suspend(dev);
-}
-
-static int ufs_qcom_system_resume(struct device *dev)
-{
-	if (!is_bootdevice_ufs) {
-		dev_info(dev, "UFS is not boot dev.\n");
-		return 0;
-	}
-
-	return ufshcd_system_resume(dev);
-}
-
-#ifdef CONFIG_PM_SLEEP
-static int ufs_qcom_suspend_prepare(struct device *dev)
-{
-	if (!is_bootdevice_ufs) {
-		dev_info(dev, "UFS is not boot dev.\n");
-		return 0;
-	}
-
-	return ufshcd_suspend_prepare(dev);
-}
-
-static void ufs_qcom_resume_complete(struct device *dev)
-{
-	if (!is_bootdevice_ufs) {
-		dev_info(dev, "UFS is not boot dev.\n");
-		return;
-	}
-
-	return ufshcd_resume_complete(dev);
-}
-
-static int ufs_qcom_system_freeze(struct device *dev)
-{
-	if (!is_bootdevice_ufs) {
-		dev_info(dev, "UFS is not boot dev.\n");
-		return 0;
-	}
-
-	return ufshcd_system_freeze(dev);
-}
-
-static int ufs_qcom_system_restore(struct device *dev)
-{
-	if (!is_bootdevice_ufs) {
-		dev_info(dev, "UFS is not boot dev.\n");
-		return 0;
-	}
-
-	return ufshcd_system_restore(dev);
-}
-
-static int ufs_qcom_system_thaw(struct device *dev)
-{
-	if (!is_bootdevice_ufs) {
-		dev_info(dev, "UFS is not boot dev.\n");
-		return 0;
-	}
-
-	return ufshcd_system_thaw(dev);
-}
-#endif
 
 static const struct of_device_id ufs_qcom_of_match[] = {
 	{ .compatible = "qcom,ufshc" },
@@ -6350,14 +6234,14 @@ MODULE_DEVICE_TABLE(acpi, ufs_qcom_acpi_match);
 
 static const struct dev_pm_ops ufs_qcom_pm_ops = {
 	SET_RUNTIME_PM_OPS(ufshcd_runtime_suspend, ufshcd_runtime_resume, NULL)
-	.prepare	 = ufs_qcom_suspend_prepare,
-	.complete	 = ufs_qcom_resume_complete,
 #ifdef CONFIG_PM_SLEEP
-	.suspend         = ufs_qcom_system_suspend,
-	.resume          = ufs_qcom_system_resume,
-	.freeze          = ufs_qcom_system_freeze,
-	.restore         = ufs_qcom_system_restore,
-	.thaw            = ufs_qcom_system_thaw,
+	.prepare	= ufshcd_suspend_prepare,
+	.complete	= ufshcd_resume_complete,
+	.suspend	= ufshcd_system_suspend,
+	.resume		= ufshcd_system_resume,
+	.freeze		= ufshcd_system_freeze,
+	.restore	= ufshcd_system_restore,
+	.thaw		= ufshcd_system_thaw,
 #endif
 };
 
