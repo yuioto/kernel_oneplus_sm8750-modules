@@ -6,6 +6,7 @@
 #include <linux/debugfs.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/kref.h>
 #include <linux/mailbox_client.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
@@ -64,6 +65,8 @@ struct qmp_cooling_device {
  * struct qmp - driver state for QMP implementation
  * @msgram: iomem referencing the message RAM used for communication
  * @dev: reference to QMP device
+ * @ref: owner and consumer references
+ * @wake_irq: successfully enabled wake source or a negative errno
  * @mbox_client: mailbox client used to ring the doorbell on transmit
  * @mbox_chan: mailbox channel used to ring the doorbell on transmit
  * @offset: offset within @msgram where messages should be written
@@ -72,6 +75,9 @@ struct qmp_cooling_device {
  * @tx_lock: provides synchronization between multiple callers of qmp_send()
  * @qdss_clk: QDSS clock hw struct
  * @cooling_devs: thermal cooling devices
+ * @num_cooling: number of registered cooling devices
+ * @debugfs_file: raw debug message interface
+ * @proc_file: raw proc message interface
  * @debugfs_root: directory for the developer/tester interface
  * @debugfs_files: array of individual debugfs entries under debugfs_root
  * @ds_entry: deepsleep entry path
@@ -92,7 +98,6 @@ struct qmp {
 
 	struct clk_hw qdss_clk;
 	struct qmp_cooling_device *cooling_devs;
-	unsigned int num_cooling;
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	struct dentry *debugfs_root;
 	struct dentry *debugfs_files[QMP_DEBUGFS_FILES];
@@ -100,13 +105,22 @@ struct qmp {
 #endif /* CONFIG_DEBUG_FS */
 	struct proc_dir_entry *proc_file;
 	bool ds_entry;
+	unsigned int num_cooling;
+	struct kref ref;
+	int wake_irq;
 };
+
+static const struct of_device_id qmp_dt_match[];
+static DEFINE_MUTEX(qmp_provider_lock);
 
 /* IPC Logging helpers */
 #define AOSS_IPC_LOG_PAGE_CNT	2
 static void *ilc;
 #define AOSS_INFO(x, ...)						  \
-	ipc_log_string(ilc, "[%s]: "x, __func__, ##__VA_ARGS__)
+	do {								 \
+		if (ilc)						 \
+			ipc_log_string(ilc, "[%s]: " x, __func__, ##__VA_ARGS__); \
+	} while (0)
 
 static void qmp_kick(struct qmp *qmp)
 {
@@ -253,9 +267,6 @@ int __printf(2, 3) qmp_send(struct qmp *qmp, const char *fmt, ...)
 	if (WARN_ON(IS_ERR_OR_NULL(qmp) || !fmt))
 		return -EINVAL;
 
-	if (qmp->ds_entry)
-		return -ENXIO;
-
 	memset(buf, 0, sizeof(buf));
 	va_start(args, fmt);
 	len = vsnprintf(buf, sizeof(buf), fmt, args);
@@ -265,6 +276,10 @@ int __printf(2, 3) qmp_send(struct qmp *qmp, const char *fmt, ...)
 		return -EMSGSIZE;
 
 	mutex_lock(&qmp->tx_lock);
+	if (qmp->ds_entry) {
+		mutex_unlock(&qmp->tx_lock);
+		return -ENXIO;
+	}
 
 	trace_aoss_send(buf);
 
@@ -456,6 +471,20 @@ static int qmp_cooling_devices_register(struct qmp *qmp)
 	return 0;
 }
 
+static void qmp_release(struct kref *ref)
+{
+	struct qmp *qmp = container_of(ref, struct qmp, ref);
+
+	kfree(qmp);
+}
+
+static void qmp_drop_owner(void *data)
+{
+	struct qmp *qmp = data;
+
+	kref_put(&qmp->ref, qmp_release);
+}
+
 /**
  * qmp_get() - get a qmp handle from a device
  * @dev: client device pointer
@@ -475,17 +504,27 @@ struct qmp *qmp_get(struct device *dev)
 	if (!np)
 		return ERR_PTR(-ENODEV);
 
+	if (!of_match_node(qmp_dt_match, np)) {
+		of_node_put(np);
+		return ERR_PTR(-EINVAL);
+	}
+
 	pdev = of_find_device_by_node(np);
 	of_node_put(np);
 	if (!pdev)
-		return ERR_PTR(-EINVAL);
+		return ERR_PTR(-EPROBE_DEFER);
 
+	mutex_lock(&qmp_provider_lock);
 	qmp = platform_get_drvdata(pdev);
+	if (qmp)
+		kref_get(&qmp->ref);
+	mutex_unlock(&qmp_provider_lock);
 
 	if (!qmp) {
 		put_device(&pdev->dev);
 		return ERR_PTR(-EPROBE_DEFER);
 	}
+
 	return qmp;
 }
 EXPORT_SYMBOL_GPL(qmp_get);
@@ -500,8 +539,10 @@ void qmp_put(struct qmp *qmp)
 	 * Match get_device() inside of_find_device_by_node() in
 	 * qmp_get()
 	 */
-	if (!IS_ERR_OR_NULL(qmp))
+	if (!IS_ERR_OR_NULL(qmp)) {
 		put_device(qmp->dev);
+		kref_put(&qmp->ref, qmp_release);
+	}
 }
 EXPORT_SYMBOL_GPL(qmp_put);
 
@@ -642,14 +683,18 @@ static int qmp_probe(struct platform_device *pdev)
 	int irq;
 	int ret;
 
-	qmp = devm_kzalloc(&pdev->dev, sizeof(*qmp), GFP_KERNEL);
+	qmp = kzalloc(sizeof(*qmp), GFP_KERNEL);
 	if (!qmp)
 		return -ENOMEM;
+
+	kref_init(&qmp->ref);
+	ret = devm_add_action_or_reset(&pdev->dev, qmp_drop_owner, qmp);
+	if (ret)
+		return ret;
 
 	qmp->dev = &pdev->dev;
 	init_waitqueue_head(&qmp->event);
 	mutex_init(&qmp->tx_lock);
-	ilc = ipc_log_context_create(AOSS_IPC_LOG_PAGE_CNT, "aoss", 0);
 
 	qmp->msgram = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(qmp->msgram))
@@ -664,17 +709,24 @@ static int qmp_probe(struct platform_device *pdev)
 	}
 
 	irq = platform_get_irq(pdev, 0);
+	if (irq < 0) {
+		ret = irq;
+		goto err_free_mbox;
+	}
 	ret = devm_request_irq(&pdev->dev, irq, qmp_intr, 0,
 			       "aoss-qmp", qmp);
 	if (ret < 0) {
 		dev_err(&pdev->dev, "failed to request interrupt\n");
 		goto err_free_mbox;
 	}
-	enable_irq_wake(irq);
+	ret = enable_irq_wake(irq);
+	qmp->wake_irq = ret ? ret : irq;
+	if (ret)
+		dev_warn(&pdev->dev, "Failed to enable wake IRQ: %d\n", ret);
 
 	ret = qmp_open(qmp);
 	if (ret < 0)
-		goto err_free_mbox;
+		goto err_disable_wake;
 
 	ret = qmp_qdss_clk_add(qmp);
 	if (ret)
@@ -683,7 +735,6 @@ static int qmp_probe(struct platform_device *pdev)
 	ret = qmp_cooling_devices_register(qmp);
 	if (ret)
 		dev_err(&pdev->dev, "failed to register aoss cooling devices\n");
-
 
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	qmp_debugfs_create(qmp);
@@ -695,11 +746,16 @@ static int qmp_probe(struct platform_device *pdev)
 	if (!qmp->proc_file)
 		dev_warn(&pdev->dev, "Failed to create aoss_send_message proc entry\n");
 
+	mutex_lock(&qmp_provider_lock);
 	platform_set_drvdata(pdev, qmp);
+	mutex_unlock(&qmp_provider_lock);
 	return 0;
 
 err_close_qmp:
 	qmp_close(qmp);
+err_disable_wake:
+	if (qmp->wake_irq >= 0)
+		disable_irq_wake(qmp->wake_irq);
 err_free_mbox:
 	mbox_free_channel(qmp->mbox_chan);
 
@@ -709,6 +765,10 @@ err_free_mbox:
 static void qmp_remove(struct platform_device *pdev)
 {
 	struct qmp *qmp = platform_get_drvdata(pdev);
+
+	mutex_lock(&qmp_provider_lock);
+	platform_set_drvdata(pdev, NULL);
+	mutex_unlock(&qmp_provider_lock);
 
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	debugfs_remove_recursive(qmp->debugfs_root);
@@ -720,7 +780,12 @@ static void qmp_remove(struct platform_device *pdev)
 	qmp_qdss_clk_remove(qmp);
 	qmp_cooling_devices_remove(qmp);
 
+	mutex_lock(&qmp->tx_lock);
+	qmp->ds_entry = true;
 	qmp_close(qmp);
+	mutex_unlock(&qmp->tx_lock);
+	if (qmp->wake_irq >= 0)
+		disable_irq_wake(qmp->wake_irq);
 	mbox_free_channel(qmp->mbox_chan);
 }
 
@@ -799,7 +864,26 @@ static struct platform_driver qmp_driver = {
 	.probe = qmp_probe,
 	.remove = qmp_remove,
 };
-module_platform_driver(qmp_driver);
+
+static int __init qmp_init(void)
+{
+	int ret;
+
+	ilc = ipc_log_context_create(AOSS_IPC_LOG_PAGE_CNT, "aoss", 0);
+	ret = platform_driver_register(&qmp_driver);
+	if (ret && ilc)
+		ipc_log_context_destroy(ilc);
+	return ret;
+}
+module_init(qmp_init);
+
+static void __exit qmp_exit(void)
+{
+	platform_driver_unregister(&qmp_driver);
+	if (ilc)
+		ipc_log_context_destroy(ilc);
+}
+module_exit(qmp_exit);
 
 MODULE_DESCRIPTION("Qualcomm AOSS QMP driver");
 MODULE_LICENSE("GPL v2");
