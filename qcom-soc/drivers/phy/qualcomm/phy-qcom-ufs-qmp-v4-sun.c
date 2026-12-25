@@ -293,6 +293,93 @@ static struct ufs_qcom_phy_specific_ops phy_v4_ops = {
 	.dbg_register_save	= ufs_qcom_phy_qmp_v4_dbg_register_save,
 };
 
+static void ufs_qcom_phy_sun_put_clk(void *data)
+{
+	clk_put(data);
+}
+
+static int ufs_qcom_phy_sun_parent(struct device *dev, struct device_node *gcc,
+				  struct clk *mux, struct clk **src, const char *name,
+				  bool xo)
+{
+	struct clk *parent;
+	int ret;
+
+	if (clk_has_parent(mux, *src))
+		return 0;
+
+	/* Older Sun DTs name the XO pad and the three GCC branch outputs. */
+	parent = of_clk_get_by_name(gcc, name);
+	if (IS_ERR(parent))
+		return PTR_ERR(parent);
+
+	if (!clk_has_parent(mux, parent) ||
+	    (xo ? !clk_is_match(clk_get_parent(parent), *src) :
+		  !clk_is_match(clk_get_parent(*src), mux))) {
+		clk_put(parent);
+		return -EINVAL;
+	}
+
+	ret = devm_add_action_or_reset(dev, ufs_qcom_phy_sun_put_clk, parent);
+	if (ret)
+		return ret;
+
+	devm_clk_put(dev, *src);
+	*src = parent;
+	return 0;
+}
+
+static int ufs_qcom_phy_sun_init_parents(struct ufs_qcom_phy *phy)
+{
+	struct device *dev = phy->dev;
+	const struct {
+		struct clk *mux;
+		struct clk **src;
+		const char *name;
+	} lanes[] = {
+		{ phy->rx_sym0_mux_clk, &phy->rx_sym0_phy_clk, "ufs_phy_rx_symbol_0_clk" },
+		{ phy->rx_sym1_mux_clk, &phy->rx_sym1_phy_clk, "ufs_phy_rx_symbol_1_clk" },
+		{ phy->tx_sym0_mux_clk, &phy->tx_sym0_phy_clk, "ufs_phy_tx_symbol_0_clk" },
+	};
+	struct of_phandle_args args;
+	unsigned int i;
+	int idx, ret;
+
+	idx = of_property_match_string(dev->of_node, "clock-names", "rx_sym0_mux_clk");
+	if (idx < 0)
+		return idx;
+
+	ret = of_parse_phandle_with_args(dev->of_node, "clocks", "#clock-cells", idx, &args);
+	if (ret)
+		return ret;
+
+	if (!of_device_is_compatible(args.np, "qcom,sun-gcc")) {
+		ret = -EINVAL;
+		goto put_node;
+	}
+
+	ret = ufs_qcom_phy_sun_parent(dev, args.np, lanes[0].mux, &phy->ref_clk_src,
+				     "bi_tcxo", true);
+	if (ret)
+		goto put_node;
+
+	for (i = 0; i < ARRAY_SIZE(lanes); i++) {
+		ret = ufs_qcom_phy_sun_parent(dev, args.np, lanes[i].mux, lanes[i].src,
+					     lanes[i].name, false);
+		if (ret)
+			break;
+		if (!clk_has_parent(lanes[i].mux, phy->ref_clk_src) ||
+		    clk_is_match(*lanes[i].src, phy->ref_clk_src)) {
+			ret = -EINVAL;
+			break;
+		}
+	}
+
+put_node:
+	of_node_put(args.np);
+	return ret;
+}
+
 static int ufs_qcom_phy_qmp_v4_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -311,6 +398,10 @@ static int ufs_qcom_phy_qmp_v4_probe(struct platform_device *pdev)
 	err = ufs_qcom_phy_init_clks(&phy->common_cfg);
 	if (err)
 		return err;
+
+	err = ufs_qcom_phy_sun_init_parents(&phy->common_cfg);
+	if (err)
+		return dev_err_probe(dev, err, "invalid UFS Hibern8 clocks\n");
 
 	err = ufs_qcom_phy_init_vregulators(&phy->common_cfg);
 	if (err)
