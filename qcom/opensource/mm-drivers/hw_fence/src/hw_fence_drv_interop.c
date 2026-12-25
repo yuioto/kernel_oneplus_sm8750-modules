@@ -86,7 +86,8 @@ u32 hw_fence_interop_to_synx_signal_status(u32 flags, u32 error)
 		status = SYNX_STATE_SIGNALED_SSR;
 		break;
 	default:
-		status = error;
+		status = IS_ERR_VALUE((long)(s32)error) ?
+			synx_dma_status_to_state((s32)error) : error;
 		break;
 	}
 
@@ -144,7 +145,7 @@ static int _update_interop_fence(struct synx_import_indv_params *params, u64 han
 			hw_fence_interop_to_hw_fence_error(signal_status), true);
 
 	/* Store h_synx for debugging purposes. */
-	ret = hw_fence_update_hsynx(hw_fence_drv_data, handle, *params->new_h_synx, false);
+	ret = hw_fence_synx_status(hw_fence_drv_data, handle, *params->new_h_synx, NULL, NULL);
 	if (ret)
 		HWFNC_ERR("Failed to update hwfence handle:%llu h_synx:%u\n", handle,
 			*params->new_h_synx);
@@ -249,7 +250,7 @@ int hw_fence_interop_share_handle_status(struct synx_import_indv_params *params,
 		return -SYNX_EAGAIN;
 	}
 
-	if (IS_ERR_OR_NULL(signal_status) || IS_ERR_OR_NULL(params) ||
+	if (!h_synx || IS_ERR_OR_NULL(signal_status) || IS_ERR_OR_NULL(params) ||
 			IS_ERR_OR_NULL(params->new_h_synx) ||
 			!(params->flags & SYNX_IMPORT_DMA_FENCE) ||
 			(params->flags & SYNX_IMPORT_SYNX_FENCE) || IS_ERR_OR_NULL(params->fence)) {
@@ -279,25 +280,13 @@ int hw_fence_interop_share_handle_status(struct synx_import_indv_params *params,
 		return -SYNX_INVALID;
 	}
 
-	ret = hw_fence_get_flags_error(hw_fence_drv_data, handle, &flags, &error);
-	if (ret) {
-		HWFNC_ERR("Failed to get flags and error hwfence handle:%llu\n", handle);
-		goto end;
+	ret = hw_fence_synx_status(hw_fence_drv_data, handle, h_synx, &flags, &error);
+	if (!ret) {
+		*signal_status = hw_fence_interop_to_synx_signal_status(flags, error);
+		if (*signal_status == SYNX_STATE_ACTIVE)
+			*params->new_h_synx = (u32)handle;
 	}
 
-	*signal_status = hw_fence_interop_to_synx_signal_status(flags, error);
-	if (*signal_status >= SYNX_STATE_SIGNALED_SUCCESS)
-		goto end;
-
-	/* update h_synx to register the synx framework as a waiter on the hw-fence */
-	ret = hw_fence_update_hsynx(hw_fence_drv_data, handle, h_synx, true);
-	if (ret) {
-		HWFNC_ERR("failed to set h_synx for hw-fence handle:%llu\n", handle);
-		goto end;
-	}
-	*params->new_h_synx = (u32)handle;
-
-end:
 	/* release reference held to find hw-fence */
 	destroy_ret = hw_fence_destroy_with_hash(hw_fence_drv_data, NULL, handle);
 	if (destroy_ret) {

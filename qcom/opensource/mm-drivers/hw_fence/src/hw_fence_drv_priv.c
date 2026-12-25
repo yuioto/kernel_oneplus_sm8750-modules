@@ -2387,56 +2387,42 @@ int hw_fence_add_callback(struct hw_fence_driver_data *drv_data, struct dma_fenc
 	return ret;
 }
 
-int hw_fence_get_flags_error(struct hw_fence_driver_data *drv_data, u64 hash, u64 *flags,
-	u32 *error)
-{
-	struct msm_hw_fence *hw_fence;
-
-	if (!drv_data) {
-		HWFNC_ERR("invalid drv_data\n");
-		return -EINVAL;
-	}
-
-	hw_fence = _get_hw_fence(drv_data->hw_fence_table_entries, drv_data->hw_fences_tbl, hash);
-	if (!hw_fence) {
-		HWFNC_ERR("Failed to get hw-fence for hash:%llu\n", hash);
-		return -EINVAL;
-	}
-	*flags = hw_fence->flags;
-	*error = hw_fence->error;
-
-	return 0;
-}
-
-int hw_fence_update_hsynx(struct hw_fence_driver_data *drv_data, u64 hash, u32 h_synx,
-	bool wait_for)
+int hw_fence_synx_status(struct hw_fence_driver_data *drv_data, u64 hash, u32 h_synx,
+			 u64 *flags, u32 *error)
 {
 	struct msm_hw_fence *hw_fence;
 	int ret = 0;
 
-	hw_fence = _get_hw_fence(drv_data->hw_fence_table_entries, drv_data->hw_fences_tbl, hash);
-	if (!hw_fence) {
-		HWFNC_ERR("Failed to get hw-fence for hash:%llu\n", hash);
+	if (!drv_data || !!flags != !!error)
 		return -EINVAL;
-	}
 
-	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 1); /* lock */
+	hw_fence = _get_hw_fence(drv_data->hw_fence_table_entries, drv_data->hw_fences_tbl, hash);
+	if (!hw_fence)
+		return -EINVAL;
+
+	/* Check completion and publish a pending waiter under the same table lock. */
+	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 1);
+	if (!hw_fence->valid) {
+		ret = -ENOENT;
+		goto unlock;
+	}
+	if (flags) {
+		*flags = hw_fence->flags;
+		*error = hw_fence->error;
+	}
+	if (!h_synx || (hw_fence->flags & MSM_HW_FENCE_FLAG_SIGNAL))
+		goto unlock;
+
 	if (hw_fence->h_synx && hw_fence->h_synx != h_synx) {
 		ret = -EINVAL;
-		goto error;
+		goto unlock;
 	}
 	hw_fence->h_synx = h_synx;
-	if (wait_for)
+	if (flags)
 		hw_fence->fence_wait_time = hw_fence_get_qtime(drv_data);
-error:
-	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 0); /* unlock */
-
-	wmb(); /* update table */
-
-	if (ret)
-		HWFNC_ERR("setting h_synx:%u for hw-fence hash:%llu with existing h_synx:%u\n",
-			h_synx, hash, hw_fence->h_synx);
-
+	wmb();
+unlock:
+	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 0);
 	return ret;
 }
 

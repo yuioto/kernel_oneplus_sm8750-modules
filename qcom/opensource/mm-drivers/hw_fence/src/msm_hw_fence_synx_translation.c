@@ -102,7 +102,12 @@ struct synx_session *synx_hwfence_initialize(struct synx_initialization_params *
 		kfree(session);
 		HWFNC_ERR("failed to initialize synx_id:%d ret:%ld\n", params->id,
 			PTR_ERR(client_handle));
-		return ERR_PTR(hw_fence_interop_to_synx_status(PTR_ERR(client_handle)));
+		return ERR_PTR(hw_fence_interop_to_synx_status(PTR_ERR(client_handle) ?: -EINVAL));
+	}
+	if (hw_fence_drv_data->hw_fence_table_entries > HW_FENCE_HANDLE_INDEX_MASK + 1) {
+		msm_hw_fence_deregister(client_handle);
+		kfree(session);
+		return ERR_PTR(-SYNX_INVALID);
 	}
 	session->client = client_handle;
 	session->type = params->id;
@@ -134,7 +139,7 @@ static int synx_hwfence_uninitialize(struct synx_session *session)
 static int synx_hwfence_create(struct synx_session *session, struct synx_create_params *params)
 {
 	int ret = 0;
-	struct msm_hw_fence_create_params hwfence_params;
+	struct msm_hw_fence_create_params hwfence_params = {};
 	u64 handle;
 
 	if (IS_ERR_OR_NULL(session) || !is_hw_fence_client(session->type) ||
@@ -166,7 +171,7 @@ static int synx_hwfence_create(struct synx_session *session, struct synx_create_
 			params->fence, params->flags, ret);
 		return hw_fence_interop_to_synx_status(ret);
 	}
-	if (handle > U32_MAX) {
+	if (handle > HW_FENCE_HANDLE_INDEX_MASK) {
 		HWFNC_ERR("synx_id:%d fence handle:%llu would overflow h_synx\n", session->type,
 			handle);
 		hw_fence_destroy_refcount(hw_fence_drv_data, handle, HW_FENCE_FCTL_REFCOUNT);
@@ -307,7 +312,7 @@ static int synx_hwfence_get_status(struct synx_session *session, u32 h_synx)
 	}
 
 	h_synx &= HW_FENCE_HANDLE_INDEX_MASK;
-	ret = hw_fence_get_flags_error(hw_fence_drv_data, h_synx, &flags, &error);
+	ret = hw_fence_synx_status(hw_fence_drv_data, h_synx, 0, &flags, &error);
 	if (ret) {
 		HWFNC_ERR("Failed to get status for client:%d h_synx:%u\n", session->type, h_synx);
 		return SYNX_STATE_INVALID;
@@ -316,161 +321,118 @@ static int synx_hwfence_get_status(struct synx_session *session, u32 h_synx)
 	return hw_fence_interop_to_synx_signal_status(flags, error);
 }
 
-static int synx_hwfence_import_fence(void *client, struct synx_import_indv_params *params)
+static struct dma_fence *synx_hwfence_import_get(struct synx_import_indv_params *params)
 {
-	struct dma_fence_array *array;
-	struct dma_fence *fence;
-	u64 handle;
-	int ret, i;
+	u32 kind = params->flags & (SYNX_IMPORT_DMA_FENCE | SYNX_IMPORT_SYNX_FENCE);
+	u32 handle;
 
-	ret = hw_fence_check_valid_fctl(hw_fence_drv_data, client);
-	if (ret)
-		return hw_fence_interop_to_synx_status(ret);
+	if (IS_ERR_OR_NULL(params->new_h_synx) || IS_ERR_OR_NULL(params->fence))
+		return NULL;
+	if (kind == SYNX_IMPORT_DMA_FENCE)
+		return dma_fence_get(params->fence);
+	if (kind != SYNX_IMPORT_SYNX_FENCE)
+		return NULL;
 
-	fence = (struct dma_fence *)params->fence;
-	array = to_dma_fence_array(fence);
-	if (array) {
-		for (i = 0; i < array->num_fences; i++) {
-			if (dma_fence_is_array(array->fences[i])) {
-				HWFNC_ERR("nested fence arrays not supported idx:%d fence:0x%pK\n",
-					i, array->fences[i]);
-				ret = -SYNX_INVALID;
-				break;
-			}
-
-			params->fence = array->fences[i];
-			ret = hw_fence_interop_create_fence_from_import(params);
-			if (ret) {
-				HWFNC_ERR("failed to back dma_fence_array idx:%d fence:0x%pK\n",
-					i, array->fences[i]);
-				params->fence = fence;
-				break;
-			}
-		}
-		params->fence = fence;
-	} else {
-		ret = hw_fence_interop_create_fence_from_import(params);
-	}
-
-	if (ret) {
-		HWFNC_ERR("failed to back dma-fence:0x%pK with hw-fence(s) ret:%d\n",
-			params->fence, ret);
-		return ret;
-	}
-
-	ret = msm_hw_fence_wait_update_v2(client, (struct dma_fence **)&params->fence, &handle,
-		NULL, 1, true);
-	if (ret) {
-		HWFNC_ERR("failed to import fence:0x%pK flags:0x%x ret:%d\n", params->fence,
-			params->flags, ret);
-		goto error;
-	}
-	if (handle > U32_MAX) {
-		HWFNC_ERR("fence handle:%llu would overflow new_h_synx\n", handle);
-		msm_hw_fence_wait_update(client, (struct dma_fence **)&params->fence, 1, false);
-		msm_hw_fence_destroy_with_handle(client, handle);
-		return -SYNX_INVALID;
-	}
-	*params->new_h_synx = SYNX_HW_FENCE_HANDLE_FLAG | handle;
-
-error:
-	return hw_fence_interop_to_synx_status(ret);
+	handle = *(u32 *)params->fence;
+	if (handle & SYNX_HW_FENCE_HANDLE_FLAG)
+		return hw_fence_interop_get_fence(handle);
+	if (!handle || !synx_interops.get_fence)
+		return NULL;
+	return synx_interops.get_fence(handle);
 }
 
-static int synx_hwfence_import_handle(void *client, struct synx_import_indv_params *params)
+static int synx_hwfence_back_fence(struct dma_fence *fence)
 {
-	struct synx_import_indv_params fence_params;
-	u32 h_synx;
+	struct dma_fence_array *array = to_dma_fence_array(fence);
+	struct synx_import_indv_params params = { .flags = SYNX_IMPORT_DMA_FENCE };
+	u32 i, tmp = 0;
 	int ret;
 
-	if (!synx_interops.get_fence) {
-		HWFNC_ERR("invalid synx_get_fence:0x%pK\n", synx_interops.get_fence);
-		return -SYNX_INVALID;
-	}
-	h_synx = *(u32 *)params->fence;
-	if (h_synx & SYNX_HW_FENCE_HANDLE_FLAG)
-		fence_params.fence = hw_fence_interop_get_fence(h_synx);
-	else
-		fence_params.fence = synx_interops.get_fence(h_synx);
-	if (IS_ERR_OR_NULL(fence_params.fence)) {
-		HWFNC_ERR("failed to get native fence h_synx:%u ret:0x%pK\n", h_synx,
-			fence_params.fence);
-		return -SYNX_INVALID;
-	}
-	fence_params.new_h_synx = params->new_h_synx;
-	fence_params.flags = SYNX_IMPORT_DMA_FENCE;
-	ret = synx_hwfence_import_fence(client, &fence_params);
-	dma_fence_put(fence_params.fence); /* release dma-fence ref acquired by get_fence */
-
-	return ret;
-}
-
-static int synx_hwfence_import_indv(void *client, struct synx_import_indv_params *params)
-{
-	if (IS_ERR_OR_NULL(client) || IS_ERR_OR_NULL(params) ||
-			IS_ERR_OR_NULL(params->new_h_synx) ||
-			!((params->flags & SYNX_IMPORT_DMA_FENCE) ||
-			(params->flags & SYNX_IMPORT_SYNX_FENCE)) ||
-			IS_ERR_OR_NULL(params->fence)) {
-		HWFNC_ERR("invalid client:0x%pK params:0x%pK h_synx:0x%pK flags:0x%x fence:0x%pK\n",
-			client, params, IS_ERR_OR_NULL(params) ? NULL : params->new_h_synx,
-			IS_ERR_OR_NULL(params) ? 0 : params->flags,
-			IS_ERR_OR_NULL(params) ? NULL : params->fence);
-		return -SYNX_INVALID;
+	/* Exchange interop handles privately, including for individual array members. */
+	params.new_h_synx = &tmp;
+	if (!array) {
+		params.fence = fence;
+		return hw_fence_interop_create_fence_from_import(&params);
 	}
 
-	if (params->flags & SYNX_IMPORT_DMA_FENCE)
-		return synx_hwfence_import_fence(client, params);
-	else if (params->flags & SYNX_IMPORT_SYNX_FENCE)
-		return synx_hwfence_import_handle(client, params);
-
-	HWFNC_ERR("invalid import flags:0x%x\n", params->flags);
-
-	return -SYNX_INVALID;
-}
-
-static int synx_hwfence_import_arr(void *client, struct synx_import_arr_params *params)
-{
-	int i, ret;
-
-	if (IS_ERR_OR_NULL(client) || IS_ERR_OR_NULL(params) || !params->num_fences) {
-		HWFNC_ERR("invalid import arr client:0x%pK params:0x%pK num_fences:%u\n", client,
-			params, IS_ERR_OR_NULL(params) ? -1 : params->num_fences);
+	if (!array->num_fences || !array->fences)
 		return -SYNX_INVALID;
-	}
-
-	for (i = 0; i < params->num_fences; i++) {
-		ret = synx_hwfence_import_indv(client, &params->list[i]);
-		if (ret) {
-			HWFNC_ERR("importing fence[%u] 0x%pK failed ret:%d\n", i,
-				params->list[i].fence, ret);
+	for (i = 0; i < array->num_fences; i++) {
+		if (IS_ERR_OR_NULL(array->fences[i]) || dma_fence_is_array(array->fences[i]))
+			return -SYNX_INVALID;
+		tmp = 0;
+		params.fence = array->fences[i];
+		ret = hw_fence_interop_create_fence_from_import(&params);
+		if (ret)
 			return ret;
-		}
 	}
-
 	return SYNX_SUCCESS;
 }
 
 static int synx_hwfence_import(struct synx_session *session, struct synx_import_params *params)
 {
+	struct dma_fence *single, **fences = &single;
+	struct synx_import_indv_params *list;
+	u64 handle, *handles = &handle;
+	u32 i, held = 0, count;
 	int ret;
 
-	if (IS_ERR_OR_NULL(session) || !is_hw_fence_client(session->type)
-			|| IS_ERR_OR_NULL(params)) {
-		HWFNC_ERR("invalid session:0x%pK synx_id:%d params:0x%pK\n", session,
-			IS_ERR_OR_NULL(session) ? -1 : session->type, params);
+	if (IS_ERR_OR_NULL(session) || !is_hw_fence_client(session->type) ||
+	    IS_ERR_OR_NULL(params))
 		return -SYNX_INVALID;
+
+	if (params->type == SYNX_IMPORT_ARR_PARAMS) {
+		list = params->arr.list;
+		count = params->arr.num_fences;
+		if (IS_ERR_OR_NULL(list) || !count)
+			return -SYNX_INVALID;
+	} else if (params->type == SYNX_IMPORT_INDV_PARAMS) {
+		list = &params->indv;
+		count = 1;
+	} else {
+		return -SYNX_NOSUPPORT;
 	}
 
-	if (params->type == SYNX_IMPORT_ARR_PARAMS)
-		ret = synx_hwfence_import_arr(session->client, &params->arr);
-	else
-		ret = synx_hwfence_import_indv(session->client, &params->indv);
-
+	ret = hw_fence_check_valid_fctl(hw_fence_drv_data, session->client);
 	if (ret)
-		HWFNC_ERR("synx_id:%d failed to import type:%s fences ret:%d\n", session->type,
-			(params->type == SYNX_IMPORT_ARR_PARAMS) ? "arr" : "indv", ret);
+		return hw_fence_interop_to_synx_status(ret);
+	if (hw_fence_drv_data->hw_fence_table_entries > HW_FENCE_HANDLE_INDEX_MASK + 1)
+		return -SYNX_INVALID;
 
+	if (count > 1) {
+		handles = kcalloc(count, sizeof(*handles) + sizeof(*fences), GFP_ATOMIC);
+		if (!handles)
+			return -SYNX_NOMEM;
+		fences = (void *)(handles + count);
+	}
+
+	for (i = 0; i < count; i++) {
+		fences[i] = synx_hwfence_import_get(&list[i]);
+		if (IS_ERR_OR_NULL(fences[i])) {
+			ret = -SYNX_INVALID;
+			goto out;
+		}
+		held++;
+	}
+	for (i = 0; i < count; i++) {
+		ret = synx_hwfence_back_fence(fences[i]);
+		if (ret)
+			goto out;
+	}
+
+	/* Register one batch so failures unwind all new waits before publishing any handle. */
+	ret = msm_hw_fence_wait_update_v2(session->client, fences, handles, NULL, count, true);
+	if (ret) {
+		ret = hw_fence_interop_to_synx_status(ret);
+		goto out;
+	}
+	for (i = 0; i < count; i++)
+		*list[i].new_h_synx = SYNX_HW_FENCE_HANDLE_FLAG | handles[i];
+out:
+	while (held)
+		dma_fence_put(fences[--held]);
+	if (handles != &handle)
+		kfree(handles);
 	return ret;
 }
 
