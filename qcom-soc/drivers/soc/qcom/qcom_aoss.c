@@ -64,6 +64,7 @@ struct qmp_cooling_device {
 /**
  * struct qmp - driver state for QMP implementation
  * @msgram: iomem referencing the message RAM used for communication
+ * @msgram_size: mapped size, including the shared descriptor
  * @dev: reference to QMP device
  * @ref: owner and consumer references
  * @wake_irq: successfully enabled wake source or a negative errno
@@ -108,6 +109,7 @@ struct qmp {
 	unsigned int num_cooling;
 	struct kref ref;
 	int wake_irq;
+	resource_size_t msgram_size;
 };
 
 static const struct of_device_id qmp_dt_match[];
@@ -122,10 +124,15 @@ static void *ilc;
 			ipc_log_string(ilc, "[%s]: " x, __func__, ##__VA_ARGS__); \
 	} while (0)
 
-static void qmp_kick(struct qmp *qmp)
+static int qmp_kick(struct qmp *qmp)
 {
-	mbox_send_message(qmp->mbox_chan, NULL);
+	int ret = mbox_send_message(qmp->mbox_chan, NULL);
+
+	if (ret < 0)
+		return ret;
+
 	mbox_client_txdone(qmp->mbox_chan, 0);
+	return 0;
 }
 
 static bool qmp_magic_valid(struct qmp *qmp)
@@ -148,6 +155,21 @@ static bool qmp_ucore_channel_up(struct qmp *qmp)
 	return readl(qmp->msgram + QMP_DESC_UCORE_CH_STATE) == QMP_STATE_UP;
 }
 
+static int qmp_set_window(struct qmp *qmp, u32 offset, u32 size)
+{
+	size_t bytes = round_down(min_t(size_t, size, QMP_MSG_LEN), sizeof(u32));
+
+	if (!bytes || !IS_ALIGNED(offset, sizeof(u32)) ||
+	    offset < QMP_DESC_MCORE_MBOX_OFFSET + sizeof(u32) ||
+	    offset > qmp->msgram_size ||
+	    sizeof(u32) + bytes > qmp->msgram_size - offset)
+		return -EINVAL;
+
+	qmp->offset = offset;
+	qmp->size = bytes;
+	return 0;
+}
+
 static int qmp_open(struct qmp *qmp)
 {
 	int ret;
@@ -164,11 +186,11 @@ static int qmp_open(struct qmp *qmp)
 		return -EINVAL;
 	}
 
-	qmp->offset = readl(qmp->msgram + QMP_DESC_MCORE_MBOX_OFFSET);
-	qmp->size = readl(qmp->msgram + QMP_DESC_MCORE_MBOX_SIZE);
-	if (!qmp->size) {
-		dev_err(qmp->dev, "invalid mailbox size\n");
-		return -EINVAL;
+	ret = qmp_set_window(qmp, readl(qmp->msgram + QMP_DESC_MCORE_MBOX_OFFSET),
+			     readl(qmp->msgram + QMP_DESC_MCORE_MBOX_SIZE));
+	if (ret) {
+		dev_err(qmp->dev, "Invalid QMP mailbox window\n");
+		return ret;
 	}
 
 	/* Ack remote core's link state */
@@ -178,7 +200,9 @@ static int qmp_open(struct qmp *qmp)
 	/* Set local core's link state to up */
 	writel(QMP_STATE_UP, qmp->msgram + QMP_DESC_MCORE_LINK_STATE);
 
-	qmp_kick(qmp);
+	ret = qmp_kick(qmp);
+	if (ret)
+		goto timeout_close_link;
 
 	ret = wait_event_timeout(qmp->event, qmp_link_acked(qmp), HZ);
 	if (!ret) {
@@ -188,7 +212,9 @@ static int qmp_open(struct qmp *qmp)
 
 	writel(QMP_STATE_UP, qmp->msgram + QMP_DESC_MCORE_CH_STATE);
 
-	qmp_kick(qmp);
+	ret = qmp_kick(qmp);
+	if (ret)
+		goto timeout_close_channel;
 
 	ret = wait_event_timeout(qmp->event, qmp_ucore_channel_up(qmp), HZ);
 	if (!ret) {
@@ -199,7 +225,9 @@ static int qmp_open(struct qmp *qmp)
 	/* Ack remote core's channel state */
 	writel(QMP_STATE_UP, qmp->msgram + QMP_DESC_UCORE_CH_STATE_ACK);
 
-	qmp_kick(qmp);
+	ret = qmp_kick(qmp);
+	if (ret)
+		goto timeout_close_channel;
 
 	ret = wait_event_timeout(qmp->event, qmp_mcore_channel_acked(qmp), HZ);
 	if (!ret) {
@@ -218,7 +246,7 @@ timeout_close_link:
 	writel(QMP_STATE_DOWN, qmp->msgram + QMP_DESC_MCORE_LINK_STATE);
 	qmp_kick(qmp);
 
-	return -ETIMEDOUT;
+	return ret ?: -ETIMEDOUT;
 }
 
 static void qmp_close(struct qmp *qmp)
@@ -232,7 +260,6 @@ static irqreturn_t qmp_intr(int irq, void *data)
 {
 	struct qmp *qmp = data;
 
-	AOSS_INFO("\n");
 	wake_up_all(&qmp->event);
 
 	return IRQ_HANDLED;
@@ -240,7 +267,6 @@ static irqreturn_t qmp_intr(int irq, void *data)
 
 static bool qmp_message_empty(struct qmp *qmp)
 {
-	AOSS_INFO("ack msg size: %u\n", readl(qmp->msgram + qmp->offset));
 	return readl(qmp->msgram + qmp->offset) == 0;
 }
 
@@ -258,8 +284,7 @@ static bool qmp_message_empty(struct qmp *qmp)
  */
 int __printf(2, 3) qmp_send(struct qmp *qmp, const char *fmt, ...)
 {
-	char buf[QMP_MSG_LEN];
-	long time_left;
+	char buf[QMP_MSG_LEN] __aligned(sizeof(u32));
 	va_list args;
 	int len;
 	int ret;
@@ -275,43 +300,45 @@ int __printf(2, 3) qmp_send(struct qmp *qmp, const char *fmt, ...)
 	if (len < 0 || len >= sizeof(buf))
 		return -EMSGSIZE;
 
-	mutex_lock(&qmp->tx_lock);
+	ret = mutex_lock_interruptible(&qmp->tx_lock);
+	if (ret)
+		return ret;
+
 	if (qmp->ds_entry) {
-		mutex_unlock(&qmp->tx_lock);
-		return -ENXIO;
+		ret = -ENXIO;
+		goto unlock;
+	}
+	if (len >= qmp->size) {
+		ret = -EMSGSIZE;
+		goto unlock;
 	}
 
 	trace_aoss_send(buf);
 
 	/* The message RAM only implements 32-bit accesses */
 	__iowrite32_copy(qmp->msgram + qmp->offset + sizeof(u32),
-			 buf, sizeof(buf) / sizeof(u32));
-	writel(sizeof(buf), qmp->msgram + qmp->offset);
+			 buf, qmp->size / sizeof(u32));
+	writel(qmp->size, qmp->msgram + qmp->offset);
 
 	/* Read back length to confirm data written in message RAM */
 	readl(qmp->msgram + qmp->offset);
-	qmp_kick(qmp);
-	AOSS_INFO("msg: %s\n", buf);
+	ret = qmp_kick(qmp);
+	if (!ret) {
+		AOSS_INFO("msg: %s\n", buf);
+		/* Once submitted, keep the slot until acknowledgement or timeout. */
+		if (!wait_event_timeout(qmp->event, qmp_message_empty(qmp), HZ)) {
+			dev_err(qmp->dev, "ucore did not ack channel\n");
+			ret = -ETIMEDOUT;
+		}
+	}
 
-	time_left = wait_event_interruptible_timeout(qmp->event,
-						     qmp_message_empty(qmp), HZ);
-	if (!time_left) {
-		dev_err(qmp->dev, "ucore did not ack channel\n");
-		ret = -ETIMEDOUT;
-
-		/* Clear message from buffer */
-		AOSS_INFO("timed out clearing msg: %s\n", buf);
+	if (ret) {
 		writel(0, qmp->msgram + qmp->offset);
-	} else if (time_left < 0) {
-		dev_err(qmp->dev, "wait error %ld\n", time_left);
-		ret = time_left;
-	} else {
-		ret = 0;
-		AOSS_INFO("ack: %s\n", buf);
+		readl(qmp->msgram + qmp->offset);
 	}
 
 	trace_aoss_send_done(buf, ret);
-
+unlock:
 	mutex_unlock(&qmp->tx_lock);
 
 	return ret;
@@ -679,6 +706,7 @@ static const struct proc_ops aoss_proc_ops = {
 
 static int qmp_probe(struct platform_device *pdev)
 {
+	struct resource *res;
 	struct qmp *qmp;
 	int irq;
 	int ret;
@@ -696,9 +724,12 @@ static int qmp_probe(struct platform_device *pdev)
 	init_waitqueue_head(&qmp->event);
 	mutex_init(&qmp->tx_lock);
 
-	qmp->msgram = devm_platform_ioremap_resource(pdev, 0);
+	qmp->msgram = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(qmp->msgram))
 		return PTR_ERR(qmp->msgram);
+	qmp->msgram_size = resource_size(res);
+	if (qmp->msgram_size < QMP_DESC_MCORE_MBOX_OFFSET + sizeof(u32))
+		return -EINVAL;
 
 	qmp->mbox_client.dev = &pdev->dev;
 	qmp->mbox_client.knows_txdone = true;
@@ -799,40 +830,34 @@ static int aoss_qmp_mbox_restore(struct device *dev)
 	struct qmp *qmp = dev_get_drvdata(dev);
 	int ret;
 
+	mutex_lock(&qmp->tx_lock);
+	qmp->ds_entry = true;
 	ret = qmp_open(qmp);
-	if (ret < 0)
-		dev_err(dev, "QMP restore failed, ret = %d\n", ret);
-
-	return 0;
+	mutex_unlock(&qmp->tx_lock);
+	if (ret)
+		dev_err(dev, "QMP restore failed: %d\n", ret);
+	return ret;
 }
 
 static int aoss_qmp_mbox_suspend_noirq(struct device *dev)
 {
 	struct qmp *qmp = dev_get_drvdata(dev);
 
-	if (pm_suspend_target_state == PM_SUSPEND_MEM) {
-		qmp->ds_entry = true;
-		dev_info(dev, "AOSS: Deep sleep entry\n");
-	}
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
 
+	if (!mutex_trylock(&qmp->tx_lock))
+		return -EBUSY;
+	qmp->ds_entry = true;
+	mutex_unlock(&qmp->tx_lock);
 	return 0;
 }
 
 static int aoss_qmp_mbox_resume_early(struct device *dev)
 {
-	struct qmp *qmp = dev_get_drvdata(dev);
-	int ret = 0;
-
-	if (pm_suspend_target_state == PM_SUSPEND_MEM) {
-		ret = qmp_open(qmp);
-
-		if (ret < 0)
-			dev_err(dev, "QMP restore failed, ret = %d\n", ret);
-
-		dev_info(dev, "AOSS: Deep sleep exit\n");
-	}
-
-	return ret;
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
+	return aoss_qmp_mbox_restore(dev);
 }
 
 static const struct dev_pm_ops aoss_qmp_mbox_pm_ops = {
