@@ -49,8 +49,6 @@
 /* 0x64 bytes is enough to store the requests and provides padding to 4 bytes */
 #define QMP_MSG_LEN			0x64
 
-#define QMP_NUM_COOLING_RESOURCES	2
-
 #define QMP_DEBUGFS_FILES		4
 
 static bool qmp_cdev_max_state = 1;
@@ -94,6 +92,7 @@ struct qmp {
 
 	struct clk_hw qdss_clk;
 	struct qmp_cooling_device *cooling_devs;
+	unsigned int num_cooling;
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	struct dentry *debugfs_root;
 	struct dentry *debugfs_files[QMP_DEBUGFS_FILES];
@@ -379,8 +378,9 @@ static int qmp_cdev_set_cur_state(struct thermal_cooling_device *cdev,
 	bool cdev_state;
 	int ret;
 
-	/* Normalize state */
-	cdev_state = !!state;
+	if (state > qmp_cdev_max_state)
+		return -EINVAL;
+	cdev_state = state;
 
 	if (qmp_cdev->state == state)
 		return 0;
@@ -408,11 +408,8 @@ static int qmp_cooling_device_add(struct qmp *qmp,
 	qmp_cdev->qmp = qmp;
 	qmp_cdev->state = !qmp_cdev_max_state;
 	qmp_cdev->name = cdev_name;
-	qmp_cdev->cdev = devm_thermal_of_child_cooling_device_register
-				(qmp->dev, node,
-				cdev_name,
-				qmp_cdev, &qmp_cooling_device_ops);
-
+	qmp_cdev->cdev = thermal_of_cooling_device_register(node, 0, cdev_name,
+							   qmp_cdev, &qmp_cooling_device_ops);
 	if (IS_ERR(qmp_cdev->cdev))
 		dev_err(qmp->dev, "unable to register %s cooling device\n",
 			cdev_name);
@@ -420,52 +417,43 @@ static int qmp_cooling_device_add(struct qmp *qmp,
 	return PTR_ERR_OR_ZERO(qmp_cdev->cdev);
 }
 
+static void qmp_cooling_devices_remove(struct qmp *qmp)
+{
+	while (qmp->num_cooling)
+		thermal_cooling_device_unregister(qmp->cooling_devs[--qmp->num_cooling].cdev);
+}
+
 static int qmp_cooling_devices_register(struct qmp *qmp)
 {
-	struct device_node *np, *child;
-	int count = 0;
+	struct device_node *np = qmp->dev->of_node;
+	unsigned int capacity = of_get_available_child_count(np);
+	struct device_node *child;
 	int ret;
 
-	np = qmp->dev->of_node;
-
-	qmp->cooling_devs = devm_kcalloc(qmp->dev, QMP_NUM_COOLING_RESOURCES,
-					 sizeof(*qmp->cooling_devs),
+	if (!capacity)
+		return 0;
+	qmp->cooling_devs = devm_kcalloc(qmp->dev, capacity, sizeof(*qmp->cooling_devs),
 					 GFP_KERNEL);
-
 	if (!qmp->cooling_devs)
 		return -ENOMEM;
 
 	for_each_available_child_of_node(np, child) {
 		if (!of_property_present(child, "#cooling-cells"))
 			continue;
-		ret = qmp_cooling_device_add(qmp, &qmp->cooling_devs[count++],
-					     child);
+
+		ret = -E2BIG;
+		if (qmp->num_cooling < capacity)
+			ret = qmp_cooling_device_add(qmp, &qmp->cooling_devs[qmp->num_cooling],
+						     child);
 		if (ret) {
 			of_node_put(child);
-			goto unroll;
+			qmp_cooling_devices_remove(qmp);
+			return ret;
 		}
+		qmp->num_cooling++;
 	}
 
-	if (!count)
-		devm_kfree(qmp->dev, qmp->cooling_devs);
-
 	return 0;
-
-unroll:
-	while (--count >= 0)
-		thermal_cooling_device_unregister
-			(qmp->cooling_devs[count].cdev);
-	devm_kfree(qmp->dev, qmp->cooling_devs);
-
-	return ret;
-}
-
-static void qmp_cooling_devices_remove(struct qmp *qmp)
-{
-	int i;
-
-	for (i = 0; i < QMP_NUM_COOLING_RESOURCES; i++)
-		thermal_cooling_device_unregister(qmp->cooling_devs[i].cdev);
 }
 
 /**
@@ -696,8 +684,6 @@ static int qmp_probe(struct platform_device *pdev)
 	if (ret)
 		dev_err(&pdev->dev, "failed to register aoss cooling devices\n");
 
-	platform_set_drvdata(pdev, qmp);
-	dev_set_drvdata(&pdev->dev, qmp);
 
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	qmp_debugfs_create(qmp);
@@ -707,11 +693,9 @@ static int qmp_probe(struct platform_device *pdev)
 	qmp->proc_file = proc_create_data("aoss_send_message", 0220, NULL, &aoss_proc_ops, qmp);
 
 	if (!qmp->proc_file)
-	{
-			ret = -ENOMEM;
-			goto err_close_qmp;
-	}
+		dev_warn(&pdev->dev, "Failed to create aoss_send_message proc entry\n");
 
+	platform_set_drvdata(pdev, qmp);
 	return 0;
 
 err_close_qmp:
@@ -730,7 +714,8 @@ static void qmp_remove(struct platform_device *pdev)
 	debugfs_remove_recursive(qmp->debugfs_root);
 	debugfs_remove(qmp->debugfs_file);
 #endif /* CONFIG_DEBUG_FS */
-	remove_proc_entry("aoss_send_message", NULL);
+	if (qmp->proc_file)
+		proc_remove(qmp->proc_file);
 
 	qmp_qdss_clk_remove(qmp);
 	qmp_cooling_devices_remove(qmp);
