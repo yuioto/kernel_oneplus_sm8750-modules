@@ -142,6 +142,7 @@ static int msm_cvp_vm_init_reg_and_irq(struct iris_hfi_device *device,
 			res->register_base, res->register_size);
 	hal->register_size = res->register_size;
 	if (!hal->register_base) {
+		rc = -ENOMEM;
 		dprintk(CVP_ERR,
 			"could not map reg addr %pa of size %d\n",
 			&res->register_base, res->register_size);
@@ -152,10 +153,10 @@ static int msm_cvp_vm_init_reg_and_irq(struct iris_hfi_device *device,
 		hal->gcc_reg_base = devm_ioremap(&res->pdev->dev,
 				res->gcc_reg_base, res->gcc_reg_size);
 		hal->gcc_reg_size = res->gcc_reg_size;
-		if (!hal->gcc_reg_base)
-			dprintk(CVP_ERR,
-				"could not map gcc reg addr %pa of size %d\n",
-				&res->gcc_reg_base, res->gcc_reg_size);
+		if (!hal->gcc_reg_base) {
+			rc = -ENOMEM;
+			goto error_irq_fail;
+		}
 	}
 
 	device->cvp_hal_data = hal;
@@ -165,26 +166,27 @@ static int msm_cvp_vm_init_reg_and_irq(struct iris_hfi_device *device,
 #endif
 
 	rc = request_threaded_irq(res->irq, cvp_hfi_isr, iris_hfi_core_work_handler,
-			IRQF_TRIGGER_HIGH, "msm_cvp", device);
+			IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, "msm_cvp", device);
 	if (unlikely(rc)) {
 		dprintk(CVP_ERR, "%s: request_irq failed rc: %d\n", __func__, rc);
 		goto error_irq_fail;
 	}
 
-	rc = request_irq(res->irq_wd, iris_hfi_isr_wd, IRQF_TRIGGER_HIGH,
+	rc = request_irq(res->irq_wd, iris_hfi_isr_wd, IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
 			"msm_cvp", device);
 	if (unlikely(rc)) {
 		dprintk(CVP_ERR, "() :request_irq for WD failed\n");
+		free_irq(res->irq, device);
 		goto error_irq_fail;
 	}
 
-	disable_irq_nosync(res->irq);
 	dprintk(CVP_INFO,
 		"firmware_base = %pa, register_base = %pa, register_size = %d\n",
 		&res->firmware_base, &res->register_base,
 		res->register_size);
 	return rc;
 error_irq_fail:
+	device->cvp_hal_data = NULL;
 	kfree(hal);
 err_core_init:
 	return rc;

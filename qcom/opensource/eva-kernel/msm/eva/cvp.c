@@ -7,6 +7,7 @@
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/init.h>
+#include <linux/interrupt.h>
 #include <linux/ioctl.h>
 #include <linux/list.h>
 #include <linux/module.h>
@@ -367,6 +368,10 @@ static int msm_probe_cvp_device(struct platform_device *pdev)
 	mutex_lock(&cvp_driver->lock);
 	cvp_driver->cvp_core = core;
 	mutex_unlock(&cvp_driver->lock);
+#ifndef USE_PRESIL42
+	if (vm_manager.vm_id != VM_TRUSTED)
+		enable_irq(core->resources.irq_wd);
+#endif
 
 	cvp_driver->debugfs_root = msm_cvp_debugfs_init_drv();
 	if (!cvp_driver->debugfs_root)

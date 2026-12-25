@@ -5275,11 +5275,11 @@ static struct iris_hfi_device *__add_device(struct msm_cvp_platform_resources *r
 			hfi_cmd_response_callback callback)
 {
 	struct iris_hfi_device *hdevice = NULL;
-	int rc = 0;
+	int rc = -ENOMEM;
 
 	if (!res || !callback) {
 		dprintk(CVP_ERR, "Invalid Parameters\n");
-		return NULL;
+		return ERR_PTR(-EINVAL);
 	}
 
 	hdevice = kzalloc(sizeof(*hdevice), GFP_KERNEL);
@@ -5301,10 +5301,6 @@ static struct iris_hfi_device *__add_device(struct msm_cvp_platform_resources *r
 		dprintk(CVP_ERR, "failed to allocate raw packet\n");
 		goto err_cleanup;
 	}
-
-	rc = vm_manager.vm_ops->vm_init_reg_and_irq(hdevice, res);
-	if (rc)
-		goto err_cleanup;
 
 	hdevice->res = res;
 	hdevice->callback = callback;
@@ -5328,6 +5324,11 @@ static struct iris_hfi_device *__add_device(struct msm_cvp_platform_resources *r
 	mutex_init(&hdevice->lock);
 	INIT_LIST_HEAD(&hdevice->sess_head);
 
+	rc = vm_manager.vm_ops->vm_init_reg_and_irq(hdevice, res);
+	if (rc) {
+		mutex_destroy(&hdevice->lock);
+		goto err_cleanup;
+	}
 	return hdevice;
 
 err_cleanup:
@@ -5339,7 +5340,7 @@ err_cleanup:
 	kfree(hdevice->raw_packet);
 	kfree(hdevice);
 exit:
-	return NULL;
+	return ERR_PTR(rc);
 }
 
 static struct iris_hfi_device *__get_device(struct msm_cvp_platform_resources *res,
@@ -5355,31 +5356,35 @@ static struct iris_hfi_device *__get_device(struct msm_cvp_platform_resources *r
 
 void cvp_iris_hfi_delete_device(void *device)
 {
-	struct msm_cvp_core *core;
-	struct iris_hfi_device *dev = NULL;
+	struct iris_hfi_device *dev = device;
+	struct cvp_hal_data *hal;
 
-	if (!device)
+	if (IS_ERR_OR_NULL(dev))
 		return;
 
-	core = cvp_driver->cvp_core;
-	if (core)
-		dev = core->dev_ops->hfi_device_data;
-
-	if (!dev)
-		return;
-
-	mutex_destroy(&dev->lock);
-	destroy_workqueue(dev->cvp_workq);
-	destroy_workqueue(dev->iris_pm_workq);
-
+	hal = dev->cvp_hal_data;
 #ifndef USE_PRESIL42
-	free_irq(dev->cvp_hal_data->irq, dev);
+	if (hal) {
+		disable_irq(hal->irq);
+		disable_irq(hal->irq_wd);
+	}
 #else
 	presil42_cvp_iris_hfi_delete_device(dev);
+	cancel_work_sync(&presil_hfi_work);
 #endif
-	iounmap(dev->cvp_hal_data->register_base);
-	iounmap(dev->cvp_hal_data->gcc_reg_base);
-	kfree(dev->cvp_hal_data);
+	cancel_work_sync(&iris_hfi_wd_work);
+	cancel_delayed_work_sync(&iris_hfi_pm_work);
+#ifndef USE_PRESIL42
+	if (hal) {
+		free_irq(hal->irq_wd, dev);
+		free_irq(hal->irq, dev);
+	}
+#endif
+	destroy_workqueue(dev->cvp_workq);
+	destroy_workqueue(dev->iris_pm_workq);
+	mutex_destroy(&dev->lock);
+	/* The register mappings are owned by devm_ioremap(). */
+	kfree(hal);
 	kfree(dev->response_pkt);
 	kfree(dev->raw_packet);
 	kfree(dev);

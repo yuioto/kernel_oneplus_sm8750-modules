@@ -889,19 +889,20 @@ int cvp_read_platform_resources_from_dt(
 	res->firmware_base = (phys_addr_t)firmware_base;
 
 	kres = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	res->register_base = kres ? kres->start : -1;
-	res->register_size = kres ? (kres->end + 1 - kres->start) : -1;
+	if (!kres || !resource_size(kres) || resource_size(kres) > U32_MAX)
+		return -EINVAL;
+	res->register_base = kres->start;
+	res->register_size = resource_size(kres);
 
-	res->irq = platform_get_irq(pdev, 0);
+	rc = platform_get_irq(pdev, 0);
+	if (rc < 0)
+		return rc;
+	res->irq = rc;
 
-	dprintk(CVP_CORE, "%s: res->irq:%d \n",
-		__func__, res->irq);
-
-	//Parsing for WD interrupt
-	res->irq_wd = platform_get_irq(pdev, 1);
-
-	dprintk(CVP_CORE, "%s: res->irq_wd:%d \n",
-		__func__, res->irq_wd);
+	rc = platform_get_irq(pdev, 1);
+	if (rc < 0)
+		return rc;
+	res->irq_wd = rc;
 	rc = msm_cvp_load_subcache_info(res);
 	if (rc)
 		dprintk(CVP_WARN, "Failed to load subcache info: %d\n", rc);
