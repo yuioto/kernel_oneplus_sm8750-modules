@@ -55,6 +55,43 @@ def check_clocks(tree, node, expected):
         raise ValueError(f"{node} trailing clock cells")
 
 
+def check_ufs_supplies(tree, host):
+    if tree.props([("/aliases", "ufshc1")], "s") != [host]:
+        raise ValueError("wrong primary UFS controller")
+    sources = tree.symbols("pm_humu_l17", "pm_v8d_l1", "pm_v8i_s7", "pm_v8i_l2")
+    tree.enabled(*sources)
+    ids = tree.props([(node, "phandle") for node in sources])
+    if len(set(ids)) != 4 or any(len(p) != 1 or p[0] in (0, 0xffffffff) for p in ids):
+        raise ValueError("invalid UFS supply phandles")
+    rails = ("vcc", "vccq", "qcom,vccq-parent", "qcom,vddp-ref-clk", "qcom,vccq-proxy-vote")
+    wiring = tree.props([(host, name + "-supply") for name in rails])
+    if wiring != [*ids, ids[1]]:
+        raise ValueError(f"invalid UFS supply routing {wiring}")
+    loads = tree.props([(host, name + "-max-microamp") for name in rails])
+    if any(len(load) != 1 or not 0 < load[0] <= 0x7fffffff for load in loads):
+        raise ValueError(f"invalid UFS regulator loads {loads}")
+
+
+def check_ufs_engine(tree, host):
+    config, = tree.symbols("ice_cfg")
+    tree.enabled(config)
+    target, link = tree.props([(config, "phandle"), (host, "shared-ice-cfg")])
+    if len(target) != 1 or target[0] in (0, 0xffffffff) or target != link:
+        raise ValueError(f"wrong UFS shared engine reference {link}")
+    if "qcom,ice-use-hwkm" not in tree.read("-p", tree.path, host):
+        raise ValueError("missing hardware key manager binding")
+    nodes = tree.children(config)
+    if not nodes:
+        raise ValueError("empty UFS allocation config")
+    status = tree.props([(node, "status") for node in nodes], "s", "okay")
+    selected = [node for node, state in zip(nodes, status) if state in ("ok", "okay")]
+    if len(selected) != 1 or tree.props([(selected[0], "alg-name")], "s") != ["alg3"]:
+        raise ValueError(f"unexpected UFS engine allocation {selected}")
+    allocation, = tree.props([(selected[0], "num-core")])
+    if allocation != (28, 28, 15, 13):
+        raise ValueError(f"unexpected UFS engine core distribution {allocation}")
+
+
 def check_ufs(tree):
     # The PHY uses the mux inputs, the host uses its gated branch outputs.
     symbols = ("gcc", "rpmhcc", "tcsrcc", "ufs_phy_rx_symbol_0_clk",
@@ -65,6 +102,8 @@ def check_ufs(tree):
                                         "gcc_ufs_phy_gdsc")
     nodes = [*providers, phy, host, mem, gdsc]
     tree.enabled(*nodes)
+    check_ufs_supplies(tree, host)
+    check_ufs_engine(tree, host)
     ids = tree.props([(node, "phandle") for node in nodes])
     if len(set(ids)) != len(nodes) or any(len(p) != 1 or p[0] in (0, 0xffffffff) for p in ids):
         raise ValueError("invalid UFS phandles")
