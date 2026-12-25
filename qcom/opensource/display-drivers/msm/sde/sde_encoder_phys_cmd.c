@@ -1084,7 +1084,8 @@ static int _sde_encoder_phys_cmd_poll_write_pointer_started(
 	if (ret) {
 		SDE_EVT32(DRMID(phys_enc->parent), phys_enc->hw_pp->idx - PINGPONG_0,
 				phys_enc->hw_intf->idx - INTF_0, timeout_us, ret);
-		SDE_DBG_DUMP(SDE_DBG_BUILT_IN_ALL, "panic");
+		pr_err_ratelimited("autorefresh write pointer timeout after %u us: %d\n",
+				timeout_us, ret);
 	}
 
 end:
