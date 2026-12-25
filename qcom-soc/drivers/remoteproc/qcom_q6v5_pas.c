@@ -225,8 +225,8 @@ struct qcom_adsp {
 	unsigned int wake_bit;
 	unsigned int sleep_bit;
 	refcount_t current_users;
-	void *tcsr_addr;
-	void *spare_reg_addr;
+	void __iomem *tcsr_addr;
+	void __iomem *spare_reg_addr;
 	bool check_status;
 	bool ready_irq;
 	bool crash_irq;
@@ -1014,7 +1014,7 @@ exit_start:
  * return: 0 if the expected value is read back from the address
  * -ETIMEDOUT is the value was not read in 5ms
  */
-static int rproc_config_check(struct qcom_adsp *adsp, u32 state, void *addr)
+static int rproc_config_check(struct qcom_adsp *adsp, u32 state, void __iomem *addr)
 {
 	unsigned int retry_num = 50;
 	u32 val;
@@ -1027,72 +1027,82 @@ static int rproc_config_check(struct qcom_adsp *adsp, u32 state, void *addr)
 	return (val & state) ? 0 : -ETIMEDOUT;
 }
 
-static int rproc_config_check_atomic(struct qcom_adsp *adsp, u32 state, void *addr)
+static int rproc_config_check_atomic(struct qcom_adsp *adsp, u32 state, void __iomem *addr)
 {
 	u32 val;
 
 	return readx_poll_timeout_atomic(readl, addr, val,
 				val == state, SOCCP_SLEEP_US, SOCCP_TIMEOUT_US);
 }
-/*
- * rproc_find_status_register: Find the power control regs and INT's
- *
- * Call this function to calculated the tcsr config register, which
- * is the register to be chacked to read the current state of the rproc.
- *
- * return: 0 for success
- *
- */
 static int rproc_find_status_register(struct qcom_adsp *adsp)
 {
+	struct device *dev = adsp->dev;
+	struct device_node *np = dev->of_node;
 	struct device_node *tcsr;
-	struct device_node *np = adsp->dev->of_node;
+	void __iomem *base;
 	struct resource res;
 	u32 offset, addr;
 	int ret;
-	void *tcsr_base;
 
 	tcsr = of_parse_phandle(np, "soccp-tcsr", 0);
-	if (!tcsr) {
-		dev_err(adsp->dev, "Unable to find the soccp config register\n");
+	if (!tcsr)
 		return -EINVAL;
-	}
 
 	ret = of_address_to_resource(tcsr, 0, &res);
 	of_node_put(tcsr);
-	if (ret) {
-		dev_err(adsp->dev, "Unable to find the tcsr base addr\n");
+	if (ret)
 		return ret;
-	}
-
-	tcsr_base = ioremap_wc(res.start, resource_size(&res));
-	if (!tcsr_base) {
-		dev_err(adsp->dev, "Unable to find the tcsr base addr\n");
-		return -ENOMEM;
-	}
 
 	ret = of_property_read_u32_index(np, "soccp-tcsr", 1, &offset);
-	if (ret < 0) {
-		dev_err(adsp->dev, "Unable to find the tcsr config offset addr\n");
-		iounmap(tcsr_base);
+	if (ret)
 		return ret;
-	}
-	adsp->tcsr_addr = tcsr_base + offset;
+	if (!IS_ALIGNED(offset, sizeof(u32)) ||
+	    (u64)offset + sizeof(u32) > resource_size(&res))
+		return -EINVAL;
 
 	ret = of_property_read_u32(np, "soccp-spare", &addr);
-	if (!addr) {
-		dev_err(adsp->dev, "Unable to find the running config register\n");
+	if (ret)
+		return ret;
+	if (!addr || !IS_ALIGNED(addr, sizeof(u32)))
 		return -EINVAL;
-	}
 
-	adsp->spare_reg_addr = ioremap_wc(addr, 4);
-	if (!adsp->spare_reg_addr) {
-		dev_err(adsp->dev, "Unable to find the tcsr base addr\n");
+	base = devm_ioremap_wc(dev, res.start, resource_size(&res));
+	if (!base)
 		return -ENOMEM;
-	}
+	adsp->tcsr_addr = base + offset;
+	adsp->spare_reg_addr = devm_ioremap_wc(dev, addr, sizeof(u32));
+	if (!adsp->spare_reg_addr)
+		return -ENOMEM;
 
 	return 0;
 }
+
+static int adsp_init_status(struct qcom_adsp *adsp)
+{
+	struct device *dev = adsp->dev;
+	int ret;
+
+	ret = rproc_find_status_register(adsp);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to map SOCCP status registers\n");
+
+	adsp->wake_state = devm_qcom_smem_state_get(dev, "wakeup", &adsp->wake_bit);
+	if (IS_ERR(adsp->wake_state))
+		return dev_err_probe(dev, PTR_ERR(adsp->wake_state), "failed to acquire wake state\n");
+
+	adsp->sleep_state = devm_qcom_smem_state_get(dev, "sleep", &adsp->sleep_bit);
+	if (IS_ERR(adsp->sleep_state))
+		return dev_err_probe(dev, PTR_ERR(adsp->sleep_state), "failed to acquire sleep state\n");
+
+	if (adsp->wake_bit >= 32 || adsp->sleep_bit >= 32 ||
+	    (BIT(adsp->wake_bit) | BIT(adsp->sleep_bit)) != SOCCP_STATE_MASK)
+		return dev_err_probe(dev, -EINVAL, "invalid SOCCP state bits\n");
+
+	mutex_init(&adsp->adsp_lock);
+	refcount_set(&adsp->current_users, 0);
+	return 0;
+}
+
 #if IS_ENABLED(CONFIG_QCOM_Q6V5_PAS_SOCCP_V1)
 static bool rproc_poll_handover(struct qcom_adsp *adsp)
 {
@@ -1118,10 +1128,8 @@ static int bus_bw_init(struct qcom_adsp *adsp)
 		adsp->rproc_ddr_set_icc_low_svs = rproc_ddr_set_icc_low_svs;
 		ret = of_property_read_u32(adsp->dev->of_node,
 				"rproc-ddr-lowsvs-icc-bw", &rproc_ddr_lowsvs_icc_bw);
-		if (!rproc_ddr_lowsvs_icc_bw) {
-			dev_err(adsp->dev, "Low SVS ICC Bw is not available.\n");
-			return ret;
-		}
+		if (ret || !rproc_ddr_lowsvs_icc_bw)
+			return dev_err_probe(adsp->dev, ret ?: -EINVAL, "invalid low SVS bandwidth\n");
 		adsp->rproc_ddr_lowsvs_icc_bw = rproc_ddr_lowsvs_icc_bw;
 		dev_info(adsp->dev, "LowSVS Bus BW: %d\n", rproc_ddr_lowsvs_icc_bw);
 	} else {
@@ -1719,6 +1727,11 @@ static int adsp_alloc_memory_region(struct qcom_adsp *adsp)
 	return 0;
 }
 
+static void adsp_release_dma_region(void *data)
+{
+	of_reserved_mem_device_release(data);
+}
+
 static int adsp_setup_32b_dma_allocs(struct qcom_adsp *adsp)
 {
 	int ret;
@@ -1732,6 +1745,10 @@ static int adsp_setup_32b_dma_allocs(struct qcom_adsp *adsp)
 			"Unable to get the CMA area for performing dma_alloc_* calls\n");
 		goto out;
 	}
+
+	ret = devm_add_action_or_reset(adsp->dev, adsp_release_dma_region, adsp->dev);
+	if (ret)
+		return ret;
 
 	ret = dma_set_mask_and_coherent(adsp->dev, DMA_BIT_MASK(32));
 	if (ret)
@@ -1847,6 +1864,21 @@ static void q6v5_debugfs_init(struct qcom_q6v5 *q6v5)
 				    q6v5_get_reasons(q6v5), &q6v5_debugfs_ops);
 }
 
+static void adsp_remove_subdevs(struct qcom_adsp *adsp)
+{
+	struct rproc *rproc = adsp->rproc;
+
+	qcom_q6v5_deinit(&adsp->q6v5);
+	qcom_remove_ssr_subdev(rproc, &adsp->ssr_subdev);
+	if (adsp->minidump_dev)
+		qcom_destroy_ramdump_device(adsp->minidump_dev);
+	if (!IS_ERR_OR_NULL(adsp->sysmon))
+		qcom_remove_sysmon_subdev(adsp->sysmon);
+	qcom_remove_pdm_subdev(rproc, &adsp->pdm_subdev);
+	qcom_remove_smd_subdev(rproc, &adsp->smd_subdev);
+	qcom_remove_glink_subdev(rproc, &adsp->glink_subdev);
+}
+
 static int adsp_probe(struct platform_device *pdev)
 {
 	const struct adsp_data *desc;
@@ -1950,6 +1982,12 @@ static int adsp_probe(struct platform_device *pdev)
 	if (ret)
 		goto free_rproc;
 
+	if (adsp->check_status) {
+		ret = adsp_init_status(adsp);
+		if (ret)
+			goto free_rproc;
+	}
+
 	ret = adsp_pds_attach(&pdev->dev, adsp->proxy_pds,
 			      desc->proxy_pd_names);
 	if (ret < 0)
@@ -1962,32 +2000,8 @@ static int adsp_probe(struct platform_device *pdev)
 	if (ret)
 		goto detach_proxy_pds;
 
-	if (adsp->check_status) {
-		if (rproc_find_status_register(adsp))
-			goto detach_proxy_pds;
-		adsp->wake_state = devm_qcom_smem_state_get(&pdev->dev, "wakeup", &adsp->wake_bit);
-
-		if (IS_ERR(adsp->wake_state)) {
-			dev_err(&pdev->dev, "failed to acquire wake state\n");
-			goto detach_proxy_pds;
-		}
-
-		adsp->sleep_state = devm_qcom_smem_state_get(&pdev->dev, "sleep", &adsp->sleep_bit);
-
-		if (IS_ERR(adsp->sleep_state)) {
-			dev_err(&pdev->dev, "failed to acquire sleep state\n");
-			goto detach_proxy_pds;
-		}
-
-		mutex_init(&adsp->adsp_lock);
-
-		refcount_set(&adsp->current_users, 0);
-	}
-
-	qcom_q6v5_register_ssr_subdev(&adsp->q6v5, &adsp->ssr_subdev.subdev);
-	qcom_q6v5_register_glink_subdev(&adsp->q6v5, &adsp->glink_subdev.subdev);
-
 	qcom_add_glink_subdev(rproc, &adsp->glink_subdev, desc->ssr_name);
+	qcom_q6v5_register_glink_subdev(&adsp->q6v5, &adsp->glink_subdev.subdev);
 	qcom_add_smd_subdev(rproc, &adsp->smd_subdev);
 	qcom_add_pdm_subdev(rproc, &adsp->pdm_subdev);
 	adsp->sysmon = qcom_add_sysmon_subdev(rproc,
@@ -1995,7 +2009,7 @@ static int adsp_probe(struct platform_device *pdev)
 					      desc->ssctl_id);
 	if (IS_ERR(adsp->sysmon)) {
 		ret = PTR_ERR(adsp->sysmon);
-		goto detach_proxy_pds;
+		goto remove_subdevs;
 	}
 
 	ret = device_create_file(adsp->dev, &dev_attr_txn_id);
@@ -2004,10 +2018,15 @@ static int adsp_probe(struct platform_device *pdev)
 
 	snprintf(md_dev_name, ARRAY_SIZE(md_dev_name), "%s-md", pdev->dev.of_node->name);
 	adsp->minidump_dev = qcom_create_ramdump_device(md_dev_name, NULL);
-	if (!adsp->minidump_dev)
-		dev_err(&pdev->dev, "Unable to create %s minidump device.\n", md_dev_name);
+	if (IS_ERR_OR_NULL(adsp->minidump_dev)) {
+		if (IS_ENABLED(CONFIG_QCOM_RAMDUMP))
+			dev_err(&pdev->dev, "Unable to create %s minidump device.\n", md_dev_name);
+		adsp->minidump_dev = NULL;
+	}
 
 	qcom_add_ssr_subdev(rproc, &adsp->ssr_subdev, desc->ssr_name);
+	if (adsp->ssr_subdev.info)
+		qcom_q6v5_register_ssr_subdev(&adsp->q6v5, &adsp->ssr_subdev.subdev);
 
 	/*
 	 * Read back the smp2p slave bits to check if the Subsystem has been
@@ -2018,14 +2037,13 @@ static int adsp_probe(struct platform_device *pdev)
 		ret = ping_subsystem_init(&adsp->q6v5, pdev);
 		if (ret) {
 			dev_err(&pdev->dev, "Unable to find ping/pong bits\n");
-			qcom_remove_sysmon_subdev(adsp->sysmon);
-			return ret;
+			goto remove_file;
 		}
 	}
 
 	ret = rproc_add(rproc);
 	if (ret)
-		goto destroy_minidump_dev;
+		goto remove_file;
 
 	q6v5_debugfs_init(&adsp->q6v5);
 
@@ -2045,13 +2063,10 @@ static int adsp_probe(struct platform_device *pdev)
 
 	return 0;
 
-destroy_minidump_dev:
-	if (adsp->minidump_dev)
-		qcom_destroy_ramdump_device(adsp->minidump_dev);
-
+remove_file:
 	device_remove_file(adsp->dev, &dev_attr_txn_id);
 remove_subdevs:
-	qcom_remove_sysmon_subdev(adsp->sysmon);
+	adsp_remove_subdevs(adsp);
 detach_proxy_pds:
 	adsp_pds_detach(adsp, adsp->proxy_pds, adsp->proxy_pd_count);
 free_rproc:
@@ -2064,19 +2079,12 @@ static void adsp_remove(struct platform_device *pdev)
 {
 	struct qcom_adsp *adsp = platform_get_drvdata(pdev);
 
-	rproc_del(adsp->rproc);
-	qcom_q6v5_deinit(&adsp->q6v5);
-	if (adsp->minidump_dev)
-		qcom_destroy_ramdump_device(adsp->minidump_dev);
-	device_remove_file(adsp->dev, &dev_attr_txn_id);
-	adsp_unassign_memory_region(adsp);
-	qcom_remove_glink_subdev(adsp->rproc, &adsp->glink_subdev);
-	qcom_remove_sysmon_subdev(adsp->sysmon);
-	qcom_remove_smd_subdev(adsp->rproc, &adsp->smd_subdev);
-	qcom_remove_pdm_subdev(adsp->rproc, &adsp->pdm_subdev);
-	qcom_remove_ssr_subdev(adsp->rproc, &adsp->ssr_subdev);
 	if (adsp->check_status)
 		atomic_notifier_chain_unregister(&panic_notifier_list, &adsp->panic_blk);
+	rproc_del(adsp->rproc);
+	device_remove_file(adsp->dev, &dev_attr_txn_id);
+	adsp_remove_subdevs(adsp);
+	adsp_unassign_memory_region(adsp);
 	adsp_pds_detach(adsp, adsp->proxy_pds, adsp->proxy_pd_count);
 	device_init_wakeup(adsp->dev, false);
 
