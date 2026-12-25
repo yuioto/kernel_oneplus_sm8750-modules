@@ -1226,7 +1226,7 @@ static struct msm_hw_fence *_hw_fence_lookup_and_create_range(struct hw_fence_dr
 	u32 start_step, u32 end_step, u64 flags)
 {
 	struct msm_hw_fence *hw_fence;
-	bool hw_fence_found;
+	bool hw_fence_found = false;
 	int ret = 0;
 	u32 step;
 
@@ -1291,7 +1291,7 @@ static struct msm_hw_fence *_hw_fence_lookup_and_process_range(struct hw_fence_d
 		u32 hash))
 {
 	struct msm_hw_fence *hw_fence;
-	bool hw_fence_found;
+	bool hw_fence_found = false;
 	int ret = 0;
 	u32 step;
 
