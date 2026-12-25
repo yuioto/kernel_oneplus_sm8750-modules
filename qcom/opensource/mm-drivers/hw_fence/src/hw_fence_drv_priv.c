@@ -2296,6 +2296,26 @@ int hw_fence_signal_fence(struct hw_fence_driver_data *drv_data, struct dma_fenc
 	return 0;
 }
 
+struct hw_fence_signal_cb *hw_fence_alloc_callback(void)
+{
+	struct hw_fence_signal_cb *cb;
+
+	if (!try_module_get(THIS_MODULE))
+		return ERR_PTR(-ENODEV);
+	cb = kzalloc(sizeof(*cb), GFP_ATOMIC);
+	if (!cb) {
+		module_put(THIS_MODULE);
+		return ERR_PTR(-ENOMEM);
+	}
+	return cb;
+}
+
+void hw_fence_free_callback(struct hw_fence_signal_cb *cb)
+{
+	kfree(cb);
+	module_put(THIS_MODULE);
+}
+
 static void msm_hw_fence_signal_callback(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
 	struct hw_fence_signal_cb *signal_cb;
@@ -2320,28 +2340,24 @@ static void msm_hw_fence_signal_callback(struct dma_fence *fence, struct dma_fen
 		hw_fence_destroy_refcount(signal_cb->drv_data, signal_cb->hash,
 			HW_FENCE_DMA_FENCE_REFCOUNT);
 
-	kfree(signal_cb);
-	module_put(THIS_MODULE);
+	hw_fence_free_callback(signal_cb);
 }
 
-int hw_fence_add_callback(struct hw_fence_driver_data *drv_data, struct dma_fence *fence, u64 hash)
+int hw_fence_add_callback(struct hw_fence_driver_data *drv_data, struct dma_fence *fence, u64 hash,
+			  struct hw_fence_signal_cb *signal_cb)
 {
-	struct hw_fence_signal_cb *signal_cb;
 	struct msm_hw_fence *hw_fence;
 	int ret;
 
+	if (!signal_cb) {
+		signal_cb = hw_fence_alloc_callback();
+		if (IS_ERR(signal_cb))
+			return PTR_ERR(signal_cb);
+	}
 	hw_fence = _get_hw_fence(drv_data->hw_fence_table_entries, drv_data->hw_fences_tbl, hash);
 	if (!hw_fence) {
-		HWFNC_ERR("Failed to find hw-fence for hash:%llu\n", hash);
+		hw_fence_free_callback(signal_cb);
 		return -EINVAL;
-	}
-
-	if (!try_module_get(THIS_MODULE))
-		return -ENODEV;
-	signal_cb = kzalloc(sizeof(*signal_cb), GFP_ATOMIC);
-	if (!signal_cb) {
-		module_put(THIS_MODULE);
-		return -ENOMEM;
 	}
 
 	signal_cb->drv_data = drv_data;
@@ -2364,8 +2380,7 @@ int hw_fence_add_callback(struct hw_fence_driver_data *drv_data, struct dma_fenc
 			/* release ref held by dma-fence signal */
 			hw_fence_destroy_refcount(signal_cb->drv_data, signal_cb->hash,
 				HW_FENCE_DMA_FENCE_REFCOUNT);
-			kfree(signal_cb);
-			module_put(THIS_MODULE);
+			hw_fence_free_callback(signal_cb);
 		}
 	}
 

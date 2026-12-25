@@ -126,34 +126,24 @@ u32 hw_fence_interop_to_hw_fence_error(u32 status)
 
 static int _update_interop_fence(struct synx_import_indv_params *params, u64 handle)
 {
-	u32 signal_status;
-	int ret, error;
+	u32 signal_status = SYNX_STATE_INVALID;
+	int ret;
 
-	if (!params->new_h_synx || !synx_interops.share_handle_status) {
-		HWFNC_ERR("invalid new_h_synx:0x%pK share_handle_status:0x%pK\n",
-			params->new_h_synx, synx_interops.share_handle_status);
-		return -EINVAL;
-	}
-
-	ret = synx_interops.share_handle_status(params, handle, &signal_status);
+	if (IS_ERR_OR_NULL(params->new_h_synx) || !synx_interops.share_handle_status)
+		ret = -EINVAL;
+	else
+		ret = synx_interops.share_handle_status(params, handle, &signal_status);
 	if (ret || signal_status == SYNX_STATE_INVALID) {
-		HWFNC_ERR("failed to share handle and signal status handle:%llu ret:%d\n",
-			handle, ret);
-		/* destroy reference held by signal*/
 		hw_fence_destroy_refcount(hw_fence_drv_data, handle, HW_FENCE_FCTL_REFCOUNT);
-
-		return ret;
-	}
-	if (signal_status != SYNX_STATE_ACTIVE) {
-		error = hw_fence_interop_to_hw_fence_error(signal_status);
-		ret = hw_fence_signal_fence(hw_fence_drv_data, NULL, handle, error, true);
-		if (ret) {
-			HWFNC_ERR("Failed to signal hwfence handle:%llu error:%u\n", handle, error);
-			return ret;
-		}
+		return ret ?: -EINVAL;
 	}
 
-	/* store h_synx for debugging purposes */
+	/* Completed imports do not return a live Synx handle. */
+	if (signal_status != SYNX_STATE_ACTIVE)
+		return hw_fence_signal_fence(hw_fence_drv_data, NULL, handle,
+			hw_fence_interop_to_hw_fence_error(signal_status), true);
+
+	/* Store h_synx for debugging purposes. */
 	ret = hw_fence_update_hsynx(hw_fence_drv_data, handle, *params->new_h_synx, false);
 	if (ret)
 		HWFNC_ERR("Failed to update hwfence handle:%llu h_synx:%u\n", handle,
@@ -165,9 +155,9 @@ static int _update_interop_fence(struct synx_import_indv_params *params, u64 han
 int hw_fence_interop_create_fence_from_import(struct synx_import_indv_params *params)
 {
 	struct msm_hw_fence_client dummy_client = {};
+	struct hw_fence_signal_cb *cb;
 	struct dma_fence *fence;
 	int destroy_ret, ret;
-	unsigned long flags;
 	bool is_synx;
 	u64 handle;
 
@@ -178,13 +168,10 @@ int hw_fence_interop_create_fence_from_import(struct synx_import_indv_params *pa
 	}
 
 	fence = (struct dma_fence *)params->fence;
-	spin_lock_irqsave(dma_fence_spinlock(fence), flags);
 
 	/* hw-fence already present, so no need to create new hw-fence */
-	if (test_bit(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags)) {
-		spin_unlock_irqrestore(dma_fence_spinlock(fence), flags);
+	if (test_bit_acquire(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags))
 		return SYNX_SUCCESS;
-	}
 	is_synx = test_bit(SYNX_NATIVE_FENCE_FLAG_ENABLED_BIT, &fence->flags);
 
 	/* only synx clients can signal synx fences; no one can signal sw dma-fence from fw */
@@ -196,11 +183,16 @@ int hw_fence_interop_create_fence_from_import(struct synx_import_indv_params *pa
 		HWFNC_ERR("failed create fence client:%d ctx:%llu seq:%llu is_synx:%s ret:%d\n",
 			dummy_client.client_id, fence->context, fence->seqno,
 			is_synx ? "true" : "false", ret);
-		spin_unlock_irqrestore(dma_fence_spinlock(fence), flags);
 		return hw_fence_interop_to_synx_status(ret);
 	}
-	set_bit(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags);
-	spin_unlock_irqrestore(dma_fence_spinlock(fence), flags);
+
+	/* Allocate before the remote side can subscribe to the handle. */
+	cb = hw_fence_alloc_callback();
+	if (IS_ERR(cb)) {
+		ret = PTR_ERR(cb);
+		hw_fence_destroy_refcount(hw_fence_drv_data, handle, HW_FENCE_FCTL_REFCOUNT);
+		goto error;
+	}
 
 	if (is_synx)
 		/* exchange handles and register fence controller for wait on synx fence */
@@ -212,13 +204,18 @@ int hw_fence_interop_create_fence_from_import(struct synx_import_indv_params *pa
 	if (ret) {
 		HWFNC_ERR("failed to update for signaling client handle:%llu is_synx:%s ret:%d\n",
 			handle, is_synx ? "true" : "false", ret);
+		hw_fence_free_callback(cb);
 		goto error;
 	}
 
-	ret = hw_fence_add_callback(hw_fence_drv_data, fence, handle);
+	ret = hw_fence_add_callback(hw_fence_drv_data, fence, handle, cb);
 	if (ret)
 		HWFNC_ERR("failed to add signal callback for fence handle:%llu is_synx:%s ret:%d\n",
 			handle, is_synx ? "true" : "false", ret);
+	else {
+		smp_mb__before_atomic();
+		set_bit(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags);
+	}
 
 error:
 	/* destroy reference held by creator of fence */
@@ -252,7 +249,8 @@ int hw_fence_interop_share_handle_status(struct synx_import_indv_params *params,
 		return -SYNX_EAGAIN;
 	}
 
-	if (IS_ERR_OR_NULL(params) || IS_ERR_OR_NULL(params->new_h_synx) ||
+	if (IS_ERR_OR_NULL(signal_status) || IS_ERR_OR_NULL(params) ||
+			IS_ERR_OR_NULL(params->new_h_synx) ||
 			!(params->flags & SYNX_IMPORT_DMA_FENCE) ||
 			(params->flags & SYNX_IMPORT_SYNX_FENCE) || IS_ERR_OR_NULL(params->fence)) {
 		HWFNC_ERR("invalid params:0x%pK h_synx:0x%pK flags:0x%x fence:0x%pK\n",
@@ -272,7 +270,7 @@ int hw_fence_interop_share_handle_status(struct synx_import_indv_params *params,
 		&is_signaled, false);
 
 	if (is_signaled) {
-		*signal_status = dma_fence_get_status(fence);
+		*signal_status = synx_dma_status_to_state(dma_fence_get_status(fence));
 		return SYNX_SUCCESS;
 	}
 	if (!hw_fence) {

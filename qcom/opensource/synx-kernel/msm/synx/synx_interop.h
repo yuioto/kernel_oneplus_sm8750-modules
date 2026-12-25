@@ -24,6 +24,24 @@
  */
 #define SYNX_HW_FENCE_HANDLE_FLAG BIT(31)
 
+static inline u32 synx_dma_status_to_state(int status)
+{
+	switch (status) {
+	case 0:
+		return SYNX_STATE_ACTIVE;
+	case 1:
+		return SYNX_STATE_SIGNALED_SUCCESS;
+	case -SYNX_STATE_SIGNALED_CANCEL:
+	case -SYNX_STATE_SIGNALED_ERROR:
+	case -SYNX_STATE_SIGNALED_SSR:
+		return 0U - (u32)status;
+	default:
+		if (status < -SYNX_STATE_SIGNALED_MAX)
+			return 0U - (u32)status;
+		return SYNX_STATE_SIGNALED_EXTERNAL;
+	}
+}
+
 /**
  * struct synx_hwfence_interops - internal ops used by hw-fence and synx drivers
  *

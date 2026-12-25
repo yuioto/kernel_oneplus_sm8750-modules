@@ -655,7 +655,10 @@ void hw_fence_utils_reset_queues(struct hw_fence_driver_data *drv_data,
 int hw_fence_create(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *hw_fence_client, u64 hlos_key,
 	u64 context, u64 seqno, u64 *hash);
-int hw_fence_add_callback(struct hw_fence_driver_data *drv_data, struct dma_fence *fence, u64 hash);
+struct hw_fence_signal_cb *hw_fence_alloc_callback(void);
+void hw_fence_free_callback(struct hw_fence_signal_cb *cb);
+int hw_fence_add_callback(struct hw_fence_driver_data *drv_data, struct dma_fence *fence, u64 hash,
+			  struct hw_fence_signal_cb *signal_cb);
 int hw_fence_destroy(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *hw_fence_client, u64 hlos_key,
 	u64 context, u64 seqno);

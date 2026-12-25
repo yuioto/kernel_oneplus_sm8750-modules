@@ -301,7 +301,7 @@ int msm_hw_fence_create(void *client_handle,
 		return 0;
 	}
 
-	ret = hw_fence_add_callback(hw_fence_drv_data, fence, *params->handle);
+	ret = hw_fence_add_callback(hw_fence_drv_data, fence, *params->handle, NULL);
 	if (ret) {
 		HWFNC_ERR("Fail to add dma-fence signal cb client:%d ctx:%llu seq:%llu ret:%d\n",
 			hw_fence_client->client_id, fence->context, fence->seqno, ret);

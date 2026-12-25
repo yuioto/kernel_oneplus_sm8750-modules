@@ -587,7 +587,6 @@ out:
 u32 __fence_state(struct dma_fence *fence, bool locked)
 {
 	s32 status;
-	u32 state = SYNX_STATE_INVALID;
 
 	if (IS_ERR_OR_NULL(fence)) {
 		dprintk(SYNX_ERR, "invalid fence\n");
@@ -599,31 +598,7 @@ u32 __fence_state(struct dma_fence *fence, bool locked)
 	else
 		status = dma_fence_get_status(fence);
 
-	/* convert fence status to synx state */
-	switch (status) {
-	case 0:
-		state = SYNX_STATE_ACTIVE;
-		break;
-	case 1:
-		state = SYNX_STATE_SIGNALED_SUCCESS;
-		break;
-	case -SYNX_STATE_SIGNALED_CANCEL:
-		state = SYNX_STATE_SIGNALED_CANCEL;
-		break;
-	case -SYNX_STATE_SIGNALED_ERROR:
-		state = SYNX_STATE_SIGNALED_ERROR;
-		break;
-	case -SYNX_STATE_SIGNALED_SSR:
-		state = SYNX_STATE_SIGNALED_SSR;
-		break;
-	default:
-		if (status < 0 && status >= -SYNX_STATE_SIGNALED_MAX)
-			state = SYNX_STATE_SIGNALED_EXTERNAL;
-		else
-			state = (u32)(-status);
-	}
-
-	return state;
+	return synx_dma_status_to_state(status);
 }
 
 static u32 __fence_group_state(struct dma_fence *fence)

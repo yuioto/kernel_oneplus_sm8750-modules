@@ -1810,13 +1810,12 @@ static int synx_internal_get_handle_status(struct synx_import_indv_params *param
         u32 *signal_status, bool is_waiter)
 {
 	u32 h_synx;
-	u32 status = SYNX_STATE_ACTIVE;
-	if (IS_ERR_OR_NULL(params) || IS_ERR_OR_NULL(params->fence)
-		|| !(params->flags & SYNX_IMPORT_DMA_FENCE))
-	{
-		dprintk(SYNX_ERR,"Invalid params \n");
+	int status;
+
+	if (IS_ERR_OR_NULL(params) || IS_ERR_OR_NULL(params->fence) ||
+	    IS_ERR_OR_NULL(params->new_h_synx) || IS_ERR_OR_NULL(signal_status) ||
+	    !(params->flags & SYNX_IMPORT_DMA_FENCE))
 		return -SYNX_INVALID;
-	}
 
 	h_synx = synx_util_get_fence_entry((u64)params->fence, 1);
 
@@ -1828,17 +1827,13 @@ static int synx_internal_get_handle_status(struct synx_import_indv_params *param
 
 	status = synx_global_test_status_update_coredata(
 		synx_util_global_idx(h_synx), SYNX_CORE_SOCCP, h_hwfence, is_waiter);
-	if (status != SYNX_STATE_ACTIVE) {
-		if (status < 0) {
-			dprintk(SYNX_ERR, "Failed to update coredata err:%d \n", status);
-			return status;
-		}
-		goto bail;
-	}
+	if (status < 0)
+		return status;
+	if (status == SYNX_STATE_INVALID)
+		return -SYNX_INVALID;
+	if (status == SYNX_STATE_ACTIVE)
+		*params->new_h_synx = h_synx;
 
-	*params->new_h_synx = h_synx;
-
-bail:
 	*signal_status = status;
 	return SYNX_SUCCESS;
 }
