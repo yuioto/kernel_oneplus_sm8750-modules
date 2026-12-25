@@ -96,10 +96,15 @@ _find_tool() {
   return 1
 }
 
-DTC="$(_find_tool "${DTC:-}" \
-  "$KBT_BIN/dtc" \
-  "${OPLUS_HOST_REF:+$OPLUS_HOST_REF/device/qcom/sun-kernel/host/bin/dtc}" \
-  "$(command -v dtc || true)" || true)"
+# Keep the vendor compiler out of ACK's in-tree KUnit and module builds.
+VENDOR_DTC="${VENDOR_DTC:-${DTC:-}}"
+if [[ -z "$VENDOR_DTC" ]]; then
+  VENDOR_DTC="$(_find_tool "" \
+    "${OPLUS_HOST_REF:+$OPLUS_HOST_REF/device/qcom/sun-kernel/host/bin/dtc}" \
+    "$KBT_BIN/dtc" || true)"
+fi
+export VENDOR_DTC
+unset DTC
 
 FDTOVERLAY="$(_find_tool "${FDTOVERLAY:-}" \
   "$KBT_BIN/fdtoverlay" \

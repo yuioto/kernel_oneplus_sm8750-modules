@@ -8,12 +8,18 @@ umask 022
 
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/common.sh"
 
-for req_var in DTC FDTOVERLAY FDTOVERLAYMERGE MKDTBOIMG FDTGET FDTPUT; do
+for req_var in VENDOR_DTC FDTOVERLAY FDTOVERLAYMERGE MKDTBOIMG FDTGET FDTPUT; do
   if [[ -z "${!req_var:-}" || ! -x "${!req_var}" ]]; then
     echo "ERROR: required host tool $req_var not found. Install dtc/libfdt-tools and kernel-build-tools or set KBT_BIN/OPLUS_HOST_REF." >&2
     exit 1
   fi
 done
+
+dtc_version="$("$VENDOR_DTC" -v)"
+if [[ "$dtc_version" != "Version: DTC 1.6.0-Android-build" ]]; then
+  echo "ERROR: SM8750 needs Android DTC 1.6.0, got '$dtc_version' ($VENDOR_DTC). Set VENDOR_DTC or OPLUS_HOST_REF." >&2
+  exit 1
+fi
 
 mkdir -p "$DTBOUT/base" "$DTBOUT/soc" "$DTBOUT/board" "$DTBOUT/merged"
 
@@ -55,7 +61,7 @@ compile_dts() {
     -I"$srcdir" "${extra_inc[@]}" "${INC_FLAGS[@]}" \
     -o "$tmp" "$src"
 
-  "$DTC" -@ -q -O dtb -o "$dst" -i "$srcdir" -i "$DT" -i "$DT/qcom" "$tmp"
+  "$VENDOR_DTC" -@ -q -O dtb -o "$dst" -i "$srcdir" -i "$DT" -i "$DT/qcom" "$tmp"
   rm -f "$tmp"
 }
 
@@ -149,12 +155,22 @@ done
   -o "$DTBOUT/merged/hummer-24811-evb.dtbo" \
   "${BOARD_TAIL[@]}" "$DTBOUT/board/hummer-camera-overlay-evb.dtbo"
 
-# Narrow oplus,hw-id per hardware revision matching camera-overlay-T0 vs EVB
-"$FDTPUT" -t x "$DTBOUT/merged/hummer-24811-T0.dtbo"  / oplus,hw-id 10 11 18 19 20 21 28
-"$FDTPUT" -t x "$DTBOUT/merged/hummer-24811-evb.dtbo" / oplus,hw-id 08 09 0a
-
 # Verify merged DTBO root metadata required for Qualcomm ABL board matching
-for dtbo in "$DTBOUT/merged/hummer-24811-T0.dtbo" "$DTBOUT/merged/hummer-24811-evb.dtbo"; do
+for variant in T0 evb; do
+  dtbo="$DTBOUT/merged/hummer-24811-$variant.dtbo"
+  ids="$("$FDTGET" -t x "$DTBOUT/board/hummer-camera-overlay-$variant.dtbo" / oplus,hw-id)"
+  if [[ "$variant" == T0 ]]; then
+    expected=(10 11 18 19 20 21 28)
+  else
+    expected=(8 9 a)
+  fi
+  read -r -a actual <<< "$ids"
+  [[ "${#actual[@]}" == "${#expected[@]}" ]] || { echo "ERROR: $variant unexpected hw-id list: $ids" >&2; exit 1; }
+  for id in "${expected[@]}"; do
+    [[ " $ids " == *" $id "* ]] || { echo "ERROR: $variant missing hw-id $id" >&2; exit 1; }
+  done
+  "$FDTPUT" -t x "$dtbo" / oplus,hw-id "${expected[@]}"
+  [[ "$("$FDTGET" -t x "$dtbo" / oplus,hw-id)" == "${expected[*]}" ]] || exit 1
   m="$("$FDTGET" "$dtbo" / model)"
   c="$("$FDTGET" "$dtbo" / compatible)"
   b="$("$FDTGET" -t x "$dtbo" / qcom,board-id)"
@@ -166,9 +182,29 @@ for dtbo in "$DTBOUT/merged/hummer-24811-T0.dtbo" "$DTBOUT/merged/hummer-24811-e
   [[ "$p" == "60eb" ]]           || { echo "ERROR: $dtbo bad oplus,project-id: $p" >&2; exit 1; }
 done
 
-# Verify merged single DTBO applies cleanly onto both sun and sun-v2 SoC DTBs
-"$FDTOVERLAY" -i "$DTBOUT/merged/sun-soc.dtb"    -o "$DTBOUT/merged/sun-hummer-24811.dtb"    "$DTBOUT/merged/hummer-24811-T0.dtbo"
-"$FDTOVERLAY" -i "$DTBOUT/merged/sun-v2-soc.dtb" -o "$DTBOUT/merged/sun-v2-hummer-24811.dtb" "$DTBOUT/merged/hummer-24811-T0.dtbo"
+# Check all board/SoC combinations and reap every verifier, including failed ones.
+pids=()
+failed=0
+wait_for_overlays() {
+  local pid
+  for pid in "${pids[@]}"; do
+    wait "$pid" || failed=1
+  done
+  pids=()
+}
+for soc in sun sun-v2; do
+  for variant in T0 evb; do
+    suffix=""
+    if [[ "$variant" == evb ]]; then suffix="-evb"; fi
+    "$FDTOVERLAY" -i "$DTBOUT/merged/$soc-soc.dtb" \
+      -o "$DTBOUT/merged/$soc-hummer-24811$suffix.dtb" \
+      "$DTBOUT/merged/hummer-24811-$variant.dtbo" &
+    pids+=("$!")
+    if (( ${#pids[@]} >= JOBS )); then wait_for_overlays; fi
+  done
+done
+wait_for_overlays
+(( failed == 0 )) || { echo "ERROR: failed to apply a hummer DTBO" >&2; exit 1; }
 
 echo "==> [5/5] Packing Android dtbo.img (page_size=4096)"
 "$MKDTBOIMG" create "$DTBOUT/merged/dtbo.img" --page_size=4096 \
