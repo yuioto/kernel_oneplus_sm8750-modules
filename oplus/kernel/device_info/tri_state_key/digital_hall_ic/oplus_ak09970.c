@@ -11,6 +11,7 @@
 #include <linux/miscdevice.h>
 #include <asm/uaccess.h>
 #include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
 #include <linux/irq.h>
 #include <linux/interrupt.h>
 #include <linux/of_gpio.h>
@@ -29,6 +30,13 @@
 
 
 static struct oplus_dhall_chip *g_chip;
+
+static inline int ak09970_get_irq_gpio_val(struct oplus_dhall_chip *chip)
+{
+	if (chip->irq_gpiod)
+		return gpiod_get_value_cansleep(chip->irq_gpiod);
+	return gpio_get_value(chip->irq_gpio);
+}
 
 static struct hall_srs ak09970_ranges[] = {
 	{"36_04mT", AK09970_HIGH_SENSITIVITY, false},
@@ -289,7 +297,7 @@ static int ak09970_get_data(struct dhall_data_xyz *data)
 	data->hall_y = value_y;
 	data->hall_z = value_z;
 	data->hall_v = mysqrt(value_v);
-	irqval = gpio_get_value(g_chip->irq_gpio);
+	irqval = ak09970_get_irq_gpio_val(g_chip);
 	TRI_KEY_LOG("new hall value is x %d, y %d, z %d v %d \n",
 			   value_x, value_y, value_z, data->hall_v);
 	TRI_KEY_LOG("%s  read irq is %d\n" , __func__, irqval);
@@ -502,7 +510,7 @@ static bool ak09970_update_threshold(int position, short lowthd, short highthd, 
 	if (position >= 6) {
 		return false;
 	}
-	irqval = gpio_get_value(g_chip->irq_gpio);
+	irqval = ak09970_get_irq_gpio_val(g_chip);
 	TRI_KEY_LOG("%s  read irq1 is %d\n" , __func__, irqval);
 	/*	err = ak09970_i2c_write_block(g_chip, AK09970_REG_SWX1, th, 4);
 	if (err < 0) {
@@ -697,7 +705,7 @@ static bool ak09970_update_threshold(int position, short lowthd, short highthd, 
 	default:
 		break;
 	}
-	irqval = gpio_get_value(g_chip->irq_gpio);
+	irqval = ak09970_get_irq_gpio_val(g_chip);
 	TRI_KEY_LOG("%s  read irq3 is %d\n" , __func__, irqval);
 	if (err < 0) {
 		TRI_KEY_LOG("fail %d\n", err);
@@ -753,8 +761,22 @@ int ak09970_setup_eint(struct oplus_dhall_chip *chip)
 {
 	int ret = 0;
 
-	if (gpio_is_valid(chip->irq_gpio)) {
-		if (chip->id < DHALL_NUM) {
+	if (chip->id >= DHALL_NUM) {
+		TRI_KEY_LOG("hall id is invalid %d.\n", chip->id);
+		return 0;
+	}
+
+	/* Use gpiod so Linux 7.3 gpiolib-shared proxies work when pin 97 is shared with DSI panels.
+	 * https://android.googlesource.com/kernel/common/+/refs/heads/android18-7.3/drivers/gpio/gpiolib-shared.c
+	 */
+	chip->irq_gpiod = devm_gpiod_get(&chip->client->dev, "dhall,irq", GPIOD_IN);
+	if (!IS_ERR(chip->irq_gpiod)) {
+		msleep(50);
+		chip->irq = gpiod_to_irq(chip->irq_gpiod);
+		ret = (chip->irq < 0) ? chip->irq : 0;
+	} else {
+		chip->irq_gpiod = NULL;
+		if (gpio_is_valid(chip->irq_gpio)) {
 			ret = gpio_request(chip->irq_gpio, "ak09970-irq");
 			if (ret) {
 				TRI_KEY_LOG("unable to request gpio [%d]\n", chip->irq_gpio);
@@ -768,12 +790,10 @@ int ak09970_setup_eint(struct oplus_dhall_chip *chip)
 			chip->irq = gpio_to_irq(chip->irq_gpio);
 			ret = 0;
 		} else {
-			TRI_KEY_LOG("hall id is invalid %d.\n", chip->id);
+			chip->irq = -EINVAL;
+			TRI_KEY_LOG("irq_gpio is invalid\n");
+			ret = -EINVAL;
 		}
-	} else {
-		chip->irq = -EINVAL;
-		TRI_KEY_LOG("irq_gpio is invalid\n");
-		ret = -EINVAL;
 	}
 
 	TRI_KEY_LOG("GPIO %d irq:%d \n", chip->irq_gpio, chip->irq);

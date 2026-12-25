@@ -195,6 +195,7 @@ struct oplus_dhall_chip {
 
 	struct regulator 	*power_1v8;
 	struct regulator 	*power_2v8;
+	struct gpio_desc	*irq_gpiod;
 	int			irq_gpio;
 	int         reset_gpio;
 	int			irq;
