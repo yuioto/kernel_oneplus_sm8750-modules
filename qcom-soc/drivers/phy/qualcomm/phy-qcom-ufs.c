@@ -408,6 +408,8 @@ static int ufs_qcom_phy_cfg_vreg(struct device *dev,
 			 */
 			ret = 0;
 		} else {
+			if (on)
+				regulator_set_voltage(reg, 0, vreg->max_uV);
 			dev_err(dev, "%s: %s set optimum mode(uA_load=%d) failed, err=%d\n",
 					__func__, name, uA_load, ret);
 			goto out;
@@ -434,6 +436,7 @@ static int ufs_qcom_phy_enable_vreg(struct device *dev,
 
 	ret = regulator_enable(vreg->reg);
 	if (ret) {
+		ufs_qcom_phy_cfg_vreg(dev, vreg, false);
 		dev_err(dev, "%s: enable failed, err=%d\n",
 				__func__, ret);
 		goto out;
@@ -451,9 +454,10 @@ static int ufs_qcom_phy_enable_ref_clk(struct ufs_qcom_phy *phy)
 	if (phy->is_ref_clk_enabled)
 		goto out;
 
-	/* qref clk signal is optional */
-	if (phy->qref_clk)
-		clk_prepare_enable(phy->qref_clk);
+	ret = clk_prepare_enable(phy->qref_clk);
+	if (ret)
+		return ret;
+
 	/*
 	 * reference clock is propagated in a daisy-chained manner from
 	 * source to phy, so ungate them at each stage.
@@ -462,7 +466,7 @@ static int ufs_qcom_phy_enable_ref_clk(struct ufs_qcom_phy *phy)
 	if (ret) {
 		dev_err(phy->dev, "%s: ref_clk_src enable failed %d\n",
 				__func__, ret);
-		goto out;
+		goto out_disable_qref;
 	}
 
 	/*
@@ -516,6 +520,8 @@ out_disable_parent:
 		clk_disable_unprepare(phy->ref_clk_parent);
 out_disable_src:
 	clk_disable_unprepare(phy->ref_clk_src);
+out_disable_qref:
+	clk_disable_unprepare(phy->qref_clk);
 out:
 	return ret;
 }
@@ -614,8 +620,8 @@ static void ufs_qcom_phy_disable_iface_clk(struct ufs_qcom_phy *phy)
 		return;
 
 	if (phy->is_iface_clk_enabled) {
-		clk_disable_unprepare(phy->tx_iface_clk);
 		clk_disable_unprepare(phy->rx_iface_clk);
+		clk_disable_unprepare(phy->tx_iface_clk);
 		phy->is_iface_clk_enabled = false;
 	}
 }
@@ -761,7 +767,7 @@ int ufs_qcom_phy_power_on(struct phy *generic_phy)
 		if (err) {
 			dev_err(dev, "%s enable vdda_qref failed, err=%d\n",
 				__func__, err);
-			goto out;
+			goto disable_gdsc;
 		}
 	}
 
@@ -770,7 +776,7 @@ int ufs_qcom_phy_power_on(struct phy *generic_phy)
 		if (err) {
 			dev_err(dev, "%s enable vdda_refgen failed, err=%d\n",
 				__func__, err);
-			goto out;
+			goto disable_qref;
 		}
 	}
 
@@ -778,7 +784,7 @@ int ufs_qcom_phy_power_on(struct phy *generic_phy)
 	if (err) {
 		dev_err(dev, "%s enable vdda_phy failed, err=%d\n",
 			__func__, err);
-		goto out;
+		goto disable_refgen;
 	}
 
 	phy_common->phy_spec_ops->power_control(phy_common, true);
@@ -788,21 +794,21 @@ int ufs_qcom_phy_power_on(struct phy *generic_phy)
 	if (err) {
 		dev_err(dev, "%s enable vdda_pll failed, err=%d\n",
 			__func__, err);
-		goto out_disable_phy;
+		goto power_off;
 	}
 
 	err = ufs_qcom_phy_enable_iface_clk(phy_common);
 	if (err) {
 		dev_err(dev, "%s enable phy iface clock failed, err=%d\n",
 			__func__, err);
-		goto out_disable_pll;
+		goto power_off;
 	}
 
 	err = ufs_qcom_phy_enable_ref_clk(phy_common);
 	if (err) {
 		dev_err(dev, "%s enable phy ref clock failed, err=%d\n",
 			__func__, err);
-		goto out_disable_iface_clk;
+		goto power_off;
 	}
 
 	/* enable device PHY ref_clk pad rail */
@@ -812,20 +818,22 @@ int ufs_qcom_phy_power_on(struct phy *generic_phy)
 		if (err) {
 			dev_err(dev, "%s enable vddp_ref_clk failed, err=%d\n",
 				__func__, err);
-			goto out_disable_ref_clk;
+			goto power_off;
 		}
 	}
 
-	goto out;
+	return 0;
 
-out_disable_ref_clk:
-	ufs_qcom_phy_disable_ref_clk(phy_common);
-out_disable_iface_clk:
-	ufs_qcom_phy_disable_iface_clk(phy_common);
-out_disable_pll:
-	ufs_qcom_phy_disable_vreg(dev, &phy_common->vdda_pll);
-out_disable_phy:
-	ufs_qcom_phy_disable_vreg(dev, &phy_common->vdda_phy);
+power_off:
+	ufs_qcom_phy_power_off(generic_phy);
+	return err;
+
+disable_refgen:
+	ufs_qcom_phy_disable_vreg(dev, &phy_common->vdda_refgen);
+disable_qref:
+	ufs_qcom_phy_disable_vreg(dev, &phy_common->vdda_qref);
+disable_gdsc:
+	ufs_qcom_phy_disable_vreg(dev, &phy_common->vdd_phy_gdsc);
 out:
 	return err;
 }
