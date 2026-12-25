@@ -933,65 +933,81 @@ static void _sde_encoder_input_handler_unregister(
 	}
 }
 
+static void sde_encoder_stop_timers(struct sde_encoder_phys *phys, bool video)
+{
+	if (!phys)
+		return;
+
+	if (video) {
+		hrtimer_cancel(&phys->empulse_backup_timer);
+		hrtimer_cancel(&phys->sde_vrr_cfg.arp_transition_timer);
+		hrtimer_cancel(&phys->sde_vrr_cfg.freq_step_timer);
+	}
+	hrtimer_cancel(&phys->sde_vrr_cfg.self_refresh_timer);
+	hrtimer_cancel(&phys->sde_vrr_cfg.backlight_timer);
+}
+
+void sde_encoder_quiesce(struct drm_encoder *encoder)
+{
+	struct sde_encoder_virt *enc = to_sde_encoder_virt(encoder);
+	int i;
+
+	_sde_encoder_input_handler_unregister(encoder);
+	for (i = 0; i < ARRAY_SIZE(enc->phys_encs); i++) {
+		sde_encoder_stop_timers(enc->phys_vid_encs[i], true);
+		sde_encoder_stop_timers(enc->phys_lb_encs[i], true);
+		sde_encoder_stop_timers(enc->phys_cmd_encs[i], false);
+	}
+	if (enc->delayed_off_work.work.func)
+		kthread_cancel_delayed_work_sync(&enc->delayed_off_work);
+	if (enc->backlight_sr_work.work.func)
+		kthread_cancel_delayed_work_sync(&enc->backlight_sr_work);
+}
+
+static void sde_encoder_destroy_phys(struct sde_encoder_phys **slot)
+{
+	struct sde_encoder_phys *phys = *slot;
+
+	*slot = NULL;
+	if (phys && phys->ops.destroy)
+		phys->ops.destroy(phys);
+}
+
+static void sde_encoder_destroy_phys_all(struct sde_encoder_virt *enc)
+{
+	int i;
+
+	/* A partially initialized tile may not yet be included in num_phys_encs. */
+	for (i = 0; i < ARRAY_SIZE(enc->phys_encs); i++) {
+		if (enc->phys_encs[i] == enc->phys_vid_encs[i] ||
+		    enc->phys_encs[i] == enc->phys_cmd_encs[i] ||
+		    enc->phys_encs[i] == enc->phys_lb_encs[i])
+			enc->phys_encs[i] = NULL;
+		sde_encoder_destroy_phys(&enc->phys_vid_encs[i]);
+		sde_encoder_destroy_phys(&enc->phys_cmd_encs[i]);
+		sde_encoder_destroy_phys(&enc->phys_lb_encs[i]);
+		sde_encoder_destroy_phys(&enc->phys_encs[i]);
+	}
+	enc->num_phys_encs = 0;
+}
+
 void sde_encoder_destroy(struct drm_encoder *drm_enc)
 {
-	struct sde_encoder_virt *sde_enc = NULL;
-	int i = 0;
-	unsigned int num_encs;
+	struct sde_encoder_virt *enc;
 
-	if (!drm_enc) {
-		SDE_ERROR("invalid encoder\n");
+	if (!drm_enc)
 		return;
-	}
-
-	sde_enc = to_sde_encoder_virt(drm_enc);
-	SDE_DEBUG_ENC(sde_enc, "\n");
-	num_encs = sde_enc->num_phys_encs;
-	_sde_encoder_input_handler_unregister(drm_enc);
-
-	mutex_lock(&sde_enc->enc_lock);
-	sde_rsc_client_destroy(sde_enc->rsc_client);
-
-	for (i = 0; i < num_encs; i++) {
-		struct sde_encoder_phys *phys;
-
-		phys = sde_enc->phys_vid_encs[i];
-		if (phys && phys->ops.destroy) {
-			phys->ops.destroy(phys);
-			--sde_enc->num_phys_encs;
-			sde_enc->phys_vid_encs[i] = NULL;
-			sde_enc->phys_encs[i] = NULL;
-		}
-
-		phys = sde_enc->phys_cmd_encs[i];
-		if (phys && phys->ops.destroy) {
-			phys->ops.destroy(phys);
-			--sde_enc->num_phys_encs;
-			sde_enc->phys_cmd_encs[i] = NULL;
-			sde_enc->phys_encs[i] = NULL;
-		}
-
-		phys = sde_enc->phys_encs[i];
-		if (phys && phys->ops.destroy) {
-			phys->ops.destroy(phys);
-			--sde_enc->num_phys_encs;
-			sde_enc->phys_encs[i] = NULL;
-		}
-	}
-
-	if (sde_enc->num_phys_encs)
-		SDE_ERROR_ENC(sde_enc, "expected 0 num_phys_encs not %d\n",
-				sde_enc->num_phys_encs);
-	sde_enc->num_phys_encs = 0;
-	mutex_unlock(&sde_enc->enc_lock);
+	enc = to_sde_encoder_virt(drm_enc);
+	sde_encoder_quiesce(drm_enc);
+	mutex_lock(&enc->enc_lock);
+	sde_rsc_client_destroy(enc->rsc_client);
+	sde_encoder_destroy_phys_all(enc);
+	mutex_unlock(&enc->enc_lock);
 
 	drm_encoder_cleanup(drm_enc);
-	mutex_destroy(&sde_enc->enc_lock);
-
-	kfree(sde_enc->input_handler);
-	sde_enc->input_handler = NULL;
-
-	kfree(sde_enc);
+	mutex_destroy(&enc->enc_lock);
+	kfree(enc->input_handler);
+	kfree(enc);
 }
 
 void sde_encoder_helper_update_intf_cfg(
@@ -8364,8 +8380,11 @@ static int sde_encoder_setup_display(struct sde_encoder_virt *sde_enc,
 		if (sde_enc->ops.phys_init) {
 			struct sde_encoder_phys *enc;
 
+			if (sde_enc->num_phys_encs >= ARRAY_SIZE(sde_enc->phys_encs))
+				return -EINVAL;
 			enc = sde_enc->ops.phys_init(intf_type, controller_id, &phys_params);
-
+			if (IS_ERR(enc))
+				return PTR_ERR(enc);
 			if (enc) {
 				sde_enc->phys_encs[sde_enc->num_phys_encs] = enc;
 				++sde_enc->num_phys_encs;
@@ -8589,7 +8608,9 @@ struct drm_encoder *sde_encoder_init_with_ops(struct drm_device *dev,
 	for (i = 0; i < MAX_PHYS_ENCODERS_PER_VIRTUAL; i++)
 		atomic_set(&sde_enc->frame_done_cnt[i], 0);
 	drm_enc = &sde_enc->base;
-	drm_encoder_init(dev, drm_enc, &sde_encoder_funcs, drm_enc_mode, NULL);
+	ret = drm_encoder_init(dev, drm_enc, &sde_encoder_funcs, drm_enc_mode, NULL);
+	if (ret)
+		goto fail;
 	drm_encoder_helper_add(drm_enc, &sde_encoder_helper_funcs);
 
 	for (i = 0; i < sde_enc->num_phys_encs; i++) {
@@ -8674,8 +8695,11 @@ struct drm_encoder *sde_encoder_init_with_ops(struct drm_device *dev,
 
 fail:
 	SDE_ERROR("failed to create encoder\n");
-	if (drm_enc)
-		sde_encoder_destroy(drm_enc);
+	if (sde_enc) {
+		sde_encoder_destroy_phys_all(sde_enc);
+		mutex_destroy(&sde_enc->enc_lock);
+		kfree(sde_enc);
+	}
 
 	return ERR_PTR(ret);
 }
