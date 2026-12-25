@@ -17,6 +17,7 @@
 #include <linux/rfkill.h>
 #include <linux/skbuff.h>
 #include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
 #include <linux/of_gpio.h>
 #include <linux/of.h>
 #include <linux/delay.h>
@@ -826,6 +827,35 @@ static int bt_resetb_operation(int resetb)
 	return rc;
 }
 
+static inline int bt_gpio_get_val(struct gpio_desc *desc, int gpio)
+{
+	if (desc)
+		return gpiod_get_value_cansleep(desc);
+	return gpio_get_value(gpio);
+}
+
+static inline void bt_gpio_set_val(struct gpio_desc *desc, int gpio, int val)
+{
+	if (desc)
+		gpiod_set_value_cansleep(desc, val);
+	else
+		gpio_set_value(gpio, val);
+}
+
+static inline int bt_gpio_dir_out(struct gpio_desc *desc, int gpio, int val)
+{
+	if (desc)
+		return gpiod_direction_output(desc, val);
+	return gpio_direction_output(gpio, val);
+}
+
+static inline int bt_gpio_dir_in(struct gpio_desc *desc, int gpio)
+{
+	if (desc)
+		return gpiod_direction_input(desc);
+	return gpio_direction_input(gpio);
+}
+
 static int bt_configure_gpios(int on)
 {
 	int rc = 0;
@@ -838,6 +868,23 @@ static int bt_configure_gpios(int on)
 
 	if (on) {
 		rc = gpio_request(bt_reset_gpio, "bt_sys_rst_n");
+		/* Fall back to gpiod when Linux 7.3 gpiolib-shared claims shared BT/WLAN reset GPIO.
+		 * https://android.googlesource.com/kernel/common/+/refs/heads/android18-7.3/drivers/gpio/gpiolib-shared.c
+		 */
+		if (rc == -EBUSY && pwr_data->pdev) {
+			if (!pwr_data->bt_sys_rst_gpiod) {
+				struct gpio_desc *desc = gpiod_get(&pwr_data->pdev->dev,
+								   "qcom,bt-reset", GPIOD_ASIS);
+				if (!IS_ERR(desc)) {
+					pwr_data->bt_sys_rst_gpiod = desc;
+					rc = 0;
+				} else {
+					rc = PTR_ERR(desc);
+				}
+			} else {
+				rc = 0;
+			}
+		}
 		if (rc) {
 			pr_err("%s: unable to request gpio %d (%d)\n",
 					__func__, bt_reset_gpio, rc);
@@ -854,22 +901,22 @@ static int bt_configure_gpios(int on)
 
 		pr_info("BTON:Turn Bt OFF asserting BT_EN to low\n");
 		pr_info("bt-reset-gpio(%d) value(%d)\n", bt_reset_gpio,
-			gpio_get_value(bt_reset_gpio));
-		rc = gpio_direction_output(bt_reset_gpio, 0);
+			bt_gpio_get_val(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio));
+		rc = bt_gpio_dir_out(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio, 0);
 		if (rc) {
 			pr_err("%s: Unable to set direction\n", __func__);
 			return rc;
 		}
 		power_src.platform_state[BT_RESET_GPIO] =
-			gpio_get_value(bt_reset_gpio);
+			bt_gpio_get_val(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio);
 		msleep(50);
 		pr_info("BTON:Turn Bt OFF post asserting BT_EN to low\n");
 		pr_info("bt-reset-gpio(%d) value(%d)\n", bt_reset_gpio,
-			gpio_get_value(bt_reset_gpio));
+			bt_gpio_get_val(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio));
 
 		if (bt_sw_ctrl_gpio >= 0) {
 			power_src.platform_state[BT_SW_CTRL_GPIO] =
-			gpio_get_value(bt_sw_ctrl_gpio);
+			bt_gpio_get_val(pwr_data->bt_sw_ctrl_gpiod, bt_sw_ctrl_gpio);
 			if (pwr_data->sw_cntrl_gpio > 0) {
 				rc = msm_gpio_mpm_wake_set(pwr_data->sw_cntrl_gpio, 1);
 				if (rc < 0) {
@@ -885,34 +932,37 @@ static int bt_configure_gpios(int on)
 		}
 		if (wl_reset_gpio >= 0)
 			pr_info("BTON:Turn Bt ON wl-reset-gpio(%d) value(%d)\n",
-				wl_reset_gpio, gpio_get_value(wl_reset_gpio));
+				wl_reset_gpio,
+				bt_gpio_get_val(pwr_data->wl_sys_rst_gpiod, wl_reset_gpio));
 
 		if ((wl_reset_gpio < 0) ||
-			((wl_reset_gpio >= 0) && gpio_get_value(wl_reset_gpio))) {
+			((wl_reset_gpio >= 0) &&
+			 bt_gpio_get_val(pwr_data->wl_sys_rst_gpiod, wl_reset_gpio))) {
 
 			btpower_set_xo_clk_gpio_state(true);
 			pr_info("BTON: WLAN ON Asserting BT_EN to high\n");
-			rc = gpio_direction_output(bt_reset_gpio, 1);
+			rc = bt_gpio_dir_out(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio, 1);
 			if (rc) {
 				pr_err("%s: Unable to set direction\n", __func__);
 				return rc;
 			}
 			power_src.platform_state[BT_RESET_GPIO] =
-				gpio_get_value(bt_reset_gpio);
+				bt_gpio_get_val(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio);
 			btpower_set_xo_clk_gpio_state(false);
 		}
-		if ((wl_reset_gpio >= 0) && (gpio_get_value(wl_reset_gpio) == 0)) {
-			if (gpio_get_value(bt_reset_gpio)) {
+		if ((wl_reset_gpio >= 0) &&
+		    (bt_gpio_get_val(pwr_data->wl_sys_rst_gpiod, wl_reset_gpio) == 0)) {
+			if (bt_gpio_get_val(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio)) {
 				pr_info("BTON: WLAN OFF and BT ON are too close\n");
 				pr_info("reset BT_EN, enable it after delay\n");
-				rc = gpio_direction_output(bt_reset_gpio, 0);
+				rc = bt_gpio_dir_out(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio, 0);
 				if (rc) {
 					pr_err("%s: Unable to set direction\n",
 						 __func__);
 					return rc;
 				}
 				power_src.platform_state[BT_RESET_GPIO] =
-					gpio_get_value(bt_reset_gpio);
+					bt_gpio_get_val(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio);
 				if (bt_resetb_gpio  >=  0) {
 					pr_err("BTON:Turn resetb High\n");
 					bt_pull_resetb(bt_resetb_gpio, RESETB_GPIO_HIGH);
@@ -925,30 +975,30 @@ static int bt_configure_gpios(int on)
 			btpower_set_xo_clk_gpio_state(true);
 			if (bt_resetb_gpio  >=  0)
 				bt_resetb_operation(bt_resetb_gpio);
-			rc = gpio_direction_output(bt_reset_gpio, 1);
+			rc = bt_gpio_dir_out(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio, 1);
 			if (rc) {
 				pr_err("%s: Unable to set direction\n", __func__);
 				return rc;
 			}
 			power_src.platform_state[BT_RESET_GPIO] =
-				gpio_get_value(bt_reset_gpio);
+				bt_gpio_get_val(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio);
 			btpower_set_xo_clk_gpio_state(false);
 		}
 		/* Below block of code executes if WL_EN is pulled high when
 		 * BT_EN is about to pull high. so above two if conditions are
 		 * not executed.
 		 */
-		if (!gpio_get_value(bt_reset_gpio)) {
+		if (!bt_gpio_get_val(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio)) {
 			btpower_set_xo_clk_gpio_state(true);
 			pr_info("BTON: WLAN ON and BT ON are too close\n");
 			pr_info("Asserting BT_EN to high\n");
-			rc = gpio_direction_output(bt_reset_gpio, 1);
+			rc = bt_gpio_dir_out(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio, 1);
 			if (rc) {
 				pr_err("%s: Unable to set direction\n", __func__);
 				return rc;
 			}
 			power_src.platform_state[BT_RESET_GPIO] =
-				gpio_get_value(bt_reset_gpio);
+				bt_gpio_get_val(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio);
 			btpower_set_xo_clk_gpio_state(false);
 		}
 		msleep(50);
@@ -957,11 +1007,11 @@ static int bt_configure_gpios(int on)
 #endif
 		/*  Check  if  SW_CTRL  is  asserted  */
 		if  (bt_sw_ctrl_gpio  >=  0)  {
-			rc  =  gpio_direction_input(bt_sw_ctrl_gpio);
+			rc  =  bt_gpio_dir_in(pwr_data->bt_sw_ctrl_gpiod, bt_sw_ctrl_gpio);
 			if  (rc)  {
 				pr_err("%s:SWCTRL Dir Set Problem:%d\n",
 					__func__, rc);
-			}  else  if  (!gpio_get_value(bt_sw_ctrl_gpio))  {
+			}  else  if  (!bt_gpio_get_val(pwr_data->bt_sw_ctrl_gpiod, bt_sw_ctrl_gpio))  {
 				/* SW_CTRL not asserted, assert debug GPIO */
 				if  (bt_debug_gpio  >=  0)
 					assert_dbg_gpio = 1;
@@ -979,10 +1029,10 @@ static int bt_configure_gpios(int on)
 			}
 		}
 		pr_info("BTON: Turn BT ON bt-reset-gpio(%d) value(%d)\n",
-			bt_reset_gpio, gpio_get_value(bt_reset_gpio));
+			bt_reset_gpio, bt_gpio_get_val(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio));
 		if (bt_sw_ctrl_gpio >= 0) {
 			power_src.platform_state[BT_SW_CTRL_GPIO] =
-			gpio_get_value(bt_sw_ctrl_gpio);
+			bt_gpio_get_val(pwr_data->bt_sw_ctrl_gpiod, bt_sw_ctrl_gpio);
 			pr_info("BTON: Turn BT ON bt-sw-ctrl-gpio(%d) value(%d)\n",
 				bt_sw_ctrl_gpio,
 				power_src.platform_state[BT_SW_CTRL_GPIO]);
@@ -991,14 +1041,14 @@ static int bt_configure_gpios(int on)
 #ifdef CONFIG_MSM_BT_OOBS
 		bt_configure_wakeup_gpios(on);
 #endif
-		gpio_set_value(bt_reset_gpio, 0);
+		bt_gpio_set_val(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio, 0);
 		msleep(100);
 		pr_info("BT-OFF:bt-reset-gpio(%d) value(%d)\n",
-			bt_reset_gpio, gpio_get_value(bt_reset_gpio));
+			bt_reset_gpio, bt_gpio_get_val(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio));
 		if (bt_sw_ctrl_gpio >= 0) {
 			pr_info("BT-OFF:bt-sw-ctrl-gpio(%d) value(%d)\n",
 				bt_sw_ctrl_gpio,
-				gpio_get_value(bt_sw_ctrl_gpio));
+				bt_gpio_get_val(pwr_data->bt_sw_ctrl_gpiod, bt_sw_ctrl_gpio));
 		}
 	}
 
@@ -1100,8 +1150,12 @@ static int bt_regulators_pwr(int pwr_state)
 		}
 gpio_fail:
 		if (!get_fmd_mode()) {
-			if (pwr_data->bt_gpio_sys_rst > 0)
+			if (pwr_data->bt_sys_rst_gpiod) {
+				gpiod_put(pwr_data->bt_sys_rst_gpiod);
+				pwr_data->bt_sys_rst_gpiod = NULL;
+			} else if (pwr_data->bt_gpio_sys_rst > 0) {
 				gpio_free(pwr_data->bt_gpio_sys_rst);
+			}
 			if (pwr_data->bt_gpio_debug  >  0)
 				gpio_free(pwr_data->bt_gpio_debug);
 			if (pwr_data->bt_chip_clk)
@@ -1273,8 +1327,12 @@ static int platform_regulators_pwr(int pwr_state)
 		}
 gpio_failed:
 		if (!get_fmd_mode()) {
-			if (pwr_data->bt_gpio_sys_rst > 0)
+			if (pwr_data->bt_sys_rst_gpiod) {
+				gpiod_put(pwr_data->bt_sys_rst_gpiod);
+				pwr_data->bt_sys_rst_gpiod = NULL;
+			} else if (pwr_data->bt_gpio_sys_rst > 0) {
 				gpio_free(pwr_data->bt_gpio_sys_rst);
+			}
 			if (pwr_data->bt_gpio_debug  >  0)
 				gpio_free(pwr_data->bt_gpio_debug);
 		}
@@ -1556,6 +1614,12 @@ static int get_gpio_dt_pinfo(struct platform_device *pdev)
 	if (pwr_data->wl_gpio_sys_rst < 0)
 		pr_err("%s: wl-reset-gpio not provided in device tree\n",
 			__func__);
+	else {
+		struct gpio_desc *desc = devm_gpiod_get_optional(&pdev->dev,
+			"qcom,wl-reset", GPIOD_ASIS | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
+		if (!IS_ERR(desc))
+			pwr_data->wl_sys_rst_gpiod = desc;
+	}
 
 	pwr_data->bt_gpio_resetb =
 		of_get_named_gpio(child,
@@ -1569,6 +1633,12 @@ static int get_gpio_dt_pinfo(struct platform_device *pdev)
 					"qcom,bt-sw-ctrl-gpio",  0);
 	if (pwr_data->bt_gpio_sw_ctrl < 0)
 		pr_warn("bt-sw-ctrl-gpio not provided in devicetree\n");
+	else {
+		struct gpio_desc *desc = devm_gpiod_get_optional(&pdev->dev,
+			"qcom,bt-sw-ctrl", GPIOD_ASIS | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
+		if (!IS_ERR(desc))
+			pwr_data->bt_sw_ctrl_gpiod = desc;
+	}
 
 	pwr_data->bt_gpio_fmd_clk_ctrl  =
 		of_get_named_gpio(child,
@@ -2273,9 +2343,9 @@ void log_power_src_val(void)
 	int itr = 0;
 
 	power_src.platform_state[BT_SW_CTRL_GPIO_CURRENT] =
-		gpio_get_value(pwr_data->bt_gpio_sw_ctrl);
+		bt_gpio_get_val(pwr_data->bt_sw_ctrl_gpiod, pwr_data->bt_gpio_sw_ctrl);
 	power_src.platform_state[BT_RESET_GPIO_CURRENT] =
-		gpio_get_value(pwr_data->bt_gpio_sys_rst);
+		bt_gpio_get_val(pwr_data->bt_sys_rst_gpiod, pwr_data->bt_gpio_sys_rst);
 
 	for (itr = 0; itr < pwr_data->bt_num_vregs; itr++)
 		set_pwr_srcs_status(&pwr_data->bt_vregs[itr], BT_CORE);
@@ -2964,7 +3034,7 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (pwr_data->bt_gpio_sw_ctrl > 0) {
 			power_src.bt_state[BT_SW_CTRL_GPIO] =
 				DEFAULT_INVALID_VALUE;
-			ret  =  gpio_direction_input(
+			ret  =  bt_gpio_dir_in(pwr_data->bt_sw_ctrl_gpiod,
 				pwr_data->bt_gpio_sw_ctrl);
 			if (ret) {
 				pr_err("%s:gpio_direction_input api\n",
@@ -2973,7 +3043,7 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 					__func__, ret);
 			} else {
 				power_src.bt_state[BT_SW_CTRL_GPIO] =
-					gpio_get_value(
+					bt_gpio_get_val(pwr_data->bt_sw_ctrl_gpiod,
 					pwr_data->bt_gpio_sw_ctrl);
 				pr_info("bt-sw-ctrl-gpio(%d) value(%d)\n",
 					pwr_data->bt_gpio_sw_ctrl,
