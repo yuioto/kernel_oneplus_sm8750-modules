@@ -339,6 +339,7 @@ struct ipclite_fifo {
 };
 
 struct ipclite_irq_info {
+	struct ipclite_channel *channel;
 	struct mbox_client mbox_client;
 	struct mbox_chan *mbox_chan;
 	int irq;
@@ -358,6 +359,7 @@ struct ipclite_channel {
 	struct ipclite_fifo *tx_fifo;
 	struct ipclite_fifo *rx_fifo;
 	spinlock_t tx_lock;
+	spinlock_t rx_lock;
 
 	struct ipclite_irq_info irq_info[MAX_CHANNEL_SIGNALS];
 

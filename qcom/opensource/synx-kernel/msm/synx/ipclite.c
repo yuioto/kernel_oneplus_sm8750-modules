@@ -26,7 +26,7 @@
 static struct ipclite_info *ipclite;
 static struct ipclite_client __rcu *synx_client;
 static DEFINE_MUTEX(synx_client_lock);
-static struct ipclite_client test_client;
+static struct ipclite_client __rcu *test_client;
 static struct ipclite_debug_info *ipclite_dbg_info;
 static struct ipclite_debug_struct *ipclite_dbg_struct;
 static struct ipclite_debug_inmem_buf *ipclite_dbg_inmem;
@@ -178,6 +178,7 @@ static void ipclite_dump_inmem_logs(void)
 
 int ipclite_hw_mutex_acquire(void)
 {
+	unsigned long flags;
 	int ret;
 
 	if (unlikely(!ipclite)) {
@@ -185,11 +186,12 @@ int ipclite_hw_mutex_acquire(void)
 		return -ENOMEM;
 	}
 	ret = hwspin_lock_timeout_irqsave(ipclite->hwlock,
-					HWSPINLOCK_TIMEOUT, &ipclite->hw_mutex_flags);
+					HWSPINLOCK_TIMEOUT, &flags);
 	if (ret) {
 		pr_err("Hw mutex lock acquire failed\n");
 		return ret;
 	}
+	ipclite->hw_mutex_flags = flags;
 	ipclite->ipcmem.toc_data.host_info->hwlock_owner = IPCMEM_APPS;
 	return ret;
 }
@@ -197,6 +199,8 @@ EXPORT_SYMBOL(ipclite_hw_mutex_acquire);
 
 int ipclite_hw_mutex_release(void)
 {
+	unsigned long flags;
+
 	if (unlikely(!ipclite)) {
 		pr_err("IPCLite not initialized\n");
 		return -ENOMEM;
@@ -205,7 +209,8 @@ int ipclite_hw_mutex_release(void)
 		return -EINVAL;
 
 	ipclite->ipcmem.toc_data.host_info->hwlock_owner = IPCMEM_INVALID_HOST;
-	hwspin_unlock_irqrestore(ipclite->hwlock, &ipclite->hw_mutex_flags);
+	flags = ipclite->hw_mutex_flags;
+	hwspin_unlock_irqrestore(ipclite->hwlock, &flags);
 	return 0;
 }
 EXPORT_SYMBOL(ipclite_hw_mutex_release);
@@ -353,8 +358,11 @@ static size_t ipcmem_rx_avail(struct ipclite_fifo *rx_fifo)
 	size_t len = 0;
 	u32 head = 0, tail = 0;
 
-	head = le32_to_cpu(*rx_fifo->head);
-	tail = le32_to_cpu(*rx_fifo->tail);
+	head = le32_to_cpu(READ_ONCE(*rx_fifo->head));
+	tail = le32_to_cpu(READ_ONCE(*rx_fifo->tail));
+	if (head >= rx_fifo->length || tail >= rx_fifo->length ||
+	    !IS_ALIGNED(head | tail, FIFO_ALIGNMENT))
+		return 0;
 
 	IPCLITE_OS_LOG(IPCLITE_DBG, "head=%d, tail=%d\n", head, tail);
 
@@ -377,13 +385,10 @@ static void ipcmem_rx_peak(struct ipclite_fifo *rx_fifo,
 	size_t len = 0;
 	u32 tail = 0;
 
-	tail = le32_to_cpu(*rx_fifo->tail);
+	tail = le32_to_cpu(READ_ONCE(*rx_fifo->tail));
 
-	if (WARN_ON_ONCE(tail > rx_fifo->length))
+	if (tail >= rx_fifo->length || count > rx_fifo->length)
 		return;
-
-	if (tail >= rx_fifo->length)
-		tail -= rx_fifo->length;
 
 	len = min_t(size_t, count, rx_fifo->length - tail);
 	if (len)
@@ -398,13 +403,13 @@ static void ipcmem_rx_advance(struct ipclite_fifo *rx_fifo,
 {
 	u32 tail = 0;
 
-	tail = le32_to_cpu(*rx_fifo->tail);
+	tail = le32_to_cpu(READ_ONCE(*rx_fifo->tail));
 
 	tail += count;
 	if (tail >= rx_fifo->length)
 		tail %= rx_fifo->length;
 
-	*rx_fifo->tail = cpu_to_le32(tail);
+	WRITE_ONCE(*rx_fifo->tail, cpu_to_le32(tail));
 
 	/* Storing the debug data in debug structures */
 	if (IS_DEBUG_CONFIG(IPCLITE_DBG_STRUCT)) {
@@ -429,8 +434,11 @@ static size_t ipcmem_tx_avail(struct ipclite_fifo *tx_fifo)
 {
 	u32 head = 0, tail = 0, avail = 0;
 
-	head = le32_to_cpu(*tx_fifo->head);
-	tail = le32_to_cpu(*tx_fifo->tail);
+	head = le32_to_cpu(READ_ONCE(*tx_fifo->head));
+	tail = le32_to_cpu(READ_ONCE(*tx_fifo->tail));
+	if (head >= tx_fifo->length || tail >= tx_fifo->length ||
+	    !IS_ALIGNED(head | tail, FIFO_ALIGNMENT))
+		return 0;
 
 	if (tail <= head)
 		avail = tx_fifo->length - head + tail;
@@ -454,15 +462,15 @@ static unsigned int ipcmem_tx_write_one(struct ipclite_fifo *tx_fifo,
 {
 	size_t len = 0;
 
-	if (WARN_ON_ONCE(head > tx_fifo->length))
+	if (head >= tx_fifo->length || count > tx_fifo->length)
 		return head;
 
 	len = min_t(size_t, count, tx_fifo->length - head);
 	if (len)
-		memcpy(tx_fifo->fifo + head, data, len);
+		memcpy_toio(tx_fifo->fifo + head, data, len);
 
 	if (len != count)
-		memcpy(tx_fifo->fifo, data + len, count - len);
+		memcpy_toio(tx_fifo->fifo, data + len, count - len);
 
 	head += count;
 	if (head >= tx_fifo->length)
@@ -476,7 +484,7 @@ static void ipcmem_tx_write(struct ipclite_fifo *tx_fifo,
 {
 	unsigned int head = 0;
 
-	head = le32_to_cpu(*tx_fifo->head);
+	head = le32_to_cpu(READ_ONCE(*tx_fifo->head));
 	head = ipcmem_tx_write_one(tx_fifo, head, data, dlen);
 
 	head = ALIGN(head, 8);
@@ -486,7 +494,7 @@ static void ipcmem_tx_write(struct ipclite_fifo *tx_fifo,
 	/* Ensure ordering of fifo and head update */
 	wmb();
 
-	*tx_fifo->head = cpu_to_le32(head);
+	WRITE_ONCE(*tx_fifo->head, cpu_to_le32(head));
 
 	IPCLITE_OS_LOG(IPCLITE_DBG, "head : %d core_id : %d signal_id : %d\n",
 						*tx_fifo->head, core_id, signal_id);
@@ -534,171 +542,97 @@ static size_t ipclite_tx_avail(struct ipclite_channel *channel)
 	return channel->tx_fifo->avail(channel->tx_fifo);
 }
 
-static void ipclite_tx_write(struct ipclite_channel *channel,
-				const void *data, size_t dlen)
-{
-	channel->tx_fifo->write(channel->tx_fifo, data, dlen, channel->remote_pid,
-								channel->irq_info->signal_id);
-}
-
-static int ipclite_rx_data(struct ipclite_channel *channel, size_t avail)
+static int ipclite_rx_data(struct ipclite_channel *channel, u32 signal)
 {
 	struct ipclite_client *client;
-	int ret = 0;
-	uint64_t data = 0;
+	unsigned long flags;
+	u64 data;
 
-	if (avail < sizeof(data)) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Not enough data in fifo, Core : %d Signal : %d\n",
-						channel->remote_pid, channel->irq_info->signal_id);
+	spin_lock_irqsave(&channel->rx_lock, flags);
+	if (ipclite_rx_avail(channel) < sizeof(data)) {
+		spin_unlock_irqrestore(&channel->rx_lock, flags);
 		return -EAGAIN;
 	}
 
+	rmb();
 	ipclite_rx_peak(channel, &data, sizeof(data));
+	mb();
+	ipclite_rx_advance(channel, sizeof(data));
+	spin_unlock_irqrestore(&channel->rx_lock, flags);
 
 	rcu_read_lock();
-	client = rcu_dereference(synx_client);
+	if (signal == IPCLITE_MSG_SIGNAL)
+		client = rcu_dereference(synx_client);
+	else
+		client = rcu_dereference(test_client);
 	if (client)
 		client->callback(channel->remote_pid, data, client->priv_data);
 	rcu_read_unlock();
-	ipclite_rx_advance(channel, ALIGN(sizeof(data), 8));
-	return ret;
-}
-
-static int ipclite_rx_test_data(struct ipclite_channel *channel, size_t avail)
-{
-	int ret = 0;
-	uint64_t data = 0;
-
-	if (avail < sizeof(data)) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Not enough data in fifo, Core : %d Signal : %d\n",
-						channel->remote_pid, channel->irq_info->signal_id);
-		return -EAGAIN;
-	}
-
-	ipclite_rx_peak(channel, &data, sizeof(data));
-
-	if (test_client.reg_complete == 1) {
-		if (test_client.callback)
-			test_client.callback(channel->remote_pid, data,
-								test_client.priv_data);
-	}
-	ipclite_rx_advance(channel, ALIGN(sizeof(data), 8));
-	return ret;
+	return 0;
 }
 
 static irqreturn_t ipclite_intr(int irq, void *data)
 {
-	int ret = 0;
-	unsigned int avail = 0;
-	uint64_t msg = 0;
-	struct ipclite_channel *channel;
-	struct ipclite_irq_info *irq_info;
+	struct ipclite_irq_info *info = data;
+	struct ipclite_channel *channel = info->channel;
+	u32 signal = info->signal_id;
 
-	irq_info = (struct ipclite_irq_info *)data;
-	channel = container_of(irq_info, struct ipclite_channel, irq_info[irq_info->signal_id]);
-
-	IPCLITE_OS_LOG(IPCLITE_DBG, "Interrupt received from Core : %d Signal : %d\n",
-							channel->remote_pid, irq_info->signal_id);
-
-	/* Storing the debug data in debug structures */
 	if (IS_DEBUG_CONFIG(IPCLITE_DBG_STRUCT)) {
 		ipclite_dbg_struct->dbg_info_host[channel->remote_pid].num_intr++;
 		ipclite_dbg_struct->dbg_info_overall.last_recv_host_id = channel->remote_pid;
-		ipclite_dbg_struct->dbg_info_overall.last_sigid_recv = irq_info->signal_id;
+		ipclite_dbg_struct->dbg_info_overall.last_sigid_recv = signal;
 	}
 
-	if (irq_info->signal_id == IPCLITE_MSG_SIGNAL) {
-		for (;;) {
-			avail = ipclite_rx_avail(channel);
-			if (avail < sizeof(msg))
-				break;
-
-			ret = ipclite_rx_data(channel, avail);
-		}
-		IPCLITE_OS_LOG(IPCLITE_DBG, "checking messages in rx_fifo done\n");
-	} else if (irq_info->signal_id == IPCLITE_VERSION_SIGNAL) {
-		IPCLITE_OS_LOG(IPCLITE_DBG, "Versioning is not enabled using IPCC signals\n");
-	} else if (irq_info->signal_id == IPCLITE_TEST_SIGNAL) {
-		for (;;) {
-			avail = ipclite_rx_avail(channel);
-			if (avail < sizeof(msg))
-				break;
-
-			ret = ipclite_rx_test_data(channel, avail);
-		}
-		IPCLITE_OS_LOG(IPCLITE_DBG, "checking messages in rx_fifo done\n");
-	} else {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Wrong Interrupt Signal from core : %d signal : %d\n",
-							channel->remote_pid, irq_info->signal_id);
+	if (signal == IPCLITE_MSG_SIGNAL || signal == IPCLITE_TEST_SIGNAL) {
+		while (!ipclite_rx_data(channel, signal))
+			cpu_relax();
 	}
-
 	return IRQ_HANDLED;
 }
 
-static int ipclite_tx(struct ipclite_channel *channel,
-			uint64_t data, size_t dlen, uint32_t ipclite_signal)
+static int ipclite_send(struct ipclite_channel *channel, u32 signal, const u64 *data)
 {
-	int ret = 0;
+	struct mbox_chan *mbox;
 	unsigned long flags;
+	int ret;
 
-	if (channel->status != ACTIVE) {
-		if (channel->status == IN_PROGRESS && *channel->gstatus_ptr == ACTIVE) {
-			channel->status = ACTIVE;
-		} else {
-			IPCLITE_OS_LOG(IPCLITE_ERR, "Cannot Send, Channel not active\n");
-			return -EOPNOTSUPP;
-		}
-	}
+	if (signal >= MAX_CHANNEL_SIGNALS)
+		return -EINVAL;
+	mbox = channel->irq_info[signal].mbox_chan;
+	if (IS_ERR_OR_NULL(mbox))
+		return -ENODEV;
 
 	spin_lock_irqsave(&channel->tx_lock, flags);
-	if (ipclite_tx_avail(channel) < dlen) {
-		spin_unlock_irqrestore(&channel->tx_lock, flags);
-		ret = -EAGAIN;
-		return ret;
+	if (channel->status == IN_PROGRESS && READ_ONCE(*channel->gstatus_ptr) == ACTIVE)
+		channel->status = ACTIVE;
+	if (channel->status != ACTIVE) {
+		ret = -EOPNOTSUPP;
+		goto out;
 	}
-	channel->irq_info->signal_id = ipclite_signal;
-	ipclite_tx_write(channel, &data, dlen);
-
-	mbox_send_message(channel->irq_info[ipclite_signal].mbox_chan, NULL);
-	mbox_client_txdone(channel->irq_info[ipclite_signal].mbox_chan, 0);
-
+	if (data) {
+		if (ipclite_tx_avail(channel) < sizeof(*data)) {
+			ret = -EAGAIN;
+			goto out;
+		}
+		/* Signal selection is per send, never part of the incoming IRQ identity. */
+		channel->tx_fifo->write(channel->tx_fifo, data, sizeof(*data),
+					channel->remote_pid, signal);
+	}
+	ret = mbox_send_message(mbox, NULL);
+	if (ret >= 0) {
+		mbox_client_txdone(mbox, 0);
+		ret = 0;
+	}
+out:
 	spin_unlock_irqrestore(&channel->tx_lock, flags);
-
 	return ret;
 }
 
 static int ipclite_notify_core(int32_t proc_id, int32_t signal_id)
 {
-	int ret = 0;
-	struct ipclite_channel *channel;
-
-	if (proc_id < 0 || proc_id >= IPCMEM_NUM_HOSTS) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Invalid proc_id : %d\n", proc_id);
+	if (proc_id < 0 || proc_id >= IPCMEM_NUM_HOSTS)
 		return -EINVAL;
-	}
-	channel = &ipclite->channel[proc_id];
-
-	if (channel->status != ACTIVE) {
-		if (channel->status == IN_PROGRESS && *channel->gstatus_ptr == ACTIVE) {
-			channel->status = ACTIVE;
-		} else {
-			IPCLITE_OS_LOG(IPCLITE_ERR, "Cannot Send, Core %d is Inactive\n", proc_id);
-			return -EOPNOTSUPP;
-		}
-	}
-
-	ret = mbox_send_message(channel->irq_info[signal_id].mbox_chan, NULL);
-	if (ret < 0) {
-		IPCLITE_OS_LOG(IPCLITE_ERR,
-				"Signal sending failed to Core : %d Signal : %d ret : %d\n",
-									proc_id, signal_id, ret);
-		return ret;
-	}
-
-	IPCLITE_OS_LOG(IPCLITE_DBG,
-			"Signal send completed to core : %d signal : %d ret : %d\n",
-									proc_id, signal_id, ret);
-	return 0;
+	return ipclite_send(&ipclite->channel[proc_id], signal_id, NULL);
 }
 
 static int map_ipcmem(struct ipclite_info *ipclite, const char *name)
@@ -978,6 +912,7 @@ static int ipclite_channel_irq_init(struct device *parent, struct device_node *n
 	irq_info->irq = of_irq_get(dev->of_node, 0);
 	IPCLITE_OS_LOG(IPCLITE_DBG, "irq[%d] = %d\n", index, irq_info->irq);
 	irq_info->signal_id = index;
+	irq_info->channel = channel;
 	ret = devm_request_irq(dev, irq_info->irq,
 			       ipclite_intr,
 			       IRQF_NO_SUSPEND | IRQF_SHARED,
@@ -1123,6 +1058,7 @@ static int ipclite_channel_init(struct device *parent,
 	ipclite->channel[remote_pid].gstatus_ptr = &partition_hdr->status;
 
 	spin_lock_init(&ipclite->channel[remote_pid].tx_lock);
+	spin_lock_init(&ipclite->channel[remote_pid].rx_lock);
 
 	for_each_available_child_of_node(dev->of_node, child) {
 		ret = ipclite_channel_irq_init(dev, child,
@@ -1503,20 +1439,21 @@ free_ipclite:
 	return ret;
 }
 
-static int ipclite_register_client_v0(IPCLite_Client cb_func_ptr, void *priv)
+static int ipclite_update_client(struct ipclite_client __rcu **slot,
+				 IPCLite_Client cb, void *priv)
 {
 	struct ipclite_client *old, *client = NULL;
 
-	if (cb_func_ptr) {
+	if (cb) {
 		client = kzalloc(sizeof(*client), GFP_KERNEL);
 		if (!client)
 			return -ENOMEM;
-		client->callback = cb_func_ptr;
+		client->callback = cb;
 		client->priv_data = priv;
 	}
 
 	mutex_lock(&synx_client_lock);
-	old = rcu_replace_pointer(synx_client, client, lockdep_is_held(&synx_client_lock));
+	old = rcu_replace_pointer(*slot, client, lockdep_is_held(&synx_client_lock));
 	if (old) {
 		synchronize_rcu();
 		kfree(old);
@@ -1525,20 +1462,14 @@ static int ipclite_register_client_v0(IPCLite_Client cb_func_ptr, void *priv)
 	return 0;
 }
 
+static int ipclite_register_client_v0(IPCLite_Client cb_func_ptr, void *priv)
+{
+	return ipclite_update_client(&synx_client, cb_func_ptr, priv);
+}
+
 static int ipclite_register_test_client_v0(IPCLite_Client cb_func_ptr, void *priv)
 {
-	if (!cb_func_ptr) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Invalid callback pointer\n");
-		return -EINVAL;
-	}
-
-	test_client.callback = cb_func_ptr;
-	test_client.priv_data = priv;
-	test_client.reg_complete = 1;
-
-	IPCLITE_OS_LOG(IPCLITE_DBG, "Test Client Registration Completed\n");
-
-	return 0;
+	return ipclite_update_client(&test_client, cb_func_ptr, priv);
 }
 
 static int ipclite_msg_send_v0(int32_t proc_id, uint64_t data)
@@ -1552,7 +1483,7 @@ static int ipclite_msg_send_v0(int32_t proc_id, uint64_t data)
 	}
 
 	/* Send the data to the core */
-	ret = ipclite_tx(&ipclite->channel[proc_id], data, sizeof(data), IPCLITE_MSG_SIGNAL);
+	ret = ipclite_send(&ipclite->channel[proc_id], IPCLITE_MSG_SIGNAL, &data);
 	if (ret < 0) {
 		IPCLITE_OS_LOG(IPCLITE_ERR, "Message send failed to core : %d signal:%d ret:%d\n",
 								proc_id, IPCLITE_MSG_SIGNAL, ret);
@@ -1575,7 +1506,7 @@ static int ipclite_test_msg_send_v0(int32_t proc_id, uint64_t data)
 	}
 
 	/* Send the data to the core */
-	ret = ipclite_tx(&ipclite->channel[proc_id], data, sizeof(data), IPCLITE_TEST_SIGNAL);
+	ret = ipclite_send(&ipclite->channel[proc_id], IPCLITE_TEST_SIGNAL, &data);
 	if (ret < 0) {
 		IPCLITE_OS_LOG(IPCLITE_ERR, "Message send failed to core : %d signal:%d ret:%d\n",
 								proc_id, IPCLITE_TEST_SIGNAL, ret);
@@ -1616,6 +1547,15 @@ static void ipclite_recover_v0(enum ipcmem_host_type core_id)
 {
 	int ret = 0, host = 0, host0 = 0, host1 = 0;
 	uint32_t p = 0;
+	struct ipclite_channel *channel;
+	unsigned long flags;
+
+	if (!ipclite || core_id <= IPCMEM_APPS || core_id >= IPCMEM_NUM_HOSTS ||
+	    !is_host_enabled(core_id))
+		return;
+	channel = &ipclite->channel[core_id];
+	if (!channel->tx_fifo || !channel->rx_fifo || !channel->gstatus_ptr)
+		return;
 
 	IPCLITE_OS_LOG(IPCLITE_DBG, "IPCLite Recover - Crashed Core : %d\n", core_id);
 
@@ -1627,6 +1567,9 @@ static void ipclite_recover_v0(enum ipcmem_host_type core_id)
 	}
 
 	mutex_lock(&ssr_mutex);
+	spin_lock_irqsave(&channel->tx_lock, flags);
+	channel->status = INACTIVE;
+	spin_unlock_irqrestore(&channel->tx_lock, flags);
 
 	/* Set the Global Channel Status to 0 to avoid Race condition */
 	for (p = 0; p < partitions; p++) {
@@ -1642,20 +1585,16 @@ static void ipclite_recover_v0(enum ipcmem_host_type core_id)
 					host0, host1, ipclite->ipcmem.partition[p]->hdr.status);
 	}
 
-	/* Resets the TX/RX queue */
-	*(ipclite->channel[core_id].tx_fifo->head) = 0;
-	*(ipclite->channel[core_id].rx_fifo->tail) = 0;
-
-	IPCLITE_OS_LOG(IPCLITE_DBG, "TX Fifo Reset : %d\n",
-						*(ipclite->channel[core_id].tx_fifo->head));
-	IPCLITE_OS_LOG(IPCLITE_DBG, "RX Fifo Reset : %d\n",
-						*(ipclite->channel[core_id].rx_fifo->tail));
-
-	/* Increment the Global Channel Status for APPS and crashed core*/
-	ipclite_global_atomic_inc((ipclite_atomic_int32_t *)
-					ipclite->channel[core_id].gstatus_ptr);
-
-	ipclite->channel[core_id].status = *ipclite->channel[core_id].gstatus_ptr;
+	/* Stop sends until the peer advertises ACTIVE again and serialize with RX. */
+	spin_lock_irqsave(&channel->rx_lock, flags);
+	WRITE_ONCE(*channel->tx_fifo->head, 0);
+	WRITE_ONCE(*channel->rx_fifo->tail, 0);
+	wmb();
+	spin_unlock_irqrestore(&channel->rx_lock, flags);
+	ipclite_global_atomic_inc((ipclite_atomic_int32_t *)channel->gstatus_ptr);
+	spin_lock_irqsave(&channel->tx_lock, flags);
+	channel->status = IN_PROGRESS;
+	spin_unlock_irqrestore(&channel->tx_lock, flags);
 
 	/* Update other cores about SSR */
 	for (host = 1; host < IPCMEM_NUM_HOSTS; host++) {
