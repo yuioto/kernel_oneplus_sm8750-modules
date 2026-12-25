@@ -19,6 +19,9 @@
 #include "hw_fence_drv_debug.h"
 #include "hw_fence_drv_ipc.h"
 #include "hw_fence_drv_fence.h"
+#if IS_ENABLED(CONFIG_QTI_HW_FENCE_USE_SYNX)
+#include <synx_interop.h>
+#endif
 
 struct hw_fence_driver_data *hw_fence_drv_data;
 DEFINE_SRCU(hw_fence_clients_srcu);
@@ -155,6 +158,7 @@ void *msm_hw_fence_register(enum hw_fence_client_id client_id_ext,
 		goto error;
 
 	hw_fence_client->context_id = dma_fence_context_alloc(1);
+	spin_lock_init(&hw_fence_client->txq_lock);
 	mutex_init(&hw_fence_client->error_cb_lock);
 
 	HWFNC_DBG_INIT("Initialized ptr:0x%p client_id:%d q_num:%d ipc signal:%d vid:%d pid:%d\n",
@@ -573,12 +577,10 @@ int msm_hw_fence_update_txq(void *client_handle, u64 handle, u64 flags, u32 erro
 	hw_fence_client = (struct msm_hw_fence_client *)client_handle;
 
 	/* Write to Tx queue */
-	hw_fence_update_queue(hw_fence_drv_data, hw_fence_client,
+	return hw_fence_update_queue(hw_fence_drv_data, hw_fence_client,
 		hw_fence_drv_data->hw_fences_tbl[handle].ctx_id,
 		hw_fence_drv_data->hw_fences_tbl[handle].seq_id, handle,
 		flags, 0, error, HW_FENCE_TX_QUEUE - 1);
-
-	return 0;
 }
 EXPORT_SYMBOL_GPL(msm_hw_fence_update_txq);
 
@@ -592,6 +594,9 @@ int msm_hw_fence_update_txq_error(void *client_handle, u64 handle, u32 error, u3
 	if (ret)
 		return ret;
 
+#if IS_ENABLED(CONFIG_QTI_HW_FENCE_USE_SYNX)
+	handle &= ~(u64)SYNX_HW_FENCE_HANDLE_FLAG;
+#endif
 	if ((handle >= hw_fence_drv_data->hw_fences_tbl_cnt) || !error) {
 		HWFNC_ERR("Invalid fence handle:%llu max:%d or error:%d\n",
 			handle, hw_fence_drv_data->hw_fences_tbl_cnt, error);
@@ -606,10 +611,8 @@ int msm_hw_fence_update_txq_error(void *client_handle, u64 handle, u32 error, u3
 	hw_fence_client = (struct msm_hw_fence_client *)client_handle;
 
 	/* Write to Tx queue */
-	hw_fence_update_existing_txq_payload(hw_fence_drv_data, hw_fence_client,
-		handle, error);
-
-	return 0;
+	return hw_fence_update_existing_txq_payload(hw_fence_drv_data, hw_fence_client,
+						    handle, error);
 }
 EXPORT_SYMBOL_GPL(msm_hw_fence_update_txq_error);
 

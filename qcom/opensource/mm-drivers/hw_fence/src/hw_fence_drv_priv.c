@@ -27,9 +27,6 @@
 #define REQUIRES_IDX_TRANSLATION(queue) \
 	((queue)->rd_wr_idx_factor && ((queue)->rd_wr_idx_start || (queue)->rd_wr_idx_factor > 1))
 
-#define IDX_TRANSLATE_CUSTOM_TO_DEFAULT(queue, idx) \
-	(((idx) - (queue)->rd_wr_idx_start) * (queue)->rd_wr_idx_factor)
-
 #define IDX_TRANSLATE_DEFAULT_TO_CUSTOM(queue, idx) \
 	(((idx) / (queue)->rd_wr_idx_factor) + (queue)->rd_wr_idx_start)
 
@@ -243,15 +240,27 @@ char *_get_queue_type(int queue_type)
 	return (queue_type == (HW_FENCE_RX_QUEUE - 1)) ? "RXQ" : "TXQ";
 }
 
-static void _translate_queue_indexes_custom_to_default(struct msm_hw_fence_queue *queue,
-	u32 *read_idx, u32 *write_idx)
+static bool hw_fence_decode_queue_indices(struct msm_hw_fence_queue *queue, u32 *rd, u32 *wr)
 {
-	if (REQUIRES_IDX_TRANSLATION(queue)) {
-		*read_idx = IDX_TRANSLATE_CUSTOM_TO_DEFAULT(queue, *read_idx);
-		*write_idx = IDX_TRANSLATE_CUSTOM_TO_DEFAULT(queue, *write_idx);
-		HWFNC_DBG_Q("rd_idx_u32:%u wr_idx_u32:%u rd_wr_idx start:%u factor:%u\n",
-			*read_idx, *write_idx, queue->rd_wr_idx_start, queue->rd_wr_idx_factor);
-	}
+	const u32 stride = sizeof(struct msm_hw_fence_queue_payload) / sizeof(u32);
+	u32 factor = queue->rd_wr_idx_factor;
+	u32 start = queue->rd_wr_idx_start;
+	u32 words = queue->q_size_bytes / sizeof(u32);
+	u64 read, write;
+
+	if (!queue->va_queue || !words ||
+	    queue->q_size_bytes % sizeof(struct msm_hw_fence_queue_payload) ||
+	    (factor != 1 && factor != stride) || *rd < start || *wr < start)
+		return false;
+
+	read = (u64)(*rd - start) * factor;
+	write = (u64)(*wr - start) * factor;
+	if (read >= words || write >= words || read % stride || write % stride)
+		return false;
+
+	*rd = read;
+	*wr = write;
+	return true;
 }
 
 int hw_fence_read_queue(struct hw_fence_driver_data *drv_data,
@@ -260,7 +269,8 @@ int hw_fence_read_queue(struct hw_fence_driver_data *drv_data,
 {
 	struct msm_hw_fence_queue *queue;
 
-	if (queue_type >= HW_FENCE_CLIENT_QUEUES || !hw_fence_client || !payload) {
+	if (!hw_fence_client || !payload || queue_type < 0 ||
+	    queue_type >= hw_fence_client->queues_num || queue_type >= HW_FENCE_CLIENT_QUEUES) {
 		HWFNC_ERR("Invalid queue type:%d hw_fence_client:0x%pK payload:0x%pK\n", queue_type,
 			hw_fence_client, payload);
 		return -EINVAL;
@@ -276,10 +286,13 @@ int hw_fence_read_queue_helper(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_queue *queue, struct msm_hw_fence_queue_payload *payload)
 {
 	u32 read_idx, write_idx, to_read_idx;
+	bool more;
 	u32 *read_ptr, *rd_idx_ptr, *wr_idx_ptr;
 	u32 payload_size_u32, q_size_u32;
 	struct msm_hw_fence_queue_payload *read_ptr_payload;
 
+	if (!queue)
+		return -EINVAL;
 	q_size_u32 = (queue->q_size_bytes / sizeof(u32));
 	payload_size_u32 = (sizeof(struct msm_hw_fence_queue_payload) / sizeof(u32));
 	HWFNC_DBG_Q("sizeof payload:%lu\n", sizeof(struct msm_hw_fence_queue_payload));
@@ -299,7 +312,8 @@ int hw_fence_read_queue_helper(struct hw_fence_driver_data *drv_data,
 	write_idx = readl_relaxed(wr_idx_ptr);
 
 	/* translate read and write indexes from custom indexing to dwords with no offset */
-	_translate_queue_indexes_custom_to_default(queue, &read_idx, &write_idx);
+	if (!hw_fence_decode_queue_indices(queue, &read_idx, &write_idx))
+		return -EINVAL;
 
 	HWFNC_DBG_Q("read rd_ptr:0x%pK wr_ptr:0x%pK rd_idx:%d wr_idx:%d queue:0x%pK\n",
 		rd_idx_ptr, wr_idx_ptr, read_idx, write_idx, queue);
@@ -326,6 +340,7 @@ int hw_fence_read_queue_helper(struct hw_fence_driver_data *drv_data,
 	if (to_read_idx >= q_size_u32)
 		to_read_idx = 0;
 
+	more = to_read_idx != write_idx;
 	/* translate to_read_idx to custom indexing with offset */
 	if (REQUIRES_IDX_TRANSLATION(queue)) {
 		to_read_idx = IDX_TRANSLATE_DEFAULT_TO_CUSTOM(queue, to_read_idx);
@@ -333,8 +348,10 @@ int hw_fence_read_queue_helper(struct hw_fence_driver_data *drv_data,
 			to_read_idx, queue->rd_wr_idx_start, queue->rd_wr_idx_factor);
 	}
 
-	/* Read the Client Queue */
+	/* Complete the payload read before publishing the free slot. */
+	rmb();
 	*payload = *read_ptr_payload;
+	mb();
 
 	/* update the read index */
 	writel_relaxed(to_read_idx, rd_idx_ptr);
@@ -343,7 +360,7 @@ int hw_fence_read_queue_helper(struct hw_fence_driver_data *drv_data,
 	wmb();
 
 	/* Return one if queue still has contents after read */
-	return to_read_idx == write_idx ? 0 : 1;
+	return more;
 }
 
 static int _get_update_queue_params(struct hw_fence_driver_data *drv_data,
@@ -426,7 +443,10 @@ int hw_fence_update_queue_helper(struct hw_fence_driver_data *drv_data, u32 clie
 		queue->skip_wr_idx ? "true" : "false");
 
 	/* translate read and write indexes from custom indexing to dwords with no offset */
-	_translate_queue_indexes_custom_to_default(queue, &read_idx, &write_idx);
+	if (!hw_fence_decode_queue_indices(queue, &read_idx, &write_idx)) {
+		ret = -EINVAL;
+		goto exit;
+	}
 
 	/* Check queue to make sure message will fit */
 	q_free_u32 = read_idx <= write_idx ? (q_size_u32 - (write_idx - read_idx)) :
@@ -439,6 +459,7 @@ int hw_fence_update_queue_helper(struct hw_fence_driver_data *drv_data, u32 clie
 	HWFNC_DBG_Q("q_free_u32:%d payload_size_u32:%d\n", q_free_u32, payload_size_u32);
 
 	/* Move the pointer where we need to write and cast it */
+	mb();
 	q_payload_write_ptr = ((u32 *)queue->va_queue + write_idx);
 	write_ptr_payload = (struct msm_hw_fence_queue_payload *)q_payload_write_ptr;
 	HWFNC_DBG_Q("q_payload_write_ptr:0x%pK queue: va=0x%pK pa=0x%llx write_ptr_payload:0x%pK\n",
@@ -468,7 +489,7 @@ int hw_fence_update_queue_helper(struct hw_fence_driver_data *drv_data, u32 clie
 	}
 
 	/* Update Client Queue */
-	writeq_relaxed(payload_size, &write_ptr_payload->size);
+	writel_relaxed(payload_size, &write_ptr_payload->size);
 	writew_relaxed(type, &write_ptr_payload->type);
 	writew_relaxed(HW_FENCE_PAYLOAD_REV(1, 0), &write_ptr_payload->version);
 	writeq_relaxed(ctxt_id, &write_ptr_payload->ctxt_id);
@@ -506,17 +527,26 @@ int hw_fence_update_queue(struct hw_fence_driver_data *drv_data,
 	u64 flags, u64 client_data, u32 error, int queue_type)
 {
 	struct msm_hw_fence_queue *queue;
+	unsigned long irq_flags;
+	int ret;
 
-	if (queue_type >= hw_fence_client->queues_num) {
+	if (queue_type < 0 || queue_type >= hw_fence_client->queues_num ||
+	    queue_type >= HW_FENCE_CLIENT_QUEUES) {
 		HWFNC_ERR("Invalid queue type:%d client_id:%d q_num:%d\n", queue_type,
 			hw_fence_client->client_id, hw_fence_client->queues_num);
 		return -EINVAL;
 	}
 	queue = &hw_fence_client->queues[queue_type];
 
-	return hw_fence_update_queue_helper(drv_data, hw_fence_client->client_id, queue,
+	if (IS_HW_FENCE_TX_QUEUE(queue_type))
+		spin_lock_irqsave(&hw_fence_client->txq_lock, irq_flags);
+	ret = hw_fence_update_queue_helper(drv_data, hw_fence_client->client_id, queue,
 		HW_FENCE_PAYLOAD_TYPE_1, ctxt_id, seqno, hash, flags, client_data, error,
 		queue_type);
+	if (IS_HW_FENCE_TX_QUEUE(queue_type))
+		spin_unlock_irqrestore(&hw_fence_client->txq_lock, irq_flags);
+
+	return ret;
 }
 
 int hw_fence_update_existing_txq_payload(struct hw_fence_driver_data *drv_data,
@@ -528,6 +558,7 @@ int hw_fence_update_existing_txq_payload(struct hw_fence_driver_data *drv_data,
 	u32 *rd_idx_ptr, *wr_ptr;
 	int ret = 0;
 
+	guard(spinlock_irqsave)(&hw_fence_client->txq_lock);
 	queue = &hw_fence_client->queues[HW_FENCE_TX_QUEUE - 1];
 	if (_get_update_queue_params(drv_data, queue, &q_size_u32, &payload_size,
 			&payload_size_u32, &rd_idx_ptr, &wr_ptr)) {
@@ -539,11 +570,13 @@ int hw_fence_update_existing_txq_payload(struct hw_fence_driver_data *drv_data,
 	mb();
 
 	/* Get read and write index */
-	read_idx = *rd_idx_ptr;
-	write_idx = *wr_ptr;
+	read_idx = readl_relaxed(rd_idx_ptr);
+	write_idx = readl_relaxed(wr_ptr);
+	rmb();
 
 	/* translate read and write indexes from custom indexing to dwords with no offset */
-	_translate_queue_indexes_custom_to_default(queue, &read_idx, &write_idx);
+	if (!hw_fence_decode_queue_indices(queue, &read_idx, &write_idx))
+		return -EINVAL;
 
 	if (read_idx == write_idx) {
 		HWFNC_DBG_Q("Empty queue, no entry matches with hash:%llu\n", hash);
@@ -555,7 +588,7 @@ int hw_fence_update_existing_txq_payload(struct hw_fence_driver_data *drv_data,
 		hw_fence_client->client_id, queue->va_queue, queue->pa_queue, read_idx,
 		first_payload);
 
-	if (first_payload->hash == hash) {
+	if ((first_payload->hash & ~(u64)SYNX_HW_FENCE_HANDLE_FLAG) == hash) {
 		/* Swap not needed, update first payload in client queue with fence error */
 		first_payload->error = error;
 	} else {
@@ -577,7 +610,7 @@ int hw_fence_update_existing_txq_payload(struct hw_fence_driver_data *drv_data,
 			hw_fence_client->client_id, queue->va_queue, queue->pa_queue, second_idx,
 			second_payload);
 
-		if (second_payload->hash != hash) {
+		if ((second_payload->hash & ~(u64)SYNX_HW_FENCE_HANDLE_FLAG) != hash) {
 			HWFNC_ERR("hash:%llu not found in first two queue payloads:%u, %u\n", hash,
 				read_idx, second_idx);
 			return -EINVAL;
@@ -2279,7 +2312,9 @@ void hw_fence_utils_reset_queues(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_queue *queue;
 	u32 rd_idx, wr_idx, lock_idx;
 	u32 *rd_idx_ptr, *wr_idx_ptr, *tx_wm_ptr;
+	unsigned long flags;
 
+	spin_lock_irqsave(&hw_fence_client->txq_lock, flags);
 	queue = &hw_fence_client->queues[HW_FENCE_TX_QUEUE - 1];
 	hw_fence_get_queue_idx_ptrs(drv_data, queue->va_header, &rd_idx_ptr, &wr_idx_ptr,
 		&tx_wm_ptr);
@@ -2288,14 +2323,15 @@ void hw_fence_utils_reset_queues(struct hw_fence_driver_data *drv_data,
 	mb(); /* make sure data is ready before read */
 	wr_idx = readl_relaxed(wr_idx_ptr);
 	if (queue->skip_wr_idx)
-		*tx_wm_ptr = wr_idx;
+		writel_relaxed(wr_idx, tx_wm_ptr);
 	writel_relaxed(wr_idx, rd_idx_ptr);
 	wmb(); /* make sure data is updated after write the index*/
+	spin_unlock_irqrestore(&hw_fence_client->txq_lock, flags);
 	HWFNC_DBG_Q("update tx queue %s to match write_index:%u\n",
 		queue->skip_wr_idx ? "read_index=tx_wm" : "read_index", wr_idx);
 
 	/* For the client RxQ: set the write-index same as last read done by the client */
-	if (hw_fence_client->update_rxq) {
+	if (hw_fence_client->queues_num > 1 && hw_fence_client->update_rxq) {
 		lock_idx = (hw_fence_client->client_id - 1) * HW_FENCE_LOCK_IDX_OFFSET;
 
 		if (lock_idx >= drv_data->client_lock_tbl_cnt) {

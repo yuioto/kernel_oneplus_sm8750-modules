@@ -191,6 +191,7 @@ enum payload_type {
  * @mem_descriptor: hfi header memory descriptor
  * @queues: queues descriptor
  * @queues_num: number of client queues
+ * @txq_lock: protects concurrent host updates to the TX ring
  * @fence_error_cb: function called for waiting clients that need HLOS notification of fence error
  * @fence_error_cb_userdata: opaque pointer registered with fence error callback and passed to
  *                           client during invocation of callback function
@@ -218,6 +219,7 @@ struct msm_hw_fence_client {
 	struct msm_hw_fence_mem_addr mem_descriptor;
 	struct msm_hw_fence_queue queues[HW_FENCE_CLIENT_QUEUES];
 	int queues_num;
+	spinlock_t txq_lock;
 	msm_hw_fence_error_cb_t fence_error_cb;
 	void *fence_error_cb_userdata;
 	struct mutex error_cb_lock;
