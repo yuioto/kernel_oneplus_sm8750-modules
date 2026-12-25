@@ -351,7 +351,7 @@ static int kgsl_pwrctrl_set_thermal_limit(struct kgsl_device *device,
 
 	if (dev_pm_qos_request_active(&pwr->sysfs_thermal_req))
 		ret = dev_pm_qos_update_request(&pwr->sysfs_thermal_req,
-			(pwr->pwrlevels[level].gpu_freq / 1000));
+			DIV_ROUND_UP(pwr->pwrlevels[level].gpu_freq, 1000));
 
 	return (ret < 0) ? ret : 0;
 }
@@ -1816,6 +1816,17 @@ static int kgsl_pwrctrl_clk_set_rate(struct clk *grp_clk, unsigned int freq,
 	return ret;
 }
 
+static unsigned int kgsl_pmqos_level(struct kgsl_pwrctrl *pwr, unsigned long khz)
+{
+	unsigned int level;
+
+	/* Compare in kHz so the unconstrained QoS sentinel cannot wrap. */
+	for (level = 0; level + 1 < pwr->num_pwrlevels; level++)
+		if (DIV_ROUND_UP((unsigned long)pwr->pwrlevels[level].gpu_freq, 1000) <= khz)
+			break;
+	return level;
+}
+
 /*
  * pmqos_max_notifier_call - Callback function registered to receive qos max
  * frequency events.
@@ -1829,34 +1840,22 @@ static int pmqos_max_notifier_call(struct notifier_block *nb, unsigned long val,
 {
 	struct kgsl_pwrctrl *pwr = container_of(nb, struct kgsl_pwrctrl, nb_max);
 	struct kgsl_device *device = container_of(pwr, struct kgsl_device, pwrctrl);
-	u32 max_freq = val * 1000;
-	int level;
+	unsigned int level;
+	u32 max_freq;
 
-	if (!device->pwrscale.devfreq_enabled)
-		return NOTIFY_DONE;
-	#ifdef OPLUS_GPU_OLD_CHIPS
-	if (max_freq > pwr->pwrlevels[0].gpu_freq){
-		dev_err(device->dev, "kgsl_max_freq %u> pwr->pwrlevels[0].gpu_freq  %u\n",max_freq, pwr->pwrlevels[0].gpu_freq);
-		max_freq = pwr->pwrlevels[0].gpu_freq;
-	}
-	if (max_freq < pwr->pwrlevels[pwr->num_pwrlevels - 1].gpu_freq){
-		max_freq = pwr->pwrlevels[pwr->num_pwrlevels - 1].gpu_freq;
-	}
-	#endif /*OPLUS_GPU_OLD_CHIPS*/
-	for (level = pwr->num_pwrlevels - 1; level >= 0; level--) {
-		/* get nearest power level with a maximum delta of 5MHz */
-		if (abs(pwr->pwrlevels[level].gpu_freq - max_freq) < 5000000)
-			break;
-	}
-
-	if (level < 0)
+	if (!pwr->num_pwrlevels)
 		return NOTIFY_DONE;
 
-	if (level == pwr->pmqos_max_pwrlevel)
+	guard(mutex)(&device->mutex);
+	level = kgsl_pmqos_level(pwr, val);
+	if (level == READ_ONCE(pwr->pmqos_max_pwrlevel))
 		return NOTIFY_OK;
 
-	pwr->pmqos_max_pwrlevel = level;
+	WRITE_ONCE(pwr->pmqos_max_pwrlevel, level);
+	if (!device->pwrscale.devfreq_enabled)
+		return NOTIFY_OK;
 
+	max_freq = pwr->pwrlevels[level].gpu_freq;
 	trace_kgsl_thermal_constraint(max_freq);
 #ifdef OPLUS_GPU_CONSTRAINT_LOG
 	/* Only print when constraint is lower than highest freq */
@@ -1865,12 +1864,8 @@ static int pmqos_max_notifier_call(struct notifier_block *nb, unsigned long val,
 	}
 #endif /* OPLUS_GPU_CONSTRAINT_LOG */
 
-	mutex_lock(&device->mutex);
-
 	/* Update the current level using the new limit */
 	kgsl_pwrctrl_pwrlevel_change(device, pwr->active_pwrlevel);
-
-	mutex_unlock(&device->mutex);
 	return NOTIFY_OK;
 }
 
@@ -1941,7 +1936,7 @@ static int register_thermal_cooling_device(struct kgsl_device *device, struct de
 
 	ret = dev_pm_qos_add_request(&device->pdev->dev, &pwr->pmqos_max_freq,
 			DEV_PM_QOS_MAX_FREQUENCY, PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
-	if (ret)
+	if (ret < 0)
 		goto err;
 
 	pwr->cooling_dev = thermal_of_cooling_device_register(np, 0, name, device,
@@ -1993,7 +1988,7 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 		if (freq > 0)
 			freq = clk_round_rate(pwr->grp_clks[0], freq);
 
-		if (freq >= pwr->pwrlevels[i].gpu_freq)
+		if (freq > 0 && freq >= pwr->pwrlevels[i].gpu_freq)
 			pwr->pwrlevels[i].gpu_freq = freq;
 	}
 
@@ -2044,11 +2039,14 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 
 	/* Initialize the thermal clock constraints */
 	pwr->thermal_pwrlevel = 0;
+	pwr->pmqos_max_pwrlevel = 0;
 	result = dev_pm_qos_add_request(&pdev->dev, &pwr->sysfs_thermal_req,
 			DEV_PM_QOS_MAX_FREQUENCY,
 			PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
-	if (result < 0)
+	if (result < 0) {
 		dev_err(device->dev, "PM QoS sysfs thermal request failed:%d\n", result);
+		goto err_gdsc;
+	}
 
 	/*
 	 * Due to the way it is implemented by the thermal driver, thermal skin mitigation event
@@ -2058,14 +2056,22 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	 */
 	pwr->nb_max.notifier_call = pmqos_max_notifier_call;
 	result = dev_pm_qos_add_notifier(&pdev->dev, &pwr->nb_max, DEV_PM_QOS_MAX_FREQUENCY);
-	if (result)
+	if (result) {
 		dev_err(device->dev, "Unable to register notifier call for PMQOS updates: %d\n",
 				result);
+		goto err_gdsc;
+	}
+
+	/* Honor caps that predate the notifier, including deferred probes. */
+	mutex_lock(&device->mutex);
+	pwr->pmqos_max_pwrlevel = kgsl_pmqos_level(pwr,
+		dev_pm_qos_read_value(&pdev->dev, DEV_PM_QOS_MAX_FREQUENCY));
+	mutex_unlock(&device->mutex);
 
 	result = register_thermal_cooling_device(device, pdev->dev.of_node);
 	if (result) {
 		dev_pm_qos_remove_notifier(&pdev->dev, &pwr->nb_max, DEV_PM_QOS_MAX_FREQUENCY);
-		goto err;
+		goto err_gdsc;
 	}
 
 	pwr->power_flags = 0;
@@ -2074,6 +2080,9 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 
 	return 0;
 
+err_gdsc:
+	if (pwr->cx_pd)
+		dev_pm_genpd_remove_notifier(pwr->cx_pd);
 err:
 	if (dev_pm_qos_request_active(&pwr->sysfs_thermal_req))
 		dev_pm_qos_remove_request(&pwr->sysfs_thermal_req);
@@ -2087,11 +2096,12 @@ void kgsl_pwrctrl_close(struct kgsl_device *device)
 
 	pwr->power_flags = 0;
 
-	if (!IS_ERR(pwr->cooling_dev)) {
-		dev_pm_qos_remove_request(&pwr->pmqos_max_freq);
+	if (!IS_ERR_OR_NULL(pwr->cooling_dev)) {
+		thermal_cooling_device_unregister(pwr->cooling_dev);
+		pwr->cooling_dev = NULL;
 		dev_pm_qos_remove_notifier(&device->pdev->dev, &pwr->nb_max,
 						DEV_PM_QOS_MAX_FREQUENCY);
-		thermal_cooling_device_unregister(pwr->cooling_dev);
+		dev_pm_qos_remove_request(&pwr->pmqos_max_freq);
 	}
 
 	if (dev_pm_qos_request_active(&pwr->sysfs_thermal_req))
