@@ -1648,47 +1648,6 @@ int hw_fence_destroy_with_hash(struct hw_fence_driver_data *drv_data,
 	return hw_fence_put_and_unlock(drv_data, client_id, hw_fence, hash);
 }
 
-static struct msm_hw_fence *_hw_fence_process_join_fence(struct hw_fence_driver_data *drv_data,
-	struct msm_hw_fence_client *hw_fence_client,
-	struct dma_fence_array *array, u64 *hash, bool create)
-{
-	struct msm_hw_fence *hw_fences_tbl;
-	struct msm_hw_fence *join_fence = NULL;
-	u64 context, seqno;
-	u32 client_id, pending_child_cnt;
-
-	/*
-	 * NOTE: For now we are allocating the join fences from the same table as all
-	 * the other fences (i.e. drv_data->hw_fences_tbl), functionally this will work, however,
-	 * this might impact the lookup algorithm, since the "join-fences" are created with the
-	 * context and seqno of a fence-array, and those might not be changing by the client,
-	 * so this will linearly increment the look-up and very likely impact the other fences if
-	 * these join-fences start to fill-up a particular region of the fences global table.
-	 * So we might have to allocate a different table altogether for these join fences.
-	 * However, to do this, just alloc another table and change it here:
-	 */
-	hw_fences_tbl = drv_data->hw_fences_tbl;
-
-	context = array->base.context;
-	seqno = array->base.seqno;
-	pending_child_cnt = array->num_fences;
-	client_id = HW_FENCE_JOIN_FENCE_CLIENT_ID;
-
-	if (create) {
-		/* allocate the fence */
-		join_fence = _hw_fence_lookup_and_create(drv_data, client_id, (u64)array, context,
-			seqno, pending_child_cnt, hash);
-		if (!join_fence)
-			HWFNC_ERR("Fail to create join fence client:%u ctx:%llu seqno:%llu\n",
-				client_id, context, seqno);
-	} else if (hw_fence_destroy_refcount(drv_data, *hash, HW_FENCE_FCTL_REFCOUNT)) {
-		HWFNC_ERR("Fail destroy join fence client:%u ctx:%llu seq:%llu hash:%llu\n",
-			client_id, context, seqno, *hash);
-	}
-
-	return join_fence;
-}
-
 struct msm_hw_fence *msm_hw_fence_find(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *hw_fence_client, u64 hlos_key, u64 context,
 	u64 seqno, u64 *hash)
@@ -1755,96 +1714,66 @@ static int _fence_ctl_signal(struct hw_fence_driver_data *drv_data,
 }
 
 static void _cleanup_join_and_child_fences(struct hw_fence_driver_data *drv_data,
-	struct msm_hw_fence_client *hw_fence_client, int iteration, struct dma_fence_array *array,
-	struct msm_hw_fence *join_fence, u64 hash_join_fence)
+	struct msm_hw_fence_client *client, u32 attached, struct dma_fence_array *array,
+	struct msm_hw_fence *join, u64 join_hash)
 {
-	struct dma_fence *child_fence;
-	struct msm_hw_fence *hw_fence_child;
-	bool child_is_signaled;
-	int idx, j;
-	u64 hash = 0;
+	u32 skipped = array->num_fences - attached;
+	bool complete;
 
-	if (!array->fences)
-		goto destroy_fence;
+	/* A detached child can no longer consume its pending count. */
+	while (attached) {
+		struct dma_fence *fence = array->fences[--attached];
+		struct msm_hw_fence *child;
+		u64 hash;
+		u32 i, count;
 
-	/* cleanup the child-fences from the parent join-fence */
-	for (idx = iteration; idx >= 0; idx--) {
-		child_fence = array->fences[idx];
-		if (!child_fence) {
-			HWFNC_ERR("invalid child fence idx:%d\n", idx);
+		child = msm_hw_fence_find(drv_data, client, (u64)fence,
+					  fence->context, fence->seqno, &hash);
+		if (!child)
 			continue;
+
+		GLOBAL_ATOMIC_STORE(drv_data, &child->lock, 1);
+		count = min_t(u32, child->parents_cnt, MSM_HW_FENCE_MAX_JOIN_PARENTS);
+		for (i = 0; i < count; i++) {
+			if (child->parent_list[i] != join_hash)
+				continue;
+			child->parent_list[i] = child->parent_list[--count];
+			child->parent_list[count] = HW_FENCE_INVALID_PARENT_FENCE;
+			child->parents_cnt = count;
+			skipped++;
+			break;
 		}
-
-		hw_fence_child = hw_fence_find_with_dma_fence(drv_data, hw_fence_client,
-			child_fence, &hash, &child_is_signaled, false);
-		if (child_is_signaled) {
-			continue;
-		} else if (!hw_fence_child) {
-			HWFNC_ERR("Cannot cleanup child fence context:%llu seqno:%llu hash:%llu\n",
-				child_fence->context, child_fence->seqno, hash);
-
-			/*
-			 * ideally this should not have happened, but if it did, try to keep
-			 * cleaning-up other fences after printing the error
-			 */
-			continue;
-		}
-
-		/* lock the child while we clean it up from the parent join-fence */
-		GLOBAL_ATOMIC_STORE(drv_data, &hw_fence_child->lock, 1); /* lock */
-		for (j = hw_fence_child->parents_cnt; j > 0; j--) {
-
-			if (j > MSM_HW_FENCE_MAX_JOIN_PARENTS) {
-				HWFNC_ERR("Invalid max parents_cnt:%d, will reset to max:%d\n",
-					hw_fence_child->parents_cnt, MSM_HW_FENCE_MAX_JOIN_PARENTS);
-
-				j = MSM_HW_FENCE_MAX_JOIN_PARENTS;
-			}
-
-			if (hw_fence_child->parent_list[j - 1] == hash_join_fence) {
-				hw_fence_child->parent_list[j - 1] = HW_FENCE_INVALID_PARENT_FENCE;
-
-				if (hw_fence_child->parents_cnt)
-					hw_fence_child->parents_cnt--;
-
-				/* update memory for the table update */
-				wmb();
-			}
-		}
-		/* decrement refcount acquired by finding fence */
-		hw_fence_put_and_unlock(drv_data, hw_fence_client->client_id, hw_fence_child, hash);
+		hw_fence_put_and_unlock(drv_data, client->client_id, child, hash);
 	}
 
-destroy_fence:
-	/* destroy join fence */
-	_hw_fence_process_join_fence(drv_data, hw_fence_client, array, &hash_join_fence,
-		false);
+	/* An in-flight signal owns the controller reference until its last child. */
+	GLOBAL_ATOMIC_STORE(drv_data, &join->lock, 1);
+	join->wait_client_mask = 0;
+	complete = join->pending_child_cnt == skipped;
+	if (join->pending_child_cnt >= skipped)
+		join->pending_child_cnt -= skipped;
+	GLOBAL_ATOMIC_STORE(drv_data, &join->lock, 0);
+	if (complete)
+		hw_fence_destroy_refcount(drv_data, join_hash, HW_FENCE_FCTL_REFCOUNT);
+	hw_fence_destroy_with_hash(drv_data, client, join_hash);
 }
 
-/* update join fence for signaled child_fence and return if the join fence should be signaled */
 static bool _update_and_get_join_fence_signal_status(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence *join_fence, u32 child_fence_error)
 {
-	bool signal_join_fence, error = false;
+	bool complete = false;
 
-	/* child fence is already signaled */
-	GLOBAL_ATOMIC_STORE(drv_data, &join_fence->lock, 1); /* lock */
-	join_fence->error |= child_fence_error;
-	if (join_fence->pending_child_cnt)
-		join_fence->pending_child_cnt--;
-	else
-		error = true;
-	signal_join_fence = !join_fence->pending_child_cnt;
-	GLOBAL_ATOMIC_STORE(drv_data, &join_fence->lock, 0); /* unlock */
-
-	/* update memory for the table update */
-	wmb();
-
-	if (error)
-		HWFNC_ERR("join fence ctx:%llu seq:%llu pending_child_cnt==0 before decrement\n",
-			join_fence->ctx_id, join_fence->seq_id);
-
-	return signal_join_fence;
+	GLOBAL_ATOMIC_STORE(drv_data, &join_fence->lock, 1);
+	if (join_fence->valid && join_fence->fence_allocator == HW_FENCE_JOIN_FENCE_CLIENT_ID &&
+	    join_fence->pending_child_cnt && !(join_fence->flags & MSM_HW_FENCE_FLAG_SIGNAL)) {
+		join_fence->error |= child_fence_error;
+		if (!--join_fence->pending_child_cnt) {
+			join_fence->flags |= MSM_HW_FENCE_FLAG_SIGNAL;
+			complete = true;
+		}
+	}
+	GLOBAL_ATOMIC_STORE(drv_data, &join_fence->lock, 0);
+	return complete;
 }
 
 int hw_fence_process_fence_array(struct hw_fence_driver_data *drv_data,
@@ -1871,13 +1800,12 @@ int hw_fence_process_fence_array(struct hw_fence_driver_data *drv_data,
 		}
 	}
 
-	/*
-	 * Create join fence from the join-fences table,
-	 * This function initializes:
-	 * join_fence->pending_child_count = array->num_fences
-	 */
-	join_fence = _hw_fence_process_join_fence(drv_data, hw_fence_client, array,
-		hash_join_fence, true);
+	if (!array->fences || !array->num_fences || array->num_fences > INT_MAX)
+		return -EINVAL;
+
+	join_fence = _hw_fence_lookup_and_create(drv_data, HW_FENCE_JOIN_FENCE_CLIENT_ID,
+			(u64)array, array->base.context, array->base.seqno,
+			array->num_fences, hash_join_fence);
 	if (!join_fence) {
 		HWFNC_ERR("cannot alloc hw fence for join fence array\n");
 		return -EINVAL;
@@ -1886,6 +1814,8 @@ int hw_fence_process_fence_array(struct hw_fence_driver_data *drv_data,
 	/* update this as waiting client of the join-fence */
 	GLOBAL_ATOMIC_STORE(drv_data, &join_fence->lock, 1); /* lock */
 	join_fence->wait_client_mask |= BIT_ULL(hw_fence_client->client_id);
+	if (client_data)
+		join_fence->client_data[data_id] = client_data;
 	GLOBAL_ATOMIC_STORE(drv_data, &join_fence->lock, 0); /* unlock */
 
 	/* Iterate through fences of the array */
@@ -1935,67 +1865,35 @@ int hw_fence_process_fence_array(struct hw_fence_driver_data *drv_data,
 		} else {
 
 			/* child fence is not signaled */
-			hw_fence_child->parents_cnt++;
-
-			if (hw_fence_child->parents_cnt >= MSM_HW_FENCE_MAX_JOIN_PARENTS
-					|| hw_fence_child->parents_cnt < 1) {
-
-				/* Max number of parents for a fence is exceeded */
-				HWFNC_ERR("DMA Fence in FenceArray exceeds parents:%d\n",
-					hw_fence_child->parents_cnt);
-				hw_fence_child->parents_cnt--;
-
-				/* decrement refcount acquired by finding fence */
+			if (hw_fence_child->parents_cnt >= MSM_HW_FENCE_MAX_JOIN_PARENTS) {
 				hw_fence_put_and_unlock(drv_data, hw_fence_client->client_id,
-					hw_fence_child, hash);
-
-				ret = -EINVAL;
+							hw_fence_child, hash);
+				ret = -ENOSPC;
 				goto error_array;
 			}
 
-			hw_fence_child->parent_list[hw_fence_child->parents_cnt - 1] =
+			hw_fence_child->parent_list[hw_fence_child->parents_cnt++] =
 				*hash_join_fence;
 		}
 		/* decrement refcount acquired by finding fence */
 		hw_fence_put_and_unlock(drv_data, hw_fence_client->client_id, hw_fence_child, hash);
 	}
 
-	if (client_data)
-		join_fence->client_data[data_id] = client_data;
-
-	/* all fences were signaled, signal client now */
 	if (signal_join_fence) {
-
-		/* signal the join hw fence */
-		_fence_ctl_signal(drv_data, hw_fence_client, join_fence, *hash_join_fence, 0,
-			client_data, join_fence->error, true);
-		set_bit(MSM_HW_FENCE_FLAG_SIGNALED_BIT, &array->base.flags);
-
-		/*
-		 * job of the join-fence is finished since we already signaled,
-		 * we can delete it now. This can happen when all the fences that
-		 * are part of the join-fence are already signaled.
-		 */
-		_hw_fence_process_join_fence(drv_data, hw_fence_client, array, hash_join_fence,
-			false);
-	} else if (!array->num_fences) {
-		/*
-		 * if we didn't signal the join-fence and the number of fences is not set in
-		 * the fence-array, then fail here, otherwise driver would create a join-fence
-		 * with no-childs that won't be signaled at all or an incomplete join-fence
-		 */
-		HWFNC_ERR("invalid fence-array ctx:%llu seqno:%llu without fences\n",
-			array->base.context, array->base.seqno);
-		goto error_array;
+		ret = _fence_ctl_signal(drv_data, hw_fence_client, join_fence, *hash_join_fence,
+					0, client_data, join_fence->error, true);
+		hw_fence_destroy_refcount(drv_data, *hash_join_fence, HW_FENCE_FCTL_REFCOUNT);
+		if (ret)
+			hw_fence_destroy_with_hash(drv_data, hw_fence_client, *hash_join_fence);
+		else
+			set_bit(MSM_HW_FENCE_FLAG_SIGNALED_BIT, &array->base.flags);
 	}
-
 	return ret;
 
 error_array:
 	_cleanup_join_and_child_fences(drv_data, hw_fence_client, i, array, join_fence,
-		*hash_join_fence);
-
-	return -EINVAL;
+				       *hash_join_fence);
+	return ret;
 }
 
 /**
