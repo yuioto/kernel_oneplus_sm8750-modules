@@ -578,20 +578,12 @@ static int ufs_qcom_get_connected_rx_lanes(struct ufs_hba *hba, u32 *rx_lanes)
 
 #ifdef CONFIG_SCSI_UFS_CRYPTO
 
-static inline void ufs_qcom_ice_enable(struct ufs_qcom_host *host)
+static inline int ufs_qcom_ice_enable(struct ufs_qcom_host *host)
 {
-	int err = 0;
-
 	if (host->hba->caps & UFSHCD_CAP_CRYPTO)
-		err = qcom_ice_enable(host->ice);
+		return qcom_ice_enable(host->ice);
 
-	if (err) {
-		dev_warn(
-			host->hba->dev,
-			"ICE could not be enabled err=%d. Disabling inline encryption support.\n",
-			err);
-		host->hba->caps &= ~UFSHCD_CAP_CRYPTO;
-	}
+	return 0;
 }
 
 static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
@@ -617,20 +609,10 @@ static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
 
 static inline int ufs_qcom_ice_resume(struct ufs_qcom_host *host)
 {
-	int err = 0;
-
 	if (host->hba->caps & UFSHCD_CAP_CRYPTO)
-		err = qcom_ice_resume(host->ice);
+		return qcom_ice_resume(host->ice);
 
-	if (err) {
-		dev_warn(
-			host->hba->dev,
-			"ICE could not be resumed err=%d. Disabling inline encryption support.\n",
-			err);
-		host->hba->caps &= ~UFSHCD_CAP_CRYPTO;
-	}
-
-	return err;
+	return 0;
 }
 
 static inline int ufs_qcom_ice_suspend(struct ufs_qcom_host *host)
@@ -643,8 +625,9 @@ static inline int ufs_qcom_ice_suspend(struct ufs_qcom_host *host)
 
 #else
 
-static inline void ufs_qcom_ice_enable(struct ufs_qcom_host *host)
+static inline int ufs_qcom_ice_enable(struct ufs_qcom_host *host)
 {
+	return 0;
 }
 
 static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
@@ -1162,26 +1145,28 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 		ufs_qcom_force_mem_config(hba);
 		err = ufs_qcom_power_up_sequence(hba);
 		if (err)
-			return err;
+			break;
 		/*
 		 * The PHY PLL output is the source of tx/rx lane symbol
 		 * clocks, hence, enable the lane clocks only after PHY
 		 * is initialized.
 		 */
 		err = ufs_qcom_enable_lane_clks(host);
+		if (err) {
+			dev_err(hba->dev, "Failed to enable lane clocks: %d\n", err);
+			break;
+		}
+
+		err = ufs_qcom_ice_enable(host);
 		if (err)
-			dev_err(hba->dev, "%s: enable lane clks failed,	ret=%d\n",
-				__func__, err);
-		/*
-		 * ICE enable needs to be called before ufshcd_crypto_enable
-		 * during resume as it is needed before reprogramming all
-		 * keys. So moving it to PRE_CHANGE.
-		 */
-		ufs_qcom_ice_enable(host);
+			dev_err(hba->dev, "ICE enable failed: %d\n", err);
 		break;
 	case POST_CHANGE:
+		if (host->hce_err)
+			return host->hce_err;
 		err = ufs_qcom_config_shared_ice(host);
 		if (err) {
+			host->hce_err = err;
 			dev_err(hba->dev, "%s: config shared ice failed, ret=%d\n",
 				__func__, err);
 			break;
@@ -1196,6 +1181,10 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 		err = -EINVAL;
 		break;
 	}
+
+	/* The core only checks the variant result at link startup POST_CHANGE. */
+	if (status == PRE_CHANGE)
+		host->hce_err = err;
 
 	ufs_qcom_log_str(host, "-,%d,%d\n", status, err);
 
@@ -1393,6 +1382,9 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 	struct device *dev = hba->dev;
 	struct device_node *np = dev->of_node;
 	u32 temp;
+
+	if (host->hce_err)
+		return host->hce_err;
 
 	switch (status) {
 	case PRE_CHANGE:
@@ -1948,7 +1940,9 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	if (host->vccq_parent)
 		ufs_qcom_enable_vreg(hba->dev, host->vccq_parent);
 
-	ufs_qcom_ice_resume(host);
+	err = ufs_qcom_ice_resume(host);
+	if (err)
+		return err;
 	err = ufs_qcom_enable_lane_clks(host);
 	if (err)
 		return err;

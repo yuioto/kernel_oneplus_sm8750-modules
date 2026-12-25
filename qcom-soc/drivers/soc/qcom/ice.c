@@ -187,8 +187,10 @@ static int qcom_ice_wait_bist_status(struct qcom_ice *ice)
 	err = readl_poll_timeout(ice->base + QCOM_ICE_REG_BIST_STATUS,
 				 regval, !(regval & QCOM_ICE_BIST_STATUS_MASK),
 				 50, 5000);
-	if (err)
+	if (err) {
 		dev_err(ice->dev, "Timed out waiting for ICE self-test to complete\n");
+		return err;
+	}
 
 	if (ice->use_hwkm) {
 		bist_done_val = (ice->hwkm_version == 1) ?
@@ -197,8 +199,8 @@ static int qcom_ice_wait_bist_status(struct qcom_ice *ice)
 		if (qcom_ice_readl(ice,
 				   HWKM_OFFSET(QCOM_ICE_REG_HWKM_TZ_KM_STATUS)) !=
 				   bist_done_val) {
-			dev_warn(ice->dev, "HWKM BIST error\n");
-			ice->use_hwkm = false;
+			dev_err(ice->dev, "HWKM BIST error\n");
+			return -EIO;
 		}
 	}
 
@@ -270,6 +272,7 @@ int qcom_ice_enable(struct qcom_ice *ice)
 {
 	int err;
 
+	ice->hwkm_init_complete = false;
 	qcom_ice_low_power_mode_enable(ice);
 	qcom_ice_optimization_enable(ice);
 
@@ -299,14 +302,23 @@ int qcom_ice_resume(struct qcom_ice *ice)
 		}
 	}
 
+	ice->hwkm_init_complete = false;
 	qcom_ice_enable_standard_mode(ice);
+	err = qcom_ice_wait_bist_status(ice);
+	if (err) {
+		if (ice->handle_clks)
+			clk_disable_unprepare(ice->core_clk);
+		return err;
+	}
+
 	qcom_ice_hwkm_init(ice);
-	return qcom_ice_wait_bist_status(ice);
+	return 0;
 }
 EXPORT_SYMBOL_GPL(qcom_ice_resume);
 
 int qcom_ice_suspend(struct qcom_ice *ice)
 {
+	ice->hwkm_init_complete = false;
 	if (ice->handle_clks)
 		clk_disable_unprepare(ice->core_clk);
 

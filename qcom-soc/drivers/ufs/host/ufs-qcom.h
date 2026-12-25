@@ -624,6 +624,7 @@ struct ufs_qcom_host {
 	bool bus_sysfs_ready;
 	bool irq_hint_set;
 	bool panic_registered;
+	int hce_err;
 };
 
 enum ufs_qcom_res {
