@@ -5948,11 +5948,22 @@ static int ufs_qcom_init_sysfs(struct ufs_hba *hba)
 	return ret;
 }
 
+static void ufs_qcom_hook_prepare_command(void *param, struct ufs_hba *hba,
+					 struct scsi_cmnd *cmd, int *err)
+{
+	/* ACK 7.3 only emits the send hook while the I/O monitor is enabled. */
+	if (param == hba && cmd && cmd->cmnd[0] && !*err)
+		ufs_qcom_qos(hba, scsi_cmd_to_rq(cmd));
+}
+
 static void ufs_qcom_hook_send_command(void *param, struct ufs_hba *hba,
 				       struct scsi_cmnd *cmd)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	unsigned long flags;
+
+	if (param != hba)
+		return;
 
 	if (!host->disable_lpm && host->broken_ahit_wa) {
 		spin_lock_irqsave(hba->host->host_lock, flags);
@@ -5962,12 +5973,10 @@ static void ufs_qcom_hook_send_command(void *param, struct ufs_hba *hba,
 		spin_unlock_irqrestore(hba->host->host_lock, flags);
 	}
 
-	if (cmd && cmd->cmnd[0]) {
+	if (cmd && cmd->cmnd[0] && READ_ONCE(host->dbg_en)) {
 		struct request *rq = scsi_cmd_to_rq(cmd);
 		int tag = rq ? rq->tag : -1;
 		int sz = rq ? blk_rq_sectors(rq) : 0;
-
-		ufs_qcom_qos(hba, rq);
 
 		if (!hba->mcq_enabled) {
 			ufs_qcom_log_str(host, "<,%x,%d,%x,%d\n",
@@ -6015,16 +6024,19 @@ static void ufs_qcom_hook_compl_command(void *param, struct ufs_hba *hba,
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	unsigned long flags;
 
+	if (param != hba)
+		return;
+
 	if (!host->disable_lpm && host->broken_ahit_wa) {
 		spin_lock_irqsave(hba->host->host_lock, flags);
-		if ((--host->active_cmds) == 0)
+		if (host->active_cmds && (--host->active_cmds) == 0)
 			/* Activate the auto-hiberate idle timer */
 			ufshcd_writel(hba, hba->ahit,
 				      REG_AUTO_HIBERNATE_IDLE_TIMER);
 		spin_unlock_irqrestore(hba->host->host_lock, flags);
 	}
 
-	if (cmd) {
+	if (cmd && (!hba->mcq_enabled || READ_ONCE(host->dbg_en))) {
 		struct request *rq = scsi_cmd_to_rq(cmd);
 		int tag = rq ? rq->tag : -1;
 		int sz = rq ? blk_rq_sectors(rq) : 0;
@@ -6080,6 +6092,9 @@ static void ufs_qcom_hook_send_uic_command(void *param, struct ufs_hba *hba,
 	unsigned int a, b, c, cmd;
 	char ch;
 
+	if (param != hba || !READ_ONCE(host->dbg_en))
+		return;
+
 	if (str_t == UFS_CMD_SEND) {
 		a = ucmd->argument1;
 		b = ucmd->argument2;
@@ -6103,18 +6118,12 @@ static void ufs_qcom_hook_send_uic_command(void *param, struct ufs_hba *hba,
 				ch, cmd, a, b, c);
 }
 
-static void ufs_qcom_hook_send_tm_command(void *param, struct ufs_hba *hba,
-					int tag, int str)
-{
-
-}
-
 static void ufs_qcom_hook_check_int_errors(void *param, struct ufs_hba *hba,
 					bool queue_eh_work)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
-	if (queue_eh_work) {
+	if (param == hba && queue_eh_work) {
 		ufs_qcom_log_str(host, "_,%x,%x\n",
 					hba->errors, hba->uic_error);
 		if (host->dbg_en)
@@ -6123,21 +6132,52 @@ static void ufs_qcom_hook_check_int_errors(void *param, struct ufs_hba *hba,
 	}
 }
 
-/*
- * Refer: common/include/trace/hooks/ufshcd.h for available hooks
- */
-static void ufs_qcom_register_hooks(void)
+static void ufs_qcom_unregister_hooks(void *data)
 {
-	register_trace_android_vh_ufs_send_command(ufs_qcom_hook_send_command,
-						NULL);
-	register_trace_android_vh_ufs_compl_command(
-				ufs_qcom_hook_compl_command, NULL);
-	register_trace_android_vh_ufs_send_uic_command(
-				ufs_qcom_hook_send_uic_command, NULL);
-	register_trace_android_vh_ufs_send_tm_command(
-				ufs_qcom_hook_send_tm_command, NULL);
-	register_trace_android_vh_ufs_check_int_errors(
-				ufs_qcom_hook_check_int_errors, NULL);
+	unregister_trace_android_vh_ufs_prepare_command(ufs_qcom_hook_prepare_command, data);
+	unregister_trace_android_vh_ufs_send_command(ufs_qcom_hook_send_command, data);
+	unregister_trace_android_vh_ufs_compl_command(ufs_qcom_hook_compl_command, data);
+	unregister_trace_android_vh_ufs_send_uic_command(ufs_qcom_hook_send_uic_command, data);
+	unregister_trace_android_vh_ufs_check_int_errors(ufs_qcom_hook_check_int_errors, data);
+	tracepoint_synchronize_unregister();
+}
+
+static int ufs_qcom_register_hooks(struct ufs_hba *hba)
+{
+	int ret;
+
+	ret = register_trace_android_vh_ufs_check_int_errors(ufs_qcom_hook_check_int_errors, hba);
+	if (ret)
+		return ret;
+
+	ret = register_trace_android_vh_ufs_send_uic_command(ufs_qcom_hook_send_uic_command, hba);
+	if (ret)
+		goto remove_errors;
+
+	ret = register_trace_android_vh_ufs_compl_command(ufs_qcom_hook_compl_command, hba);
+	if (ret)
+		goto remove_uic;
+
+	ret = register_trace_android_vh_ufs_send_command(ufs_qcom_hook_send_command, hba);
+	if (ret)
+		goto remove_completion;
+
+	ret = register_trace_android_vh_ufs_prepare_command(ufs_qcom_hook_prepare_command, hba);
+	if (ret)
+		goto remove_send;
+
+	return devm_add_action_or_reset(hba->dev, ufs_qcom_unregister_hooks, hba);
+
+remove_send:
+	unregister_trace_android_vh_ufs_send_command(ufs_qcom_hook_send_command, hba);
+remove_completion:
+	unregister_trace_android_vh_ufs_compl_command(ufs_qcom_hook_compl_command, hba);
+remove_uic:
+	unregister_trace_android_vh_ufs_send_uic_command(ufs_qcom_hook_send_uic_command, hba);
+remove_errors:
+	unregister_trace_android_vh_ufs_check_int_errors(ufs_qcom_hook_check_int_errors, hba);
+	tracepoint_synchronize_unregister();
+	return ret;
 }
 
 #ifdef CONFIG_ARM_QCOM_CPUFREQ_HW
@@ -6260,8 +6300,10 @@ static int ufs_qcom_probe(struct platform_device *pdev)
 	if (err)
 		return dev_err_probe(dev, err, "ufshcd_pltfrm_init() failed\n");
 
-	ufs_qcom_register_hooks();
-	return err;
+	err = ufs_qcom_register_hooks(platform_get_drvdata(pdev));
+	if (err)
+		dev_warn(dev, "UFS trace hooks unavailable: %d\n", err);
+	return 0;
 }
 
 /**
