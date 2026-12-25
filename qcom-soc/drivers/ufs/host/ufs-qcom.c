@@ -202,7 +202,6 @@ static void ufs_qcom_parse_limits(struct ufs_qcom_host *host);
 static void ufs_qcom_parse_lpm(struct ufs_qcom_host *host);
 static void ufs_qcom_parse_wb(struct ufs_qcom_host *host);
 static int ufs_qcom_set_dme_vs_core_clk_ctrl_max_freq_mode(struct ufs_hba *hba);
-static int ufs_qcom_init_sysfs(struct ufs_hba *hba);
 static int ufs_qcom_update_qos_constraints(struct qos_cpu_group *qcg,
 					   enum constraint type);
 static int ufs_qcom_unvote_qos_all(struct ufs_hba *hba);
@@ -3775,9 +3774,6 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	ufs_qcom_parse_irq_affinity(hba);
 	ufs_qcom_ber_mon_init(hba);
 
-	ufs_qcom_init_sysfs(hba);
-	ufs_qcom_init_bus_vote_sysfs(host);
-
 	ut->tcd = devm_thermal_of_cooling_device_register(dev,
 							  0,
 							  "ufs",
@@ -5195,116 +5191,6 @@ static void ufs_qcom_config_scsi_dev(struct scsi_device *sdev)
 	ufs_oplus_init_sdev(sdev);
 #endif
 }
-static bool ufs_qcom_power_mode_validate(struct ufs_pa_layer_attr *pwr_mode)
-{
-	if (pwr_mode->gear_rx < UFS_HS_G1 || pwr_mode->gear_rx > UFS_HS_G4 ||
-		pwr_mode->gear_tx < UFS_HS_G1 || pwr_mode->gear_tx > UFS_HS_G4 ||
-		pwr_mode->lane_rx < 1 || pwr_mode->lane_rx > 2 ||
-		pwr_mode->lane_tx < 1 || pwr_mode->lane_tx > 2 ||
-		(pwr_mode->pwr_rx != FAST_MODE &&
-		 pwr_mode->pwr_rx != FASTAUTO_MODE) ||
-		(pwr_mode->pwr_tx != FAST_MODE &&
-		 pwr_mode->pwr_tx != FASTAUTO_MODE)) {
-		return false;
-	}
-
-	return true;
-}
-
-static int ufs_qcom_cfg_pwr_param(struct ufs_hba *hba,
-  				struct ufs_pa_layer_attr *new_pwr,
-  				struct ufs_pa_layer_attr *final_pwr)
-{
-	int ret = 0;
-	bool is_dev_sup_hs = false;
-	bool is_new_pwr_hs = false;
-	int dev_pwm_max_rx_gear;
-	int dev_pwm_max_tx_gear;
-
-	if (!hba->max_pwr_info.is_valid) {
-		dev_err(hba->dev, "%s: device max power is not valid. can't configure power\n",
-			__func__);
-		return -EINVAL;
-	}
-
-	if (hba->max_pwr_info.info.pwr_rx == FAST_MODE)
-		is_dev_sup_hs = true;
-
-	if (new_pwr->pwr_rx == FAST_MODE || new_pwr->pwr_rx == FASTAUTO_MODE)
-		is_new_pwr_hs = true;
-
-	final_pwr->lane_rx = hba->max_pwr_info.info.lane_rx;
-	final_pwr->lane_tx = hba->max_pwr_info.info.lane_tx;
-
-	/* device doesn't support HS but requested power is HS */
-	if (!is_dev_sup_hs && is_new_pwr_hs) {
-		pr_err("%s: device doesn't support HS. requested power is HS\n",
-			__func__);
-		return -ENOTSUPP;
-	} else if ((is_dev_sup_hs && is_new_pwr_hs) ||
-			(!is_dev_sup_hs && !is_new_pwr_hs)) {
-		/*
-			* If device and requested power mode are both HS or both PWM
-			* then dev_max->gear_xx are the gears to be assign to
-			* final_pwr->gear_xx
-			*/
-		final_pwr->gear_rx = hba->max_pwr_info.info.gear_rx;
-		final_pwr->gear_tx = hba->max_pwr_info.info.gear_tx;
-	} else if (is_dev_sup_hs && !is_new_pwr_hs) {
-		/*
-			* If device supports HS but requested power is PWM, then we
-			* need to find out what is the max gear in PWM the device
-			* supports
-			*/
-
-		ufshcd_dme_get(hba, UIC_ARG_MIB(PA_MAXRXPWMGEAR),
-					&dev_pwm_max_rx_gear);
-
-		if (!dev_pwm_max_rx_gear) {
-			pr_err("%s: couldn't get device max pwm rx gear\n",
-				__func__);
-			ret = -EINVAL;
-			goto out;
-		}
-
-		ufshcd_dme_peer_get(hba, UIC_ARG_MIB(PA_MAXRXPWMGEAR),
-					&dev_pwm_max_tx_gear);
-
-		if (!dev_pwm_max_tx_gear) {
-			pr_err("%s: couldn't get device max pwm tx gear\n",
-				__func__);
-			ret = -EINVAL;
-			goto out;
-		}
-
-		final_pwr->gear_rx = dev_pwm_max_rx_gear;
-		final_pwr->gear_tx = dev_pwm_max_tx_gear;
-	}
-
-	if ((new_pwr->gear_rx > final_pwr->gear_rx) ||
-		(new_pwr->gear_tx > final_pwr->gear_tx) ||
-		(new_pwr->lane_rx > final_pwr->lane_rx) ||
-		(new_pwr->lane_tx > final_pwr->lane_tx)) {
-		pr_err("%s: (RX,TX) GG,LL: in PWM/HS new pwr [%d%d,%d%d] exceeds device limitation [%d%d,%d%d]\n",
-			__func__,
-			new_pwr->gear_rx, new_pwr->gear_tx,
-			new_pwr->lane_rx, new_pwr->lane_tx,
-			final_pwr->gear_rx, final_pwr->gear_tx,
-			final_pwr->lane_rx, final_pwr->lane_tx);
-		return -ENOTSUPP;
-	}
-
-	final_pwr->gear_rx = new_pwr->gear_rx;
-	final_pwr->gear_tx = new_pwr->gear_tx;
-	final_pwr->lane_rx = new_pwr->lane_rx;
-	final_pwr->lane_tx = new_pwr->lane_tx;
-	final_pwr->pwr_rx = new_pwr->pwr_rx;
-	final_pwr->pwr_tx = new_pwr->pwr_tx;
-	final_pwr->hs_rate = new_pwr->hs_rate;
-
-out:
-	return ret;
-}
 
 static u32 ufs_qcom_freq_to_gear_speed(struct ufs_hba *hba, unsigned long freq)
 {
@@ -5385,214 +5271,164 @@ static ssize_t err_state_show(struct device *dev,
 
 static DEVICE_ATTR_RO(err_state);
 
-static ssize_t power_mode_show(struct device *dev,
-			struct device_attribute *attr, char *buf)
+static const char *ufs_qcom_mode_name(u8 mode)
 {
-	struct ufs_hba *hba = dev_get_drvdata(dev);
-	static const char * const names[] = {
-		"INVALID MODE",
-		"FAST MODE",
-		"SLOW MODE",
-		"INVALID MODE",
-		"FASTAUTO MODE",
-		"SLOWAUTO MODE",
-		"INVALID MODE",
-	};
-
-	/* Print current power info */
-	return scnprintf(buf, PAGE_SIZE,
-		"[Rx,Tx]: Gear[%d,%d], Lane[%d,%d], PWR[%s,%s], Rate-%c\n",
-		hba->pwr_info.gear_rx, hba->pwr_info.gear_tx,
-		hba->pwr_info.lane_rx, hba->pwr_info.lane_tx,
-		names[hba->pwr_info.pwr_rx],
-		names[hba->pwr_info.pwr_tx],
-		hba->pwr_info.hs_rate == PA_HS_MODE_B ? 'B' : 'A');
+	switch (mode) {
+	case FAST_MODE:
+		return "FAST MODE";
+	case SLOW_MODE:
+		return "SLOW MODE";
+	case FASTAUTO_MODE:
+		return "FASTAUTO MODE";
+	case SLOWAUTO_MODE:
+		return "SLOWAUTO MODE";
+	default:
+		return "INVALID MODE";
+	}
 }
 
-static int buf_to_pwr_mod(struct ufs_pa_layer_attr *pwr_mode, u32 buf)
+static ssize_t power_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	int pwr_mode_value[6] = {0};
-	int idx = 6;
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct ufs_pa_layer_attr *p = &hba->pwr_info;
+	ssize_t ret;
 
-	while(buf){
-		pwr_mode_value[--idx] = buf%10;
-		buf = buf/10;
+	down_read(&hba->clk_scaling_lock);
+	ret = sysfs_emit(buf, "[Rx,Tx]: Gear[%d,%d], Lane[%d,%d], PWR[%s,%s], Rate-%c\n",
+			 p->gear_rx, p->gear_tx, p->lane_rx, p->lane_tx,
+			 ufs_qcom_mode_name(p->pwr_rx), ufs_qcom_mode_name(p->pwr_tx),
+			 p->hs_rate == PA_HS_MODE_B ? 'B' : 'A');
+	up_read(&hba->clk_scaling_lock);
+	return ret;
+}
+
+static int ufs_qcom_parse_pwr_mode(struct ufs_pa_layer_attr *p, u32 value)
+{
+	if (value < 100000 || value > 999999)
+		return -EINVAL;
+
+	p->gear_rx = value / 100000;
+	p->gear_tx = value / 10000 % 10;
+	p->lane_rx = value / 1000 % 10;
+	p->lane_tx = value / 100 % 10;
+	p->pwr_rx = value / 10 % 10;
+	p->pwr_tx = value % 10;
+
+	if (!p->gear_rx || p->gear_rx > UFS_HS_G5 ||
+	    !p->gear_tx || p->gear_tx > UFS_HS_G5 ||
+	    !p->lane_rx || p->lane_rx > 2 || !p->lane_tx || p->lane_tx > 2 ||
+	    (p->pwr_rx != FAST_MODE && p->pwr_rx != FASTAUTO_MODE) ||
+	    (p->pwr_tx != FAST_MODE && p->pwr_tx != FASTAUTO_MODE))
+		return -EINVAL;
+
+	return 0;
+}
+
+static struct scsi_device *ufs_qcom_sysfs_get(struct ufs_hba *hba)
+{
+	struct scsi_device *wlun;
+	unsigned long flags;
+	int ret = -EBUSY;
+
+	down(&hba->host_sem);
+	if (hba->shutting_down)
+		goto out;
+
+	spin_lock_irqsave(hba->host->host_lock, flags);
+	wlun = hba->ufs_device_wlun;
+	if (!IS_ERR_OR_NULL(wlun))
+		ret = scsi_device_get(wlun);
+	spin_unlock_irqrestore(hba->host->host_lock, flags);
+	if (ret)
+		goto out;
+
+	ret = pm_runtime_resume_and_get(&wlun->sdev_gendev);
+	if (ret < 0) {
+		scsi_device_put(wlun);
+		goto out;
 	}
 
-	pwr_mode->gear_rx = pwr_mode_value[idx++];
-	pwr_mode->gear_tx = pwr_mode_value[idx++];
-	pwr_mode->lane_rx = pwr_mode_value[idx++];
-	pwr_mode->lane_tx = pwr_mode_value[idx++];
-	pwr_mode->pwr_rx = pwr_mode_value[idx++];
-	pwr_mode->pwr_tx = pwr_mode_value[idx++];
+	ufshcd_hold(hba);
+	return wlun;
 
-	if(idx == 6)
-		return false;
-	return true;
+out:
+	up(&hba->host_sem);
+	return ERR_PTR(ret);
 }
 
-static void ufs_qcom_scsi_block_requests(struct ufs_hba *hba)
+static void ufs_qcom_sysfs_put(struct ufs_hba *hba, struct scsi_device *wlun)
 {
-	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-
-	if (atomic_inc_return(&host->scsi_block_reqs_cnt) == 1)
-		scsi_block_requests(hba->host);
+	ufshcd_release(hba);
+	pm_runtime_put_sync(&wlun->sdev_gendev);
+	scsi_device_put(wlun);
+	up(&hba->host_sem);
 }
 
-static void ufs_qcom_scsi_unblock_requests(struct ufs_hba *hba)
+static int ufs_qcom_set_pwr_mode(struct ufs_hba *hba, struct ufs_pa_layer_attr *mode)
 {
-	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-
-	if (atomic_dec_and_test(&host->scsi_block_reqs_cnt))
-		scsi_unblock_requests(hba->host);
-}
-
-static int ufshcd_wait_for_doorbell_clr(struct ufs_hba *hba,
-  					u64 wait_timeout_us)
-{
-  	unsigned long flags;
-  	int ret = 0;
-  	u32 tm_doorbell;
-  	u32 tr_doorbell;
-  	bool timeout = false, do_last_check = false;
-  	ktime_t start;
-
-  	ufshcd_hold(hba);
-  	spin_lock_irqsave(hba->host->host_lock, flags);
-  	/*
-  	 * Wait for all the outstanding tasks/transfer requests.
-  	 * Verify by checking the doorbell registers are clear.
-  	 */
-  	start = ktime_get();
-  	do {
-  		if (hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL) {
-  			ret = -EBUSY;
-  			goto out;
-  		}
-
-  		tm_doorbell = ufshcd_readl(hba, REG_UTP_TASK_REQ_DOOR_BELL);
-  		tr_doorbell = ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
-  		if (!tm_doorbell && !tr_doorbell) {
-  			timeout = false;
-  			break;
-  		} else if (do_last_check) {
-  			break;
-  		}
-
-  		spin_unlock_irqrestore(hba->host->host_lock, flags);
-  		schedule();
-  		if (ktime_to_us(ktime_sub(ktime_get(), start)) >
-  		    wait_timeout_us) {
-  			timeout = true;
-  			/*
-  			 * We might have scheduled out for long time so make
-  			 * sure to check if doorbells are cleared by this time
-  			 * or not.
-  			 */
-  			do_last_check = true;
-  		}
-  		spin_lock_irqsave(hba->host->host_lock, flags);
-  	} while (tm_doorbell || tr_doorbell);
-
-  	if (timeout) {
-  		dev_err(hba->dev,
-  			"%s: timedout waiting for doorbell to clear (tm=0x%x, tr=0x%x)\n",
-  			__func__, tm_doorbell, tr_doorbell);
-  		ret = -EBUSY;
-  	}
-  out:
-  	spin_unlock_irqrestore(hba->host->host_lock, flags);
-  	ufshcd_release(hba);
-  	return ret;
-}
-
-static int ufsdbg_config_pwr_mode(struct ufs_hba *hba,
-  		struct ufs_pa_layer_attr *desired_pwr_mode)
-{
-  	int ret = 0;
-
-  	pm_runtime_get_sync(&hba->ufs_device_wlun->sdev_gendev);
-  	/* let's not get into low power until clock scaling is completed */
-  	// hba->ufs_stats.clk_hold.ctx = DBGFS_CFG_PWR_MODE;
-  	ufshcd_hold(hba);
-  	down_write(&hba->clk_scaling_lock);
-  	ufs_qcom_scsi_block_requests(hba);
-  	if (ufshcd_wait_for_doorbell_clr(hba, DOORBELL_CLR_TOUT_US)) {
-  		ret = -EBUSY;
-  		goto out;
-  	}
-
-	ret = ufshcd_config_pwr_mode(hba, desired_pwr_mode,
-				     UFSHCD_PMC_POLICY_DONT_FORCE);
-
-  out:
-  	up_write(&hba->clk_scaling_lock);
-  	ufs_qcom_scsi_unblock_requests(hba);
-  	ufshcd_release(hba);
-  	pm_runtime_put_sync(&hba->ufs_device_wlun->sdev_gendev);
-
-  	return ret;
-}
-
-static ssize_t power_mode_store(struct device *dev,
-		struct device_attribute *attr,
-		const char *buf, size_t count)
-{
-	struct ufs_hba *hba = dev_get_drvdata(dev);
-	struct ufs_pa_layer_attr pwr_mode;
-	struct ufs_pa_layer_attr final_pwr_mode;
+	const struct ufs_pa_layer_attr *max = &hba->max_pwr_info.info;
+	struct Scsi_Host *shost = hba->host;
+	struct scsi_device *wlun;
+	ktime_t deadline;
 	int ret;
-	u32 value;
 
-	if (kstrtou32(buf, 0, &value))
-		return -EINVAL;
+	wlun = ufs_qcom_sysfs_get(hba);
+	if (IS_ERR(wlun))
+		return PTR_ERR(wlun);
 
-	if (buf_to_pwr_mod(&pwr_mode, value))
-		return -EINVAL;
+	mutex_lock(&shost->scan_mutex);
+	blk_mq_quiesce_tagset(&shost->tag_set);
+	down_write(&hba->clk_scaling_lock);
 
-	dev_err(hba->dev,"%s: input Gear=[%d,%d], Lane=[%d,%d], Mode=[%d,%d]\n", __func__,
-		pwr_mode.gear_tx, pwr_mode.gear_rx,
-		pwr_mode.lane_rx, pwr_mode.lane_tx,
-		pwr_mode.pwr_rx, pwr_mode.pwr_tx);
+	ret = -EOPNOTSUPP;
+	if (!hba->max_pwr_info.is_valid || !ufshcd_is_hs_mode(max) ||
+	    mode->gear_rx > max->gear_rx || mode->gear_tx > max->gear_tx ||
+	    mode->lane_rx > max->lane_rx || mode->lane_tx > max->lane_tx)
+		goto out;
 
-	/*
-	 * Switching between rates is not currently supported so use the
-	 * current rate.
-	 * TODO: add rate switching if and when it is supported in the future
-	 */
-	pwr_mode.hs_rate = hba->pwr_info.hs_rate;
-
-	/* Validate user input */
-	if (!ufs_qcom_power_mode_validate(&pwr_mode))
-		return -EINVAL;
-
-	pr_err("%s: new power mode requested [RX,TX]: Gear=[%d,%d], Lane=[%d,%d], Mode=[%d,%d]\n",
-		__func__,
-		pwr_mode.gear_rx, pwr_mode.gear_tx, pwr_mode.lane_rx,
-		pwr_mode.lane_tx, pwr_mode.pwr_rx, pwr_mode.pwr_tx);
-
-	ret = ufs_qcom_cfg_pwr_param(hba, &pwr_mode, &final_pwr_mode);
-	if (ret) {
-		dev_err(hba->dev,
-			"%s: failed to configure new power parameters, ret = %d\n",
-			__func__, ret);
-		return count;
+	/* The legacy transfer doorbell does not track MCQ requests. */
+	deadline = ktime_add_us(ktime_get(), DOORBELL_CLR_TOUT_US);
+	ret = -EBUSY;
+	while (READ_ONCE(hba->ufshcd_state) == UFSHCD_STATE_OPERATIONAL) {
+		if (!ufshcd_readl(hba, REG_UTP_TASK_REQ_DOOR_BELL) && !scsi_host_busy(shost)) {
+			mode->hs_rate = hba->pwr_info.hs_rate;
+			ret = ufshcd_config_pwr_mode(hba, mode, UFSHCD_PMC_POLICY_DONT_FORCE);
+			break;
+		}
+		if (ktime_after(ktime_get(), deadline))
+			break;
+		usleep_range(100, 200);
 	}
 
-	ret = ufsdbg_config_pwr_mode(hba, &final_pwr_mode);
- 	if (ret == -EBUSY) {
-  		dev_err(hba->dev,
-  			"%s: ufshcd_config_pwr_mode failed: system is busy, try again,ret:%d\n",
-  			__func__, ret);
-	} else if (ret) {
-  		dev_err(hba->dev,
-  			"%s: ufshcd_config_pwr_mode failed, ret=%d\n",
-  			__func__, ret);
-	}
-
-  	return count;
+out:
+	up_write(&hba->clk_scaling_lock);
+	blk_mq_unquiesce_tagset(&shost->tag_set);
+	mutex_unlock(&shost->scan_mutex);
+	ufs_qcom_sysfs_put(hba, wlun);
+	return ret;
 }
 
+static ssize_t power_mode_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct ufs_pa_layer_attr mode = {};
+	u32 value;
+	int ret;
+
+	ret = kstrtou32(buf, 0, &value);
+	if (ret)
+		return ret;
+
+	ret = ufs_qcom_parse_pwr_mode(&mode, value);
+	if (ret)
+		return ret;
+
+	ret = ufs_qcom_set_pwr_mode(dev_get_drvdata(dev), &mode);
+	if (ret)
+		return ret;
+
+	return count;
+}
 static DEVICE_ATTR_RW(power_mode);
 
 static ssize_t bus_speed_mode_show(struct device *dev,
@@ -5743,21 +5579,22 @@ static ssize_t hibern8_count_show(struct device *dev,
 	u32 sw_h8_enter;
 	u32 sw_hw_h8_enter;
 	u32 hw_h8_exit;
-	u32	sw_h8_exit;
+	u32 sw_h8_exit;
 	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct scsi_device *wlun;
 
-	pm_runtime_get_sync(&hba->ufs_device_wlun->sdev_gendev);
-	ufshcd_hold(hba);
+	wlun = ufs_qcom_sysfs_get(hba);
+	if (IS_ERR(wlun))
+		return PTR_ERR(wlun);
 	hw_h8_enter = ufshcd_readl(hba, REG_UFS_HW_H8_ENTER_CNT);
 	sw_h8_enter = ufshcd_readl(hba, REG_UFS_SW_H8_ENTER_CNT);
 	sw_hw_h8_enter = ufshcd_readl(hba, REG_UFS_SW_AFTER_HW_H8_ENTER_CNT);
 	hw_h8_exit = ufshcd_readl(hba, REG_UFS_HW_H8_EXIT_CNT);
 	sw_h8_exit = ufshcd_readl(hba, REG_UFS_SW_H8_EXIT_CNT);
-	ufshcd_release(hba);
-	pm_runtime_put_sync(&hba->ufs_device_wlun->sdev_gendev);
+	ufs_qcom_sysfs_put(hba, wlun);
 
-	return scnprintf(buf, PAGE_SIZE,
-			 "%s: %d\n%s: %d\n%s: %d\n%s: %d\n%s: %d\n",
+	return sysfs_emit(buf,
+			 "%s: %u\n%s: %u\n%s: %u\n%s: %u\n%s: %u\n",
 			 "hw_h8_enter", hw_h8_enter,
 			 "sw_h8_enter", sw_h8_enter,
 			 "sw_after_hw_h8_enter", sw_hw_h8_enter,
@@ -6314,6 +6151,8 @@ ret:
  */
 static int ufs_qcom_probe(struct platform_device *pdev)
 {
+	struct ufs_qcom_host *host;
+	struct ufs_hba *hba;
 	int err = 0;
 	struct device *dev = &pdev->dev;
 	struct device_node *np = dev->of_node;
@@ -6349,7 +6188,12 @@ static int ufs_qcom_probe(struct platform_device *pdev)
 	if (err)
 		return dev_err_probe(dev, err, "ufshcd_pltfrm_init() failed\n");
 
-	err = ufs_qcom_register_hooks(platform_get_drvdata(pdev));
+	hba = platform_get_drvdata(pdev);
+	host = ufshcd_get_variant(hba);
+	host->sysfs_ready = !ufs_qcom_init_sysfs(hba);
+	host->bus_sysfs_ready = !ufs_qcom_init_bus_vote_sysfs(host);
+
+	err = ufs_qcom_register_hooks(hba);
 	if (err)
 		dev_warn(dev, "UFS trace hooks unavailable: %d\n", err);
 	return 0;
@@ -6373,6 +6217,11 @@ static void ufs_qcom_remove(struct platform_device *pdev)
 
 	hba =  platform_get_drvdata(pdev);
 	host = ufshcd_get_variant(hba);
+
+	if (host->sysfs_ready)
+		sysfs_remove_group(&pdev->dev.kobj, &ufs_qcom_sysfs_group);
+	if (host->bus_sysfs_ready)
+		device_remove_file(&pdev->dev, &host->bus_vote.max_bus_bw);
 
 	#ifdef CONFIG_OPLUS_UFS_DRIVER
 	ufs_remove_oplus_dbg();

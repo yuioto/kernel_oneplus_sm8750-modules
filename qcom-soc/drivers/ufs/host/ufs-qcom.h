@@ -603,7 +603,6 @@ struct ufs_qcom_host {
 
 	bool bypass_pbl_rst_wa;
 	atomic_t cqhp_update_pending;
-	atomic_t scsi_block_reqs_cnt;
 	struct notifier_block ufs_qcom_panic_nb;
 
 	bool broken_ahit_wa;
@@ -622,6 +621,8 @@ struct ufs_qcom_host {
 	int esi_hp_state;
 	struct hlist_node esi_hp_node;
 	wait_queue_head_t cqhp_wait;
+	bool sysfs_ready;
+	bool bus_sysfs_ready;
 };
 
 enum ufs_qcom_res {
