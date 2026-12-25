@@ -113,7 +113,7 @@ static bool qcom_collect_both_coredumps;
 static LIST_HEAD(qcom_ssr_subsystem_list);
 static DEFINE_MUTEX(qcom_ssr_subsys_lock);
 
-void (*rproc_recovery_set_fn)(struct rproc *rproc) = NULL;
+void (* __rcu rproc_recovery_set_fn)(struct rproc *rproc);
 EXPORT_SYMBOL_GPL(rproc_recovery_set_fn);
 
 static const char * const ssr_timeout_msg = "srcu notifier chain for %s:%s taking too long";
@@ -1013,15 +1013,16 @@ static void qcom_check_ssr_status(void *data, struct rproc *rproc)
 
 static void rproc_recovery_notifier(void *data, struct rproc *rproc)
 {
+	void (*set_recovery)(struct rproc *);
 	const char *recovery = rproc->recovery_disabled ? "disabled" : "enabled";
 
 	pr_info("qcom rproc: %s: recovery %s\n", rproc->name, recovery);
 
-	if (strnstr(rproc->name, "spss", strlen(rproc->name)))
-		return;
-
-	if (rproc_recovery_set_fn)
-		(rproc_recovery_set_fn)(rproc);
+	rcu_read_lock();
+	set_recovery = rcu_dereference(rproc_recovery_set_fn);
+	if (set_recovery)
+		set_recovery(rproc);
+	rcu_read_unlock();
 }
 
 int qcom_common_init(void)
@@ -1063,6 +1064,7 @@ int qcom_common_init(void)
 
 unregister_rproc_recovery_vh:
 	unregister_trace_android_vh_rproc_recovery(qcom_check_ssr_status, NULL);
+	tracepoint_synchronize_unregister();
 remove_coredump_sysfs:
 	sysfs_remove_file(sysfs_kobject, &both_coredumps_attr.attr);
 remove_shutdown_sysfs:
@@ -1079,7 +1081,9 @@ void qcom_common_exit(void)
 	sysfs_remove_file(sysfs_kobject, &both_coredumps_attr.attr);
 	sysfs_remove_file(sysfs_kobject, &shutdown_requested_attr.attr);
 	kobject_put(sysfs_kobject);
+	unregister_trace_android_vh_rproc_recovery_set(rproc_recovery_notifier, NULL);
 	unregister_trace_android_vh_rproc_recovery(qcom_check_ssr_status, NULL);
+	tracepoint_synchronize_unregister();
 }
 module_exit(qcom_common_exit);
 

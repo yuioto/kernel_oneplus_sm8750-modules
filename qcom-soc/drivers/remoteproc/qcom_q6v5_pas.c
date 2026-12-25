@@ -1027,6 +1027,13 @@ exit_start:
 	return ret;
 }
 
+static struct qcom_adsp *adsp_from_rproc(struct rproc *rproc)
+{
+	if (!rproc || !rproc->ops || rproc->ops->start != adsp_start)
+		return NULL;
+	return rproc->priv;
+}
+
 /*
  * rproc_config_check: Check back the config register
  *
@@ -1203,12 +1210,10 @@ int rproc_set_state(struct rproc *rproc, bool state)
 	int users;
 	struct qcom_adsp *adsp;
 
-	if (!rproc || !rproc->priv) {
-		pr_err("no rproc or adsp\n");
+	adsp = adsp_from_rproc(rproc);
+	if (!adsp || !adsp->check_status)
 		return -EINVAL;
-	}
 
-	adsp = (struct qcom_adsp *)rproc->priv;
 	if (!adsp->q6v5.running) {
 		dev_err(adsp->dev, "rproc is not running\n");
 		return -EINVAL;
@@ -1788,7 +1793,10 @@ out:
 
 static void rproc_recovery_set(struct rproc *rproc)
 {
-	struct qcom_adsp *adsp = (struct qcom_adsp *)rproc->priv;
+	struct qcom_adsp *adsp = adsp_from_rproc(rproc);
+
+	if (!adsp)
+		return;
 
 	adsp->subsys_recovery_disabled = rproc->recovery_disabled;
 }
@@ -1797,10 +1805,10 @@ void qcom_rproc_update_recovery_status(struct rproc *rproc, bool enable, bool lo
 {
 	struct qcom_adsp *adsp;
 
-	if (!rproc)
+	adsp = adsp_from_rproc(rproc);
+	if (!adsp)
 		return;
 
-	adsp = (struct qcom_adsp *)rproc->priv;
 	if (locked)
 		mutex_lock(&rproc->lock);
 	if (enable) {
@@ -2074,14 +2082,6 @@ static int adsp_probe(struct platform_device *pdev)
 		goto remove_file;
 
 	q6v5_debugfs_init(&adsp->q6v5);
-
-	/*
-	 * Concurrent stores can happen on the same global variable with
-	 * different subsystem probe, however, as it is happening with
-	 * same value at max, compiler can do is to optimize it away with
-	 * single store compared to multiple store on worst case, so be it.
-	 */
-	rproc_recovery_set_fn = rproc_recovery_set;
 
 	if (adsp->check_status) {
 		adsp->panic_blk.priority = INT_MAX - 2;
@@ -3087,6 +3087,31 @@ static struct platform_driver adsp_driver = {
 	},
 };
 
-module_platform_driver(adsp_driver);
+static void adsp_unregister_recovery(void)
+{
+	RCU_INIT_POINTER(rproc_recovery_set_fn, NULL);
+	synchronize_rcu();
+}
+
+static int __init adsp_driver_init(void)
+{
+	int ret;
+
+	rcu_assign_pointer(rproc_recovery_set_fn, rproc_recovery_set);
+	ret = platform_driver_register(&adsp_driver);
+	if (ret)
+		adsp_unregister_recovery();
+
+	return ret;
+}
+module_init(adsp_driver_init);
+
+static void __exit adsp_driver_exit(void)
+{
+	platform_driver_unregister(&adsp_driver);
+	adsp_unregister_recovery();
+}
+module_exit(adsp_driver_exit);
+
 MODULE_DESCRIPTION("Qualcomm Hexagon v5 Peripheral Authentication Service driver");
 MODULE_LICENSE("GPL v2");
