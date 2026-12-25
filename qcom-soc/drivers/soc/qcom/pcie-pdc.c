@@ -52,7 +52,6 @@ enum pdc_irq_config_bits {
 static int pdc_cfg_irq(u32 irq, u32 mux, int mux_select, unsigned int type,
 		u32 irq_select_offset, bool enable)
 {
-	unsigned long flags;
 	u32 value;
 	enum pdc_irq_config_bits pdc_type;
 
@@ -85,13 +84,9 @@ static int pdc_cfg_irq(u32 irq, u32 mux, int mux_select, unsigned int type,
 		pdc_type &= ~IRQ_i_CFG_IRQ_ENABLE;
 	}
 
-	raw_spin_lock_irqsave(&pdc_lock, flags);
-
 	writel_relaxed(value, pcie_pdc_base + irq_select_offset +
 		       mux_select * IRQ_i_GP_IRQ_DISTANCE);
 	writel_relaxed(pdc_type, pcie_pdc_base + IRQ_i_CFG + irq * IRQ_i_CFG_DISTANCE);
-
-	raw_spin_unlock_irqrestore(&pdc_lock, flags);
 
 	return 0;
 }
@@ -112,6 +107,7 @@ int pcie_pdc_cfg_irq(u32 gpio, unsigned int type, bool enable)
 {
 	int i;
 
+	guard(raw_spinlock_irqsave)(&pdc_lock);
 	if (!d)
 		return -ENODEV;
 
@@ -127,15 +123,39 @@ EXPORT_SYMBOL_GPL(pcie_pdc_cfg_irq);
 
 static int qcom_pcie_pdc_probe(struct platform_device *pdev)
 {
-	pcie_pdc_base = devm_platform_ioremap_resource(pdev, 0);
-	if (!pcie_pdc_base)
-		return -ENXIO;
+	const struct pdc_match_data *match = device_get_match_data(&pdev->dev);
+	struct resource *res;
+	void __iomem *base;
+	unsigned int i;
 
-	d = of_device_get_match_data(&pdev->dev);
-	if (!d)
+	if (!match || !match->size)
 		return -EINVAL;
 
+	base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+	if (IS_ERR(base))
+		return PTR_ERR(base);
+
+	for (i = 0; i < match->size; i++) {
+		u32 cfg = IRQ_i_CFG + match->map[i].irq * IRQ_i_CFG_DISTANCE;
+		u32 sel = match->irq_select_offset + i * IRQ_i_GP_IRQ_DISTANCE;
+
+		if (max(cfg, sel) + sizeof(u32) > resource_size(res))
+			return dev_err_probe(&pdev->dev, -EINVAL, "short PDC register range\n");
+	}
+
+	guard(raw_spinlock_irqsave)(&pdc_lock);
+	if (d)
+		return -EBUSY;
+	pcie_pdc_base = base;
+	d = match;
 	return 0;
+}
+
+static void qcom_pcie_pdc_remove(struct platform_device *pdev)
+{
+	guard(raw_spinlock_irqsave)(&pdc_lock);
+	d = NULL;
+	pcie_pdc_base = NULL;
 }
 
 static const struct irq_map sun_irq_map[] = {
@@ -215,6 +235,7 @@ MODULE_DEVICE_TABLE(of, qcom_pcie_pdc_match_table);
 
 static struct platform_driver qcom_pcie_pdc_driver = {
 	.probe = qcom_pcie_pdc_probe,
+	.remove = qcom_pcie_pdc_remove,
 	.driver = {
 		.name = "qcom-pcie-pdc",
 		.of_match_table = qcom_pcie_pdc_match_table,
