@@ -1073,7 +1073,7 @@ static int _hw_fence_iterator_next(struct hw_fence_driver_data *drv_data,
 static bool _hw_fence_match(struct hw_fence_driver_data *drv_data, struct msm_hw_fence *hw_fence,
 	u64 hash, u64 context, u64 seqno, u64 hlos_key)
 {
-	return (hw_fence->ctx_id == context) && (hw_fence->seq_id == seqno)
+	return hw_fence->valid && (hw_fence->ctx_id == context) && (hw_fence->seq_id == seqno)
 		&& (drv_data->hlos_key_tbl[hash] == hlos_key);
 }
 
@@ -1164,6 +1164,7 @@ int hw_fence_destroy_refcount(struct hw_fence_driver_data *drv_data, u64 hash, u
 
 		/* unreserve this HW fence */
 		hw_fence->valid = 0;
+		drv_data->hlos_key_tbl[hash] = 0;
 	}
 
 	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 0); /* unlock */
@@ -1361,36 +1362,6 @@ struct dma_fence *hw_dma_fence_init(struct msm_hw_fence_client *hw_fence_client,
 	return (struct dma_fence *)fence;
 }
 
-int hw_fence_dma_fence_table_add(struct hw_fence_driver_data *drv_data,
-	struct msm_hw_fence_client *hw_fence_client, struct dma_fence *fence, u64 hw_fence_hash)
-{
-	struct hw_dma_fence *hw_dma_fence;
-	u32 dma_fence_key = hw_fence_hash % DMA_FENCE_HASH_TABLE_SIZE;
-	unsigned long flags;
-
-	if (!fence || !drv_data || !hw_fence_client) {
-		HWFNC_ERR("invalid params fence:0x%pK drv_data:0x%pK hw_fence_client:0x%pK\n",
-			fence, drv_data, hw_fence_client);
-		return -EINVAL;
-	}
-
-	hw_dma_fence = to_hw_dma_fence(fence);
-	HWFNC_DBG_L("add hw_dma_fence:%pK client:%d ctx:%llu seqno:%llu key:%u hash:%llu\n",
-		hw_dma_fence, hw_fence_client->client_id, fence->context, fence->seqno,
-		dma_fence_key, hw_fence_hash);
-
-	hw_dma_fence->dma_fence_key = dma_fence_key;
-	hw_dma_fence->is_internal = true;
-	hw_dma_fence->signal_cb.hash = hw_fence_hash;
-	hw_dma_fence->signal_cb.drv_data = drv_data;
-
-	spin_lock_irqsave(&drv_data->dma_fence_table_lock, flags);
-	hash_add(drv_data->dma_fence_table, &hw_dma_fence->node, dma_fence_key);
-	spin_unlock_irqrestore(&drv_data->dma_fence_table_lock, flags);
-
-	return 0;
-}
-
 static void msm_hw_fence_internal_signal_callback(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
 	struct hw_fence_signal_cb *signal_cb;
@@ -1418,7 +1389,8 @@ struct dma_fence *hw_fence_internal_dma_fence_create(struct hw_fence_driver_data
 	struct msm_hw_fence *hw_fence;
 	struct dma_fence *fence;
 	u64 context, seqno;
-	int ret = 0;
+	unsigned long flags;
+	int ret;
 
 	if (!drv_data || !hw_fence_client || !hash)
 		return ERR_PTR(-EINVAL);
@@ -1426,58 +1398,48 @@ struct dma_fence *hw_fence_internal_dma_fence_create(struct hw_fence_driver_data
 	context = hw_fence_client->context_id;
 	seqno = atomic_add_return(1, &hw_fence_client->seqno);
 	fence = hw_dma_fence_init(hw_fence_client, context, seqno);
-	if (IS_ERR_OR_NULL(fence)) {
-		HWFNC_ERR("failed to create internal dma-fence client:%d ctx:%llu seq:%llu\n",
-			hw_fence_client->client_id, context, seqno);
-		return ERR_PTR(-EINVAL);
-	}
+	if (IS_ERR(fence))
+		return fence;
 
 	ret = hw_fence_create(drv_data, hw_fence_client, (u64)fence, context, seqno, hash);
-	if (ret) {
-		HWFNC_ERR("failed to back internal dma-fence client:%d ctx:%llu seq:%llu\n",
-			hw_fence_client->client_id, context, seqno);
-		ret = -EINVAL;
-		goto error;
-	}
+	if (ret)
+		goto put_fence;
 
 	hw_fence = _get_hw_fence(drv_data->hw_fence_table_entries, drv_data->hw_fences_tbl, *hash);
-	if (!hw_fence) {
-		HWFNC_ERR("bad hw fence hash:%llu client:%u\n", *hash, hw_fence_client->client_id);
+	if (WARN_ON_ONCE(!hw_fence)) {
 		ret = -EINVAL;
-		goto error;
-	}
-
-	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 1); /* lock */
-	hw_fence->flags |= MSM_HW_FENCE_FLAG_INTERNAL_OWNED;
-	hw_fence->refcount |= HW_FENCE_DMA_FENCE_REFCOUNT;
-	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 0); /* unlock */
-
-	/* If no error, set the HW Fence Flag in the dma-fence */
-	set_bit(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags);
-
-	ret = hw_fence_dma_fence_table_add(drv_data, hw_fence_client, fence, *hash);
-	if (ret) {
-		HWFNC_ERR("failed to add hw-fence ctx:%llu seq:%llu hash:%llu to dma-fence table\n",
-			context, seqno, *hash);
-		ret = -EINVAL;
-		goto error;
+		goto unreserve;
 	}
 
 	hw_dma_fence = to_hw_dma_fence(fence);
-	/* internal_signal_callback does not take an additional hw-fence refcount */
+	hw_dma_fence->dma_fence_key = *hash % DMA_FENCE_HASH_TABLE_SIZE;
+	hw_dma_fence->is_internal = true;
+	hw_dma_fence->signal_cb.hash = *hash;
+	hw_dma_fence->signal_cb.drv_data = drv_data;
 	ret = dma_fence_add_callback(fence, &hw_dma_fence->signal_cb.fence_cb,
-		msm_hw_fence_internal_signal_callback);
+				     msm_hw_fence_internal_signal_callback);
 	if (ret)
-		HWFNC_ERR("Failed to add signal callback ctx:%llu seq:%llu hash:%llu ret:%d\n",
-			context, seqno, *hash, ret);
+		goto unreserve;
 
-error:
-	if (ret) {
-		dma_fence_put(fence);
-		return ERR_PTR(ret);
-	}
+	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 1);
+	hw_fence->flags |= MSM_HW_FENCE_FLAG_INTERNAL_OWNED;
+	hw_fence->refcount |= HW_FENCE_DMA_FENCE_REFCOUNT;
+	set_bit(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags);
 
+	/* The table owns the initial DMA reference until the last HLOS put. */
+	spin_lock_irqsave(&drv_data->dma_fence_table_lock, flags);
+	hash_add(drv_data->dma_fence_table, &hw_dma_fence->node, hw_dma_fence->dma_fence_key);
+	spin_unlock_irqrestore(&drv_data->dma_fence_table_lock, flags);
+	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 0);
 	return fence;
+
+unreserve:
+	if (!hw_fence_client->skip_fctl_ref)
+		hw_fence_destroy_refcount(drv_data, *hash, HW_FENCE_FCTL_REFCOUNT);
+	hw_fence_destroy_with_hash(drv_data, hw_fence_client, *hash);
+put_fence:
+	dma_fence_put(fence);
+	return ERR_PTR(ret);
 }
 
 struct dma_fence *hw_fence_dma_fence_find(struct hw_fence_driver_data *drv_data,
@@ -1495,6 +1457,8 @@ struct dma_fence *hw_fence_dma_fence_find(struct hw_fence_driver_data *drv_data,
 			fence = &hw_dma_fence->base;
 			if (incr_refcount)
 				dma_fence_get(fence);
+			else
+				hash_del(&curr->node); /* Transfer the table reference. */
 			break;
 		}
 	}
@@ -1515,45 +1479,28 @@ static int hw_fence_dma_fence_table_del(struct hw_fence_driver_data *drv_data, u
 	struct hw_dma_fence *hw_dma_fence;
 	struct dma_fence *fence;
 	unsigned long lock_flags;
-	int ret = 0;
 
 	fence = hw_fence_dma_fence_find(drv_data, hash, false);
-	if (IS_ERR_OR_NULL(fence))
-		return PTR_ERR(fence);
+	if (!fence)
+		return -ENOENT;
 
 	hw_dma_fence = to_hw_dma_fence(fence);
-
-	HWFNC_DBG_L("removing dma_fence ctx:%llu seqno:%llu key:%u dma_fence_ref:%u\n",
-		fence->context, fence->seqno, hw_dma_fence->dma_fence_key,
-		kref_read(&fence->refcount));
-
-	spin_lock_irqsave(&drv_data->dma_fence_table_lock, lock_flags);
-	/* remove dma-fence from the internal hash table */
-	if (hash_hashed(&hw_dma_fence->node))
-		hash_del(&hw_dma_fence->node);
-	else
-		ret = -EINVAL;
-	spin_unlock_irqrestore(&drv_data->dma_fence_table_lock, lock_flags);
-
-	if (ret)
-		HWFNC_ERR("internally owned dma-fence is not in table ctx:%llu seqno:%llu key:%u\n",
-			fence->context, fence->seqno, hw_dma_fence->dma_fence_key);
 
 	/* avoid signaling hw-fence when releasing hlos ref */
 	dma_fence_remove_callback(fence, &hw_dma_fence->signal_cb.fence_cb);
 
 	spin_lock_irqsave(dma_fence_spinlock(fence), lock_flags);
-	if (!dma_fence_is_signaled(fence)) {
+	if (!dma_fence_is_signaled_locked(fence)) {
 		if (!(flags & MSM_HW_FENCE_FLAG_SIGNAL))
 			error = SYNX_STATE_SIGNALED_CANCEL;
 		if (error)
-			dma_fence_set_error(fence, -error);
+			dma_fence_set_error(fence, error <= MAX_ERRNO ? -(int)error : -EIO);
 		dma_fence_signal_locked(fence);
 	}
 	spin_unlock_irqrestore(dma_fence_spinlock(fence), lock_flags);
 	dma_fence_put(fence);
 
-	return ret;
+	return 0;
 }
 
 int hw_fence_create(struct hw_fence_driver_data *drv_data,
@@ -1567,7 +1514,7 @@ int hw_fence_create(struct hw_fence_driver_data *drv_data,
 	if (!_hw_fence_lookup_and_create(drv_data, client_id, hlos_key, context, seqno, 0, hash)) {
 		HWFNC_ERR("Fail to create fence client:%u ctx:%llu seqno:%llu\n",
 			client_id, context, seqno);
-		ret = -EINVAL;
+		return -EINVAL;
 	}
 
 	/**
@@ -1584,8 +1531,7 @@ int hw_fence_create(struct hw_fence_driver_data *drv_data,
 	if (hw_fence_client->skip_fctl_ref) {
 		ret = hw_fence_destroy_refcount(drv_data, *hash, HW_FENCE_FCTL_REFCOUNT);
 		if (ret)
-			HWFNC_ERR("Can't remove fctl ref client:%u ctx:%llu seqno:%llu hash:%llu\n",
-				client_id, context, seqno, *hash);
+			hw_fence_destroy_with_hash(drv_data, hw_fence_client, *hash);
 	}
 
 	return ret;
@@ -1641,6 +1587,7 @@ static int hw_fence_put_and_unlock(struct hw_fence_driver_data *drv_data, u32 cl
 
 		/* unreserve this HW fence */
 		hw_fence->valid = 0;
+		drv_data->hlos_key_tbl[hash] = 0;
 	}
 
 end:
@@ -2221,8 +2168,8 @@ static void _signal_fence_if_unsignaled(struct hw_fence_driver_data *drv_data,
 
 	/* check flags and error for signaling */
 	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 1); /* lock */
-	if (hw_fence->flags & MSM_HW_FENCE_FLAG_SIGNAL) {
-		/* fence is already signaled so do nothing */
+	if (!hw_fence->valid || (hw_fence->flags & MSM_HW_FENCE_FLAG_SIGNAL)) {
+		/* Only signal a live, pending fence. */
 		GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 0);
 		return;
 	}
