@@ -124,6 +124,11 @@ static int devfreq_cdev_probe(struct platform_device *pdev)
 
 	devfreq_cdev->gpu_dev = &gpu_pdev->dev;
 	freq_ct = dev_pm_opp_get_opp_count(devfreq_cdev->gpu_dev);
+	if (freq_ct <= 0) {
+		dev_dbg(devfreq_cdev->dev, "GPU OPP table not ready: %d\n",
+			freq_ct);
+		return -EPROBE_DEFER;
+	}
 	freq_table = devm_kcalloc(devfreq_cdev->dev, freq_ct,
 					sizeof(*freq_table), GFP_KERNEL);
 	if (!freq_table)
