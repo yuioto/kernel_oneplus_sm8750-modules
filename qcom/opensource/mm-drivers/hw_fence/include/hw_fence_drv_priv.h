@@ -641,6 +641,7 @@ struct msm_hw_fence {
 };
 
 int hw_fence_init(struct hw_fence_driver_data *drv_data);
+int msm_hw_fence_driver_doorbell_sim(u64 db_mask);
 int hw_fence_alloc_client_resources(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *hw_fence_client,
 	struct msm_hw_fence_mem_addr *mem_descriptor);

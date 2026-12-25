@@ -1221,7 +1221,7 @@ static int _fence_found(struct hw_fence_driver_data *drv_data, struct msm_hw_fen
 	return 0;
 }
 
-struct msm_hw_fence *_hw_fence_lookup_and_create_range(struct hw_fence_driver_data *drv_data,
+static struct msm_hw_fence *_hw_fence_lookup_and_create_range(struct hw_fence_driver_data *drv_data,
 	u32 client_id, u64 hlos_key, u64 context, u64 seqno, u32 pending_child_cnt, u64 *hash,
 	u32 start_step, u32 end_step, u64 flags)
 {
@@ -1278,14 +1278,14 @@ struct msm_hw_fence *_hw_fence_lookup_and_create_range(struct hw_fence_driver_da
 	return hw_fence;
 }
 
-struct msm_hw_fence *_hw_fence_lookup_and_create(struct hw_fence_driver_data *drv_data,
+static struct msm_hw_fence *_hw_fence_lookup_and_create(struct hw_fence_driver_data *drv_data,
 	u32 client_id, u64 hlos_key, u64 context, u64 seqno, u32 pending_child_cnt, u64 *hash)
 {
 	return _hw_fence_lookup_and_create_range(drv_data, client_id, hlos_key, context, seqno,
 		pending_child_cnt, hash, 0, drv_data->hw_fences_tbl_cnt, 0);
 }
 
-struct msm_hw_fence *_hw_fence_lookup_and_process_range(struct hw_fence_driver_data *drv_data,
+static struct msm_hw_fence *_hw_fence_lookup_and_process_range(struct hw_fence_driver_data *drv_data,
 	u64 hlos_key, u64 context, u64 seqno, u64 *hash, u32 start_step, u32 end_step,
 	int (*process_fn)(struct hw_fence_driver_data *drv_data, struct msm_hw_fence *hfence,
 		u32 hash))
@@ -1322,7 +1322,7 @@ struct msm_hw_fence *_hw_fence_lookup_and_process_range(struct hw_fence_driver_d
 	return hw_fence;
 }
 
-struct msm_hw_fence *_hw_fence_lookup_and_process(struct hw_fence_driver_data *drv_data,
+static struct msm_hw_fence *_hw_fence_lookup_and_process(struct hw_fence_driver_data *drv_data,
 	u64 hlos_key, u64 context, u64 seqno, u64 *hash,
 	int (*process_fn)(struct hw_fence_driver_data *drv_data, struct msm_hw_fence *hfence,
 		u32 hash))
@@ -1332,34 +1332,56 @@ struct msm_hw_fence *_hw_fence_lookup_and_process(struct hw_fence_driver_data *d
 }
 
 
+static const char *hw_fence_dbg_get_name(struct dma_fence *fence)
+{
+	return to_hw_dma_fence(fence)->name;
+}
+
+static void hw_fence_dbg_release(struct dma_fence *fence)
+{
+	struct hw_dma_fence *hw = to_hw_dma_fence(fence);
+
+	if (test_bit(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags)) {
+		if (hw->is_internal)
+			hw_fence_destroy_refcount(hw->signal_cb.drv_data, hw->signal_cb.hash,
+						   HW_FENCE_DMA_FENCE_REFCOUNT);
+		else
+			hw_fence_destroy(hw->signal_cb.drv_data, NULL, (u64)fence,
+					 fence->context, fence->seqno);
+	}
+
+	dma_fence_free(fence);
+	module_put(THIS_MODULE);
+}
+
+const struct dma_fence_ops hw_fence_dbg_ops = {
+	.get_driver_name = hw_fence_dbg_get_name,
+	.get_timeline_name = hw_fence_dbg_get_name,
+	.release = hw_fence_dbg_release,
+};
+
 struct dma_fence *hw_dma_fence_init(struct msm_hw_fence_client *hw_fence_client, u64 context,
 	u64 seqno)
 {
 	struct hw_dma_fence *fence;
-	spinlock_t *fence_lock;
 
-	/* create dma fence */
-	fence_lock = kzalloc(sizeof(*fence_lock), GFP_ATOMIC);
-	if (!fence_lock)
-		return ERR_PTR(-ENOMEM);
-
+	if (!try_module_get(THIS_MODULE))
+		return ERR_PTR(-ENODEV);
 	fence = kzalloc(sizeof(*fence), GFP_ATOMIC);
 	if (!fence) {
-		kfree(fence_lock);
+		module_put(THIS_MODULE);
 		return ERR_PTR(-ENOMEM);
 	}
 
 	snprintf(fence->name, HW_FENCE_NAME_SIZE, "hwfence:id:%d:ctx=%llu:seqno:%llu",
 		hw_fence_client->client_id, context, seqno);
-	spin_lock_init(fence_lock);
+	spin_lock_init(&fence->lock);
 
 	HWFNC_DBG_L("creating dma_fence for client:%d ctx:%llu seqno:%llu\n",
 		hw_fence_client->client_id, context, seqno);
 
-	dma_fence_init(&fence->base, &hw_fence_dbg_ops, fence_lock, context, seqno);
-	fence->client_handle = hw_fence_client;
-
-	return (struct dma_fence *)fence;
+	dma_fence_init(&fence->base, &hw_fence_dbg_ops, &fence->lock, context, seqno);
+	return &fence->base;
 }
 
 static void msm_hw_fence_internal_signal_callback(struct dma_fence *fence, struct dma_fence_cb *cb)
@@ -1540,7 +1562,7 @@ int hw_fence_create(struct hw_fence_driver_data *drv_data,
 int hw_fence_destroy(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *hw_fence_client, u64 hlos_key, u64 context, u64 seqno)
 {
-	u32 client_id = hw_fence_client->client_id;
+	u32 client_id = hw_fence_client ? hw_fence_client->client_id : ~0U;
 	int ret = 0;
 	u64 hash;
 
@@ -1800,7 +1822,7 @@ destroy_fence:
 }
 
 /* update join fence for signaled child_fence and return if the join fence should be signaled */
-bool _update_and_get_join_fence_signal_status(struct hw_fence_driver_data *drv_data,
+static bool _update_and_get_join_fence_signal_status(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence *join_fence, u32 child_fence_error)
 {
 	bool signal_join_fence, error = false;
@@ -2189,7 +2211,7 @@ static void _signal_fence_if_unsignaled(struct hw_fence_driver_data *drv_data,
 		hw_fence_destroy_refcount(drv_data, hash, HW_FENCE_FCTL_REFCOUNT);
 }
 
-struct msm_hw_fence *_create_signaled_hw_fence(struct hw_fence_driver_data *drv_data,
+static struct msm_hw_fence *_create_signaled_hw_fence(struct hw_fence_driver_data *drv_data,
 	u32 client_id, struct dma_fence *fence, u64 *hash)
 {
 	struct msm_hw_fence *hw_fence;
@@ -2418,6 +2440,7 @@ static void msm_hw_fence_signal_callback(struct dma_fence *fence, struct dma_fen
 			HW_FENCE_DMA_FENCE_REFCOUNT);
 
 	kfree(signal_cb);
+	module_put(THIS_MODULE);
 }
 
 int hw_fence_add_callback(struct hw_fence_driver_data *drv_data, struct dma_fence *fence, u64 hash)
@@ -2432,9 +2455,13 @@ int hw_fence_add_callback(struct hw_fence_driver_data *drv_data, struct dma_fenc
 		return -EINVAL;
 	}
 
+	if (!try_module_get(THIS_MODULE))
+		return -ENODEV;
 	signal_cb = kzalloc(sizeof(*signal_cb), GFP_ATOMIC);
-	if (!signal_cb)
+	if (!signal_cb) {
+		module_put(THIS_MODULE);
 		return -ENOMEM;
+	}
 
 	signal_cb->drv_data = drv_data;
 	signal_cb->hash = hash;
@@ -2457,6 +2484,7 @@ int hw_fence_add_callback(struct hw_fence_driver_data *drv_data, struct dma_fenc
 			hw_fence_destroy_refcount(signal_cb->drv_data, signal_cb->hash,
 				HW_FENCE_DMA_FENCE_REFCOUNT);
 			kfree(signal_cb);
+			module_put(THIS_MODULE);
 		}
 	}
 

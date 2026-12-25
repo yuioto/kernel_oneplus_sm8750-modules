@@ -164,7 +164,7 @@ static int _update_interop_fence(struct synx_import_indv_params *params, u64 han
 
 int hw_fence_interop_create_fence_from_import(struct synx_import_indv_params *params)
 {
-	struct msm_hw_fence_client dummy_client;
+	struct msm_hw_fence_client dummy_client = {};
 	struct dma_fence *fence;
 	int destroy_ret, ret;
 	unsigned long flags;

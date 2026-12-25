@@ -8,6 +8,7 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 #include <linux/sync_file.h>
+#include <linux/xarray.h>
 
 #include "hw_fence_drv_priv.h"
 #include "hw_fence_drv_utils.h"
@@ -38,6 +39,8 @@
 
 /**
  * struct hw_sync_obj - per client hw sync object.
+ * @lock: serialize file operations except for the wait itself
+ * @pending: validation fences awaiting submission to the controller
  * @context: context id used to create fences.
  * @client_id: to uniquely represent client.
  * @client_handle: Pointer to the structure holding the resources
@@ -46,6 +49,8 @@
  *                  hardware fence driver for each client during register.
  */
 struct hw_sync_obj {
+	struct mutex lock;
+	struct xarray pending;
 	u64 context;
 	int client_id;
 	void *client_handle;
@@ -126,7 +131,7 @@ struct hw_sync_ioctl_def {
 
 static bool _is_valid_client(struct hw_sync_obj *obj)
 {
-	if (!obj)
+	if (!obj || !obj->client_handle)
 		return false;
 
 	if (obj->client_id < HW_FENCE_CLIENT_ID_VAL0 || obj->client_id > HW_FENCE_CLIENT_ID_VAL6) {
@@ -157,7 +162,7 @@ static int _get_client_id(struct hw_sync_obj *obj, unsigned long arg)
 	return client_id;
 }
 
-static void *_hw_sync_get_fence(int fd)
+static struct dma_fence *_hw_sync_get_fence(int fd)
 {
 	return fd >= 0 ? sync_file_get_fence(fd) : NULL;
 }
@@ -170,245 +175,208 @@ static int hw_sync_debugfs_open(struct inode *inode, struct file *file)
 	if (!obj)
 		return -ENOMEM;
 
+	mutex_init(&obj->lock);
+	xa_init(&obj->pending);
 	obj->context = dma_fence_context_alloc(1);
 	file->private_data = obj;
 
 	return 0;
 }
 
+static void hw_sync_cancel(struct hw_sync_obj *obj, struct dma_fence *fence, u64 hash)
+{
+	struct msm_hw_fence_client *client = obj->client_handle;
+
+	hw_fence_signal_fence(hw_fence_drv_data, fence, hash, MSM_HW_FENCE_ERROR_RESET,
+			      !client->skip_fctl_ref);
+
+	dma_fence_set_error(fence, -ECANCELED);
+	dma_fence_signal(fence);
+	dma_fence_put(fence);
+}
+
+static void hw_sync_cancel_pending(struct hw_sync_obj *obj)
+{
+	struct dma_fence *fence;
+	unsigned long hash;
+
+	if (!obj->client_handle)
+		return;
+
+	xa_for_each(&obj->pending, hash, fence) {
+		xa_erase(&obj->pending, hash);
+		hw_sync_cancel(obj, fence, hash);
+	}
+}
+
+static void hw_sync_dispose(struct hw_sync_obj *obj)
+{
+	if (!obj->client_handle)
+		return;
+
+	hw_sync_cancel_pending(obj);
+	msm_hw_fence_deregister(obj->client_handle);
+	obj->client_handle = NULL;
+	obj->client_id = 0;
+}
+
 static int hw_sync_debugfs_release(struct inode *inode, struct file *file)
 {
 	struct hw_sync_obj *obj = file->private_data;
 
-	if (!obj)
-		return -EINVAL;
-
+	hw_sync_dispose(obj);
+	xa_destroy(&obj->pending);
 	kfree(obj);
-
 	return 0;
 }
 
 static long hw_sync_ioctl_reg_client(struct hw_sync_obj *obj, unsigned long arg)
 {
-	int client_id = _get_client_id(obj, arg);
+	int id = _get_client_id(obj, arg);
+	void *handle;
 
-	if (IS_ERR(&client_id)) {
-		return client_id;
-	} else if (obj->client_handle) {
-		HWFNC_ERR("client:%d already registered as validation client\n", client_id);
-		return -EINVAL;
-	}
+	if (id < 0)
+		return id;
+	if (obj->client_handle)
+		return -EALREADY;
 
-	obj->client_id = client_id;
-	obj->client_handle = msm_hw_fence_register(obj->client_id, &obj->mem_descriptor);
-	if (IS_ERR_OR_NULL(obj->client_handle))
-		return -EINVAL;
+	handle = msm_hw_fence_register(id, &obj->mem_descriptor);
+	if (IS_ERR_OR_NULL(handle))
+		return handle ? PTR_ERR(handle) : -ENODEV;
 
+	obj->client_handle = handle;
+	obj->client_id = id;
 	return 0;
 }
 
 static long hw_sync_ioctl_unreg_client(struct hw_sync_obj *obj, unsigned long arg)
 {
-	int client_id = _get_client_id(obj, arg);
+	int id = _get_client_id(obj, arg);
 
-	if (IS_ERR(&client_id)) {
-		return client_id;
-	} else if (client_id != obj->client_id) {
-		HWFNC_ERR("deregistering hw-fence client %d with invalid client_id arg:%d\n",
-			obj->client_id, client_id);
+	if (id < 0)
+		return id;
+	if (!obj->client_handle || id != obj->client_id)
 		return -EINVAL;
+
+	hw_sync_dispose(obj);
+	return 0;
+}
+
+/* The caller keeps its reference. Only a published sync file owns a new one. */
+static int hw_sync_publish(struct dma_fence *fence, unsigned long arg, void *data, size_t size,
+			   s32 *out_fd)
+{
+	struct sync_file *sync_file;
+	int fd = get_unused_fd_flags(O_CLOEXEC);
+
+	if (fd < 0)
+		return fd;
+
+	sync_file = sync_file_create(fence);
+	if (!sync_file) {
+		put_unused_fd(fd);
+		return -ENOMEM;
 	}
 
-	return msm_hw_fence_deregister(obj->client_handle);
+	*out_fd = fd;
+	if (copy_to_user((void __user *)arg, data, size)) {
+		fput(sync_file->file);
+		put_unused_fd(fd);
+		return -EFAULT;
+	}
+
+	fd_install(fd, sync_file->file);
+	return 0;
 }
 
 static long hw_sync_ioctl_create_fence(struct hw_sync_obj *obj, unsigned long arg)
 {
-	struct msm_hw_fence_create_params params;
+	struct msm_hw_fence_create_params params = {};
 	struct hw_fence_sync_create_data data;
-	struct hw_dma_fence *fence;
-	struct dma_fence *dma_fence;
-	u64 hash;
-	struct sync_file *sync_file;
-	int fd, ret;
+	struct dma_fence *fence;
+	int ret;
 
-	if (!_is_valid_client(obj)) {
+	if (!_is_valid_client(obj))
 		return -EINVAL;
-	} else if (IS_ERR_OR_NULL(obj->client_handle)) {
-		HWFNC_ERR("client:%d is not register as validation client\n", obj->client_id);
-		return -EINVAL;
-	}
-
 	if (copy_from_user(&data, (void __user *)arg, sizeof(data)))
 		return -EFAULT;
 
-	dma_fence = hw_dma_fence_init(obj->client_handle, obj->context, data.seqno);
-	if (IS_ERR_OR_NULL(dma_fence))
-		return -EINVAL;
-	fence = (struct hw_dma_fence *)dma_fence;
+	fence = hw_dma_fence_init(obj->client_handle, obj->context, data.seqno);
+	if (IS_ERR(fence))
+		return PTR_ERR(fence);
 
-	params.fence = dma_fence;
-	params.handle = &hash;
-
-	/* create hw fence */
+	params.fence = fence;
+	params.handle = &data.hash;
 	ret = msm_hw_fence_create(obj->client_handle, &params);
 	if (ret) {
-		HWFNC_ERR("failed to create hw_fence for client:%d ctx:%llu seqno:%llu\n",
-			obj->client_id, obj->context, data.seqno);
-		dma_fence_put(&fence->base);
-		return -EINVAL;
+		dma_fence_put(fence);
+		return ret;
 	}
 
-	/* keep handle in dma_fence, to destroy hw-fence during release */
-	fence->client_handle = obj->client_handle;
+	ret = xa_insert(&obj->pending, data.hash, fence, GFP_KERNEL);
+	if (ret)
+		goto cancel;
+	ret = hw_sync_publish(fence, arg, &data, sizeof(data), &data.fence);
+	if (ret) {
+		xa_erase(&obj->pending, data.hash);
+		goto cancel;
+	}
 
 	if (data.incr_context)
 		obj->context = dma_fence_context_alloc(1);
-
-	/* create fd */
-	fd = get_unused_fd_flags(0);
-	if (fd < 0) {
-		HWFNC_ERR("failed to get fd for client:%d\n", obj->client_id);
-		dma_fence_put(&fence->base);
-		return fd;
-	}
-
-	sync_file = sync_file_create(&fence->base);
-	if (sync_file == NULL) {
-		HWFNC_ERR("couldn't create fence fd, %d\n", fd);
-		dma_fence_put(&fence->base);
-		ret = -EINVAL;
-		goto exit;
-	}
-
-	/* Decrement the refcount that sync_file_create increments */
-	dma_fence_put(&fence->base);
-
-	data.fence = fd;
-	data.hash = hash;
-	if (copy_to_user((void __user *)arg, &data, sizeof(data))) {
-		dma_fence_put(&fence->base);
-		fput(sync_file->file);
-		ret = -EFAULT;
-		goto exit;
-	}
-
-	fd_install(fd, sync_file->file);
-
 	return 0;
-
-exit:
-	put_unused_fd(fd);
+cancel:
+	hw_sync_cancel(obj, fence, data.hash);
 	return ret;
-}
-
-static void _put_child_fences(int i, struct dma_fence **fences)
-{
-	int fence_idx;
-
-	for (fence_idx = i; fence_idx >= 0 ; fence_idx--)
-		dma_fence_put(fences[i]);
 }
 
 static long hw_sync_ioctl_create_fence_array(struct hw_sync_obj *obj, unsigned long arg)
 {
-	struct dma_fence_array *fence_array;
 	struct hw_fence_array_sync_create_data data;
-	struct dma_fence **fences = NULL;
-	struct sync_file *sync_file;
-	int num_fences, i, fd, ret;
-	struct hw_dma_fence *fence;
+	struct dma_fence_array *array;
+	struct dma_fence **fences;
+	int i, ret = -EINVAL;
 
-	if (!_is_valid_client(obj)) {
+	if (!_is_valid_client(obj))
 		return -EINVAL;
-	} else if (IS_ERR_OR_NULL(obj->client_handle)) {
-		HWFNC_ERR("client:%d is not register as validation client\n", obj->client_id);
-		return -EINVAL;
-	}
-
 	if (copy_from_user(&data, (void __user *)arg, sizeof(data)))
 		return -EFAULT;
-
-	num_fences = data.num_fences;
-	if (num_fences > HW_FENCE_ARRAY_SIZE) {
-		HWFNC_ERR("Number of fences: %d is greater than allowed size: %d\n",
-					num_fences, HW_FENCE_ARRAY_SIZE);
+	if (data.num_fences <= 0 || data.num_fences > HW_FENCE_ARRAY_SIZE)
 		return -EINVAL;
-	}
 
-	fences = kcalloc(num_fences, sizeof(*fences), GFP_KERNEL);
-	if (!fences) {
+	fences = kcalloc(data.num_fences, sizeof(*fences), GFP_KERNEL);
+	if (!fences)
 		return -ENOMEM;
-	}
 
-	for (i = 0; i < num_fences; i++) {
-		fd = data.fences[i];
-		if (fd <= 0) {
-			kfree(fences);
-			return -EINVAL;
-		}
-		fence = (struct hw_dma_fence *)_hw_sync_get_fence(fd);
-		if (!fence) {
-			_put_child_fences(i-1, fences);
-			kfree(fences);
-			return -EINVAL;
-		}
-		fences[i] = &fence->base;
-	}
-
-	/* create the fence array from array of dma fences */
-	fence_array = dma_fence_array_create(num_fences, fences, obj->context, data.seqno);
-	if (!fence_array) {
-		HWFNC_ERR("Error creating fence_array\n");
-		/* decrease the refcount incremented for each child fences */
-		for (i = 0; i < num_fences; i++)
+	for (i = 0; i < data.num_fences; i++) {
+		if (data.fences[i] > INT_MAX)
+			goto put_children;
+		fences[i] = _hw_sync_get_fence(data.fences[i]);
+		if (!fences[i])
+			goto put_children;
+		if (dma_fence_is_container(fences[i])) {
 			dma_fence_put(fences[i]);
-		kfree(fences);
-		return -EINVAL;
+			goto put_children;
+		}
 	}
 
-	/* create fd */
-	fd = get_unused_fd_flags(0);
-	if (fd <= 0) {
-		HWFNC_ERR("failed to get fd for client:%d\n", obj->client_id);
-		dma_fence_put(&fence_array->base);
-		return fd;
+	array = dma_fence_array_create(i, fences, obj->context, data.seqno);
+	if (!array) {
+		ret = -ENOMEM;
+		goto put_children;
 	}
 
-	sync_file = sync_file_create(&fence_array->base);
-	if (sync_file == NULL) {
-		HWFNC_ERR("couldn't create fence fd, %d\n", fd);
-		dma_fence_put(&fence_array->base);
-		kfree(fence_array);
-		ret = -EINVAL;
-		goto exit;
-	}
+	ret = hw_sync_publish(&array->base, arg, &data, sizeof(data), &data.fence_array_fd);
+	dma_fence_put(&array->base);
+	return ret;
 
-	/* Decrement the refcount that sync_file_create increments */
-	dma_fence_put(&fence_array->base);
-
-	data.fence_array_fd = fd;
-	if (copy_to_user((void __user *)arg, &data, sizeof(data))) {
-		fput(sync_file->file);
-		dma_fence_put(&fence_array->base);
-		ret = -EFAULT;
-		goto exit;
-	}
-
-	fd_install(fd, sync_file->file);
-
-	return 0;
-
-exit:
-	put_unused_fd(fd);
+put_children:
+	while (i)
+		dma_fence_put(fences[--i]);
+	kfree(fences);
 	return ret;
 }
 
-/*
- * this IOCTL only supports receiving one fence as input-parameter, which can be
- * either a "dma_fence" or a "dma_fence_array", but eventually we would expand
- * this API to receive more fences
- */
 static long hw_sync_ioctl_reg_for_wait(struct hw_sync_obj *obj, unsigned long arg)
 {
 	struct dma_fence *fence;
@@ -436,45 +404,32 @@ static long hw_sync_ioctl_reg_for_wait(struct hw_sync_obj *obj, unsigned long ar
 
 static long hw_sync_ioctl_fence_signal(struct hw_sync_obj *obj, unsigned long arg)
 {
-	struct msm_hw_fence_client *hw_fence_client;
+	struct msm_hw_fence_client *client = obj->client_handle;
 	struct hw_fence_sync_signal_data data;
-	int ret, tx_client, rx_client, signal_id;
+	struct dma_fence *fence;
+	int ret, signal_id;
 
-	if (!_is_valid_client(obj)) {
+	if (!_is_valid_client(obj))
 		return -EINVAL;
-	} else if (IS_ERR_OR_NULL(obj->client_handle)) {
-		HWFNC_ERR("invalid client handle for the client_id: %d\n", obj->client_id);
-		return -EINVAL;
-	}
-
-	hw_fence_client = (struct msm_hw_fence_client *)obj->client_handle;
-	if (!hw_fence_client) {
-		HWFNC_ERR("invalid client handle\n");
-		return -EINVAL;
-	}
-
 	if (copy_from_user(&data, (void __user *)arg, sizeof(data)))
 		return -EFAULT;
 
-	ret = msm_hw_fence_update_txq(obj->client_handle, data.hash, 0, data.error_flag);
-	if (ret) {
-		HWFNC_ERR("hw fence update txq has failed client_id: %d\n", obj->client_id);
-		return ret;
-	}
-
 	signal_id = dbg_out_clients_signal_map_no_dpu[obj->client_id].ipc_signal_id;
-	if (signal_id < 0)
+	if (signal_id < 0 || !xa_load(&obj->pending, data.hash))
 		return -EINVAL;
 
-	tx_client = hw_fence_client->ipc_client_pid;
-	rx_client = hw_fence_client->ipc_client_vid;
-	ret = msm_hw_fence_trigger_signal(obj->client_handle, tx_client, rx_client, signal_id);
-	if (ret) {
-		HWFNC_ERR("hw fence trigger signal has failed\n");
+	ret = msm_hw_fence_update_txq(client, data.hash, 0, data.error_flag);
+	if (ret)
 		return ret;
-	}
 
-	return 0;
+	fence = xa_erase(&obj->pending, data.hash);
+	ret = msm_hw_fence_trigger_signal(client, client->ipc_client_pid, client->ipc_client_vid,
+					  signal_id);
+	if (ret || data.error_flag)
+		dma_fence_set_error(fence, ret ?: -EIO);
+	dma_fence_signal(fence);
+	dma_fence_put(fence);
+	return ret;
 }
 
 static long hw_sync_ioctl_fence_wait(struct hw_sync_obj *obj, unsigned long arg)
@@ -523,16 +478,15 @@ static long hw_sync_ioctl_reset_client(struct hw_sync_obj *obj, unsigned long ar
 	int ret;
 	struct hw_fence_sync_reset_data data;
 
-	if (!_is_valid_client(obj)) {
+	if (!_is_valid_client(obj))
 		return -EINVAL;
-	} else if (IS_ERR_OR_NULL(obj->client_handle)) {
-		HWFNC_ERR("client:%d handle doesn't exists\n", obj->client_id);
-		return -EINVAL;
-	}
 
 	if (copy_from_user(&data, (void __user *)arg, sizeof(data)))
 		return -EFAULT;
 
+	if (data.client_id != obj->client_id)
+		return -EINVAL;
+	hw_sync_cancel_pending(obj);
 	ret = msm_hw_fence_reset_client(obj->client_handle, data.reset_flag);
 	if (ret) {
 		HWFNC_ERR("hw fence reset client has failed\n");
@@ -559,17 +513,38 @@ static long hw_sync_debugfs_ioctl(struct file *file, unsigned int cmd, unsigned 
 	int num = HW_FENCE_IOCTL_NR(cmd);
 	hw_fence_ioctl_t *func;
 
-	if (num >= HW_SYNC_IOCTL_COUNT) {
+	if (num < 0 || num >= HW_SYNC_IOCTL_COUNT) {
 		HWFNC_ERR("invalid ioctl num = %d\n", num);
 		return -EINVAL;
 	}
 
 	func = (&hw_sync_debugfs_ioctls[num])->func;
-	if (unlikely(!func)) {
+	if (unlikely(!func || hw_sync_debugfs_ioctls[num].cmd != cmd)) {
 		HWFNC_ERR("no function num = %d\n", num);
 		return -ENOTTY;
 	}
 
+	if (func == hw_sync_ioctl_fence_wait) {
+		struct hw_sync_obj snapshot = {};
+		struct msm_hw_fence_client *client;
+		long ret;
+
+		scoped_guard(mutex, &obj->lock) {
+			client = obj->client_handle;
+			if (!client)
+				return -EINVAL;
+			snapshot.client_id = obj->client_id;
+			snapshot.client_handle = client;
+			kref_get(&client->kref);
+		}
+
+		/* Allow a concurrent signal or close without borrowing file state. */
+		ret = func(&snapshot, arg);
+		msm_hw_fence_deregister(client);
+		return ret;
+	}
+
+	guard(mutex)(&obj->lock);
 	return func(obj, arg);
 }
 

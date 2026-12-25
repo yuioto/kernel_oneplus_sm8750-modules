@@ -291,6 +291,16 @@ int msm_hw_fence_create(void *client_handle,
 		return ret;
 	}
 
+	/* Validation fences are driven by their controller queue, not by a software producer. */
+	if (dma_fence_is_hw_dma(fence)) {
+		struct hw_dma_fence *hw = to_hw_dma_fence(fence);
+
+		hw->signal_cb.drv_data = hw_fence_drv_data;
+		hw->signal_cb.hash = *params->handle;
+		set_bit(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags);
+		return 0;
+	}
+
 	ret = hw_fence_add_callback(hw_fence_drv_data, fence, *params->handle);
 	if (ret) {
 		HWFNC_ERR("Fail to add dma-fence signal cb client:%d ctx:%llu seq:%llu ret:%d\n",

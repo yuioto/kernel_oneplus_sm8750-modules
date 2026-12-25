@@ -30,8 +30,6 @@
 
 #define HFENCE_EVT_MSG "[%d][cpu:%d][%llu] data[%d]:%s\n"
 
-#define ktime_compare_safe(A, B) ktime_compare(ktime_sub((A), (B)), ktime_set(0, 0))
-
 #define HFENCE_QHDR_MSG \
 	"Client:%d %s q_sz_bytes:%u rd_idx:%u wr_idx:%u tx_wm:%u skips:%s start:%u factor:%u\n"
 #define HFENCE_QPAYLOAD_MSG \
@@ -54,7 +52,7 @@ u32 msm_hw_fence_debug_level = HW_FENCE_PRINTK;
 struct client_data {
 	int client_id;
 	u64 dma_context;
-	u64 seqno_cnt;
+	atomic64_t seqno_cnt;
 	void *client_handle;
 	struct msm_hw_fence_mem_addr mem_descriptor;
 	struct list_head list;
@@ -222,7 +220,7 @@ static const struct file_operations hw_fence_dbg_ipcc_fops = {
 	.write = hw_fence_dbg_ipcc_write,
 };
 
-struct client_data *_get_client_node(struct hw_fence_driver_data *drv_data, u32 client_id)
+static struct client_data *_get_client_node(struct hw_fence_driver_data *drv_data, u32 client_id)
 {
 	struct client_data *node = NULL;
 	bool found = false;
@@ -403,86 +401,39 @@ static ssize_t hw_fence_dbg_tx_and_signal_clients_wr(struct file *file,
 	hw_fence_client = (struct msm_hw_fence_client *)client_info_src->client_handle;
 	hw_fence_client_dst = (struct msm_hw_fence_client *)client_info_dst->client_handle;
 
-	while (drv_data->debugfs_data.create_hw_fences && input_data > 0) {
+	signal_id = dbg_out_clients_signal_map_no_dpu[client_id_src].ipc_signal_id;
+	if (signal_id < 0)
+		return -EINVAL;
 
-		/***********************************************************/
-		/***** SRC CLIENT - CREATE HW FENCE & TX QUEUE UPDATE ******/
-		/***********************************************************/
+	tx_client = drv_data->ipcc_client_pid;
+	rx_client = drv_data->ipcc_client_vid;
+	context = client_info_src->dma_context;
+	while (READ_ONCE(drv_data->debugfs_data.create_hw_fences) && input_data--) {
+		u32 delay = READ_ONCE(drv_data->debugfs_data.hw_fence_sim_release_delay);
+		u64 wait_hash;
 
-		/* we will use the context and the seqno of the source client */
-		context = client_info_src->dma_context;
-		seqno = client_info_src->seqno_cnt;
-
-		/* linear increment of the seqno for the src client*/
-		client_info_src->seqno_cnt++;
-
-		/* Create hw fence for src client */
+		seqno = atomic64_fetch_inc(&client_info_src->seqno_cnt);
 		ret = hw_fence_create(drv_data, hw_fence_client, context, context, seqno, &hash);
-		if (ret) {
-			HWFNC_ERR("Error creating HW fence\n");
-			goto exit;
-		}
+		if (ret)
+			return ret;
 
-		/* Write to Tx queue */
-		hw_fence_update_queue(drv_data, hw_fence_client, context, seqno, hash,
-			0, 0, 0, HW_FENCE_TX_QUEUE - 1); /* no flags and no error */
-
-		/**********************************************/
-		/***** DST CLIENT - REGISTER WAIT CLIENT ******/
-		/**********************************************/
-		/* use same context and seqno that src client used to create fence */
 		ret = hw_fence_register_wait_client(drv_data, NULL, hw_fence_client_dst, context,
-			seqno, &hash, 0);
-		if (ret) {
-			HWFNC_ERR("failed to register for wait\n");
-			return -EINVAL;
+						    seqno, &wait_hash, 0);
+		if (!ret) {
+			ret = msm_hw_fence_update_txq(hw_fence_client, hash, 0, 0);
+			if (!ret) {
+				hw_fence_ipcc_trigger_signal(drv_data, tx_client, rx_client, signal_id);
+				usleep_range(delay, (unsigned long)delay + 5);
+			}
+			hw_fence_destroy_with_hash(drv_data, hw_fence_client_dst, wait_hash);
 		}
+		if (ret && !hw_fence_client->skip_fctl_ref)
+			hw_fence_destroy_refcount(drv_data, hash, HW_FENCE_FCTL_REFCOUNT);
+		hw_fence_destroy_with_hash(drv_data, hw_fence_client, hash);
+		if (ret)
+			return ret;
+	}
 
-		/*********************************************/
-		/***** SRC CLIENT - TRIGGER IPCC SIGNAL ******/
-		/*********************************************/
-
-		/* AFTER THIS IS WHEN SVM WILL GET CALLED AND WILL PROCESS SRC AND DST CLIENTS */
-
-		/* Trigger IPCC for SVM to read the queue */
-
-		/* Get signal-id that hw-fence driver would trigger for this client */
-		signal_id = dbg_out_clients_signal_map_no_dpu[client_id_src].ipc_signal_id;
-		if (signal_id < 0)
-			return -EINVAL;
-
-		/*  Write to ipcc to trigger the irq */
-		tx_client = drv_data->ipcc_client_pid;
-		rx_client = drv_data->ipcc_client_vid;
-		HWFNC_DBG_IRQ("client:%d tx_client:%d rx_client:%d signal:%d delay:%d in_data%d\n",
-			client_id_src, tx_client, rx_client, signal_id,
-			drv_data->debugfs_data.hw_fence_sim_release_delay, input_data);
-
-		hw_fence_ipcc_trigger_signal(drv_data, tx_client, rx_client, signal_id);
-
-		/********************************************/
-		/******** WAIT ******************************/
-		/********************************************/
-
-		/* wait between iterations */
-		usleep_range(drv_data->debugfs_data.hw_fence_sim_release_delay,
-			(drv_data->debugfs_data.hw_fence_sim_release_delay + 5));
-
-		/******************************************/
-		/***** SRC CLIENT - CLEANUP HW FENCE ******/
-		/******************************************/
-
-		/* cleanup hw fence for src client */
-		ret = hw_fence_destroy_with_hash(drv_data, hw_fence_client, hash);
-		if (ret) {
-			HWFNC_ERR("Error destroying HW fence\n");
-			goto exit;
-		}
-
-		input_data--;
-	} /* LOOP.. */
-
-exit:
 	return count;
 }
 
@@ -501,46 +452,32 @@ exit:
 static ssize_t hw_fence_dbg_create_wr(struct file *file,
 		const char __user *user_buf, size_t count, loff_t *ppos)
 {
-	struct msm_hw_fence_create_params params;
 	struct hw_fence_driver_data *drv_data;
-	struct client_data *client_info;
-	struct hw_dma_fence *hw_dma_fence;
-	struct dma_fence *fence;
-	static u64 hw_fence_dbg_seqno = 1;
-	int client_id, ret;
-	u64 hash;
+	struct client_data *info;
+	struct msm_hw_fence_client *client;
+	u64 hash, seqno;
+	int id, ret;
 
-	client_id = _get_debugfs_input_client(file, user_buf, count, ppos, &drv_data);
-	if (client_id < 0)
+	id = _get_debugfs_input_client(file, user_buf, count, ppos, &drv_data);
+	if (id < 0)
+		return id;
+	info = _get_client_node(drv_data, id);
+	if (!info)
 		return -EINVAL;
 
-	client_info = _get_client_node(drv_data, client_id);
-	if (!client_info || IS_ERR_OR_NULL(client_info->client_handle)) {
-		HWFNC_ERR("client:%d not registered as debug client\n", client_id);
-		return -EINVAL;
-	}
+	client = info->client_handle;
+	seqno = atomic64_fetch_inc(&info->seqno_cnt);
+	ret = hw_fence_create(drv_data, client, info->dma_context, info->dma_context,
+			      seqno, &hash);
+	if (ret)
+		return ret;
 
-	fence = hw_dma_fence_init(client_info->client_handle, client_info->dma_context,
-		hw_fence_dbg_seqno);
-	if (IS_ERR_OR_NULL(fence))
-		return -EINVAL;
-	hw_dma_fence = (struct hw_dma_fence *)fence;
-
-	params.fence = fence;
-	params.handle = &hash;
-	ret = msm_hw_fence_create(client_info->client_handle, &params);
-	if (ret) {
-		HWFNC_ERR("failed to create hw_fence for client:%d ctx:%llu seqno:%llu\n",
-			client_id, client_info->dma_context, hw_fence_dbg_seqno);
-		dma_fence_put(fence);
-		return -EINVAL;
-	}
-	hw_fence_dbg_seqno++;
-
-	/* keep handle in dma_fence, to destroy hw-fence during release */
-	hw_dma_fence->client_handle = client_info->client_handle;
-
-	return count;
+	/* This test submits no work and returns no descriptor to the caller. */
+	hw_fence_debug_dump_fence(HW_FENCE_INFO, &drv_data->hw_fences_tbl[hash], hash, 0);
+	if (!client->skip_fctl_ref)
+		hw_fence_destroy_refcount(drv_data, hash, HW_FENCE_FCTL_REFCOUNT);
+	ret = hw_fence_destroy_with_hash(drv_data, client, hash);
+	return ret ? ret : (ssize_t)count;
 }
 
 static inline int _dump_fence(struct msm_hw_fence *hw_fence, char *buf, int len, int max_size,
@@ -1112,22 +1049,6 @@ static ssize_t hw_fence_dbg_dump_table_wr(struct file *file,
 }
 
 
-static inline void _cleanup_fences(int i, struct dma_fence **fences, spinlock_t **fences_lock)
-{
-	struct hw_dma_fence *dma_fence;
-	int fence_idx;
-
-	for (fence_idx = i; fence_idx >= 0 ; fence_idx--) {
-		kfree(fences_lock[fence_idx]);
-
-		dma_fence = to_hw_dma_fence(fences[fence_idx]);
-		kfree(dma_fence);
-	}
-
-	kfree(fences_lock);
-	kfree(fences);
-}
-
 /**
  * hw_fence_dbg_create_join_fence() - debugfs write to simulate the lifecycle of a join hw-fence.
  * @file: file handler.
@@ -1147,126 +1068,76 @@ static ssize_t hw_fence_dbg_create_join_fence(struct file *file,
 	struct hw_fence_driver_data *drv_data;
 	struct dma_fence *fence_array_fence;
 	struct client_data *client_info_src, *client_info_dst;
-	u64 hw_fence_dbg_seqno = 1;
-	int client_id_src, client_id_dst;
-	struct msm_hw_fence_create_params params;
-	int i, ret = 0;
-	u64 hash;
-	struct msm_hw_fence_client *hw_fence_client;
-	int tx_client, rx_client, signal_id;
+	const int src = HW_FENCE_CLIENT_ID_CTL0, dst = HW_FENCE_CLIENT_ID_CTL1;
+	struct msm_hw_fence_create_params params = {};
+	struct msm_hw_fence_client *client;
+	struct dma_fence **fences;
+	const int num_fences = 3;
+	u64 seqno, hash;
+	int i, ret, queued = 0;
+	int signal_id = dbg_out_clients_signal_map_no_dpu[src].ipc_signal_id;
 
-	/* creates 3 fences and a parent fence */
-	int num_fences = 3;
-	struct dma_fence **fences = NULL;
-	spinlock_t **fences_lock = NULL;
-
-	if (!file || !file->private_data) {
-		HWFNC_ERR("unexpected data file:0x%pK private_data:0x%pK\n", file,
-			file ? file->private_data : NULL);
-		return -EINVAL;
-	}
 	drv_data = file->private_data;
-	client_id_src = HW_FENCE_CLIENT_ID_CTL0;
-	client_id_dst = HW_FENCE_CLIENT_ID_CTL1;
-	client_info_src = _get_client_node(drv_data, client_id_src);
-	client_info_dst = _get_client_node(drv_data, client_id_dst);
-	if (!client_info_src || IS_ERR_OR_NULL(client_info_src->client_handle) ||
-			!client_info_dst || IS_ERR_OR_NULL(client_info_dst->client_handle)) {
-		HWFNC_ERR("client_src:%d or client:%d is not register as debug client\n",
-			client_id_src, client_id_dst);
+	if (!drv_data || signal_id < 0)
 		return -EINVAL;
-	}
-	hw_fence_client = (struct msm_hw_fence_client *)client_info_src->client_handle;
-
-	fences_lock = kcalloc(num_fences, sizeof(*fences_lock), GFP_KERNEL);
-	if (!fences_lock)
-		return -ENOMEM;
-
+	client_info_src = _get_client_node(drv_data, src);
+	client_info_dst = _get_client_node(drv_data, dst);
+	if (!client_info_src || !client_info_dst)
+		return -EINVAL;
+	client = client_info_src->client_handle;
 	fences = kcalloc(num_fences, sizeof(*fences), GFP_KERNEL);
-	if (!fences) {
-		kfree(fences_lock);
+	if (!fences)
 		return -ENOMEM;
-	}
 
-	/* Create the array of dma fences */
+	seqno = atomic64_fetch_add(num_fences, &client_info_src->seqno_cnt);
 	for (i = 0; i < num_fences; i++) {
-		struct hw_dma_fence *dma_fence;
-
-		fences_lock[i] = kzalloc(sizeof(spinlock_t), GFP_KERNEL);
-		if (!fences_lock[i]) {
-			_cleanup_fences(i, fences, fences_lock);
-			return -ENOMEM;
+		fences[i] = hw_dma_fence_init(client, client_info_src->dma_context, seqno + i);
+		if (IS_ERR(fences[i])) {
+			ret = PTR_ERR(fences[i]);
+			goto put_children;
 		}
-
-		dma_fence = kzalloc(sizeof(*dma_fence), GFP_KERNEL);
-		if (!dma_fence) {
-			_cleanup_fences(i, fences, fences_lock);
-			return -ENOMEM;
-		}
-		fences[i] = &dma_fence->base;
-
-		spin_lock_init(fences_lock[i]);
-		dma_fence_init(fences[i], &hw_fence_dbg_ops, fences_lock[i],
-			client_info_src->dma_context, hw_fence_dbg_seqno + i);
 	}
 
-	/* create the fence array from array of dma fences */
-	fence_array = dma_fence_array_create(num_fences, fences,
-				client_info_src->dma_context, hw_fence_dbg_seqno + num_fences);
+	fence_array = dma_fence_array_create(num_fences, fences, dma_fence_context_alloc(1), 1);
 	if (!fence_array) {
-		HWFNC_ERR("Error creating fence_array\n");
-		_cleanup_fences(num_fences - 1, fences, fences_lock);
-		return -EINVAL;
+		ret = -ENOMEM;
+		goto put_children;
 	}
 
-	/* create hw fence and write to tx queue for each dma fence */
 	for (i = 0; i < num_fences; i++) {
 		params.fence = fences[i];
 		params.handle = &hash;
+		ret = msm_hw_fence_create(client, &params);
+		if (ret)
+			goto submit;
 
-		ret = msm_hw_fence_create(client_info_src->client_handle, &params);
+		ret = msm_hw_fence_update_txq(client, hash, 0, 0);
 		if (ret) {
-			HWFNC_ERR("Error creating HW fence\n");
-			count = -EINVAL;
-			goto error;
+			if (!client->skip_fctl_ref)
+				hw_fence_destroy_refcount(drv_data, hash, HW_FENCE_FCTL_REFCOUNT);
+			goto submit;
 		}
-
-		/* Write to Tx queue */
-		hw_fence_update_queue(drv_data, hw_fence_client, client_info_src->dma_context,
-			hw_fence_dbg_seqno + i, hash, 0, 0, 0,
-			HW_FENCE_TX_QUEUE - 1);
+		queued++;
 	}
 
-	/* wait on the fence array */
 	fence_array_fence = &fence_array->base;
-	msm_hw_fence_wait_update_v2(client_info_dst->client_handle, &fence_array_fence, NULL, NULL,
-		1, 1);
+	ret = msm_hw_fence_wait_update(client_info_dst->client_handle, &fence_array_fence, 1, true);
+submit:
+	if (queued) {
+		u32 delay = READ_ONCE(drv_data->debugfs_data.hw_fence_sim_release_delay);
 
-	signal_id = dbg_out_clients_signal_map_no_dpu[client_id_src].ipc_signal_id;
-	if (signal_id < 0) {
-		count = -EINVAL;
-		goto error;
+		hw_fence_ipcc_trigger_signal(drv_data, drv_data->ipcc_client_pid,
+					    drv_data->ipcc_client_vid, signal_id);
+		usleep_range(delay, (unsigned long)delay + 5);
 	}
-
-	/* write to ipcc to trigger the irq */
-	tx_client = drv_data->ipcc_client_pid;
-	rx_client = drv_data->ipcc_client_vid;
-	hw_fence_ipcc_trigger_signal(drv_data, tx_client, rx_client, signal_id);
-
-	usleep_range(drv_data->debugfs_data.hw_fence_sim_release_delay,
-		(drv_data->debugfs_data.hw_fence_sim_release_delay + 5));
-
-error:
-	/* this frees the memory for the fence-array and each dma-fence */
 	dma_fence_put(&fence_array->base);
+	return ret ? ret : (ssize_t)count;
 
-	/*
-	 * free array of pointers, no need to call kfree in 'fences', since that is released
-	 * from the fence-array release api
-	 */
-	kfree(fences_lock);
-
-	return count;
+put_children:
+	while (i)
+		dma_fence_put(fences[--i]);
+	kfree(fences);
+	return ret;
 }
 
 int process_validation_client_loopback(struct hw_fence_driver_data *drv_data,
@@ -1322,9 +1193,7 @@ static long _process_val_signal(struct hw_fence_driver_data *drv_data,
 	while (read) {
 		read = hw_fence_read_queue(drv_data, hw_fence_client, &payload, queue_type);
 		if (read < 0) {
-			HWFNC_ERR("unable to read client rxq client_id:%u\n",
-				hw_fence_client->client_id);
-			break;
+			return read;
 		}
 		HWFNC_DBG_L("Client_id: %u rxq read: hash:%llu, flags:%llu, error:%u\n",
 			hw_fence_client->client_id, payload.hash, payload.flags, payload.error);
@@ -1354,38 +1223,28 @@ int hw_fence_debug_wait_val(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *hw_fence_client, struct dma_fence *fence, u64 hash, u64 mask,
 	u64 timeout_ms, u32 *error)
 {
-	ktime_t cur_ktime, exp_ktime;
-	int ret = -EINVAL;
+	unsigned long remaining = msecs_to_jiffies(min_t(u64, timeout_ms, INT_MAX));
+	unsigned long deadline = jiffies + remaining;
+	long ret;
 
-	if (!hw_fence_client || !drv_data) {
-		HWFNC_ERR("invalid client\n");
+	if (!hw_fence_client || !drv_data || !error)
 		return -EINVAL;
-	}
 
-	exp_ktime = ktime_add_ms(ktime_get(), timeout_ms);
-	HWFNC_DBG_L("Client_id:%u attempting to wait on fence:%llu\n",
-		hw_fence_client->client_id, hash);
-	while (ret) {
-		do {
-			ret = wait_event_timeout(hw_fence_client->wait_queue,
-					atomic_read(&hw_fence_client->val_signal) > 0,
-					msecs_to_jiffies(timeout_ms));
-			cur_ktime = ktime_get();
-		} while ((atomic_read(&hw_fence_client->val_signal) <= 0) && (ret == 0) &&
-			ktime_compare_safe(exp_ktime, cur_ktime) > 0);
+	for (;;) {
+		unsigned long now;
 
-		if (!ret) {
-			HWFNC_ERR("Client_id: %u timed out waiting for the client signal %llu\n",
-				 hw_fence_client->client_id, timeout_ms);
-			/* Decrement the refcount that hw_sync_get_fence increments */
-			dma_fence_put(fence);
-			return -ETIMEDOUT;
-		}
+		ret = wait_event_interruptible_timeout(hw_fence_client->wait_queue,
+					atomic_read(&hw_fence_client->val_signal), remaining);
+		if (ret <= 0)
+			return ret ?: -ETIMEDOUT;
 		ret = _process_val_signal(drv_data, hw_fence_client, fence, hash, mask, error);
-		/* if val client fails to find expected fence, keep waiting until timeout */
+		if (!ret)
+			return 0;
+		now = jiffies;
+		if (time_after_eq(now, deadline))
+			return -ETIMEDOUT;
+		remaining = deadline - now;
 	}
-
-	return ret;
 }
 
 static const struct file_operations hw_fence_reset_client_fops = {
