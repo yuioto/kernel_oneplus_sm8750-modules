@@ -2559,6 +2559,79 @@ static void ufs_qcom_wait_for_cq_hp_update(struct ufs_hba *hba)
 	}
 }
 
+static int ufs_qcom_enable_link_clks(struct ufs_qcom_host *host)
+{
+	struct ufs_clk_info *core = host->core_unipro_clki;
+	struct ufs_clk_info *ref = host->ref_clki;
+	bool lanes_on = host->is_lane_clks_enabled;
+	bool ref_on = ref->enabled;
+	int ret;
+
+	if (ufs_qcom_is_link_hibern8(host->hba)) {
+		ret = ufs_qcom_enable_lane_clks(host);
+		if (ret)
+			return ret;
+		ufs_qcom_phy_set_src_clk_h8_exit(host->generic_phy);
+	}
+
+	if (!ref_on) {
+		ret = clk_prepare_enable(ref->clk);
+		if (ret)
+			goto unwind_lanes;
+		ref->enabled = true;
+	}
+
+	if (!core->enabled) {
+		ret = clk_prepare_enable(core->clk);
+		if (ret)
+			goto unwind_ref;
+		core->enabled = true;
+	}
+
+	return 0;
+
+unwind_ref:
+	if (!ref_on) {
+		clk_disable_unprepare(ref->clk);
+		ref->enabled = false;
+	}
+unwind_lanes:
+	if (!lanes_on && host->is_lane_clks_enabled) {
+		ufs_qcom_phy_set_src_clk_h8_enter(host->generic_phy);
+		ufs_qcom_disable_lane_clks(host);
+	}
+	return ret;
+}
+
+static int ufs_qcom_disable_link_clks(struct ufs_qcom_host *host)
+{
+	struct ufs_clk_info *core = host->core_unipro_clki;
+	struct ufs_clk_info *ref = host->ref_clki;
+	bool core_on = core->enabled;
+	int ret;
+
+	ufs_qcom_wait_for_cq_hp_update(host->hba);
+	if (core_on) {
+		clk_disable_unprepare(core->clk);
+		core->enabled = false;
+	}
+
+	ret = ufs_qcom_phy_power_off(host->hba);
+	if (ret) {
+		if (core_on && !clk_prepare_enable(core->clk))
+			core->enabled = true;
+		return ret;
+	}
+
+	ufs_qcom_dev_ref_clk_ctrl(host, false);
+	if (ref->enabled) {
+		clk_disable_unprepare(ref->clk);
+		ref->enabled = false;
+	}
+
+	return 0;
+}
+
 /**
  * ufs_qcom_setup_clocks - enables/disable clocks
  * @hba: host controller instance
@@ -2583,56 +2656,18 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 	if (!host)
 		return 0;
 
-	phy =  host->generic_phy;
+	phy = host->generic_phy;
 	switch (status) {
 	case PRE_CHANGE:
 		if (on) {
 			ufs_qcom_icc_update_bw(host);
-			if (ufs_qcom_is_link_hibern8(hba)) {
-				err = ufs_qcom_enable_lane_clks(host);
-				if (err) {
-					dev_err(hba->dev, "%s: enable lane clks failed, ret=%d\n",
-							__func__, err);
-					return err;
-				}
-				ufs_qcom_phy_set_src_clk_h8_exit(phy);
-			}
-
-			if (!host->ref_clki->enabled) {
-				err = clk_prepare_enable(host->ref_clki->clk);
-				if (!err)
-					host->ref_clki->enabled = on;
-				else
-					dev_err(hba->dev, "%s: Fail dev-ref-clk enabled, ret=%d\n",
-						__func__, err);
-			}
-
-			if (!host->core_unipro_clki->enabled) {
-				err = clk_prepare_enable(host->core_unipro_clki->clk);
-				if (!err)
-					host->core_unipro_clki->enabled = on;
-				else
-					dev_err(hba->dev, "%s: Fail core-unipro-clk enabled, ret=%d\n",
-						__func__, err);
-			}
-		} else {
-			if (!ufs_qcom_is_link_active(hba)) {
-				ufs_qcom_wait_for_cq_hp_update(hba);
-				clk_disable_unprepare(host->core_unipro_clki->clk);
-				host->core_unipro_clki->enabled = on;
-
-				err = ufs_qcom_phy_power_off(hba);
-				if (err) {
-					dev_err(hba->dev, "%s: phy power off failed, ret=%d\n",
-						__func__, err);
-					return err;
-				}
-				ufs_qcom_dev_ref_clk_ctrl(host, false);
-
-				clk_disable_unprepare(host->ref_clki->clk);
-				host->ref_clki->enabled = on;
-			}
+			err = ufs_qcom_enable_link_clks(host);
+		} else if (!ufs_qcom_is_link_active(hba)) {
+			err = ufs_qcom_disable_link_clks(host);
 		}
+		if (err)
+			dev_err(hba->dev, "UFS link clock transition (on=%d) failed: %d\n",
+				on, err);
 		break;
 	case POST_CHANGE:
 		if (!on) {
@@ -2648,7 +2683,8 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 			ufs_qcom_icc_set_bw(host, ufs_qcom_bw_table[MODE_MIN][0][0].mem_bw,
 				ufs_qcom_bw_table[MODE_MIN][0][0].cfg_bw);
 
-			err = ufs_qcom_unvote_qos_all(hba);
+			/* QoS errors must not abort suspend after clocks are off. */
+			ufs_qcom_unvote_qos_all(hba);
 			ufs_qcom_update_monitor(host, UFS_MONITOR_PAUSE);
 			idle_start = ktime_get();
 		} else {
