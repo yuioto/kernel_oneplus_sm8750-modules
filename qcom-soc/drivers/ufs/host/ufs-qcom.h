@@ -621,6 +621,7 @@ struct ufs_qcom_host {
 	unsigned int num_esi_affinities;
 	int esi_hp_state;
 	struct hlist_node esi_hp_node;
+	wait_queue_head_t cqhp_wait;
 };
 
 enum ufs_qcom_res {

@@ -2545,18 +2545,9 @@ static void ufs_qcom_wait_for_cq_hp_update(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
-	/*
-	 * Clock gating can race and turn off clocks before the CQ HP update
-	 * can be completed. This leads to CQ HP and TP out of sync and leads to
-	 * abort errors.
-	 * Loop and Sleep until the CQ Head update is done.
-	 * See ufs_qcom_esi_handler().
-	 */
-	if (hba->mcq_enabled) {
-		while (atomic_read(&host->cqhp_update_pending))
-			/* Wait for 10 - 20 msec */
-			usleep_range(10 * 1000, 20 * 1000);
-	}
+	/* Do not gate the clocks before the last completion head update. */
+	if (hba->mcq_enabled)
+		wait_event(host->cqhp_wait, !atomic_read_acquire(&host->cqhp_update_pending));
 }
 
 static int ufs_qcom_enable_link_clks(struct ufs_qcom_host *host)
@@ -3608,6 +3599,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	/* Make a two way bind between the qcom host and the hba */
 	host->hba = hba;
+	init_waitqueue_head(&host->cqhp_wait);
 	ufshcd_set_variant(hba, host);
 	ut = &host->uqt;
 #if defined(CONFIG_UFS_DBG)
@@ -5086,10 +5078,12 @@ static irqreturn_t ufs_qcom_mcq_esi_handler(int irq, void *data)
 	struct ufs_hw_queue *hwq = &hba->uhq[id];
 
 	ufs_qcom_log_str(host, "!,%d,%u\n", irq, id);
+	atomic_inc(&host->cqhp_update_pending);
 	ufshcd_mcq_write_cqis(hba, 0x1, id);
-	atomic_add(1, &host->cqhp_update_pending);
 	ufshcd_mcq_poll_cqe_lock(hba, hwq);
-	atomic_sub(1, &host->cqhp_update_pending);
+	if (atomic_dec_and_test(&host->cqhp_update_pending) &&
+	    waitqueue_active(&host->cqhp_wait))
+		wake_up_all(&host->cqhp_wait);
 
 	return IRQ_HANDLED;
 }
