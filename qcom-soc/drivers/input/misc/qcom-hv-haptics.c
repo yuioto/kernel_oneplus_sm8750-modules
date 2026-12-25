@@ -1406,7 +1406,7 @@ static int haptics_get_status_data(struct haptics_chip *chip,
 {
 	int rc;
 	u8 mod_sel_val[2];
-	const char *hap_status_name[BRAKE_CAL_SCALAR + 1] = {
+	static const char * const hap_status_name[BRAKE_CAL_SCALAR + 1] = {
 		"CAL_TLRA_CL_STS",
 		"T_WIND_STS",
 		"T_WIND_STS_PREV",
@@ -1417,6 +1417,17 @@ static int haptics_get_status_data(struct haptics_chip *chip,
 		"BRAKE_CAL_SCALAR",
 	};
 	const char *name;
+
+	if ((unsigned int)sel < ARRAY_SIZE(hap_status_name))
+		name = hap_status_name[sel];
+	else if (sel == CLAMPED_DUTY_CYCLE_STS)
+		name = "CLAMPED_DUTY_CYCLE_STS";
+	else if (sel == FIFO_REAL_TIME_STS)
+		name = "FIFO_REAL_TIME_STS";
+	else if (sel == AUTO_BRAKE_CAL_STS)
+		name = "AUTO_BRAKE_CAL_STS";
+	else
+		return -EINVAL;
 
 	mutex_lock(&chip->status_lock);
 	mod_sel_val[0] = sel & 0xff;
@@ -1435,15 +1446,6 @@ static int haptics_get_status_data(struct haptics_chip *chip,
 			HAP_CFG_STATUS_DATA_MSB_REG, data, 2);
 	if (rc < 0)
 		goto unlock;
-
-	if (sel <= BRAKE_CAL_SCALAR)
-		name = hap_status_name[sel];
-	else if (sel == CLAMPED_DUTY_CYCLE_STS)
-		name = "CLAMPED_DUTY_CYCLE_STS";
-	else if (sel == FIFO_REAL_TIME_STS)
-		name = "FIFO_REAL_TIME_STS";
-	else if (sel == AUTO_BRAKE_CAL_STS)
-		name = "AUTO_BRAKE_CAL_STS";
 
 #ifndef OPLUS_FEATURE_CHG_BASIC
 	dev_dbg(chip->dev, "Get status data[%s] = (%#x, %#x)\n", name, data[0], data[1]);
