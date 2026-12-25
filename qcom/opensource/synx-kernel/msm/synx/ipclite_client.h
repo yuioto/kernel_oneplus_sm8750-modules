@@ -45,7 +45,7 @@ typedef int (*IPCLite_Client)(uint32_t proc_id,  int64_t data,  void *priv);
 int ipclite_msg_send(int32_t proc_id, uint64_t data);
 
 /**
- * ipclite_register_client() - Registers client callback with framework.
+ * ipclite_register_client() - Install a message callback or pass NULL to drain and detach it.
  *
  * @cb_func_ptr : Client callback function to be called on message receive.
  * @priv        : Private data required by client for handling callback.

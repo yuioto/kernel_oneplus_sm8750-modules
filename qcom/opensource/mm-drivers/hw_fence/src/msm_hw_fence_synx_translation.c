@@ -323,6 +323,8 @@ static int synx_hwfence_get_status(struct synx_session *session, u32 h_synx)
 
 static struct dma_fence *synx_hwfence_import_get(struct synx_import_indv_params *params)
 {
+	typeof(synx_interops.get_fence) get;
+	struct dma_fence *fence;
 	u32 kind = params->flags & (SYNX_IMPORT_DMA_FENCE | SYNX_IMPORT_SYNX_FENCE);
 	u32 handle;
 
@@ -336,9 +338,11 @@ static struct dma_fence *synx_hwfence_import_get(struct synx_import_indv_params 
 	handle = *(u32 *)params->fence;
 	if (handle & SYNX_HW_FENCE_HANDLE_FLAG)
 		return hw_fence_interop_get_fence(handle);
-	if (!handle || !synx_interops.get_fence)
-		return NULL;
-	return synx_interops.get_fence(handle);
+	rcu_read_lock();
+	get = READ_ONCE(synx_interops.get_fence);
+	fence = handle && get ? get(handle) : NULL;
+	rcu_read_unlock();
+	return fence;
 }
 
 static int synx_hwfence_back_fence(struct dma_fence *fence)

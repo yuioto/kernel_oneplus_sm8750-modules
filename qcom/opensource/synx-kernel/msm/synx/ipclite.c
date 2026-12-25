@@ -24,7 +24,8 @@
 #include "ipclite.h"
 
 static struct ipclite_info *ipclite;
-static struct ipclite_client synx_client;
+static struct ipclite_client __rcu *synx_client;
+static DEFINE_MUTEX(synx_client_lock);
 static struct ipclite_client test_client;
 static struct ipclite_debug_info *ipclite_dbg_info;
 static struct ipclite_debug_struct *ipclite_dbg_struct;
@@ -542,6 +543,7 @@ static void ipclite_tx_write(struct ipclite_channel *channel,
 
 static int ipclite_rx_data(struct ipclite_channel *channel, size_t avail)
 {
+	struct ipclite_client *client;
 	int ret = 0;
 	uint64_t data = 0;
 
@@ -553,11 +555,11 @@ static int ipclite_rx_data(struct ipclite_channel *channel, size_t avail)
 
 	ipclite_rx_peak(channel, &data, sizeof(data));
 
-	if (synx_client.reg_complete == 1) {
-		if (synx_client.callback)
-			synx_client.callback(channel->remote_pid, data,
-								synx_client.priv_data);
-	}
+	rcu_read_lock();
+	client = rcu_dereference(synx_client);
+	if (client)
+		client->callback(channel->remote_pid, data, client->priv_data);
+	rcu_read_unlock();
 	ipclite_rx_advance(channel, ALIGN(sizeof(data), 8));
 	return ret;
 }
@@ -1503,17 +1505,23 @@ free_ipclite:
 
 static int ipclite_register_client_v0(IPCLite_Client cb_func_ptr, void *priv)
 {
-	if (!cb_func_ptr) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Invalid callback pointer\n");
-		return -EINVAL;
+	struct ipclite_client *old, *client = NULL;
+
+	if (cb_func_ptr) {
+		client = kzalloc(sizeof(*client), GFP_KERNEL);
+		if (!client)
+			return -ENOMEM;
+		client->callback = cb_func_ptr;
+		client->priv_data = priv;
 	}
 
-	synx_client.callback = cb_func_ptr;
-	synx_client.priv_data = priv;
-	synx_client.reg_complete = 1;
-
-	IPCLITE_OS_LOG(IPCLITE_DBG, "Client Registration completed\n");
-
+	mutex_lock(&synx_client_lock);
+	old = rcu_replace_pointer(synx_client, client, lockdep_is_held(&synx_client_lock));
+	if (old) {
+		synchronize_rcu();
+		kfree(old);
+	}
+	mutex_unlock(&synx_client_lock);
 	return 0;
 }
 
@@ -1592,12 +1600,15 @@ static int32_t get_global_partition_info_v0(struct global_region_info *global_ip
 		return -EINVAL;
 
 	global_partition = ipclite->ipcmem.global_partition;
-	global_ipcmem->virt_base = (void *)((char *)global_partition +
-							global_partition->hdr.region_offset);
-	global_ipcmem->size = (size_t)(global_partition->hdr.region_size);
+	if (!global_partition ||
+	    ipclite->ipcmem.mem.size < IPCMEM_TOC_SIZE + GLOBAL_PARTITION_SIZE ||
+	    READ_ONCE(global_partition->hdr.partition_type) != GLOBAL_PARTITION_TYPE ||
+	    READ_ONCE(global_partition->hdr.region_offset) != GLOBAL_REGION_OFFSET ||
+	    READ_ONCE(global_partition->hdr.region_size) != GLOBAL_REGION_SIZE)
+		return -EINVAL;
 
-	IPCLITE_OS_LOG(IPCLITE_DBG, "base = %p, size= %u ", global_ipcmem->virt_base,
-									global_ipcmem->size);
+	global_ipcmem->virt_base = (u8 *)global_partition + GLOBAL_REGION_OFFSET;
+	global_ipcmem->size = GLOBAL_REGION_SIZE;
 	return 0;
 }
 
@@ -1668,7 +1679,7 @@ static void ipclite_recover_v0(enum ipcmem_host_type core_id)
 /* API Definition End - Minor Version 0*/
 
 /* Versioned Functions Start */
-int ipclite_init(struct platform_device *pdev)
+static int ipclite_init(struct platform_device *pdev)
 {
 	if (api_list_t.init == NULL) {
 		IPCLITE_OS_LOG(IPCLITE_ERR, "Unassigned function : %s", __func__);

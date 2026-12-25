@@ -127,13 +127,17 @@ u32 hw_fence_interop_to_hw_fence_error(u32 status)
 
 static int _update_interop_fence(struct synx_import_indv_params *params, u64 handle)
 {
+	typeof(synx_interops.share_handle_status) share;
 	u32 signal_status = SYNX_STATE_INVALID;
 	int ret;
 
-	if (IS_ERR_OR_NULL(params->new_h_synx) || !synx_interops.share_handle_status)
+	rcu_read_lock();
+	share = READ_ONCE(synx_interops.share_handle_status);
+	if (IS_ERR_OR_NULL(params->new_h_synx) || !share)
 		ret = -EINVAL;
 	else
-		ret = synx_interops.share_handle_status(params, handle, &signal_status);
+		ret = share(params, handle, &signal_status);
+	rcu_read_unlock();
 	if (ret || signal_status == SYNX_STATE_INVALID) {
 		hw_fence_destroy_refcount(hw_fence_drv_data, handle, HW_FENCE_FCTL_REFCOUNT);
 		return ret ?: -EINVAL;
@@ -331,9 +335,11 @@ int synx_hwfence_init_interops(struct synx_hwfence_interops *synx_ops,
 		return -EINVAL;
 	}
 
-	synx_interops.share_handle_status = synx_ops->share_handle_status;
-	synx_interops.get_fence = synx_ops->get_fence;
-	synx_interops.notify_recover = synx_ops->notify_recover;
+	WRITE_ONCE(synx_interops.share_handle_status, synx_ops->share_handle_status);
+	WRITE_ONCE(synx_interops.get_fence, synx_ops->get_fence);
+	WRITE_ONCE(synx_interops.notify_recover, synx_ops->notify_recover);
+	if (!synx_ops->share_handle_status && !synx_ops->get_fence)
+		synchronize_rcu();
 	hwfence_ops->share_handle_status = hw_fence_interop_share_handle_status;
 	hwfence_ops->get_fence = hw_fence_interop_get_fence;
 
