@@ -347,18 +347,21 @@ static void qcom_q6v5_crash_handler_work(struct work_struct *work)
 
 static inline void qcom_q6v5_conditional_recovery(struct qcom_q6v5 *q6v5, const char *msg)
 {
+	struct q6v5_ssr_reasons *reasons = q6v5_get_reasons(q6v5);
 	struct string_node *cur;
 
-	if (q6v5->rproc->recovery_disabled) {
-		list_for_each_entry(cur, &q6v5->always_ssr_reasons->list, list) {
-			if (!strcmp(cur->str, msg) || glob_match(cur->str, msg)) {
-				q6v5->rproc->recovery_disabled = false;
-				q6v5->always_ssr = true;
-				return;
-			}
+	if (!q6v5->rproc->recovery_disabled)
+		return;
+
+	mutex_lock(&reasons->lock);
+	list_for_each_entry(cur, &reasons->head.list, list) {
+		if (!strcmp(cur->str, msg) || glob_match(cur->str, msg)) {
+			q6v5->rproc->recovery_disabled = false;
+			q6v5->always_ssr = true;
+			break;
 		}
-		dev_info(q6v5->dev, "Crash message not matched, crashing device!\n");
 	}
+	mutex_unlock(&reasons->lock);
 }
 
 static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
@@ -798,6 +801,11 @@ int ping_subsystem_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev)
 }
 EXPORT_SYMBOL_GPL(ping_subsystem_init);
 
+static void q6v5_release_reasons(void *data)
+{
+	q6v5_clear_reasons(data);
+}
+
 /**
  * qcom_q6v5_init() - initializer of the q6v5 common struct
  * @q6v5:	handle to be initialized
@@ -814,6 +822,7 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 		   unsigned int smem_host_id, const char *load_state, bool early_boot,
 		   void (*handover)(struct qcom_q6v5 *q6v5))
 {
+	struct q6v5_ssr_reasons *reasons;
 	int ret;
 
 	q6v5->rproc = rproc;
@@ -827,6 +836,16 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 
 	init_completion(&q6v5->start_done);
 	init_completion(&q6v5->stop_done);
+	reasons = devm_kzalloc(q6v5->dev, sizeof(*reasons), GFP_KERNEL);
+	if (!reasons)
+		return -ENOMEM;
+	mutex_init(&reasons->lock);
+	INIT_LIST_HEAD(&reasons->head.list);
+	q6v5->always_ssr_reasons = &reasons->head;
+	ret = devm_add_action_or_reset(q6v5->dev, q6v5_release_reasons, reasons);
+	if (ret)
+		return ret;
+
 	q6v5->ws = wakeup_source_register(q6v5->dev, "remoteproc SSR wake lock");
 	if (!q6v5->ws) {
 		dev_err(&pdev->dev, "failed to allocate wakeup source\n");

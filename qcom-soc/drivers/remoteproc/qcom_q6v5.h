@@ -4,6 +4,8 @@
 #define __QCOM_Q6V5_H__
 
 #include <linux/kernel.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
 #include <linux/completion.h>
 #include <linux/soc/qcom/qcom_aoss.h>
 
@@ -19,6 +21,24 @@ struct string_node {
 	struct list_head list;
 	char str[];
 };
+
+/* Keep the original list head pointer in the exported Q6V5 layout. */
+struct q6v5_ssr_reasons {
+	struct mutex lock;
+	struct string_node head;
+};
+
+static inline void q6v5_clear_reasons(struct q6v5_ssr_reasons *reasons)
+{
+	struct string_node *node, *next;
+
+	mutex_lock(&reasons->lock);
+	list_for_each_entry_safe(node, next, &reasons->head.list, list) {
+		list_del(&node->list);
+		kfree(node);
+	}
+	mutex_unlock(&reasons->lock);
+}
 
 struct qcom_q6v5 {
 	struct device *dev;
@@ -70,6 +90,11 @@ struct qcom_q6v5 {
 	struct string_node *always_ssr_reasons;
 	struct wakeup_source *ws;
 };
+
+static inline struct q6v5_ssr_reasons *q6v5_get_reasons(struct qcom_q6v5 *q6v5)
+{
+	return container_of(q6v5->always_ssr_reasons, struct q6v5_ssr_reasons, head);
+}
 
 int ping_subsystem(struct qcom_q6v5 *q6v5);
 int ping_subsystem_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev);

@@ -11,6 +11,7 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/debugfs.h>
+#include <linux/seq_file.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
@@ -1773,105 +1774,77 @@ void qcom_rproc_update_recovery_status(struct rproc *rproc, bool enable, bool lo
 }
 EXPORT_SYMBOL_GPL(qcom_rproc_update_recovery_status);
 
-static ssize_t q6v5_read_debugfs(struct file *file, char __user *buf,
-				 size_t count, loff_t *ppos)
+static int q6v5_show_reasons(struct seq_file *seq, void *unused)
 {
-	struct qcom_q6v5 *q6v5 = file->private_data;
+	struct q6v5_ssr_reasons *reasons = seq->private;
 	struct string_node *node;
-	char *kbuf;
-	ssize_t len = 0;
-	size_t buf_size = count;
-	ssize_t ret = 0;
 
-	kbuf = kmalloc(buf_size, GFP_KERNEL);
-	if (!kbuf)
-		return -ENOMEM;
+	mutex_lock(&reasons->lock);
+	list_for_each_entry(node, &reasons->head.list, list)
+		seq_printf(seq, "%s\n", node->str);
+	mutex_unlock(&reasons->lock);
+	return 0;
+}
 
-	list_for_each_entry(node, &q6v5->always_ssr_reasons->list, list) {
-		len += snprintf(kbuf + len, buf_size - len, "%s\n", node->str);
-		if (len >= buf_size)
-			break;
-	}
-	ret = len;
-
-	if (*ppos >= len) {
-		ret = 0;
-		goto free_kbuf;
-	}
-
-	if (simple_read_from_buffer(buf, len, ppos, kbuf, buf_size) < 0) {
-		ret = -EFAULT;
-		goto free_kbuf;
-	}
-
-free_kbuf:
-	kfree(kbuf);
-
-	return ret;
+static int q6v5_open_debugfs(struct inode *inode, struct file *file)
+{
+	return single_open(file, q6v5_show_reasons, inode->i_private);
 }
 
 static ssize_t q6v5_write_debugfs(struct file *file, const char __user *buf,
 				  size_t count, loff_t *ppos)
 {
-	struct qcom_q6v5 *q6v5 = file->private_data;
+	struct seq_file *seq = file->private_data;
+	struct q6v5_ssr_reasons *reasons = seq->private;
 	struct string_node *node;
-	struct string_node *next;
-	size_t trimmed_count = count;
+	size_t len = count;
 
-	node = kmalloc(sizeof(*node) + count + 1, GFP_KERNEL);
+	if (!count)
+		return 0;
+	if (count > PAGE_SIZE)
+		return -E2BIG;
+
+	node = kmalloc(struct_size(node, str, count + 1), GFP_KERNEL);
 	if (!node)
 		return -ENOMEM;
-
 	if (copy_from_user(node->str, buf, count)) {
 		kfree(node);
 		return -EFAULT;
 	}
 
-	list_add(&node->list, &q6v5->always_ssr_reasons->list);
-
-	if ('\n' == *(node->str + count - 1)) {
-		*(node->str + count - 1) = '\0';
-		trimmed_count--;
+	if (node->str[len - 1] == '\n')
+		len--;
+	if (memchr(node->str, '\0', len)) {
+		kfree(node);
+		return -EINVAL;
+	}
+	node->str[len] = '\0';
+	if (!len) {
+		kfree(node);
+		q6v5_clear_reasons(reasons);
+		return count;
 	}
 
-	if (!trimmed_count) {
-		dev_info(q6v5->dev,
-			"Empty string entered, clearing always SSR list\n");
-		list_for_each_entry_safe(
-			node, next, &q6v5->always_ssr_reasons->list, list) {
-			list_del(&node->list);
-			kfree(node);
-		}
-	}
-
+	mutex_lock(&reasons->lock);
+	list_add(&node->list, &reasons->head.list);
+	mutex_unlock(&reasons->lock);
 	return count;
 }
 
 static const struct file_operations q6v5_debugfs_ops = {
-	.read = q6v5_read_debugfs,
+	.owner = THIS_MODULE,
+	.open = q6v5_open_debugfs,
+	.read = seq_read,
 	.write = q6v5_write_debugfs,
-	.open = simple_open,
+	.llseek = seq_lseek,
+	.release = single_release,
 };
 
-static int q6v5_debugfs_init(struct qcom_q6v5 *q6v5)
+static void q6v5_debugfs_init(struct qcom_q6v5 *q6v5)
 {
-	struct dentry *dentry;
-	char head_string[] = "";
-	size_t len = strlen(head_string) + 1;
-
-	dentry = debugfs_create_file("ssr_reasons", 0644, q6v5->rproc->dbg_dir,
-				     q6v5, &q6v5_debugfs_ops);
-	if (!dentry)
-		return -ENOMEM;
-
-	q6v5->always_ssr_reasons = kmalloc(sizeof(*q6v5->always_ssr_reasons) + len, GFP_KERNEL);
-	if (!q6v5->always_ssr_reasons)
-		return -ENOMEM;
-
-	strscpy(q6v5->always_ssr_reasons->str, head_string, len);
-	INIT_LIST_HEAD(&q6v5->always_ssr_reasons->list);
-
-	return 0;
+	if (!IS_ERR_OR_NULL(q6v5->rproc->dbg_dir))
+		debugfs_create_file("ssr_reasons", 0644, q6v5->rproc->dbg_dir,
+				    q6v5_get_reasons(q6v5), &q6v5_debugfs_ops);
 }
 
 static int adsp_probe(struct platform_device *pdev)
@@ -2054,10 +2027,7 @@ static int adsp_probe(struct platform_device *pdev)
 	if (ret)
 		goto destroy_minidump_dev;
 
-	ret = q6v5_debugfs_init(&adsp->q6v5);
-	if (ret)
-		goto delete_rproc;
-
+	q6v5_debugfs_init(&adsp->q6v5);
 
 	/*
 	 * Concurrent stores can happen on the same global variable with
@@ -2075,8 +2045,6 @@ static int adsp_probe(struct platform_device *pdev)
 
 	return 0;
 
-delete_rproc:
-	rproc_del(rproc);
 destroy_minidump_dev:
 	if (adsp->minidump_dev)
 		qcom_destroy_ramdump_device(adsp->minidump_dev);
