@@ -224,6 +224,9 @@ struct qcom_adsp {
 	unsigned int wake_bit;
 	unsigned int sleep_bit;
 	refcount_t current_users;
+	bool soccp_powered;
+	bool soccp_awake;
+	bool soccp_ready;
 	void __iomem *tcsr_addr;
 	void __iomem *spare_reg_addr;
 	bool check_status;
@@ -911,9 +914,6 @@ static int adsp_start(struct rproc *rproc)
 
 	trace_rproc_qcom_event(dev_name(adsp->dev), "adsp_start", "enter");
 
-	if (adsp->check_status)
-		refcount_set(&adsp->current_users, 0);
-
 	if (adsp->dma_phys_below_32b)
 		dev = adsp->dev;
 
@@ -1008,6 +1008,11 @@ static int adsp_start(struct rproc *rproc)
 
 	qcom_scm_pas_metadata_release(&adsp->pas_metadata, dev);
 
+	if (adsp->check_status) {
+		mutex_lock(&adsp->adsp_lock);
+		adsp->soccp_ready = true;
+		mutex_unlock(&adsp->adsp_lock);
+	}
 	adsp->q6v5.seq++;
 	goto exit_start;
 
@@ -1182,9 +1187,10 @@ static bool rproc_poll_handover(struct qcom_adsp *adsp)
 
 	do {
 		msleep(RPROC_HANDOVER_POLL_DELAY_MS);
-	} while (!adsp->q6v5.handover_issued && --retry_num);
+	} while (!smp_load_acquire(&adsp->q6v5.handover_issued) &&
+		 READ_ONCE(adsp->q6v5.running) && --retry_num);
 
-	return adsp->q6v5.handover_issued;
+	return smp_load_acquire(&adsp->q6v5.handover_issued);
 }
 
 static int bus_bw_init(struct qcom_adsp *adsp)
@@ -1214,166 +1220,160 @@ static int bus_bw_init(struct qcom_adsp *adsp)
 
 static int set_icc_bw(struct qcom_adsp *adsp, bool enable)
 {
+	u32 bw = adsp->rproc_ddr_set_icc_low_svs ? adsp->rproc_ddr_lowsvs_icc_bw : UINT_MAX;
+
+	return icc_set_bw(adsp->q6v5.path, enable ? bw : 0, enable ? bw : 0);
+}
+
+static void soccp_drop_power(struct qcom_adsp *adsp)
+{
+	if (!adsp->soccp_powered)
+		return;
+
+	clk_disable_unprepare(adsp->xo);
+	if (set_icc_bw(adsp, false))
+		dev_err(adsp->dev, "failed to release SOCCP bandwidth\n");
+	disable_regulators(adsp);
+	adsp->soccp_powered = false;
+	adsp->soccp_awake = false;
+}
+
+static int soccp_take_power(struct qcom_adsp *adsp)
+{
 	int ret;
-	u32 avg_bw, peak_bw;
 
-	avg_bw = enable
-			? adsp->rproc_ddr_set_icc_low_svs
-				? adsp->rproc_ddr_lowsvs_icc_bw
-				: UINT_MAX
-			: 0;
-	peak_bw = enable
-			? adsp->rproc_ddr_set_icc_low_svs
-				? adsp->rproc_ddr_lowsvs_icc_bw
-				: UINT_MAX
-			: 0;
+	ret = enable_regulators(adsp);
+	if (ret)
+		return ret;
 
-	ret = icc_set_bw(adsp->q6v5.path, avg_bw, peak_bw);
+	ret = set_icc_bw(adsp, true);
+	if (ret)
+		goto disable_regs;
 
+	ret = clk_prepare_enable(adsp->xo);
+	if (ret)
+		goto drop_bw;
+
+	adsp->soccp_powered = true;
+	return 0;
+
+drop_bw:
+	if (set_icc_bw(adsp, false))
+		dev_err(adsp->dev, "failed to release SOCCP bandwidth\n");
+disable_regs:
+	disable_regulators(adsp);
 	return ret;
 }
 
-/*
- * rproc_set_state: Request the SOCCP to change state
- *
- * Function to request the SOCCP to move to Running/Dormant.
- * Blocking API, where the MAX timeout is 5 seconds.
- *
- * state: 1 to set state to RUNNING (D3 to D0)
- *        0 to set state to SUSPEND (D0 to D3)
- *
- * return: 0 if status is set, else -ETIMEOUT
- */
+static int soccp_sleep(struct qcom_adsp *adsp)
+{
+	int ret;
+
+	ret = qcom_smem_state_update_bits(adsp->sleep_state, SOCCP_STATE_MASK,
+					  BIT(adsp->sleep_bit));
+	if (ret)
+		return ret;
+
+	adsp->soccp_awake = false;
+	ret = rproc_config_check(adsp, SOCCP_D3, adsp->tcsr_addr);
+	if (ret) {
+		if (qcom_smem_state_update_bits(adsp->sleep_state, SOCCP_STATE_MASK, 0))
+			dev_err(adsp->dev, "failed to clear SOCCP sleep request\n");
+		return ret;
+	}
+
+	soccp_drop_power(adsp);
+	return 0;
+}
+
+static int soccp_wake(struct qcom_adsp *adsp)
+{
+	bool powered = adsp->soccp_powered;
+	int ret;
+
+	if (!powered) {
+		ret = soccp_take_power(adsp);
+		if (ret)
+			return ret;
+	}
+
+	ret = qcom_smem_state_update_bits(adsp->wake_state, SOCCP_STATE_MASK,
+					  BIT(adsp->wake_bit));
+	if (ret) {
+		if (!powered)
+			soccp_drop_power(adsp);
+		return ret;
+	}
+
+	ret = rproc_config_check(adsp, SOCCP_D0 | SOCCP_D1, adsp->tcsr_addr);
+	if (!ret)
+		ret = rproc_config_check(adsp, SPARE_REG_SOCCP_D0, adsp->spare_reg_addr);
+	if (ret) {
+		if (qcom_smem_state_update_bits(adsp->wake_state, SOCCP_STATE_MASK, 0))
+			dev_err(adsp->dev, "failed to clear SOCCP wake request\n");
+
+		/* Keep one power vote if a timed-out transition cannot be reversed. */
+		if (!refcount_read(&adsp->current_users) && soccp_sleep(adsp))
+			dev_err(adsp->dev, "SOCCP sleep rollback unconfirmed\n");
+		return ret;
+	}
+
+	adsp->soccp_awake = true;
+	return 0;
+}
+
 int rproc_set_state(struct rproc *rproc, bool state)
 {
+	struct qcom_adsp *adsp = adsp_from_rproc(rproc);
+	unsigned int users;
 	int ret = 0;
-	int users;
-	struct qcom_adsp *adsp;
 
-	adsp = adsp_from_rproc(rproc);
 	if (!adsp || !adsp->check_status)
 		return -EINVAL;
-
-	if (!adsp->q6v5.running) {
-		dev_err(adsp->dev, "rproc is not running\n");
+	if (!smp_load_acquire(&adsp->q6v5.running))
 		return -EINVAL;
-	} else if (!adsp->q6v5.handover_issued) {
-		dev_err(adsp->dev, "rproc is running but handover is not received\n");
-		if (!rproc_poll_handover(adsp)) {
-			dev_err(adsp->dev, "retry for handover timedout\n");
-			return -EINVAL;
-		}
-	}
+	if (!smp_load_acquire(&adsp->q6v5.handover_issued) && !rproc_poll_handover(adsp))
+		return -ETIMEDOUT;
 
 	mutex_lock(&adsp->adsp_lock);
+	if (!adsp->soccp_ready || !smp_load_acquire(&adsp->q6v5.running) ||
+	    !smp_load_acquire(&adsp->q6v5.handover_issued)) {
+		ret = -EBUSY;
+		goto out;
+	}
+
 	users = refcount_read(&adsp->current_users);
 	if (state) {
-		if (users >= 1) {
-			refcount_inc(&adsp->current_users);
-			ret = 0;
-			goto soccp_out;
-		}
-
-		ret = enable_regulators(adsp);
-		if (ret) {
-			dev_err(adsp->dev, "failed to enable regulators\n");
-			goto soccp_out;
-		}
-
-		ret = set_icc_bw(adsp, true);
-		if (ret < 0) {
-			dev_err(adsp->q6v5.dev, "failed to set bandwidth request\n");
-			goto soccp_out;
-		}
-
-		ret = clk_prepare_enable(adsp->xo);
-		if (ret) {
-			dev_err(adsp->dev, "failed to enable clks\n");
-			goto soccp_out;
-		}
-
-		ret = qcom_smem_state_update_bits(adsp->wake_state,
-					    SOCCP_STATE_MASK,
-					    BIT(adsp->wake_bit));
-		if (ret) {
-			dev_err(adsp->dev, "failed to update smem bits for D3 to D0\n");
-			goto soccp_out;
-		}
-
-		ret = rproc_config_check(adsp, SOCCP_D0 | SOCCP_D1, adsp->tcsr_addr);
-		if (ret) {
-			dev_err(adsp->dev, "%s requested D3->D0: soccp failed to update tcsr val=%d\n",
-				current->comm, readl(adsp->tcsr_addr));
-			goto soccp_out;
-		}
-
-		ret = rproc_config_check(adsp, SPARE_REG_SOCCP_D0, adsp->spare_reg_addr);
-		if (ret) {
-			ret = qcom_smem_state_update_bits(adsp->wake_state,
-						    SOCCP_STATE_MASK,
-						    !BIT(adsp->wake_bit));
+		if (!adsp->soccp_awake) {
+			ret = soccp_wake(adsp);
 			if (ret)
-				dev_err(adsp->dev, "failed to clear smem bits after a failed D0 request\n");
-
-			dev_err(adsp->dev, "%s requested D3->D0: soccp failed to update spare reg val=%d\n",
-				current->comm, readl(adsp->spare_reg_addr));
-
-			goto soccp_out;
+				goto out;
 		}
 
-		refcount_set(&adsp->current_users, 1);
-	} else {
-		if (users > 1) {
-			refcount_dec(&adsp->current_users);
-			ret = 0;
-			goto soccp_out;
-		} else if (users == 1) {
-			ret = qcom_smem_state_update_bits(adsp->sleep_state,
-					    SOCCP_STATE_MASK,
-					    BIT(adsp->sleep_bit));
-			if (ret) {
-				dev_err(adsp->dev, "failed to update smem bits for D0 to D3\n");
-				goto soccp_out;
-			}
-
-			ret = rproc_config_check(adsp, SOCCP_D3, adsp->tcsr_addr);
-			if (ret) {
-				ret = qcom_smem_state_update_bits(adsp->sleep_state,
-						    SOCCP_STATE_MASK,
-						    !BIT(adsp->sleep_bit));
-				if (ret)
-					dev_err(adsp->dev, "failed to clear smem bits after a failed D3 request\n");
-				dev_err(adsp->dev, "%s requested D0->D3 failed: TCSR value:%d\n",
-					current->comm, readl(adsp->tcsr_addr));
-				goto soccp_out;
-			}
-
-			ret = set_icc_bw(adsp, false);
-			if (ret < 0) {
-				dev_err(adsp->q6v5.dev, "failed to set bandwidth request\n");
-				goto soccp_out;
-			}
-
-			disable_regulators(adsp);
-			clk_disable_unprepare(adsp->xo);
-
+		if (users)
+			refcount_inc(&adsp->current_users);
+		else
+			refcount_set(&adsp->current_users, 1);
+	} else if (users > 1) {
+		refcount_dec(&adsp->current_users);
+	} else if (adsp->soccp_powered) {
+		ret = soccp_sleep(adsp);
+		if (!ret)
 			refcount_set(&adsp->current_users, 0);
-		}
 	}
 
-soccp_out:
-	if (ret && (adsp->rproc->state != RPROC_RUNNING)) {
-		dev_err(adsp->dev, "SOCCP has crashed while processing a D transition req by %s\n",
-			current->comm);
+out:
+	if (ret && !READ_ONCE(adsp->q6v5.running))
 		ret = -EBUSY;
-	}
-
 	mutex_unlock(&adsp->adsp_lock);
-
 	return ret;
 }
 EXPORT_SYMBOL_GPL(rproc_set_state);
 #else
+static inline void soccp_drop_power(struct qcom_adsp *adsp)
+{
+}
+
 static inline int bus_bw_init(struct qcom_adsp *adsp)
 {
 	return 0;
@@ -1445,6 +1445,12 @@ static int adsp_stop(struct rproc *rproc)
 
 	trace_rproc_qcom_event(dev_name(adsp->dev), "adsp_stop", "enter");
 
+	if (adsp->check_status) {
+		mutex_lock(&adsp->adsp_lock);
+		adsp->soccp_ready = false;
+		mutex_unlock(&adsp->adsp_lock);
+	}
+
 	ret = qcom_q6v5_request_stop(&adsp->q6v5, adsp->sysmon);
 	if (ret)
 		dev_err(adsp->dev, "stop acknowledgement failed: %d\n", ret);
@@ -1452,6 +1458,12 @@ static int adsp_stop(struct rproc *rproc)
 	qcom_q6v5_pas_set_bw(&adsp->q6v5, UINT_MAX, UINT_MAX);
 	adsp_shutdown_firmware(adsp);
 	adsp_shutdown_dtb(adsp);
+	if (adsp->check_status) {
+		mutex_lock(&adsp->adsp_lock);
+		soccp_drop_power(adsp);
+		refcount_set(&adsp->current_users, 0);
+		mutex_unlock(&adsp->adsp_lock);
+	}
 	ret = 0;
 
 	qcom_q6v5_pas_set_bw(&adsp->q6v5, 0, 0);
