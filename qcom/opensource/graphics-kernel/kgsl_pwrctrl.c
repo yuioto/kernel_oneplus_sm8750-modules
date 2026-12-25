@@ -1368,7 +1368,7 @@ static int kgsl_genpd_disable_wait(struct device *dev, u32 timeout)
 	}
 }
 
-int kgsl_regulator_disable_wait(struct regulator *reg, u32 timeout)
+static int kgsl_regulator_disable_wait(struct regulator *reg, u32 timeout)
 {
 	ktime_t tout = ktime_add_us(ktime_get(), timeout * USEC_PER_MSEC);
 	int ret;
@@ -1511,28 +1511,54 @@ static int enable_gdscs(struct kgsl_device *device)
 	return 0;
 }
 
+static void kgsl_detach_cx(void *data)
+{
+	struct kgsl_pwrctrl *pwr = data;
+
+	if (pwr->gmu_cx_pd && pwr->gmu_cx_pd != pwr->cx_pd)
+		dev_pm_domain_detach(pwr->gmu_cx_pd, false);
+	dev_pm_domain_detach(pwr->cx_pd, false);
+	pwr->gmu_cx_pd = NULL;
+	pwr->cx_pd = NULL;
+}
+
+static void kgsl_detach_gx(void *data)
+{
+	struct kgsl_pwrctrl *pwr = data;
+
+	dev_pm_domain_detach(pwr->gx_pd, false);
+	pwr->gx_pd = NULL;
+}
+
 static int kgsl_pwrctrl_probe_cx_gdsc(struct kgsl_device *device, struct platform_device *pdev)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+
+	if (pwr->cx_pd || pwr->cx_regulator)
+		return 0;
 
 	if (of_property_read_bool(pdev->dev.of_node, "power-domains")) {
 		/* Get virtual device handle for CX GDSC to control it */
 		struct device *cx_pd = dev_pm_domain_attach_by_name(&pdev->dev, "cx");
 
-		if (IS_ERR_OR_NULL(cx_pd)) {
-			dev_err_probe(&pdev->dev, PTR_ERR(cx_pd),
-					"Failed to attach cx power domain\n");
-			return IS_ERR(cx_pd) ? PTR_ERR(cx_pd) : -EINVAL;
-		}
+		if (IS_ERR_OR_NULL(cx_pd))
+			return dev_err_probe(&pdev->dev, cx_pd ? PTR_ERR(cx_pd) : -EINVAL,
+					     "Failed to attach cx power domain\n");
 		pwr->cx_pd = cx_pd;
 
-		pwr->gmu_cx_pd = dev_pm_domain_attach_by_name(&pdev->dev, "gmu_cx");
-		if (IS_ERR_OR_NULL(pwr->gmu_cx_pd)) {
-			dev_err(device->dev,
-				"Failed to attach GMU cx power domain, falling back to cx pd\n");
-			/* Fallback to cx pd voting if gmu_cx pd is unavailable */
-			pwr->gmu_cx_pd = cx_pd;
+		pwr->gmu_cx_pd = cx_pd;
+		if (of_property_match_string(pdev->dev.of_node, "power-domain-names",
+					     "gmu_cx") >= 0) {
+			struct device *gmu = dev_pm_domain_attach_by_name(&pdev->dev, "gmu_cx");
+
+			if (IS_ERR_OR_NULL(gmu)) {
+				kgsl_detach_cx(pwr);
+				return dev_err_probe(&pdev->dev, gmu ? PTR_ERR(gmu) : -EINVAL,
+						     "Failed to attach GMU CX domain\n");
+			}
+			pwr->gmu_cx_pd = gmu;
 		}
+		return devm_add_action_or_reset(&pdev->dev, kgsl_detach_cx, pwr);
 	} else {
 		struct regulator *cx_regulator = devm_regulator_get(&pdev->dev, "vddcx");
 
@@ -1551,17 +1577,19 @@ static int kgsl_pwrctrl_probe_gx_gdsc(struct kgsl_device *device, struct platfor
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
+	if (pwr->gx_pd || pwr->gx_regulator)
+		return 0;
+
 	if (of_property_read_bool(pdev->dev.of_node, "power-domains")) {
 		/* Get virtual device handle for GX GDSC to control it */
 		struct device *gx_pd = dev_pm_domain_attach_by_name(&pdev->dev, "gx");
 
-		if (IS_ERR_OR_NULL(gx_pd)) {
-			dev_err_probe(&pdev->dev, PTR_ERR(gx_pd),
-					"Failed to attach gx power domain\n");
-			return IS_ERR(gx_pd) ? PTR_ERR(gx_pd) : -EINVAL;
-		}
+		if (IS_ERR_OR_NULL(gx_pd))
+			return dev_err_probe(&pdev->dev, gx_pd ? PTR_ERR(gx_pd) : -EINVAL,
+					     "Failed to attach gx power domain\n");
 		pwr->gx_pd = gx_pd;
 		dev_pm_syscore_device(pwr->gx_pd, true);
+		return devm_add_action_or_reset(&pdev->dev, kgsl_detach_gx, pwr);
 	} else {
 		struct regulator *gx_regulator = devm_regulator_get(&pdev->dev, "vdd");
 
@@ -1578,33 +1606,13 @@ static int kgsl_pwrctrl_probe_gx_gdsc(struct kgsl_device *device, struct platfor
 
 int kgsl_pwrctrl_probe_gdscs(struct kgsl_device *device, struct platform_device *pdev)
 {
-	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	int ret;
 
 	ret = kgsl_pwrctrl_probe_cx_gdsc(device, pdev);
 	if (ret)
 		return ret;
 
-	ret = kgsl_pwrctrl_probe_gx_gdsc(device, pdev);
-	if (!ret)
-		return ret;
-
-	/* Detach pm domains during failure */
-	if (pwr->gmu_cx_pd && (pwr->gmu_cx_pd != pwr->cx_pd))
-		dev_pm_domain_detach(pwr->gmu_cx_pd, false);
-
-	if (pwr->cx_pd)
-		dev_pm_domain_detach(pwr->cx_pd, false);
-
-	pwr->gmu_cx_pd = NULL;
-	pwr->cx_pd = NULL;
-
-	if (pwr->cx_pd)
-		dev_pm_domain_detach(pwr->cx_pd, false);
-	
-	pwr->gmu_cx_pd = NULL;
-	pwr->cx_pd = NULL;
-	return ret;
+	return kgsl_pwrctrl_probe_gx_gdsc(device, pdev);
 }
 
 static int kgsl_cx_gdsc_event(struct notifier_block *nb,
@@ -2003,22 +2011,25 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	_isense_clk_set_rate(pwr, pwr->num_pwrlevels - 1);
 
 	if (of_property_read_bool(pdev->dev.of_node, "vddcx-supply") ||
-		(of_property_match_string(pdev->dev.of_node, "power-domain-names", "cx") >= 0))
-		kgsl_pwrctrl_probe_cx_gdsc(device, pdev);
+		(of_property_match_string(pdev->dev.of_node, "power-domain-names", "cx") >= 0)) {
+		result = kgsl_pwrctrl_probe_cx_gdsc(device, pdev);
+		if (result)
+			return result;
+	}
 
 	if (of_property_read_bool(pdev->dev.of_node, "vdd-supply") ||
-		(of_property_match_string(pdev->dev.of_node, "power-domain-names", "gx") >= 0))
-		kgsl_pwrctrl_probe_gx_gdsc(device, pdev);
+		(of_property_match_string(pdev->dev.of_node, "power-domain-names", "gx") >= 0)) {
+		result = kgsl_pwrctrl_probe_gx_gdsc(device, pdev);
+		if (result)
+			return result;
+	}
 
 	if (of_property_read_bool(pdev->dev.of_node, "vdd-parent-supply")) {
 		pwr->gx_regulator_parent = devm_regulator_get(&pdev->dev,
 				"vdd-parent");
-		if (IS_ERR(pwr->gx_regulator_parent)) {
-			dev_err(device->dev,
-				"Failed to get vdd-parent regulator:%ld\n",
-				PTR_ERR(pwr->gx_regulator_parent));
-			return -ENODEV;
-		}
+		if (IS_ERR(pwr->gx_regulator_parent))
+			return dev_err_probe(&pdev->dev, PTR_ERR(pwr->gx_regulator_parent),
+					     "Failed to get vdd-parent regulator\n");
 		if (of_property_read_u32(pdev->dev.of_node,
 					"vdd-parent-min-corner",
 					&pwr->gx_regulator_parent_min_corner)) {
@@ -2109,20 +2120,8 @@ void kgsl_pwrctrl_close(struct kgsl_device *device)
 
 	pm_runtime_disable(&device->pdev->dev);
 
-	if (pwr->gmu_cx_pd && (pwr->gmu_cx_pd != pwr->cx_pd))
-		dev_pm_domain_detach(pwr->gmu_cx_pd, false);
-
-	if (pwr->cx_pd) {
+	if (pwr->cx_pd)
 		dev_pm_genpd_remove_notifier(pwr->cx_pd);
-		dev_pm_domain_detach(pwr->cx_pd, false);
-	}
-
-	if (pwr->gx_pd)
-		dev_pm_domain_detach(pwr->gx_pd, false);
-
-	pwr->gmu_cx_pd = NULL;
-	pwr->cx_pd = NULL;
-	pwr->gx_pd = NULL;
 }
 
 void kgsl_idle_check(struct work_struct *work)

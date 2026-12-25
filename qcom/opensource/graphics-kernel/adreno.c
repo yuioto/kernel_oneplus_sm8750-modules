@@ -1527,7 +1527,11 @@ int adreno_device_probe(struct platform_device *pdev,
 	 */
 	if (device->pwrctrl.gx_pd || device->pwrctrl.gmu_cx_pd) {
 		adreno_dev->pm_nb.notifier_call = adreno_pm_notifier;
-		register_pm_notifier(&adreno_dev->pm_nb);
+		status = register_pm_notifier(&adreno_dev->pm_nb);
+		if (status) {
+			adreno_dev->pm_nb.notifier_call = NULL;
+			dev_warn(dev, "Cannot register GPU suspend notifier: %d\n", status);
+		}
 	}
 
 	kgsl_qcom_va_md_register(device);
@@ -1551,6 +1555,7 @@ err_bus_close:
 
 err:
 	device->pdev = NULL;
+	dev_set_drvdata(dev, NULL);
 	dev_err_probe(&pdev->dev, status, "adreno device probe failed\n");
 	return status;
 }
@@ -1606,6 +1611,11 @@ static void adreno_unbind(struct device *dev)
 	adreno_dev = ADRENO_DEVICE(device);
 	gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 
+	if (adreno_dev->pm_nb.notifier_call) {
+		unregister_pm_notifier(&adreno_dev->pm_nb);
+		adreno_dev->pm_nb.notifier_call = NULL;
+	}
+
 	trace_array_put(device->fence_trace_array);
 
 	if (gpudev->remove != NULL)
@@ -1638,6 +1648,7 @@ static void adreno_unbind(struct device *dev)
 
 	kgsl_bus_close(device);
 	device->pdev = NULL;
+	dev_set_drvdata(dev, NULL);
 
 	if (device->num_l3_pwrlevels != 0)
 		qcom_dcvs_unregister_voter(KGSL_L3_DEVICE, DCVS_L3,
