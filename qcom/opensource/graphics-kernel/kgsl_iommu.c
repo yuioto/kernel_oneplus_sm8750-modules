@@ -1363,21 +1363,26 @@ static u64 kgsl_iommu_get_ttbr0(struct kgsl_pagetable *pagetable)
 }
 
 /* Set TTBR0 for the given context with the specific configuration */
-static void kgsl_iommu_set_ttbr0(struct kgsl_iommu_context *context,
+static int kgsl_iommu_set_ttbr0(struct kgsl_iommu_context *context,
 		struct kgsl_mmu *mmu, const struct io_pgtable_cfg *pgtbl_cfg)
 {
 	struct adreno_smmu_priv *adreno_smmu;
+	int ret;
 
-	/* Quietly return if the context doesn't have a domain */
-	if (!context->domain)
-		return;
+	if (!context->domain || context->ttbr0_enabled == !!pgtbl_cfg)
+		return 0;
 
 	adreno_smmu = dev_get_drvdata(&context->pdev->dev);
+	if (!adreno_smmu || !adreno_smmu->cookie || !adreno_smmu->set_ttbr0_cfg)
+		return -ENODEV;
 
 	/* Enable CX and clocks before we call into SMMU to setup registers */
 	kgsl_iommu_enable_clk(mmu);
-	adreno_smmu->set_ttbr0_cfg(adreno_smmu->cookie, pgtbl_cfg);
+	ret = adreno_smmu->set_ttbr0_cfg(adreno_smmu->cookie, pgtbl_cfg);
 	kgsl_iommu_disable_clk(mmu);
+	if (!ret)
+		context->ttbr0_enabled = !!pgtbl_cfg;
+	return ret;
 }
 
 static int kgsl_iommu_get_context_bank(struct kgsl_pagetable *pt, struct kgsl_context *context)
@@ -1488,10 +1493,12 @@ static int kgsl_iopgtbl_alloc(struct kgsl_iommu_context *ctx, struct kgsl_iommu_
 {
 	struct adreno_smmu_priv *adreno_smmu = dev_get_drvdata(&ctx->pdev->dev);
 	const struct io_pgtable_cfg *cfg = NULL;
-	void *domain = (void *)adreno_smmu->cookie;
+	void *domain;
 
-	if (adreno_smmu->cookie)
-		cfg = adreno_smmu->get_ttbr1_cfg(adreno_smmu->cookie);
+	if (!adreno_smmu || !adreno_smmu->cookie || !adreno_smmu->get_ttbr1_cfg)
+		return -ENODEV;
+	domain = (void *)adreno_smmu->cookie;
+	cfg = adreno_smmu->get_ttbr1_cfg(domain);
 	if (!cfg)
 		return -ENODEV;
 
@@ -1681,26 +1688,38 @@ static struct kgsl_pagetable *kgsl_iommu_getpagetable(struct kgsl_mmu *mmu,
 	return pt;
 }
 
+static void kgsl_iommu_put_context(struct kgsl_iommu_context *context)
+{
+	if (context->domain) {
+		iommu_domain_free(context->domain);
+		context->domain = NULL;
+	}
+	if (context->pdev) {
+		if (dev_get_drvdata(&context->pdev->dev) == &context->adreno_smmu)
+			dev_set_drvdata(&context->pdev->dev, NULL);
+		platform_device_put(context->pdev);
+		context->pdev = NULL;
+	}
+	context->ttbr0_enabled = false;
+	context->cb_num = -1;
+}
+
 static void kgsl_iommu_detach_context(struct kgsl_iommu_context *context)
 {
-	if (!context->domain)
-		return;
-
-	iommu_detach_device(context->domain, &context->pdev->dev);
-	iommu_domain_free(context->domain);
-
-	context->domain = NULL;
-
-	platform_device_put(context->pdev);
-
-	context->pdev = NULL;
+	if (context->domain)
+		iommu_detach_device(context->domain, &context->pdev->dev);
+	kgsl_iommu_put_context(context);
 }
 
 static void kgsl_iommu_close(struct kgsl_mmu *mmu)
 {
 	struct kgsl_iommu *iommu = &mmu->iommu;
 
-	/* First put away the default pagetables */
+	/* Stop translation before the page tables can be released. */
+	if (test_bit(KGSL_MMU_IOPGTABLE, &mmu->features)) {
+		kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, NULL);
+		kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, NULL);
+	}
 	kgsl_mmu_putpagetable(mmu->defaultpagetable);
 
 	kgsl_mmu_putpagetable(mmu->securepagetable);
@@ -1714,9 +1733,6 @@ static void kgsl_iommu_close(struct kgsl_mmu *mmu)
 	mmu->defaultpagetable = NULL;
 	mmu->securepagetable = NULL;
 
-	kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, NULL);
-	kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, NULL);
-
 	/* Next, detach the context banks */
 	kgsl_iommu_detach_context(&iommu->user_context);
 	kgsl_iommu_detach_context(&iommu->lpac_context);
@@ -1724,6 +1740,11 @@ static void kgsl_iommu_close(struct kgsl_mmu *mmu)
 
 	kgsl_free_secure_page(kgsl_secure_guard_page);
 	kgsl_secure_guard_page = NULL;
+
+	if (kgsl_vbo_zero_page) {
+		__free_page(kgsl_vbo_zero_page);
+		kgsl_vbo_zero_page = NULL;
+	}
 
 	if (kgsl_guard_page != NULL) {
 		__free_page(kgsl_guard_page);
@@ -2522,7 +2543,7 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
 		struct kgsl_iommu_context *context, const char *name,
 		iommu_fault_handler_t handler)
 {
-	struct device_node *node = of_find_node_by_name(parent, name);
+	struct device_node *node __free(device_node) = of_get_child_by_name(parent, name);
 	struct platform_device *pdev;
 	struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
 	int ret;
@@ -2531,11 +2552,13 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
 		return -ENOENT;
 
 	pdev = of_find_device_by_node(node);
+	if (!pdev)
+		return -EPROBE_DEFER;
 	ret = of_dma_configure(&pdev->dev, node, true);
-	of_node_put(node);
-
-	if (ret)
+	if (ret) {
+		platform_device_put(pdev);
 		return ret;
+	}
 
 	context->cb_num = -1;
 	context->name = name;
@@ -2551,7 +2574,7 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
 	if (IS_ERR(context->domain)) {
 		ret = PTR_ERR(context->domain);
 		context->domain = NULL;
-		return ret;
+		goto put_context;
 	}
 
 	qcom_iommu_set_fault_model(context->domain, QCOM_IOMMU_FAULT_MODEL_NON_FATAL);
@@ -2559,12 +2582,8 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
 	_enable_gpuhtw_llc(mmu, context->domain);
 
 	ret = iommu_attach_device(context->domain, &context->pdev->dev);
-	if (ret) {
-		/* FIXME: put back the device here? */
-		iommu_domain_free(context->domain);
-		context->domain = NULL;
-		return ret;
-	}
+	if (ret)
+		goto put_context;
 
 	iommu_set_fault_handler(context->domain, handler, mmu);
 
@@ -2576,13 +2595,11 @@ static int kgsl_iommu_setup_context(struct kgsl_mmu *mmu,
 	dev_err(&device->pdev->dev, "Couldn't get the context bank for %s: %d\n",
 		context->name, context->cb_num);
 
+	ret = context->cb_num;
 	iommu_detach_device(context->domain, &context->pdev->dev);
-	iommu_domain_free(context->domain);
-
-	/* FIXME: put back the device here? */
-	context->domain = NULL;
-
-	return context->cb_num;
+put_context:
+	kgsl_iommu_put_context(context);
+	return ret;
 }
 
 static int iommu_probe_user_context(struct kgsl_device *device,
@@ -2619,11 +2636,6 @@ static int iommu_probe_user_context(struct kgsl_device *device,
 	if ((ret < 0) && ADRENO_FEATURE(adreno_dev, ADRENO_LPAC))
 		goto err;
 
-	/*
-	 * FIXME: If adreno_smmu->cookie wasn't initialized then we can't do
-	 * IOPGTABLE
-	 */
-
 	/* Make the default pagetable */
 	mmu->defaultpagetable = kgsl_iommu_default_pagetable(mmu);
 	if (IS_ERR(mmu->defaultpagetable)) {
@@ -2638,13 +2650,17 @@ static int iommu_probe_user_context(struct kgsl_device *device,
 	pt = to_iommu_pt(mmu->defaultpagetable);
 
 	/* Enable TTBR0 on the default and LPAC contexts */
-	kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, &pt->info.cfg);
+	ret = kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, &pt->info.cfg);
+	if (ret)
+		goto err;
 
 	ret = kgsl_set_smmu_aperture(device, &iommu->user_context);
 	if (ret)
 		goto err;
 
-	kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, &pt->info.cfg);
+	ret = kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, &pt->info.cfg);
+	if (ret)
+		goto err;
 
 	ret = kgsl_set_smmu_lpac_aperture(device, &iommu->lpac_context);
 	if (ret < 0)
@@ -2653,7 +2669,11 @@ static int iommu_probe_user_context(struct kgsl_device *device,
 	return 0;
 
 err:
+	kgsl_iommu_set_ttbr0(&iommu->lpac_context, mmu, NULL);
+	kgsl_iommu_set_ttbr0(&iommu->user_context, mmu, NULL);
 	kgsl_mmu_putpagetable(mmu->defaultpagetable);
+	if (!IS_ERR_OR_NULL(mmu->defaultpagetable))
+		flush_workqueue(kgsl_driver.workqueue);
 	mmu->defaultpagetable = NULL;
 	kgsl_iommu_detach_context(&iommu->lpac_context);
 	kgsl_iommu_detach_context(&iommu->user_context);
@@ -2664,7 +2684,7 @@ err:
 static int iommu_probe_secure_context(struct kgsl_device *device,
 		struct device_node *parent)
 {
-	struct device_node *node;
+	struct device_node *node __free(device_node) = NULL;
 	struct platform_device *pdev;
 	int ret;
 	struct kgsl_iommu *iommu = KGSL_IOMMU(device);
@@ -2675,16 +2695,18 @@ static int iommu_probe_secure_context(struct kgsl_device *device,
 	if (!mmu->secured)
 		return -EPERM;
 
-	node = of_find_node_by_name(parent, "gfx3d_secure");
+	node = of_get_child_by_name(parent, "gfx3d_secure");
 	if (!node)
 		return -ENOENT;
 
 	pdev = of_find_device_by_node(node);
+	if (!pdev)
+		return -EPROBE_DEFER;
 	ret = of_dma_configure(&pdev->dev, node, true);
-	of_node_put(node);
-
-	if (ret)
+	if (ret) {
+		platform_device_put(pdev);
 		return ret;
+	}
 
 	context->cb_num = -1;
 	context->name = "gfx3d_secure";
@@ -2696,28 +2718,20 @@ static int iommu_probe_secure_context(struct kgsl_device *device,
 	if (IS_ERR(context->domain)) {
 		ret = PTR_ERR(context->domain);
 		context->domain = NULL;
-		return ret;
+		goto put_context;
 	}
 
 	ret = qcom_iommu_set_secure_vmid(context->domain, secure_vmid);
 	if (ret) {
 		dev_err(&device->pdev->dev, "Unable to set the secure VMID: %d\n", ret);
-		iommu_domain_free(context->domain);
-		context->domain = NULL;
-
-		/* FIXME: put away the device */
-		return ret;
+		goto put_context;
 	}
 
 	_enable_gpuhtw_llc(mmu, context->domain);
 
 	ret = iommu_attach_device(context->domain, &context->pdev->dev);
-	if (ret) {
-		iommu_domain_free(context->domain);
-		/* FIXME: Put way the device */
-		context->domain = NULL;
-		return ret;
-	}
+	if (ret)
+		goto put_context;
 
 	iommu_set_fault_handler(context->domain,
 		kgsl_iommu_secure_fault_handler, mmu);
@@ -2725,18 +2739,23 @@ static int iommu_probe_secure_context(struct kgsl_device *device,
 	context->cb_num = qcom_iommu_get_context_bank_nr(context->domain);
 
 	if (context->cb_num < 0) {
-		iommu_detach_device(context->domain, &context->pdev->dev);
-		iommu_domain_free(context->domain);
-		context->domain = NULL;
-		return context->cb_num;
+		ret = context->cb_num;
+		goto detach;
 	}
 
 	mmu->securepagetable = kgsl_iommu_secure_pagetable(mmu);
-
-	if (IS_ERR(mmu->securepagetable))
-		mmu->secured = false;
-
+	if (IS_ERR(mmu->securepagetable)) {
+		ret = PTR_ERR(mmu->securepagetable);
+		mmu->securepagetable = NULL;
+		goto detach;
+	}
 	return 0;
+
+detach:
+	iommu_detach_device(context->domain, &context->pdev->dev);
+put_context:
+	kgsl_iommu_put_context(context);
+	return ret;
 }
 
 static const char * const kgsl_iommu_clocks[] = {
@@ -2760,7 +2779,7 @@ static const struct kgsl_mmu_ops kgsl_iommu_ops;
 static void kgsl_iommu_check_config(struct kgsl_mmu *mmu,
 		struct device_node *parent)
 {
-	struct device_node *node = of_find_node_by_name(parent, "gfx3d_user");
+	struct device_node *node = of_get_child_by_name(parent, "gfx3d_user");
 	struct device_node *phandle;
 
 	if (!node)
@@ -2827,6 +2846,10 @@ int kgsl_iommu_bind(struct kgsl_device *device, struct platform_device *pdev)
 		struct clk *c;
 
 		c = devm_clk_get(&device->pdev->dev, kgsl_iommu_clocks[i]);
+		if (PTR_ERR_OR_ZERO(c) == -EPROBE_DEFER) {
+			ret = -EPROBE_DEFER;
+			goto err;
+		}
 		if (IS_ERR(c))
 			continue;
 
@@ -2843,6 +2866,10 @@ int kgsl_iommu_bind(struct kgsl_device *device, struct platform_device *pdev)
 	} else {
 		struct regulator *cx_regulator = devm_regulator_get(&pdev->dev, "vddcx");
 
+		if (PTR_ERR_OR_ZERO(cx_regulator) == -EPROBE_DEFER) {
+			ret = -EPROBE_DEFER;
+			goto err;
+		}
 		if (!IS_ERR(cx_regulator))
 			iommu->cx_regulator = cx_regulator;
 	}
@@ -2860,8 +2887,17 @@ int kgsl_iommu_bind(struct kgsl_device *device, struct platform_device *pdev)
 	if (ret)
 		goto err;
 
-	/* Probe the secure pagetable (this is optional) */
-	iommu_probe_secure_context(device, node);
+	/* Disable secure allocations if the optional context is unavailable. */
+	ret = iommu_probe_secure_context(device, node);
+	if (ret == -EPROBE_DEFER) {
+		kgsl_iommu_close(mmu);
+		return ret;
+	}
+	if (ret) {
+		if (mmu->secured)
+			dev_warn(&pdev->dev, "Secure GPU context unavailable: %d\n", ret);
+		mmu->secured = false;
+	}
 
 	/* Map any globals that might have been created early */
 	list_for_each_entry(md, &device->globals, node) {

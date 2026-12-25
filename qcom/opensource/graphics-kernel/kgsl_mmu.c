@@ -634,16 +634,16 @@ static int kgsl_mmu_bind(struct device *dev, struct device *master, void *data)
 {
 	struct kgsl_device *device = dev_get_drvdata(master);
 	struct kgsl_mmu *mmu = &device->mmu;
+	struct device_node *user __free(device_node) =
+		of_get_child_by_name(dev->of_node, "gfx3d_user");
 	int ret;
 
-	/*
-	 * Try to bind the IOMMU and if it doesn't exist for some reason
-	 * go for the NOMMU option instead
-	 */
 	ret = kgsl_iommu_bind(device, to_platform_device(dev));
 
 	if (!ret || ret == -EPROBE_DEFER)
 		return ret;
+	if (user)
+		return dev_err_probe(dev, ret, "Required GPU IOMMU setup failed\n");
 
 	mmu->mmu_ops = &kgsl_nommu_ops;
 	mmu->type = KGSL_MMU_TYPE_NONE;
