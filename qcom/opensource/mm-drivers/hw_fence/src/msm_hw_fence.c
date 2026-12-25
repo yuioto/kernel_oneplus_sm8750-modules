@@ -413,74 +413,77 @@ int msm_hw_fence_wait_update_v2(void *client_handle,
 	struct dma_fence **fence_list, u64 *handles, u64 *client_data_list, u32 num_fences,
 	bool create)
 {
-	struct msm_hw_fence_client *hw_fence_client;
-	struct dma_fence_array *array;
-	int i, j, destroy_ret, ret = 0;
-	enum hw_fence_client_data_id data_id;
+	struct hw_fence_driver_data *drv_data = hw_fence_drv_data;
+	struct msm_hw_fence_client *client = client_handle;
+	struct hw_fence_wait single = {}, *waits = &single;
+	u32 i;
+	int ret;
 
-	ret = hw_fence_check_valid_fctl(hw_fence_drv_data, client_handle);
+	ret = hw_fence_check_valid_fctl(drv_data, client);
 	if (ret)
 		return ret;
-
-	if (!fence_list || !*fence_list) {
-		HWFNC_ERR("Invalid data\n");
+	if (!fence_list || !num_fences)
 		return -EINVAL;
+	if (client->client_id >= 64)
+		return -ERANGE;
+	if (client_data_list && hw_fence_get_client_data_id(client->client_id_ext) >=
+	    HW_FENCE_MAX_CLIENTS_WITH_DATA)
+		return -EINVAL;
+
+	if (num_fences > 1) {
+		waits = kcalloc(num_fences, sizeof(*waits), GFP_ATOMIC);
+		if (!waits)
+			return -ENOMEM;
 	}
 
-	hw_fence_client = (struct msm_hw_fence_client *)client_handle;
-	data_id = hw_fence_get_client_data_id(hw_fence_client->client_id_ext);
-	if (client_data_list && data_id >= HW_FENCE_MAX_CLIENTS_WITH_DATA) {
-		HWFNC_ERR("Populating non-NULL client_data_list with invalid client_id_ext:%d\n",
-			hw_fence_client->client_id_ext);
-		return -EINVAL;
-	}
-
-	HWFNC_DBG_H("+\n");
-
-	/* Process all the list of fences */
 	for (i = 0; i < num_fences; i++) {
 		struct dma_fence *fence = fence_list[i];
-		u64 hash, client_data = 0;
+		struct dma_fence_array *array;
+		u64 data = client_data_list ? client_data_list[i] : 0;
 
-		if (client_data_list)
-			client_data = client_data_list[i];
-
-		/* Process a Fence-Array */
-		array = to_dma_fence_array(fence);
-		if (array) {
-			ret = hw_fence_process_fence_array(hw_fence_drv_data, hw_fence_client,
-				array, &hash, client_data);
-			if (ret) {
-				HWFNC_ERR("Failed to process FenceArray\n");
-				goto error;
-			}
-		} else {
-			/* Process individual Fence */
-			ret = hw_fence_process_fence(hw_fence_drv_data, hw_fence_client, fence,
-				&hash, client_data);
-			if (ret) {
-				HWFNC_ERR("Failed to process Fence\n");
-				goto error;
-			}
+		if (IS_ERR_OR_NULL(fence)) {
+			ret = -EINVAL;
+			goto rollback;
 		}
+		array = to_dma_fence_array(fence);
+		if (!create) {
+			/* Pin all existing entries before removing any wait bits. */
+			u64 key = array ? (u64)array : (u64)fence;
 
-		if (handles)
-			handles[i] = hash;
+			if (!msm_hw_fence_find(drv_data, client, key, fence->context,
+					       fence->seqno, &waits[i].hash))
+				ret = -ENOENT;
+		} else if (array) {
+			ret = hw_fence_process_fence_array(drv_data, client, array, &waits[i].hash,
+							   data);
+		} else {
+			ret = hw_fence_process_fence(drv_data, client, fence, &waits[i], data);
+		}
+		if (ret)
+			goto rollback;
 	}
 
-	HWFNC_DBG_H("-\n");
-
-	return 0;
-error:
-	for (j = 0; j < i; j++) {
-		destroy_ret = hw_fence_destroy_with_hash(hw_fence_drv_data, hw_fence_client,
-			handles[j]);
-		if (destroy_ret)
-			HWFNC_ERR("Failed decr fence ref ctx:%llu seq:%llu h:%llu idx:%d ret:%d\n",
-				fence_list[j] ? fence_list[j]->context : -1, fence_list[j] ?
-				fence_list[j]->seqno : -1, handles[j], j, destroy_ret);
+	for (i = 0; i < num_fences; i++) {
+		if (!create)
+			hw_fence_rollback_wait(drv_data, client, &waits[i]);
+		else if (handles)
+			handles[i] = waits[i].hash;
+		else
+			hw_fence_destroy_with_hash(drv_data, client, waits[i].hash);
 	}
+	goto out;
 
+rollback:
+	while (i) {
+		i--;
+		if (create)
+			hw_fence_rollback_wait(drv_data, client, &waits[i]);
+		else
+			hw_fence_destroy_with_hash(drv_data, client, waits[i].hash);
+	}
+out:
+	if (waits != &single)
+		kfree(waits);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(msm_hw_fence_wait_update_v2);
@@ -488,31 +491,8 @@ EXPORT_SYMBOL_GPL(msm_hw_fence_wait_update_v2);
 int msm_hw_fence_wait_update(void *client_handle,
 	struct dma_fence **fence_list, u32 num_fences, bool create)
 {
-	u64 handle;
-	int i, ret = 0;
-
-	for (i = 0; i < num_fences; i++) {
-		ret = msm_hw_fence_wait_update_v2(client_handle, &fence_list[i], &handle, NULL,
-			1, create);
-
-		if (ret) {
-			HWFNC_ERR("Failed reg for wait on fence ctx:%llu seq:%llu idx:%d ret:%d\n",
-				fence_list[i] ? fence_list[i]->context : -1,
-				fence_list[i] ? fence_list[i]->seqno : -1, i, ret);
-			return ret;
-		}
-
-		/* decrement reference on hw-fence acquired by msm_hw_fence_wait_update_v2 call */
-		ret = msm_hw_fence_destroy_with_handle(client_handle, handle);
-		if (ret) {
-			HWFNC_ERR("Failed decr fence ref ctx:%llu seq:%llu h:%llu idx:%d ret:%d\n",
-				fence_list[i] ? fence_list[i]->context : -1,
-				fence_list[i] ? fence_list[i]->seqno : -1, handle, i, ret);
-			return ret;
-		}
-	}
-
-	return ret;
+	return msm_hw_fence_wait_update_v2(client_handle, fence_list, NULL, NULL,
+					   num_fences, create);
 }
 EXPORT_SYMBOL_GPL(msm_hw_fence_wait_update);
 

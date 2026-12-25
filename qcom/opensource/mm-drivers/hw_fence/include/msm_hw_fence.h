@@ -403,7 +403,9 @@ int msm_hw_fence_destroy_with_handle(void *client_handle, u64 handle);
  *          hw-fence that was registered by the producer of the fence,
  *          otherwise, this API will return failure.
  * @handles: Optional pointer to an array of handles of 'fences'.
- *           If non-null, these handles are filled by the function.
+ *           On registration, release each returned reference with
+ *           msm_hw_fence_destroy_with_handle(). Cancellation removes
+ *           the wait without transferring or consuming caller references.
  *           This list must have the same size as 'fences' if present.
  * @client_data_list: Optional pointer to an array of u64 client_data
  *                    values for each fence in 'fences'.

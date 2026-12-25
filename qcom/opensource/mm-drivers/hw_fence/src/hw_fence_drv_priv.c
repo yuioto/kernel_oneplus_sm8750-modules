@@ -1896,111 +1896,94 @@ error_array:
 	return ret;
 }
 
-/**
- * Registers the hw-fence client for wait on a hw-fence and keeps a reference on that hw-fence.
- * The hw-fence must be explicitly dereferenced following this function, e.g. by client
- * synx_release call.
- * This function does not register the fence_allocator as a waiting client.
- *
- * Note: This is the only place where the hw-fence refcount is retained for the client to release.
- * In all other places, the HW Fence Driver releases the refcount held for processing.
- */
-int hw_fence_register_wait_client(struct hw_fence_driver_data *drv_data,
-		struct dma_fence *fence, struct msm_hw_fence_client *hw_fence_client, u64 context,
-		u64 seqno, u64 *hash, u64 client_data)
+/* Restore just this client's mask bit, then consume the temporary HLOS reference. */
+void hw_fence_rollback_wait(struct hw_fence_driver_data *drv_data,
+	struct msm_hw_fence_client *client, struct hw_fence_wait *wait)
 {
-	struct msm_hw_fence *hw_fence;
-	enum hw_fence_client_data_id data_id;
-	bool is_signaled = false;
-	int destroy_ret, ret = 0;
+	struct msm_hw_fence *hw = &drv_data->hw_fences_tbl[wait->hash];
+	enum hw_fence_client_data_id id = hw_fence_get_client_data_id(client->client_id_ext);
+	u64 bit = BIT_ULL(client->client_id);
 
-	if (hw_fence_client->client_id >= 64)
-		return -ERANGE;
-
-	if (client_data) {
-		data_id = hw_fence_get_client_data_id(hw_fence_client->client_id_ext);
-		if (data_id >= HW_FENCE_MAX_CLIENTS_WITH_DATA) {
-			HWFNC_ERR("Populating client_data:%llu with invalid client_id_ext:%d\n",
-				client_data, hw_fence_client->client_id);
-			return -EINVAL;
-		}
-	}
-
-	/* refcount from finding fence must be explicitly released outside this function call */
-	if (fence)
-		hw_fence = hw_fence_find_with_dma_fence(drv_data, hw_fence_client, fence, hash,
-			&is_signaled, true);
-	else
-		hw_fence = msm_hw_fence_find(drv_data, hw_fence_client, context, context, seqno,
-			hash);
-	if (!hw_fence) {
-		HWFNC_ERR("Cannot find fence!\n");
-		return -EINVAL;
-	}
-
-	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 1); /* lock */
-
-	/*
-	 * If a creating client calls synx_import, then an additional hlos refcount is taken and a
-	 * refcount is set for processing this fence in FenceCTL
-	 */
-	if (hw_fence->fence_allocator == hw_fence_client->client_id) {
-		hw_fence->refcount |= HW_FENCE_FCTL_REFCOUNT;
+	GLOBAL_ATOMIC_STORE(drv_data, &hw->lock, 1);
+	if (hw->fence_allocator == client->client_id) {
+		if (wait->added_control)
+			hw->refcount &= ~HW_FENCE_FCTL_REFCOUNT;
 	} else {
-		/* register client in the hw fence */
-		is_signaled = hw_fence->flags & MSM_HW_FENCE_FLAG_SIGNAL;
-		hw_fence->wait_client_mask |= BIT_ULL(hw_fence_client->client_id);
-		hw_fence->fence_wait_time = hw_fence_get_qtime(drv_data);
-		if (client_data)
-			hw_fence->client_data[data_id] = client_data;
+		if (wait->was_waiting)
+			hw->wait_client_mask |= bit;
+		else
+			hw->wait_client_mask &= ~bit;
+		if (id < HW_FENCE_MAX_CLIENTS_WITH_DATA)
+			hw->client_data[id] = wait->old_data;
 	}
+	hw_fence_put_and_unlock(drv_data, client->client_id, hw, wait->hash);
+}
 
-	/* update memory for the table update */
-	wmb();
+/* Each successful registration transfers one HLOS reference to the caller. */
+int hw_fence_register_wait_client(struct hw_fence_driver_data *drv_data,
+	struct dma_fence *fence, struct msm_hw_fence_client *client, u64 context,
+	u64 seqno, struct hw_fence_wait *wait, u64 client_data)
+{
+	enum hw_fence_client_data_id id = hw_fence_get_client_data_id(client->client_id_ext);
+	struct msm_hw_fence *hw;
+	bool signaled = false;
+	u32 error;
+	int ret;
 
-	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 0); /* unlock */
+	if (client->client_id >= 64)
+		return -ERANGE;
+	if (client_data && id >= HW_FENCE_MAX_CLIENTS_WITH_DATA)
+		return -EINVAL;
 
-	/* if hw fence already signaled, signal the client */
-	if (is_signaled) {
-		if (fence != NULL)
-			set_bit(MSM_HW_FENCE_FLAG_SIGNALED_BIT, &fence->flags);
-		ret = _fence_ctl_signal(drv_data, hw_fence_client, hw_fence, *hash, 0, client_data,
-			hw_fence->error, true);
-		if (ret) {
-			HWFNC_ERR("failed to signal client:%d for import signaled fence h:%llu\n",
-				hw_fence_client ? hw_fence_client->client_id : 0xff, *hash);
-			destroy_ret = hw_fence_destroy_with_hash(drv_data, hw_fence_client, *hash);
-			if (destroy_ret)
-				HWFNC_ERR("failed destroy ref for failed import client:%d h:%llu\n",
-					hw_fence_client ? hw_fence_client->client_id : 0xff, *hash);
+	if (fence)
+		hw = hw_fence_find_with_dma_fence(drv_data, client, fence, &wait->hash,
+						  &signaled, true);
+	else
+		hw = msm_hw_fence_find(drv_data, client, context, context, seqno, &wait->hash);
+	if (!hw)
+		return -EINVAL;
+
+	GLOBAL_ATOMIC_STORE(drv_data, &hw->lock, 1);
+	error = hw->error;
+	if (hw->fence_allocator == client->client_id) {
+		if (!(hw->flags & MSM_HW_FENCE_FLAG_SIGNAL) &&
+		    !(hw->refcount & HW_FENCE_FCTL_REFCOUNT)) {
+			wait->added_control = true;
+			hw->refcount |= HW_FENCE_FCTL_REFCOUNT;
+		}
+	} else {
+		signaled = hw->flags & MSM_HW_FENCE_FLAG_SIGNAL;
+		wait->was_waiting = hw->wait_client_mask & BIT_ULL(client->client_id);
+		hw->wait_client_mask |= BIT_ULL(client->client_id);
+		hw->fence_wait_time = hw_fence_get_qtime(drv_data);
+		if (id < HW_FENCE_MAX_CLIENTS_WITH_DATA) {
+			wait->old_data = hw->client_data[id];
+			hw->client_data[id] = client_data;
 		}
 	}
+	wmb();
+	GLOBAL_ATOMIC_STORE(drv_data, &hw->lock, 0);
 
+	if (!signaled)
+		return 0;
+
+	ret = _fence_ctl_signal(drv_data, client, hw, wait->hash, 0, client_data, error, true);
+	if (ret)
+		hw_fence_rollback_wait(drv_data, client, wait);
+	else if (fence)
+		set_bit(MSM_HW_FENCE_FLAG_SIGNALED_BIT, &fence->flags);
 	return ret;
 }
 
 int hw_fence_process_fence(struct hw_fence_driver_data *drv_data,
-	struct msm_hw_fence_client *hw_fence_client,
-	struct dma_fence *fence, u64 *hash, u64 client_data)
+	struct msm_hw_fence_client *hw_fence_client, struct dma_fence *fence,
+	struct hw_fence_wait *wait, u64 client_data)
 {
-	int ret = 0;
-
-	if (!drv_data || !hw_fence_client || !fence) {
-		HWFNC_ERR("Invalid Input!\n");
+	if (!test_bit(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags))
 		return -EINVAL;
-	}
-	/* fence must be hw-fence */
-	if (!test_bit(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags)) {
-		HWFNC_ERR("DMA Fence in is not a HW Fence flags:0x%lx\n", fence->flags);
-		return -EINVAL;
-	}
 
-	ret = hw_fence_register_wait_client(drv_data, fence, hw_fence_client, fence->context,
-		fence->seqno, hash, client_data);
-	if (ret)
-		HWFNC_ERR("Error registering for wait client:%d\n", hw_fence_client->client_id);
-
-	return ret;
+	return hw_fence_register_wait_client(drv_data, fence, hw_fence_client, fence->context,
+					      fence->seqno, wait, client_data);
 }
 
 static void _signal_all_wait_clients(struct hw_fence_driver_data *drv_data,

@@ -410,7 +410,7 @@ static ssize_t hw_fence_dbg_tx_and_signal_clients_wr(struct file *file,
 	context = client_info_src->dma_context;
 	while (READ_ONCE(drv_data->debugfs_data.create_hw_fences) && input_data--) {
 		u32 delay = READ_ONCE(drv_data->debugfs_data.hw_fence_sim_release_delay);
-		u64 wait_hash;
+		struct hw_fence_wait wait = {};
 
 		seqno = atomic64_fetch_inc(&client_info_src->seqno_cnt);
 		ret = hw_fence_create(drv_data, hw_fence_client, context, context, seqno, &hash);
@@ -418,14 +418,17 @@ static ssize_t hw_fence_dbg_tx_and_signal_clients_wr(struct file *file,
 			return ret;
 
 		ret = hw_fence_register_wait_client(drv_data, NULL, hw_fence_client_dst, context,
-						    seqno, &wait_hash, 0);
+						    seqno, &wait, 0);
 		if (!ret) {
 			ret = msm_hw_fence_update_txq(hw_fence_client, hash, 0, 0);
 			if (!ret) {
 				hw_fence_ipcc_trigger_signal(drv_data, tx_client, rx_client, signal_id);
 				usleep_range(delay, (unsigned long)delay + 5);
 			}
-			hw_fence_destroy_with_hash(drv_data, hw_fence_client_dst, wait_hash);
+			if (ret)
+				hw_fence_rollback_wait(drv_data, hw_fence_client_dst, &wait);
+			else
+				hw_fence_destroy_with_hash(drv_data, hw_fence_client_dst, wait.hash);
 		}
 		if (ret && !hw_fence_client->skip_fctl_ref)
 			hw_fence_destroy_refcount(drv_data, hash, HW_FENCE_FCTL_REFCOUNT);

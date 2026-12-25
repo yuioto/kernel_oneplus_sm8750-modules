@@ -662,12 +662,21 @@ int hw_fence_destroy(struct hw_fence_driver_data *drv_data,
 int hw_fence_destroy_with_hash(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *hw_fence_client, u64 hash);
 int hw_fence_destroy_refcount(struct hw_fence_driver_data *drv_data, u64 hash, u32 ref);
+struct hw_fence_wait {
+	u64 hash;
+	u64 old_data;
+	bool was_waiting;
+	bool added_control;
+};
+
+void hw_fence_rollback_wait(struct hw_fence_driver_data *drv_data,
+	struct msm_hw_fence_client *client, struct hw_fence_wait *wait);
 int hw_fence_process_fence_array(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *hw_fence_client,
 	struct dma_fence_array *array, u64 *hash_join_fence, u64 client_data);
 int hw_fence_process_fence(struct hw_fence_driver_data *drv_data,
-	struct msm_hw_fence_client *hw_fence_client, struct dma_fence *fence, u64 *hash,
-	u64 client_data);
+	struct msm_hw_fence_client *hw_fence_client, struct dma_fence *fence,
+	struct hw_fence_wait *wait, u64 client_data);
 int hw_fence_update_queue(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *hw_fence_client, u64 ctxt_id, u64 seqno, u64 hash,
 	u64 flags, u64 client_data, u32 error, int queue_type);
@@ -687,7 +696,7 @@ void hw_fence_get_queue_idx_ptrs(struct hw_fence_driver_data *drv_data, void *va
 	u32 **rd_idx_ptr, u32 **wr_idx_ptr, u32 **tx_wm_ptr);
 int hw_fence_register_wait_client(struct hw_fence_driver_data *drv_data,
 	struct dma_fence *fence, struct msm_hw_fence_client *hw_fence_client, u64 context,
-	u64 seqno, u64 *hash, u64 client_data);
+	u64 seqno, struct hw_fence_wait *wait, u64 client_data);
 struct msm_hw_fence *msm_hw_fence_find(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *hw_fence_client, u64 hlos_key,
 	u64 context, u64 seqno, u64 *hash);

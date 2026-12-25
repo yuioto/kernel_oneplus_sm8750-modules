@@ -367,8 +367,8 @@ static int synx_hwfence_import_fence(void *client, struct synx_import_indv_param
 	}
 	if (handle > U32_MAX) {
 		HWFNC_ERR("fence handle:%llu would overflow new_h_synx\n", handle);
-		msm_hw_fence_wait_update_v2(client, (struct dma_fence **)&params->fence, &handle,
-			NULL, 1, false);
+		msm_hw_fence_wait_update(client, (struct dma_fence **)&params->fence, 1, false);
+		msm_hw_fence_destroy_with_handle(client, handle);
 		return -SYNX_INVALID;
 	}
 	*params->new_h_synx = SYNX_HW_FENCE_HANDLE_FLAG | handle;
@@ -451,7 +451,7 @@ static int synx_hwfence_import_arr(void *client, struct synx_import_arr_params *
 	return SYNX_SUCCESS;
 }
 
-int synx_hwfence_import(struct synx_session *session, struct synx_import_params *params)
+static int synx_hwfence_import(struct synx_session *session, struct synx_import_params *params)
 {
 	int ret;
 
