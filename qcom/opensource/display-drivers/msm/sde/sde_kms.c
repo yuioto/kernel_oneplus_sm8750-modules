@@ -2851,6 +2851,7 @@ static void _sde_kms_hw_destroy(struct sde_kms *sde_kms,
 		sde_rm_destroy(&sde_kms->rm);
 	sde_kms->rm_init = false;
 
+	sde_reg_dma_deinit(dev);
 	if (sde_kms->catalog)
 		sde_hw_catalog_deinit(sde_kms->catalog);
 	sde_kms->catalog = NULL;
@@ -2882,9 +2883,6 @@ static void _sde_kms_hw_destroy(struct sde_kms *sde_kms,
 	if (sde_kms->mmio)
 		msm_iounmap(pdev, sde_kms->mmio);
 	sde_kms->mmio = NULL;
-
-	if (sde_kms->dev->primary)
-		sde_reg_dma_deinit(sde_kms->dev->primary->index);
 
 	_sde_kms_mmu_destroy(sde_kms);
 }

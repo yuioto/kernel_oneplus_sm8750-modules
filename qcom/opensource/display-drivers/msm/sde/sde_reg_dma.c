@@ -97,10 +97,14 @@ static struct sde_hw_reg_dma reg_dma[DPU_MAX];
 static int sde_reg_dma_reset(void *ctl_data, void *priv_data)
 {
 	struct sde_hw_ctl *sde_hw_ctl = (struct sde_hw_ctl *)ctl_data;
-	struct sde_hw_reg_dma_ops *ops = sde_reg_dma_get_ops(sde_hw_ctl->dpu_idx);
+	struct sde_hw_reg_dma_ops *ops;
+
+	if (!sde_hw_ctl)
+		return -EINVAL;
+	ops = sde_reg_dma_get_ops(sde_hw_ctl->dpu_idx);
 
 	if (ops && ops->reset) {
-		SDE_EVT32(sde_hw_ctl ? sde_hw_ctl->idx : 0xff, SDE_EVTLOG_FUNC_ENTRY);
+		SDE_EVT32(sde_hw_ctl->idx, SDE_EVTLOG_FUNC_ENTRY);
 		return ops->reset(sde_hw_ctl);
 	}
 
@@ -117,11 +121,6 @@ int sde_reg_dma_init(void __iomem *addr, struct sde_mdss_cfg *m,
 	struct msm_fence_error_ops sde_reg_dma_event_ops = {
 		.fence_error_handle_submodule = sde_reg_dma_reset,
 	};
-
-	client_entry_handle = msm_register_fence_error_event(dev, &sde_reg_dma_event_ops, NULL);
-	if (IS_ERR_OR_NULL(client_entry_handle))
-		DRM_INFO("register fence_error_event failed.\n");
-
 
 	if (!addr || !m || !dev) {
 		DRM_DEBUG("invalid addr %pK catalog %pK dev %pK\n", addr, m,
@@ -150,6 +149,8 @@ int sde_reg_dma_init(void __iomem *addr, struct sde_mdss_cfg *m,
 	}
 
 	dpu_idx = dev->primary->index;
+	if (reg_dma[dpu_idx].drm_dev)
+		return -EBUSY;
 	set_default_dma_ops(&(reg_dma[dpu_idx]));
 
 	reg_dma[dpu_idx].reg_dma_count = m->reg_dma_count;
@@ -187,7 +188,22 @@ int sde_reg_dma_init(void __iomem *addr, struct sde_mdss_cfg *m,
 		break;
 	}
 
-	return rc;
+	if (rc) {
+		sde_reg_dma_deinit(dev);
+		if (rc == -EAGAIN) {
+			DRM_INFO("REG DMA command buffer unavailable, using AHB\n");
+			return 0;
+		}
+		return rc;
+	}
+
+	client_entry_handle = msm_register_fence_error_event(dev, &sde_reg_dma_event_ops, NULL);
+	if (!IS_ERR_OR_NULL(client_entry_handle))
+		reg_dma[dpu_idx].fence_client = client_entry_handle;
+	else
+		DRM_INFO("register fence_error_event failed.\n");
+
+	return 0;
 }
 
 struct sde_hw_reg_dma_ops *sde_reg_dma_get_ops(u32 dpu_idx)
@@ -200,21 +216,26 @@ struct sde_hw_reg_dma_ops *sde_reg_dma_get_ops(u32 dpu_idx)
 	return (reg_dma[dpu_idx].ops.check_support ? &(reg_dma[dpu_idx].ops) : NULL);
 }
 
-void sde_reg_dma_deinit(u32 dpu_idx)
+void sde_reg_dma_deinit(struct drm_device *dev)
 {
-	if (dpu_idx >= DPU_MAX) {
-		DRM_ERROR("invalid dpu idx %d\n", dpu_idx);
-		return;
-	}
+	u32 dpu_idx;
 
-	if (!reg_dma[dpu_idx].drm_dev || !reg_dma[dpu_idx].caps)
+	if (!dev || !dev->primary)
 		return;
 
+	dpu_idx = dev->primary->index;
+	if (dpu_idx >= DPU_MAX || reg_dma[dpu_idx].drm_dev != dev || !reg_dma[dpu_idx].caps)
+		return;
+
+	if (reg_dma[dpu_idx].fence_client)
+		msm_unregister_fence_error_event(reg_dma[dpu_idx].drm_dev,
+				reg_dma[dpu_idx].fence_client);
 	switch (reg_dma[dpu_idx].caps->version) {
 	case REG_DMA_VER_1_0:
 	case REG_DMA_VER_1_1:
 	case REG_DMA_VER_1_2:
 	case REG_DMA_VER_2_0:
+	case REG_DMA_VER_3_0:
 		deinit_v1(dpu_idx);
 		break;
 	default:

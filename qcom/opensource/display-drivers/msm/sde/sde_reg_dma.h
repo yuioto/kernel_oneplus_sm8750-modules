@@ -371,6 +371,8 @@ struct sde_hw_reg_dma_ops {
 
 /**
  * struct sde_hw_reg_dma - structure to hold reg dma hw info
+ * @clk_hw: persistent register map for the VBIF clock client
+ * @fence_client: optional fence recovery registration
  * @drm_dev: drm driver dev handle
  * @reg_dma_count: number of LUTDMA hw instances
  * @caps: LUTDMA hw caps on the platform
@@ -378,6 +380,8 @@ struct sde_hw_reg_dma_ops {
  * @addr: reg dma hw block base address
  */
 struct sde_hw_reg_dma {
+	struct sde_hw_blk_reg_map clk_hw;
+	struct msm_fence_error_client_entry *fence_client;
 	struct drm_device *drm_dev;
 	u32 reg_dma_count;
 	const struct sde_reg_dma_cfg *caps;
@@ -409,7 +413,7 @@ struct sde_hw_reg_dma_ops *sde_reg_dma_get_ops(u32 dpu_idx);
 
 /**
  * sde_reg_dma_deinit() - de-initialize the reg dma
- * @dpu_idx: dpu index
+ * @dev: owning DRM device
  */
-void sde_reg_dma_deinit(u32 dpu_idx);
+void sde_reg_dma_deinit(struct drm_device *dev);
 #endif /* _SDE_REG_DMA_H */

@@ -592,7 +592,7 @@ static int validate_kick_off_v1(struct sde_reg_dma_kickoff_cfg *cfg, u32 dpu_idx
 {
 
 	if (!cfg || !cfg->ctl || !cfg->dma_buf ||
-			cfg->dma_type >= REG_DMA_TYPE_MAX) {
+			!cfg->dma_buf->vaddr || cfg->dma_type >= REG_DMA_TYPE_MAX) {
 		DRM_ERROR("invalid cfg %pK ctl %pK dma_buf %pK dma type %d\n",
 				cfg, ((!cfg) ? NULL : cfg->ctl),
 				((!cfg) ? NULL : cfg->dma_buf),
@@ -802,57 +802,42 @@ static bool setup_clk_force_ctrl(struct sde_hw_blk_reg_map *hw,
 	return !(reg_val & (BIT(0) | BIT(16)));
 }
 
+static int sde_reg_dma_init_buffers(u32 dpu_idx)
+{
+	struct sde_reg_dma_buffer *buf;
+	int i;
+
+	for (i = CTL_0; i < CTL_MAX; i++) {
+		buf = alloc_reg_dma_buf_v1(REG_DMA_HEADERS_BUFFER_SZ, dpu_idx);
+		if (IS_ERR_OR_NULL(buf))
+			goto fallback;
+		last_cmd_buf_db[i][dpu_idx] = buf;
+
+		buf = alloc_reg_dma_buf_v1(REG_DMA_HEADERS_BUFFER_SZ, dpu_idx);
+		if (IS_ERR_OR_NULL(buf))
+			goto fallback;
+		last_cmd_buf_sb[i][dpu_idx] = buf;
+	}
+	return 0;
+
+fallback:
+	deinit_v1(dpu_idx);
+	return -EAGAIN;
+}
+
 int init_v1(struct sde_hw_reg_dma *cfg, u32 dpu_idx)
 {
-	int i = 0, rc = 0;
+	int i, rc;
 
-	if (!cfg || (dpu_idx >= DPU_MAX))
+	if (!cfg || dpu_idx >= DPU_MAX)
 		return -EINVAL;
+	if (reg_dma[dpu_idx])
+		return -EBUSY;
 
 	reg_dma[dpu_idx] = cfg;
-	for (i = CTL_0; i < CTL_MAX; i++) {
-		if (!last_cmd_buf_db[i][dpu_idx]) {
-			last_cmd_buf_db[i][dpu_idx] =
-			    alloc_reg_dma_buf_v1(REG_DMA_HEADERS_BUFFER_SZ, dpu_idx);
-			if (IS_ERR_OR_NULL(last_cmd_buf_db[i][dpu_idx])) {
-				/*
-				 * This will allow reg dma to fall back to
-				 * AHB domain
-				 */
-				pr_info("Failed to allocate reg dma, ret:%lu\n",
-						PTR_ERR(last_cmd_buf_db[i][dpu_idx]));
-				return 0;
-			}
-		}
-		if (!last_cmd_buf_sb[i][dpu_idx]) {
-			last_cmd_buf_sb[i][dpu_idx] =
-			    alloc_reg_dma_buf_v1(REG_DMA_HEADERS_BUFFER_SZ, dpu_idx);
-			if (IS_ERR_OR_NULL(last_cmd_buf_sb[i][dpu_idx])) {
-				/*
-				 * This will allow reg dma to fall back to
-				 * AHB domain
-				 */
-				pr_info("Failed to allocate reg dma, ret:%lu\n",
-						PTR_ERR(last_cmd_buf_sb[i][dpu_idx]));
-				return 0;
-			}
-		}
-	}
-	if (rc) {
-		for (i = 0; i < CTL_MAX; i++) {
-			if (!last_cmd_buf_db[i][dpu_idx])
-				continue;
-			dealloc_reg_dma_v1(last_cmd_buf_db[i][dpu_idx], dpu_idx);
-			last_cmd_buf_db[i][dpu_idx] = NULL;
-		}
-		for (i = 0; i < CTL_MAX; i++) {
-			if (!last_cmd_buf_sb[i][dpu_idx])
-				continue;
-			dealloc_reg_dma_v1(last_cmd_buf_sb[i][dpu_idx], dpu_idx);
-			last_cmd_buf_sb[i][dpu_idx] = NULL;
-		}
+	rc = sde_reg_dma_init_buffers(dpu_idx);
+	if (rc)
 		return rc;
-	}
 
 	reg_dma[dpu_idx]->ops.check_support = check_support_v1;
 	reg_dma[dpu_idx]->ops.setup_payload = setup_payload_v1;
@@ -897,7 +882,7 @@ int init_v11(struct sde_hw_reg_dma *cfg, u32 dpu_idx)
 	ret = init_v1(cfg, dpu_idx);
 	if (ret) {
 		DRM_ERROR("failed to initialize v1: ret %d\n", ret);
-		return -EINVAL;
+		return ret;
 	}
 
 	/* initialize register offsets and v1_supported based on version */
@@ -971,7 +956,7 @@ static int init_reg_dma_vbif(struct sde_hw_reg_dma *cfg)
 {
 	int ret = 0;
 	struct sde_hw_blk_reg_map *hw;
-	struct sde_vbif_clk_client clk_client;
+	struct sde_vbif_clk_client clk_client = {};
 	struct msm_drm_private *priv = cfg->drm_dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	struct sde_kms *sde_kms = to_sde_kms(kms);
@@ -981,12 +966,7 @@ static int init_reg_dma_vbif(struct sde_hw_reg_dma *cfg)
 		return -EINVAL;
 	}
 
-	hw = kzalloc(sizeof(*hw), GFP_KERNEL);
-	if (!hw) {
-		SDE_ERROR("failed to create hw block\n");
-		return -ENOMEM;
-	}
-
+	hw = &cfg->clk_hw;
 	hw->base_off = cfg->addr;
 	hw->blk_off = cfg->caps->reg_dma_blks[REG_DMA_TYPE_DB].base;
 
@@ -997,7 +977,6 @@ static int init_reg_dma_vbif(struct sde_hw_reg_dma *cfg)
 	ret = sde_vbif_clk_register(sde_kms, &clk_client);
 	if (ret) {
 		SDE_ERROR("failed to register vbif client %d\n", cfg->caps->clk_ctrl);
-		kfree(hw);
 	}
 
 	return ret;
@@ -1218,11 +1197,15 @@ static void sde_reg_dma_aspace_cb_locked(void *cb_data, bool is_detach)
 		/* invalidate the stored iova */
 		dma_buf->iova = 0;
 
-		/* return the virtual address mapping */
+		if (!dma_buf->vaddr)
+			return;
+		dma_buf->vaddr = NULL;
 		msm_gem_put_vaddr(dma_buf->buf);
 		msm_gem_vunmap(dma_buf->buf, OBJ_LOCK_NORMAL);
 
 	} else {
+		if (dma_buf->vaddr)
+			return;
 		rc = msm_gem_get_iova(dma_buf->buf, aspace,
 				&dma_buf->iova);
 		if (rc) {
@@ -1232,7 +1215,10 @@ static void sde_reg_dma_aspace_cb_locked(void *cb_data, bool is_detach)
 
 		dma_buf->vaddr = msm_gem_get_vaddr(dma_buf->buf);
 		if (IS_ERR_OR_NULL(dma_buf->vaddr)) {
-			DRM_ERROR("failed to get va rc %d\n", rc);
+			DRM_ERROR("failed to get va rc %ld\n", PTR_ERR(dma_buf->vaddr));
+			msm_gem_put_iova(dma_buf->buf, aspace);
+			dma_buf->vaddr = NULL;
+			dma_buf->iova = 0;
 			return;
 		}
 
@@ -1281,7 +1267,7 @@ static struct sde_reg_dma_buffer *alloc_reg_dma_buf_v1(u32 size, u32 dpu_idx)
 		aspace = NULL;
 		DRM_DEBUG("IOMMU not present, relying on VRAM\n");
 	} else if (IS_ERR_OR_NULL(aspace)) {
-		rc = PTR_ERR(aspace);
+		rc = aspace ? PTR_ERR(aspace) : -ENODEV;
 		aspace = NULL;
 		DRM_ERROR("failed to get aspace %d", rc);
 		goto free_gem;
@@ -1346,9 +1332,11 @@ static int dealloc_reg_dma_v1(struct sde_reg_dma_buffer *dma_buf, u32 dpu_idx)
 	}
 
 	if (dma_buf->buf) {
-		msm_gem_put_iova(dma_buf->buf, 0);
 		msm_gem_address_space_unregister_cb(dma_buf->aspace,
 				sde_reg_dma_aspace_cb_locked, dma_buf);
+		if (dma_buf->vaddr)
+			msm_gem_put_vaddr(dma_buf->buf);
+		msm_gem_put_iova(dma_buf->buf, dma_buf->aspace);
 		mutex_lock(&((struct msm_drm_private *)reg_dma[dpu_idx]->drm_dev->dev_private)->struct_mutex);
 		msm_gem_free_object(dma_buf->buf);
 		mutex_unlock(&((struct msm_drm_private *)reg_dma[dpu_idx]->drm_dev->dev_private)->struct_mutex);
@@ -1482,6 +1470,7 @@ void deinit_v1(u32 dpu_idx)
 			dealloc_reg_dma_v1(last_cmd_buf_sb[i][dpu_idx], dpu_idx);
 		last_cmd_buf_sb[i][dpu_idx] = NULL;
 	}
+	reg_dma[dpu_idx] = NULL;
 }
 
 static void dump_regs_v1(u32 dpu_idx)
