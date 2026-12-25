@@ -14,25 +14,18 @@ static int ufs_qcom_phy_qmp_v4_phy_calibrate(struct phy *generic_phy)
 {
 	struct ufs_qcom_phy *ufs_qcom_phy = get_ufs_qcom_phy(generic_phy);
 	struct device *dev = ufs_qcom_phy->dev;
-	bool is_rate_B;
-	int submode;
+	int submode = ufs_qcom_phy->submode;
+	bool is_rate_B = ufs_qcom_phy->mode == PHY_MODE_UFS_HS_B;
 	int err;
+
+	if (submode != UFS_QCOM_PHY_SUBMODE_G4 && submode != UFS_QCOM_PHY_SUBMODE_G5)
+		return -EOPNOTSUPP;
 
 	err = reset_control_assert(ufs_qcom_phy->ufs_reset);
 	if (err) {
 		dev_err(dev, "Failed to assert UFS PHY reset %d\n", err);
 		goto out;
 	}
-
-	/* For UFS PHY's submode, 2 = G5, 1 = G4, 0 = non-G4/G5 */
-	submode = ufs_qcom_phy->submode;
-	if (submode != UFS_QCOM_PHY_SUBMODE_G4 &&
-		submode != UFS_QCOM_PHY_SUBMODE_G5) {
-		dev_err(dev, "%s: unsupported submode.\n", __func__);
-		return -EOPNOTSUPP;
-	}
-
-	is_rate_B = (ufs_qcom_phy->mode == PHY_MODE_UFS_HS_B) ? true : false;
 
 	writel_relaxed(0x01, ufs_qcom_phy->mmio + UFS_PHY_SW_RESET);
 	/* Ensure PHY is in reset before writing PHY calibration data */
@@ -97,11 +90,12 @@ int ufs_qcom_phy_qmp_v4_set_mode(struct phy *generic_phy,
 {
 	struct ufs_qcom_phy *phy_common = get_ufs_qcom_phy(generic_phy);
 
-	phy_common->mode = PHY_MODE_INVALID;
+	if (mode != PHY_MODE_UFS_HS_A && mode != PHY_MODE_UFS_HS_B)
+		return -EINVAL;
+	if (submode != UFS_QCOM_PHY_SUBMODE_G4 && submode != UFS_QCOM_PHY_SUBMODE_G5)
+		return -EOPNOTSUPP;
 
-	if (mode > 0)
-		phy_common->mode = mode;
-
+	phy_common->mode = mode;
 	phy_common->submode = submode;
 
 	return 0;

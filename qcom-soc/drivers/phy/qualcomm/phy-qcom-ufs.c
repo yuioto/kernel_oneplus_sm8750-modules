@@ -56,54 +56,35 @@ int ufs_qcom_phy_calibrate(struct ufs_qcom_phy *ufs_qcom_phy,
 			   int tbl_size_B, bool is_rate_B)
 {
 	struct device *dev = ufs_qcom_phy->dev;
-	int ret = 0;
+	int ret;
+
+	if (!tbl_A || tbl_size_A <= 0 || (is_rate_B && (!tbl_B || tbl_size_B <= 0)))
+		return -EINVAL;
 
 	ret = reset_control_assert(ufs_qcom_phy->ufs_reset);
 	if (ret) {
 		dev_err(dev, "Failed to assert UFS PHY reset %d\n", ret);
-		goto out;
-	}
-
-	if (!tbl_A) {
-		dev_err(dev, "%s: tbl_A is NULL\n", __func__);
-		ret = EINVAL;
-		goto out;
+		return ret;
 	}
 
 	ufs_qcom_phy_write_tbl(ufs_qcom_phy, tbl_A, tbl_size_A);
-
-	/*
-	 * In case we would like to work in rate B, we need
-	 * to override a registers that were configured in rate A table
-	 * with registers of rate B table.
-	 * table.
-	 */
-	if (is_rate_B) {
-		if (!tbl_B) {
-			dev_err(dev, "%s: tbl_B is NULL\n",
-				__func__);
-			ret = EINVAL;
-			goto out;
-		}
-
+	if (is_rate_B)
 		ufs_qcom_phy_write_tbl(ufs_qcom_phy, tbl_B, tbl_size_B);
-	}
 
 	/* flush buffered writes */
 	mb();
 
 	ret = reset_control_deassert(ufs_qcom_phy->ufs_reset);
-	if (ret)
+	if (ret) {
 		dev_err(dev, "Failed to deassert UFS PHY reset %d\n", ret);
+		return ret;
+	}
 
 	ret = ufs_qcom_phy_start_serdes(ufs_qcom_phy);
 	if (ret)
-		goto out;
+		return ret;
 
-	ret = ufs_qcom_phy_is_pcs_ready(ufs_qcom_phy);
-
-out:
-	return ret;
+	return ufs_qcom_phy_is_pcs_ready(ufs_qcom_phy);
 }
 EXPORT_SYMBOL(ufs_qcom_phy_calibrate);
 
@@ -145,21 +126,26 @@ static int ufs_qcom_phy_parse_bsp_tuning(struct platform_device *pdev,
 {
 	struct device *dev = &pdev->dev;
 	struct device_node *np = dev->of_node;
-	int n;
+	const char *prop = "qcom,ufs-phy-bsp-tuning";
+	int n, ret;
 
-	n = of_property_count_elems_of_size(np,
-			"qcom,ufs-phy-bsp-tuning", sizeof(u32));
+	if (!of_property_present(np, prop))
+		return 0;
+
+	n = of_property_count_u32_elems(np, prop);
 	if (n <= 0 || n % 3)
 		return -EINVAL;
 
-	common_cfg->tuning.entries = devm_kzalloc(dev, n * sizeof(u32), GFP_KERNEL);
+	common_cfg->tuning.entries = devm_kcalloc(dev, n / 3, sizeof(*common_cfg->tuning.entries),
+						 GFP_KERNEL);
 	if (!common_cfg->tuning.entries)
 		return -ENOMEM;
 
-	common_cfg->tuning.count = n / 3;
-	of_property_read_u32_array(np, "qcom,ufs-phy-bsp-tuning",
-		(u32 *)common_cfg->tuning.entries, n);
+	ret = of_property_read_u32_array(np, prop, (u32 *)common_cfg->tuning.entries, n);
+	if (ret)
+		return ret;
 
+	common_cfg->tuning.count = n / 3;
 	return 0;
 }
 
@@ -186,14 +172,19 @@ struct phy *ufs_qcom_phy_generic_probe(struct platform_device *pdev,
 		goto out;
 	}
 
-	if (of_property_read_u32(dev->of_node, "lanes-per-direction",
-				 &common_cfg->lanes_per_direction))
-		common_cfg->lanes_per_direction =
-			UFS_PHY_DEFAULT_LANES_PER_DIRECTION;
+	common_cfg->lanes_per_direction = UFS_PHY_DEFAULT_LANES_PER_DIRECTION;
+	if (of_property_present(dev->of_node, "lanes-per-direction")) {
+		err = of_property_read_u32(dev->of_node, "lanes-per-direction",
+					   &common_cfg->lanes_per_direction);
+		if (err)
+			return ERR_PTR(err);
+		if (!common_cfg->lanes_per_direction || common_cfg->lanes_per_direction > 2)
+			return ERR_PTR(-EINVAL);
+	}
 
 	err = ufs_qcom_phy_parse_bsp_tuning(pdev, common_cfg);
 	if (err)
-		dev_dbg(dev, "%s: parse failed %d\n", __func__, err);
+		return ERR_PTR(dev_err_probe(dev, err, "invalid UFS PHY tuning\n"));
 
 	/*
 	 * UFS PHY power management is managed by its parent (UFS host
