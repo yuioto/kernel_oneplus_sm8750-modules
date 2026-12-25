@@ -109,7 +109,8 @@ void synx_util_destroy_map_entry(struct kref *kref);
 int synx_util_insert_fence_entry(struct synx_fence_entry *entry, u32 *h_synx,
 			u32 global);
 u32 synx_util_get_fence_entry(u64 key, u32 global);
-void synx_util_release_fence_entry(u64 key);
+void synx_util_release_fence_entry(struct dma_fence *fence, u32 handle);
+void synx_util_publish_global(struct dma_fence *fence, u32 local, u32 global);
 
 /* coredata initialize functions */
 int synx_util_init_coredata(struct synx_coredata *synx_obj,

@@ -219,6 +219,7 @@ static int synx_native_create_core(struct synx_client *client,
 					*params->h_synx, 0);
 	if (IS_ERR_OR_NULL(map_entry)) {
 		rc = PTR_ERR(map_entry);
+		synx_util_release_fence_entry(synx_obj->fence, *params->h_synx);
 		if (!synx_util_is_global_handle(*params->h_synx))
 			clear_bit(synx_util_global_idx(*params->h_synx),
 				  synx_dev->native->bitmap);
@@ -1642,72 +1643,60 @@ fail:
 }
 
 static struct synx_map_entry *synx_handle_conversion(
-	struct synx_client *client,
 	u32 *h_synx, struct synx_map_entry *old_entry)
 {
+	struct synx_coredata *obj = old_entry->synx_obj;
+	struct synx_map_entry *entry;
+	u32 handle = 0, status;
+	bool fresh;
 	int rc;
-	struct synx_map_entry *map_entry = NULL;
-	struct synx_coredata *synx_obj;
 
-	if (IS_ERR_OR_NULL(old_entry)) {
-		old_entry = synx_util_get_map_entry(*h_synx);
-		if (IS_ERR_OR_NULL(old_entry)) {
-			rc = PTR_ERR(old_entry);
-			dprintk(SYNX_ERR,
-				"invalid import handle %u err=%d",
-				*h_synx, rc);
-			return old_entry;
+	mutex_lock(&obj->obj_lock);
+	fresh = !obj->global_idx;
+	if (fresh) {
+		rc = synx_alloc_global_handle(&handle);
+		if (rc) {
+			entry = ERR_PTR(rc);
+			goto out;
 		}
-	}
-
-	synx_obj = old_entry->synx_obj;
-	BUG_ON(synx_obj == NULL);
-
-	mutex_lock(&synx_obj->obj_lock);
-	synx_util_get_object(synx_obj);
-	if (synx_obj->global_idx != 0) {
-		*h_synx = synx_encode_handle(
-				synx_obj->global_idx, SYNX_CORE_APSS, true);
-
-		map_entry = synx_util_get_map_entry(*h_synx);
-		if (IS_ERR_OR_NULL(map_entry)) {
-			/* raced with release from last global client */
-			map_entry = synx_util_insert_to_map(synx_obj,
-						*h_synx, 0);
-			if (IS_ERR_OR_NULL(map_entry)) {
-				rc = PTR_ERR(map_entry);
-				dprintk(SYNX_ERR,
-					"addition of %u to map failed=%d",
-					*h_synx, rc);
+		status = synx_util_get_object_status(obj);
+		if (status > SYNX_STATE_ACTIVE) {
+			rc = synx_global_update_status(synx_util_global_idx(handle), status);
+			if (rc) {
+				entry = ERR_PTR(rc);
+				goto free_global;
 			}
 		}
 	} else {
-		synx_obj->map_count++;
-		rc = synx_alloc_global_handle(h_synx);
-		if (rc == SYNX_SUCCESS) {
-			synx_obj->global_idx =
-				synx_util_global_idx(*h_synx);
-			synx_obj->type |= SYNX_CREATE_GLOBAL_FENCE;
-
-			map_entry = synx_util_insert_to_map(synx_obj,
-						*h_synx, 0);
-			if (IS_ERR_OR_NULL(map_entry)) {
-				rc = PTR_ERR(map_entry);
-				synx_global_put_ref(
-					synx_util_global_idx(*h_synx));
-				dprintk(SYNX_ERR,
-					"insertion of %u to map failed=%d",
-					*h_synx, rc);
-			}
-		}
+		handle = synx_encode_handle(obj->global_idx, SYNX_CORE_APSS, true);
+		entry = synx_util_get_map_entry(handle);
+		if (!IS_ERR_OR_NULL(entry))
+			goto publish;
 	}
-	mutex_unlock(&synx_obj->obj_lock);
 
-	if (IS_ERR_OR_NULL(map_entry))
-		synx_util_put_object(synx_obj);
+	entry = synx_util_insert_to_map(obj, handle, 0);
+	if (IS_ERR_OR_NULL(entry))
+		goto free_global;
 
+	/* Exactly one object reference and map count per new alias. */
+	synx_util_get_object(obj);
+	obj->map_count++;
+	if (fresh) {
+		obj->global_idx = synx_util_global_idx(handle);
+		obj->type |= SYNX_CREATE_GLOBAL_FENCE;
+	}
+publish:
+	synx_util_publish_global(obj->fence, old_entry->key, handle);
+	*h_synx = handle;
+	goto out;
+
+free_global:
+	if (fresh)
+		synx_global_put_ref(synx_util_global_idx(handle));
+out:
+	mutex_unlock(&obj->obj_lock);
 	synx_util_release_map_entry(old_entry);
-	return map_entry;
+	return entry;
 }
 
 static int synx_native_import_handle(struct synx_client *client,
@@ -1785,8 +1774,7 @@ static int synx_native_import_handle(struct synx_client *client,
 	if ((params->flags & SYNX_IMPORT_GLOBAL_FENCE) &&
 		!synx_util_is_global_handle(h_synx)) {
 		old_entry = map_entry;
-		map_entry = synx_handle_conversion(client, &h_synx,
-						old_entry);
+		map_entry = synx_handle_conversion(&h_synx, old_entry);
 	}
 
 	if (IS_ERR_OR_NULL(map_entry))
@@ -1870,8 +1858,9 @@ static int synx_register_hw_fence(struct synx_client *client,
 	}
 
 	if (signal_status != SYNX_STATE_ACTIVE) {
-		synx_global_update_status(
-			synx_util_global_idx(h_synx), signal_status);
+		rc = synx_global_update_status(synx_util_global_idx(h_synx), signal_status);
+		if (rc == -SYNX_ALREADY)
+			rc = SYNX_SUCCESS;
 
 		dprintk(SYNX_DBG,
 			"[sess :%llu] Hw fence %u not registered, \
@@ -1905,254 +1894,175 @@ bail:
 static int synx_native_import_fence(struct synx_client *client,
 	struct synx_import_indv_params *params)
 {
-	int rc = SYNX_SUCCESS;
-	u32 curr_h_synx;
-	u32 global;
-	struct synx_create_params c_params = {0};
-	char name[SYNX_OBJ_NAME_LEN] = {0};
+	struct synx_import_indv_params shared = *params;
+	struct synx_create_params create = {};
+	struct synx_handle_coredata *curr;
 	struct synx_fence_entry *entry;
-	struct synx_map_entry *map_entry = NULL;
-	struct synx_handle_coredata *synx_data = NULL, *curr;
+	struct synx_map_entry *map;
+	struct dma_fence *fence = params->fence;
+	bool global = params->flags & SYNX_IMPORT_GLOBAL_FENCE;
+	char name[SYNX_OBJ_NAME_LEN];
+	u32 handle, allocated, tmp;
+	int rc;
 
-	if (IS_ERR_OR_NULL(client) || IS_ERR_OR_NULL(params) ||
-			IS_ERR_OR_NULL(params->fence) ||
-			IS_ERR_OR_NULL(params->new_h_synx))
-		return -SYNX_INVALID;
-
-	global = SYNX_IMPORT_GLOBAL_FENCE & params->flags;
-
-retry:
-	*params->new_h_synx =
-		synx_util_get_fence_entry((u64)params->fence, global);
-	if (*params->new_h_synx == 0) {
-		/* create a new synx obj and add to fence map */
-		synx_util_map_import_params_to_create(params, &c_params);
-		scnprintf(name, SYNX_OBJ_NAME_LEN, "import-client-%d",
-			current->pid);
-		c_params.name = name;
-		c_params.h_synx = params->new_h_synx;
-		c_params.fence = params->fence;
-
-		rc = synx_native_create_core(client, &c_params);
-		if (rc != SYNX_SUCCESS)
-			return rc;
-
-		curr_h_synx = *params->new_h_synx;
-
+	handle = synx_util_get_fence_entry((u64)fence, global);
+	if (!handle) {
 		entry = kzalloc(sizeof(*entry), GFP_KERNEL);
-		if (IS_ERR_OR_NULL(entry)) {
-			rc = -SYNX_NOMEM;
-			curr_h_synx = *c_params.h_synx;
-			goto fail;
+		if (!entry)
+			return -SYNX_NOMEM;
+		synx_util_map_import_params_to_create(params, &create);
+		scnprintf(name, sizeof(name), "import-client-%d", current->pid);
+		create.name = name;
+		create.h_synx = &handle;
+		create.fence = fence;
+		rc = synx_native_create_core(client, &create);
+		if (rc) {
+			kfree(entry);
+			return rc;
 		}
 
-		do {
-			entry->key = (u64)params->fence;
-			if (global)
-				entry->g_handle = *params->new_h_synx;
-			else
-				entry->l_handle = *params->new_h_synx;
+		allocated = handle;
+		entry->key = (u64)fence;
+		if (global)
+			entry->g_handle = handle;
+		else
+			entry->l_handle = handle;
+		rc = synx_util_insert_fence_entry(entry, &handle, global);
+		if (!rc)
+			goto register_fence;
 
-			rc = synx_util_insert_fence_entry(entry,
-					params->new_h_synx, global);
-			if (rc == SYNX_SUCCESS) {
-				dprintk(SYNX_DBG,
-					"mapped fence %pK to new handle %u\n",
-					params->fence, *params->new_h_synx);
-				break;
-			} else if (rc == -SYNX_ALREADY) {
-				/*
-				 * release the new handle allocated
-				 * and use the available handle
-				 * already mapped instead.
-				 */
-				map_entry = synx_util_get_map_entry(
-								*params->new_h_synx);
-				if (IS_ERR_OR_NULL(map_entry)) {
-					/* race with fence release, need to retry */
-					dprintk(SYNX_DBG,
-						"re-attempting handle import\n");
-					*params->new_h_synx = curr_h_synx;
-					continue;
-				}
+		kfree(entry);
+		synx_native_release_core(client, allocated);
+		if (rc != -SYNX_ALREADY)
+			return rc;
+	}
 
-				rc = synx_util_init_handle(client,
-						map_entry->synx_obj,
-						params->new_h_synx, map_entry, NULL);
-
-				dprintk(SYNX_DBG, "mapped fence %pK to handle %u\n",
-					params->fence, *params->new_h_synx);
-				goto release;
-			} else {
-				dprintk(SYNX_ERR,
-					"importing fence %pK failed, err=%d\n",
-					params->fence, rc);
-				goto release;
-			}
-		} while (true);
-	} else {
-		/* check if already mapped to client */
-		spin_lock_bh(&client->handle_map_lock);
-		hash_for_each_possible(client->handle_map,
-				curr, node, *params->new_h_synx) {
-			if (curr->key == *params->new_h_synx &&
-					curr->rel_count != 0) {
-				curr->rel_count++;
-				kref_get(&curr->refcount);
-				synx_data = curr;
-				break;
-			}
-		}
-		spin_unlock_bh(&client->handle_map_lock);
-
-		if (synx_data) {
-			dprintk(SYNX_DBG, "mapped fence %pK to handle %u\n",
-				params->fence, *params->new_h_synx);
+	/* Pin the existing client handle only if it still names this DMA fence. */
+	spin_lock_bh(&client->handle_map_lock);
+	hash_for_each_possible(client->handle_map, curr, node, handle) {
+		if (curr->key == handle && curr->rel_count && curr->synx_obj->fence == fence &&
+		    (!global || synx_util_is_global_handle(handle))) {
+			curr->rel_count++;
+			kref_get(&curr->refcount);
+			spin_unlock_bh(&client->handle_map_lock);
+			*params->new_h_synx = handle;
 			return SYNX_SUCCESS;
 		}
+	}
+	spin_unlock_bh(&client->handle_map_lock);
 
-		if (global && !synx_util_is_global_handle(
-				*params->new_h_synx))
-			map_entry = synx_handle_conversion(client,
-				params->new_h_synx, NULL);
-		else
-			map_entry = synx_util_get_map_entry(
-						*params->new_h_synx);
-
-		if (IS_ERR_OR_NULL(map_entry)) {
-			/* race with fence release, need to retry */
-			dprintk(SYNX_DBG, "re-attempting handle import\n");
-			goto retry;
-		}
-
-		rc = synx_util_init_handle(client, map_entry->synx_obj,
-			params->new_h_synx, map_entry, NULL);
-
-		dprintk(SYNX_DBG, "mapped fence %pK to existing handle %u\n",
-			params->fence, *params->new_h_synx);
+	map = synx_util_get_map_entry(handle);
+	if (IS_ERR_OR_NULL(map))
+		return -SYNX_EAGAIN;
+	if (map->synx_obj->fence != fence) {
+		synx_util_release_map_entry(map);
+		return -SYNX_EAGAIN;
+	}
+	if (global && !synx_util_is_global_handle(handle)) {
+		map = synx_handle_conversion(&handle, map);
+		if (IS_ERR_OR_NULL(map))
+			return PTR_ERR(map) ?: -SYNX_INVALID;
 	}
 
-	if (test_bit(SYNX_HW_FENCE_FLAG_ENABLED_BIT,
-		&((struct dma_fence *)params->fence)->flags) &&
-		synx_util_is_global_handle(*params->new_h_synx)) {
-		/* register hw fence with synx */
-		rc = synx_register_hw_fence(client, params);
-		*params->new_h_synx = curr_h_synx;
-
-		if (rc != SYNX_SUCCESS) {
-			dprintk(SYNX_ERR,
-				"[sess :%llu] failed to register synx handle %u with hw fence with err %d\n",
-				client->id, *params->new_h_synx, rc);
-			goto fail;
-		}
+	rc = synx_util_init_handle(client, map->synx_obj, &handle, map, NULL);
+	if (rc) {
+		synx_util_release_map_entry(map);
+		return rc;
 	}
 
-	return rc;
-
-release:
-	kfree(entry);
-fail:
-	synx_native_release_core(client, curr_h_synx);
-	return rc;
+register_fence:
+	if (test_bit_acquire(SYNX_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags) &&
+	    synx_util_is_global_handle(handle)) {
+		tmp = handle;
+		shared.new_h_synx = &tmp;
+		rc = synx_register_hw_fence(client, &shared);
+		if (rc) {
+			synx_native_release_core(client, handle);
+			return rc;
+		}
+	}
+	*params->new_h_synx = handle;
+	return SYNX_SUCCESS;
 }
 
 static int synx_native_import_indv(struct synx_client *client,
 	struct synx_import_indv_params *params)
 {
-	int rc = -SYNX_INVALID;
-	void *fence = NULL;
-	enum synx_import_flags flags;
-	u32 hw_fence = 0;
+	struct synx_import_indv_params item = *params;
+	struct dma_fence *borrowed = NULL;
+	u32 handle = 0, input;
+	int rc;
 
-	if (IS_ERR_OR_NULL(params) ||
-		IS_ERR_OR_NULL(params->new_h_synx) ||
-		IS_ERR_OR_NULL(params->fence)) {
-		dprintk(SYNX_ERR, "invalid import arguments\n");
+	if (IS_ERR_OR_NULL(item.new_h_synx) || IS_ERR_OR_NULL(item.fence))
+		return -SYNX_INVALID;
+
+	item.new_h_synx = &handle;
+	switch (item.flags & (SYNX_IMPORT_DMA_FENCE | SYNX_IMPORT_SYNX_FENCE)) {
+	case SYNX_IMPORT_SYNX_FENCE:
+		input = *(u32 *)item.fence;
+		if (!IS_HW_FENCE(input)) {
+			rc = synx_native_import_handle(client, &item);
+			break;
+		}
+		if (!hwfence_shared_ops.get_fence)
+			return -SYNX_INVALID;
+		borrowed = hwfence_shared_ops.get_fence(input);
+		if (IS_ERR_OR_NULL(borrowed))
+			return -SYNX_INVALID;
+		item.fence = borrowed;
+		item.flags = SYNX_IMPORT_GLOBAL_FENCE | SYNX_IMPORT_DMA_FENCE;
+		fallthrough;
+	case SYNX_IMPORT_DMA_FENCE:
+		if (dma_fence_is_array(item.fence))
+			rc = -SYNX_NOSUPPORT;
+		else
+			rc = synx_native_import_fence(client, &item);
+		break;
+	default:
 		return -SYNX_INVALID;
 	}
 
-	flags = params->flags;
-	fence = params->fence;
-	hw_fence = *((u32 *)params->fence);
-
-	if ((params->flags & SYNX_IMPORT_SYNX_FENCE) && IS_HW_FENCE(hw_fence)) {
-
-		if (IS_ERR_OR_NULL(hwfence_shared_ops.get_fence)) {
-			dprintk(SYNX_ERR, "Hw fence not initialized\n");
-			return -SYNX_INVALID;
-		}
-
-		params->fence = hwfence_shared_ops.get_fence(hw_fence);
-
-		if (IS_ERR_OR_NULL(params->fence)) {
-			dprintk(SYNX_ERR, "Invalid hw fence %pK, %u passed\n", params->fence, hw_fence);
-			params->fence = fence;
-			return -SYNX_INVALID;
-		}
-
-		params->flags = SYNX_IMPORT_GLOBAL_FENCE | SYNX_IMPORT_DMA_FENCE;
-	}
-
-	if (likely(params->flags & SYNX_IMPORT_DMA_FENCE)) {
-
-		if (dma_fence_is_array(params->fence)) {
-			dprintk(SYNX_ERR, "Cannot import dma fence array %pK\n", params->fence);
-			rc = -SYNX_NOSUPPORT;
-			goto bail;
-		}
-
-		rc = synx_native_import_fence(client, params);
-	}
-	else if (params->flags & SYNX_IMPORT_SYNX_FENCE)
-		rc = synx_native_import_handle(client, params);
-
-bail:
-	if ((flags & SYNX_IMPORT_SYNX_FENCE) && IS_HW_FENCE(hw_fence)) {
-		dma_fence_put((struct dma_fence *)params->fence);
-		params->fence = fence;
-		params->flags = flags;
-	}
-
-	dprintk(SYNX_DBG,
-		"[sess :%llu] import of fence %pK %s, handle %u\n",
-		client->id, params->fence,
-		rc ? "failed" : "successful",
-		rc ? 0 : *params->new_h_synx);
-
+	dma_fence_put(borrowed);
+	if (!rc)
+		*params->new_h_synx = handle;
 	return rc;
 }
 
 static int synx_native_import_arr(struct synx_client *client,
 	struct synx_import_arr_params *params)
 {
-	u32 i;
-	int rc = SYNX_SUCCESS;
+	struct synx_import_indv_params item;
+	u32 i, *handles;
+	int rc;
 
-	if (IS_ERR_OR_NULL(params) || params->num_fences == 0) {
-		dprintk(SYNX_ERR, "invalid import arr arguments\n");
+	if (!params->num_fences || IS_ERR_OR_NULL(params->list))
 		return -SYNX_INVALID;
-	}
+	if (params->num_fences == 1)
+		return synx_native_import_indv(client, params->list);
 
+	handles = kcalloc(params->num_fences, sizeof(*handles), GFP_KERNEL);
+	if (!handles)
+		return -SYNX_NOMEM;
 	for (i = 0; i < params->num_fences; i++) {
-		rc = synx_native_import_indv(client, &params->list[i]);
-		if (rc != SYNX_SUCCESS) {
-			dprintk(SYNX_ERR,
-				"importing fence[%u] %pK failed=%d\n",
-				i, params->list[i].fence, rc);
-			break;
+		item = params->list[i];
+		if (IS_ERR_OR_NULL(item.new_h_synx)) {
+			rc = -SYNX_INVALID;
+			goto rollback;
 		}
+		item.new_h_synx = &handles[i];
+		rc = synx_native_import_indv(client, &item);
+		if (rc)
+			goto rollback;
 	}
+	for (i = 0; i < params->num_fences; i++)
+		*params->list[i].new_h_synx = handles[i];
+	kfree(handles);
+	return SYNX_SUCCESS;
 
-	if (rc != SYNX_SUCCESS)
-		while (i--) {
-			/* release the imported handles and cleanup */
-			if (synx_native_release_core(client,
-				*params->list[i].new_h_synx) != SYNX_SUCCESS)
-				dprintk(SYNX_ERR,
-					"error cleaning up imported handle[%u] %u\n",
-					i, *params->list[i].new_h_synx);
-		}
-
+rollback:
+	while (i)
+		synx_native_release_core(client, handles[--i]);
+	kfree(handles);
 	return rc;
 }
 
@@ -2174,8 +2084,10 @@ int synx_internal_import(struct synx_session *session,
 	/* import fence based on its type */
 	if (params->type == SYNX_IMPORT_ARR_PARAMS)
 		rc = synx_native_import_arr(client, &params->arr);
-	else
+	else if (params->type == SYNX_IMPORT_INDV_PARAMS)
 		rc = synx_native_import_indv(client, &params->indv);
+	else
+		rc = -SYNX_NOSUPPORT;
 
 	synx_put_client(client);
 	return rc;
@@ -2309,8 +2221,10 @@ static int synx_handle_import(struct synx_private_ioctl_arg *k_ioctl,
 
 	if (copy_to_user(u64_to_user_ptr(k_ioctl->ioctl_ptr),
 			&import_info,
-			k_ioctl->size))
+			k_ioctl->size)) {
+		synx_release(session, import_info.new_synx_obj);
 		return -EFAULT;
+	}
 
 	return result;
 }
@@ -3035,6 +2949,8 @@ void *synx_internal_get_dma_fence(u32 h_synx)
 	struct hlist_node *tmp;
 	struct synx_fence_entry *curr = NULL;
 
+	if (!synx_util_is_global_handle(h_synx))
+		return NULL;
 	spin_lock_bh(&synx_dev->native->fence_map_lock);
 	hash_for_each_safe(synx_dev->native->fence_map, i,
 		tmp, curr, node) {

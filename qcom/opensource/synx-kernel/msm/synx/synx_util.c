@@ -62,6 +62,8 @@ int synx_util_init_coredata(struct synx_coredata *synx_obj,
 		dma_fence_get(fence);
 		synx_obj->fence = fence;
 	} else {
+		u32 handle = *params->h_synx;
+
 		fence = kzalloc(sizeof(*fence), GFP_KERNEL);
 		if (!fence) {
 			rc = -SYNX_NOMEM;
@@ -86,16 +88,17 @@ int synx_util_init_coredata(struct synx_coredata *synx_obj,
 		else
 			entry->l_handle = *params->h_synx;
 
-		rc = synx_util_insert_fence_entry(entry,
-				params->h_synx,
+		rc = synx_util_insert_fence_entry(entry, &handle,
 				params->flags & SYNX_CREATE_GLOBAL_FENCE);
-		BUG_ON(rc != SYNX_SUCCESS);
+		if (rc) {
+			kfree(entry);
+			goto clean;
+		}
 	}
 
 	if (rc != SYNX_SUCCESS)
 		goto clean;
 
-	set_bit(SYNX_NATIVE_FENCE_FLAG_ENABLED_BIT, &fence->flags);
 	synx_obj->status = synx_util_get_object_status(synx_obj);
 	return SYNX_SUCCESS;
 
@@ -328,7 +331,6 @@ void synx_util_object_destroy(struct synx_coredata *synx_obj)
 	}
 
 	mutex_destroy(&synx_obj->obj_lock);
-	synx_util_release_fence_entry((u64)synx_obj->fence);
 
 	/* Cancel only Synx producers. Imported fences have their own signaler. */
 	if (!synx_util_is_external_object(synx_obj)) {
@@ -469,6 +471,9 @@ int synx_util_init_handle(struct synx_client *client,
 		*handle_ref = synx_data;
 	}
 	spin_unlock_bh(&client->handle_map_lock);
+	/* A racing importer already owns the map reference for this client. */
+	if (found && rc == SYNX_SUCCESS)
+		synx_util_release_map_entry(map_entry);
 
 	return rc;
 }
@@ -875,6 +880,7 @@ void synx_util_destroy_map_entry(struct kref *kref)
 		container_of(kref, struct synx_map_entry, refcount);
 
 	hash_del(&map_entry->node);
+	synx_util_release_fence_entry(map_entry->synx_obj->fence, map_entry->key);
 	dprintk(SYNX_MEM, "map entry for %u removed %pK\n",
 		map_entry->key, map_entry);
 	INIT_WORK(&map_entry->dispatch, synx_util_destroy_map_entry_worker);
@@ -1128,87 +1134,95 @@ free:
 	kfree(synx_cb);
 }
 
+static struct synx_fence_entry *synx_find_fence_locked(u64 key)
+{
+	struct synx_fence_entry *entry;
+
+	lockdep_assert_held(&synx_dev->native->fence_map_lock);
+	hash_for_each_possible(synx_dev->native->fence_map, entry, node, key)
+		if (entry->key == key)
+			return entry;
+	return NULL;
+}
+
+static u32 synx_fence_handle(struct synx_fence_entry *entry, u32 global)
+{
+	if (global && entry->g_handle)
+		return entry->g_handle;
+	return entry->l_handle ?: entry->g_handle;
+}
+
 u32 synx_util_get_fence_entry(u64 key, u32 global)
 {
-	u32 h_synx = 0;
-	struct synx_fence_entry *curr;
+	struct synx_fence_entry *entry;
+	u32 handle = 0;
 
 	spin_lock_bh(&synx_dev->native->fence_map_lock);
-	hash_for_each_possible(synx_dev->native->fence_map,
-		curr, node, key) {
-		if (curr->key == key) {
-			if (global)
-				h_synx = curr->g_handle;
-			/* return local handle if global not available */
-			if (h_synx == 0)
-				h_synx = curr->l_handle;
-
-			break;
-		}
-	}
+	entry = synx_find_fence_locked(key);
+	if (entry)
+		handle = synx_fence_handle(entry, global);
 	spin_unlock_bh(&synx_dev->native->fence_map_lock);
-
-	return h_synx;
+	return handle;
 }
 
-void synx_util_release_fence_entry(u64 key)
+void synx_util_publish_global(struct dma_fence *fence, u32 local, u32 global)
 {
-	struct synx_fence_entry *entry = NULL, *curr;
+	struct synx_fence_entry *entry;
 
 	spin_lock_bh(&synx_dev->native->fence_map_lock);
-	hash_for_each_possible(synx_dev->native->fence_map,
-		curr, node, key) {
-		if (curr->key == key) {
-			entry = curr;
-			break;
-		}
+	entry = synx_find_fence_locked((u64)fence);
+	if (entry && entry->l_handle == local) {
+		entry->g_handle = global;
+		set_bit(SYNX_NATIVE_FENCE_FLAG_ENABLED_BIT, &fence->flags);
 	}
+	spin_unlock_bh(&synx_dev->native->fence_map_lock);
+}
 
-	if (entry) {
+void synx_util_release_fence_entry(struct dma_fence *fence, u32 handle)
+{
+	struct synx_fence_entry *entry;
+
+	/* Remove only this alias, before the handle can be recycled. */
+	spin_lock_bh(&synx_dev->native->fence_map_lock);
+	entry = synx_find_fence_locked((u64)fence);
+	if (!entry || !handle)
+		goto out;
+	if (entry->g_handle == handle) {
+		entry->g_handle = 0;
+		clear_bit(SYNX_NATIVE_FENCE_FLAG_ENABLED_BIT, &fence->flags);
+	}
+	if (entry->l_handle == handle)
+		entry->l_handle = 0;
+	if (!entry->g_handle && !entry->l_handle) {
 		hash_del(&entry->node);
-		dprintk(SYNX_MEM,
-			"released fence entry %pK for fence %pK\n",
-			entry, (void *)key);
 		kfree(entry);
 	}
-
+out:
 	spin_unlock_bh(&synx_dev->native->fence_map_lock);
 }
 
-int synx_util_insert_fence_entry(struct synx_fence_entry *entry,
-	u32 *h_synx, u32 global)
+int synx_util_insert_fence_entry(struct synx_fence_entry *entry, u32 *h_synx, u32 global)
 {
-	int rc = SYNX_SUCCESS;
 	struct synx_fence_entry *curr;
+	int rc = SYNX_SUCCESS;
 
 	if (IS_ERR_OR_NULL(entry) || IS_ERR_OR_NULL(h_synx))
 		return -SYNX_INVALID;
 
 	spin_lock_bh(&synx_dev->native->fence_map_lock);
-	hash_for_each_possible(synx_dev->native->fence_map,
-		curr, node, entry->key) {
-		/* raced with import from another process on same fence */
-		if (curr->key == entry->key) {
-			if (global)
-				*h_synx = curr->g_handle;
+	curr = synx_find_fence_locked(entry->key);
+	if (curr) {
+		*h_synx = synx_fence_handle(curr, global);
+		rc = -SYNX_ALREADY;
+	} else {
+		struct dma_fence *fence = (struct dma_fence *)entry->key;
 
-			if (*h_synx == 0 || !global)
-				*h_synx = curr->l_handle;
-
-			rc = -SYNX_ALREADY;
-			break;
-		}
-	}
-	/* add entry only if its not present in the map */
-	if (rc == SYNX_SUCCESS) {
-		hash_add(synx_dev->native->fence_map,
-			&entry->node, entry->key);
-		dprintk(SYNX_MEM,
-			"added fence entry %pK for fence %pK\n",
-			entry, (void *)entry->key);
+		hash_add(synx_dev->native->fence_map, &entry->node, entry->key);
+		/* Only a live global handle can be shared with the controller. */
+		if (entry->g_handle)
+			set_bit(SYNX_NATIVE_FENCE_FLAG_ENABLED_BIT, &fence->flags);
 	}
 	spin_unlock_bh(&synx_dev->native->fence_map_lock);
-
 	return rc;
 }
 
