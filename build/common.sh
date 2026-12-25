@@ -42,8 +42,8 @@ if [[ -z "${DT:-}" ]]; then
 fi
 
 PREBUILTS="${PREBUILTS:-$ROOT/prebuilts}"
-KOUT="${KOUT:-$ROOT/out/ack-7.3-thinlto}"
-MOUT="${MOUT:-$ROOT/out/modules-thinlto}"
+KOUT="${KOUT:-$ROOT/out/ack-7.3}"
+MOUT="${MOUT:-$ROOT/out/modules}"
 DTBOUT="${DTBOUT:-$ROOT/out/dtbs}"
 DIST="${DIST:-$ROOT/out/dist}"
 CCACHE_DIR="${CCACHE_DIR:-$ROOT/out/ccache}"
@@ -53,6 +53,9 @@ CLANG_BIN="${CLANG_BIN:-$PREBUILTS/clang-r596125/bin}"
 if [[ -d "$CLANG_BIN" ]]; then
   export PATH="$CLANG_BIN:$PREBUILTS/rust-1.98.1.p1/bin:$PREBUILTS/clang-tools/bin:$PATH"
   export LIBCLANG_PATH="${LIBCLANG_PATH:-$PREBUILTS/clang-r596125/lib}"
+fi
+if [[ -z "${KBUILD_PROCMACROLDFLAGS:-}" && -d "$PREBUILTS/musl-shim" && -d "$PREBUILTS/rust-1.98.1.p1/lib64" ]]; then
+  export KBUILD_PROCMACROLDFLAGS="-fuse-ld=lld -nostdlib -L$PREBUILTS/musl-shim -L$PREBUILTS/rust-1.98.1.p1/lib64 -Wl,-rpath,$PREBUILTS/rust-1.98.1.p1/lib64 -lc_musl -lunwind"
 fi
 
 CLANG="${CLANG:-$(command -v clang || true)}"

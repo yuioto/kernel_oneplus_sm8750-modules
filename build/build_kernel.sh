@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Build unmodified Strict GKI Google ACK android18-7.3 core kernel (ThinLTO).
+# Build unmodified Strict GKI Google ACK android18-7.3 core kernel (upstream gki_defconfig + Rust Binder).
 set -euo pipefail
 umask 022
 
@@ -17,31 +17,40 @@ fi
 
 mkdir -p "$KOUT" "$CCACHE_DIR"
 
-echo "==> Configuring unmodified ACK android18-7.3 (gki_defconfig + ThinLTO)"
+echo "==> Configuring unmodified ACK android18-7.3 (upstream gki_defconfig + Rust Binder, no BTF)"
 make -j"$JOBS" -C "$KSRC" O="$KOUT" \
   ARCH=arm64 LLVM=1 LLVM_IAS=1 \
   gki_defconfig
 
-# Keep core CONFIG_WERROR=y untouched; use ThinLTO + disable BTF so ARM64 image_size < 39 MiB (ABL limit),
-# and enable C Android Binder IPC/binderfs (gki_defconfig enables Rust Binder which needs extra Kconfig).
+# Keep core CONFIG_WERROR=y and all upstream Rust defaults (LTO_NONE, GENDWARFKSYMS,
+# CONFIG_RUST, CONFIG_ANDROID_BINDER_IPC_RUST, CONFIG_ASHMEM_RUST, CONFIG_ANDROID_WRAPFD)
+# untouched; disable ONLY DEBUG_INFO_BTF (6.60 MiB) so ARM64 image_size < 39 MiB (ABL limit).
 "$KSRC/scripts/config" --file "$KOUT/.config" \
-  -e LTO_CLANG_THIN \
-  -d LTO_CLANG_FULL \
   -d DEBUG_INFO_BTF \
-  -d DEBUG_INFO_BTF_MODULES \
-  -e ANDROID_BINDER_IPC \
-  -e ANDROID_BINDERFS \
-  --set-str ANDROID_BINDER_DEVICES "binder,hwbinder,vndbinder"
+  -d DEBUG_INFO_BTF_MODULES
 
 make -j"$JOBS" -C "$KSRC" O="$KOUT" \
   ARCH=arm64 LLVM=1 LLVM_IAS=1 \
   olddefconfig
 
+# Fail-fast gate: verify upstream Rust Binder / Ashmem / GENDWARFKSYMS stayed enabled.
+for sym in CONFIG_RUST=y CONFIG_ANDROID_BINDER_IPC_RUST=y CONFIG_ASHMEM_RUST=y CONFIG_GENDWARFKSYMS=y; do
+  if ! grep -qx "$sym" "$KOUT/.config"; then
+    echo "ERROR: Expected upstream config $sym was dropped by olddefconfig!" >&2
+    exit 1
+  fi
+done
+
 echo "==> Building Image + in-tree GKI modules (Module.symvers)"
-make -j"$JOBS" -C "$KSRC" O="$KOUT" \
-  ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-  CC="$CC_CMD" \
-  Image modules
+MAKE_ARGS=(
+  -j"$JOBS" -C "$KSRC" O="$KOUT"
+  ARCH=arm64 LLVM=1 LLVM_IAS=1
+  CC="$CC_CMD"
+)
+if [[ -n "${KBUILD_PROCMACROLDFLAGS:-}" ]]; then
+  MAKE_ARGS+=(KBUILD_PROCMACROLDFLAGS="$KBUILD_PROCMACROLDFLAGS")
+fi
+make "${MAKE_ARGS[@]}" Image modules
 
 echo "==> Checking ARM64 Image header size (< 39 MiB ABL ceiling)"
 python3 - "$KOUT/arch/arm64/boot/Image" <<'PY'
