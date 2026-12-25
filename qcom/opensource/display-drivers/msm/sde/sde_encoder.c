@@ -922,6 +922,17 @@ void sde_encoder_get_hw_resources(struct drm_encoder *drm_enc,
 		SDE_ERROR("failed to get compression info ret %d\n", ret);
 }
 
+static void _sde_encoder_input_handler_unregister(
+		struct drm_encoder *drm_enc)
+{
+	struct sde_encoder_virt *sde_enc = to_sde_encoder_virt(drm_enc);
+
+	if (sde_enc->input_handler && sde_enc->input_handler->private) {
+		input_unregister_handler(sde_enc->input_handler);
+		WRITE_ONCE(sde_enc->input_handler->private, NULL);
+	}
+}
+
 void sde_encoder_destroy(struct drm_encoder *drm_enc)
 {
 	struct sde_encoder_virt *sde_enc = NULL;
@@ -936,6 +947,7 @@ void sde_encoder_destroy(struct drm_encoder *drm_enc)
 	sde_enc = to_sde_encoder_virt(drm_enc);
 	SDE_DEBUG_ENC(sde_enc, "\n");
 	num_encs = sde_enc->num_phys_encs;
+	_sde_encoder_input_handler_unregister(drm_enc);
 
 	mutex_lock(&sde_enc->enc_lock);
 	sde_rsc_client_destroy(sde_enc->rsc_client);
@@ -2781,42 +2793,39 @@ int sde_encoder_hw_fence_error_handle(struct drm_encoder *drm_enc)
 	return rc;
 }
 
-static void sde_encoder_input_event_handler(struct input_handle *handle,
-	unsigned int type, unsigned int code, int value)
+static unsigned int sde_encoder_input_events(struct input_handle *handle,
+		struct input_value *vals, unsigned int count)
 {
-	struct drm_encoder *drm_enc = NULL;
+	struct drm_encoder *drm_enc;
 	struct sde_encoder_virt *sde_enc = NULL;
-	struct msm_drm_thread *disp_thread = NULL;
+	struct msm_drm_thread *disp_thread;
+	struct drm_crtc *crtc;
 	struct msm_drm_private *priv = NULL;
 
-	if (!handle || !handle->handler || !handle->handler->private) {
-		SDE_ERROR("invalid encoder for the input event\n");
-		return;
-	}
+	if (!count || !handle || !handle->handler)
+		return count;
 
-	drm_enc = (struct drm_encoder *)handle->handler->private;
+	drm_enc = READ_ONCE(handle->handler->private);
+	if (!drm_enc)
+		return count;
 	if (!drm_enc->dev || !drm_enc->dev->dev_private) {
 		SDE_ERROR("invalid parameters\n");
-		return;
+		return count;
 	}
 
 	priv = drm_enc->dev->dev_private;
 	sde_enc = to_sde_encoder_virt(drm_enc);
-	if (!sde_enc->crtc || (sde_enc->crtc->index
-			>= ARRAY_SIZE(priv->disp_thread))) {
-		SDE_DEBUG_ENC(sde_enc,
-			"invalid cached CRTC: %d or crtc index: %d\n",
-			sde_enc->crtc == NULL,
-			sde_enc->crtc ? sde_enc->crtc->index : -EINVAL);
-		return;
-	}
+	crtc = READ_ONCE(sde_enc->crtc);
+	if (!crtc || crtc->index >= ARRAY_SIZE(priv->disp_thread))
+		return count;
 
 	SDE_EVT32_VERBOSE(DRMID(drm_enc));
 
-	disp_thread = &priv->disp_thread[sde_enc->crtc->index];
+	disp_thread = &priv->disp_thread[crtc->index];
 
-	kthread_queue_work(&disp_thread->worker,
-				&sde_enc->input_event_work);
+	/* All values in this input packet share one display wakeup. */
+	kthread_queue_work(&disp_thread->worker, &sde_enc->input_event_work);
+	return count;
 }
 
 void sde_encoder_control_idle_pc(struct drm_encoder *drm_enc, bool enable)
@@ -3891,32 +3900,16 @@ static void _sde_encoder_input_handler_register(
 		return;
 
 	if (sde_enc->input_handler && !sde_enc->input_handler->private) {
-		sde_enc->input_handler->private = sde_enc;
+		WRITE_ONCE(sde_enc->input_handler->private, drm_enc);
 
 		/* register input handler if not already registered */
 		rc = input_register_handler(sde_enc->input_handler);
 		if (rc) {
 			SDE_ERROR("input_handler_register failed, rc= %d\n",
 						 rc);
-			kfree(sde_enc->input_handler);
+			WRITE_ONCE(sde_enc->input_handler->private, NULL);
 		}
 	}
-}
-
-static void _sde_encoder_input_handler_unregister(
-		struct drm_encoder *drm_enc)
-{
-	struct sde_encoder_virt *sde_enc = to_sde_encoder_virt(drm_enc);
-
-	if (!sde_encoder_check_curr_mode(drm_enc, MSM_DISPLAY_CMD_MODE) ||
-		!sde_enc->input_event_enabled)
-		return;
-
-	if (sde_enc->input_handler && sde_enc->input_handler->private) {
-		input_unregister_handler(sde_enc->input_handler);
-		sde_enc->input_handler->private = NULL;
-	}
-
 }
 
 static int _sde_encoder_input_handler(
@@ -3935,7 +3928,7 @@ static int _sde_encoder_input_handler(
 	if (!input_handler)
 		return -ENOMEM;
 
-	input_handler->event = sde_encoder_input_event_handler;
+	input_handler->events = sde_encoder_input_events;
 	input_handler->connect = _sde_encoder_input_connect;
 	input_handler->disconnect = _sde_encoder_input_disconnect;
 	input_handler->name = "sde";
@@ -6137,20 +6130,9 @@ static void sde_encoder_input_event_work_handler(struct kthread_work *work)
 {
 	struct sde_encoder_virt *sde_enc = container_of(work,
 				struct sde_encoder_virt, input_event_work);
-        if (!sde_enc || !sde_enc->input_handler) {
-                SDE_ERROR("invalid args sde encoder\n");
-                return;
-        }
 
-	if (!sde_enc || !sde_enc->input_handler) {
-		SDE_ERROR("invalid args sde encoder\n");
+	if (!sde_enc->input_handler || !READ_ONCE(sde_enc->input_handler->private))
 		return;
-	}
-
-	if (!sde_enc->input_handler->private) {
-		SDE_DEBUG_ENC(sde_enc, "input handler is unregistered\n");
-		return;
-	}
 
 	sde_encoder_resource_control(&sde_enc->base,
 			SDE_ENC_RC_EVENT_EARLY_WAKEUP);
