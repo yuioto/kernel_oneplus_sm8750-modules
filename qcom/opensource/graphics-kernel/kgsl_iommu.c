@@ -1317,13 +1317,8 @@ static void kgsl_iommu_disable_clk(struct kgsl_mmu *mmu)
 {
 	struct kgsl_iommu *iommu = &mmu->iommu;
 
-	atomic_dec(&iommu->clk_enable_count);
-
-	/*
-	 * Make sure the clk refcounts are good. An unbalance may
-	 * cause the clocks to be off when we need them on.
-	 */
-	WARN_ON(atomic_read(&iommu->clk_enable_count) < 0);
+	if (WARN_ON_ONCE(atomic_dec_if_positive(&iommu->clk_enable_count) < 0))
+		return;
 
 	clk_bulk_disable_unprepare(iommu->num_clks, iommu->clks);
 
@@ -1338,19 +1333,38 @@ static void kgsl_iommu_disable_clk(struct kgsl_mmu *mmu)
  * kgsl_iommu_enable_clk - Enable iommu clocks
  * Enable all the IOMMU clocks
  */
-static void kgsl_iommu_enable_clk(struct kgsl_mmu *mmu)
+static int kgsl_iommu_enable_clk(struct kgsl_mmu *mmu)
 {
 	struct kgsl_iommu *iommu = &mmu->iommu;
+	struct device *dev = &iommu->pdev->dev;
+	int ret;
 
-	if (!IS_ERR_OR_NULL(iommu->cx_regulator))
-		WARN_ON(regulator_enable(iommu->cx_regulator));
+	if (iommu->cx_regulator) {
+		ret = regulator_enable(iommu->cx_regulator);
+		if (ret)
+			return ret;
+	}
 
-	if (pm_runtime_enabled(&iommu->pdev->dev))
-		WARN_ON(pm_runtime_resume_and_get(&iommu->pdev->dev));
+	if (pm_runtime_enabled(dev)) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret < 0)
+			goto disable_cx;
+	}
 
-	WARN_ON(clk_bulk_prepare_enable(iommu->num_clks, iommu->clks));
+	ret = clk_bulk_prepare_enable(iommu->num_clks, iommu->clks);
+	if (ret) {
+		if (pm_runtime_enabled(dev))
+			pm_runtime_put_sync(dev);
+		goto disable_cx;
+	}
 
 	atomic_inc(&iommu->clk_enable_count);
+	return 0;
+
+disable_cx:
+	if (iommu->cx_regulator)
+		regulator_disable(iommu->cx_regulator);
+	return ret;
 }
 
 /* kgsl_iommu_get_ttbr0 - Get TTBR0 setting for a pagetable */
@@ -1377,7 +1391,9 @@ static int kgsl_iommu_set_ttbr0(struct kgsl_iommu_context *context,
 		return -ENODEV;
 
 	/* Enable CX and clocks before we call into SMMU to setup registers */
-	kgsl_iommu_enable_clk(mmu);
+	ret = kgsl_iommu_enable_clk(mmu);
+	if (ret)
+		return ret;
 	ret = adreno_smmu->set_ttbr0_cfg(adreno_smmu->cookie, pgtbl_cfg);
 	kgsl_iommu_disable_clk(mmu);
 	if (!ret)
@@ -1840,7 +1856,8 @@ static bool _ctx_terminated_on_fault(struct kgsl_mmu *mmu, struct kgsl_iommu_con
 		!test_bit(KGSL_FT_PAGEFAULT_GPUHALT_ENABLE, &mmu->pfpolicy))
 		return false;
 
-	kgsl_iommu_enable_clk(mmu);
+	if (kgsl_iommu_enable_clk(mmu))
+		return false;
 
 	fsr = KGSL_IOMMU_GET_CTX_REG(ctx, KGSL_IOMMU_CTX_FSR);
 
@@ -1873,8 +1890,10 @@ static bool kgsl_iommu_ctx_terminated_on_fault(struct kgsl_mmu *mmu)
 static int kgsl_iommu_start(struct kgsl_mmu *mmu)
 {
 	struct kgsl_iommu *iommu = &mmu->iommu;
+	int ret = kgsl_iommu_enable_clk(mmu);
 
-	kgsl_iommu_enable_clk(mmu);
+	if (ret)
+		return ret;
 
 	/* Set the following registers only when the MMU type is QSMMU */
 	if (mmu->subtype != KGSL_IOMMU_SMMU_V500) {
@@ -1910,7 +1929,8 @@ static void kgsl_iommu_context_clear_fsr(struct kgsl_mmu *mmu, struct kgsl_iommu
 	if (ctx->stalled_on_fault || _ctx_terminated_on_fault(mmu, ctx)) {
 		struct kgsl_device *device = KGSL_MMU_DEVICE(mmu);
 
-		kgsl_iommu_enable_clk(mmu);
+		if (kgsl_iommu_enable_clk(mmu))
+			return;
 
 		dev_err_ratelimited(device->dev, "Clearing pagefault bits in FSR\n");
 
@@ -2030,7 +2050,8 @@ kgsl_iommu_get_current_ttbr0(struct kgsl_mmu *mmu, struct kgsl_context *context)
 	if (ctx->cb_num < 0)
 		return 0;
 
-	kgsl_iommu_enable_clk(mmu);
+	if (kgsl_iommu_enable_clk(mmu))
+		return 0;
 	val = KGSL_IOMMU_GET_CTX_REG_Q(ctx, KGSL_IOMMU_CTX_TTBR0);
 	kgsl_iommu_disable_clk(mmu);
 	return val;
@@ -2044,38 +2065,22 @@ kgsl_iommu_get_current_ttbr0(struct kgsl_mmu *mmu, struct kgsl_context *context)
  * Check if the new policy indicated by pf_policy is same as current
  * policy, if same then return else set the policy
  */
-static int kgsl_iommu_set_pf_policy_ctxt(struct kgsl_mmu *mmu,
-				unsigned long pf_policy, struct kgsl_iommu_context *ctx)
+static int kgsl_iommu_set_pf_policy(struct kgsl_mmu *mmu, unsigned long pf_policy)
 {
-	int cur, new;
 	struct kgsl_iommu *iommu = &mmu->iommu;
+	int ret;
 
-	cur = test_bit(KGSL_FT_PAGEFAULT_GPUHALT_ENABLE, &mmu->pfpolicy);
-	new = test_bit(KGSL_FT_PAGEFAULT_GPUHALT_ENABLE, &pf_policy);
-
-	if (cur == new)
+	if (test_bit(KGSL_FT_PAGEFAULT_GPUHALT_ENABLE, &mmu->pfpolicy) ==
+	    test_bit(KGSL_FT_PAGEFAULT_GPUHALT_ENABLE, &pf_policy))
 		return 0;
 
-	kgsl_iommu_enable_clk(mmu);
-
+	ret = kgsl_iommu_enable_clk(mmu);
+	if (ret)
+		return ret;
 	kgsl_iommu_configure_gpu_sctlr(mmu, pf_policy, &iommu->user_context);
 	if (iommu->lpac_context.domain)
 		kgsl_iommu_configure_gpu_sctlr(mmu, pf_policy, &iommu->lpac_context);
-
 	kgsl_iommu_disable_clk(mmu);
-	return 0;
-}
-
-static int kgsl_iommu_set_pf_policy(struct kgsl_mmu *mmu,
-				unsigned long pf_policy)
-{
-	struct kgsl_iommu *iommu = &mmu->iommu;
-
-	kgsl_iommu_set_pf_policy_ctxt(mmu, pf_policy, &iommu->user_context);
-
-	if (iommu->lpac_context.domain)
-		kgsl_iommu_set_pf_policy_ctxt(mmu, pf_policy, &iommu->lpac_context);
-
 	return 0;
 }
 
