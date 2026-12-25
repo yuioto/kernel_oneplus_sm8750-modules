@@ -21,13 +21,10 @@
 #define DEVFREQ_CDEV "qcom-devfreq-cdev"
 
 struct devfreq_cdev_device {
-	struct device_node *gpu_np;
 	struct device *dev;
-	struct device *gpu_dev;
 	unsigned long *freq_table;
 	int cur_state;
 	int max_state;
-	int retry_cnt;
 	struct dev_pm_qos_request qos_max_freq_req;
 	struct thermal_cooling_device *cdev;
 };
@@ -89,41 +86,29 @@ static int devfreq_cdev_probe(struct platform_device *pdev)
 	struct dev_pm_opp *opp;
 	int ret = 0, freq_ct, i;
 	struct devfreq_cdev_device *devfreq_cdev;
-	struct platform_device *gpu_pdev;
-	struct device_link *link;
+	struct device_node *gpu_np __free(device_node) =
+		of_parse_phandle(dev->of_node, "qcom,devfreq", 0);
+	struct platform_device *gpu_pdev __free(platform_device_put) = NULL;
+	struct device *gpu;
+
+	if (!gpu_np || !of_device_is_available(gpu_np))
+		return dev_err_probe(dev, -ENODEV, "missing or disabled GPU\n");
+
+	gpu_pdev = of_find_device_by_node(gpu_np);
+	if (!gpu_pdev)
+		return dev_err_probe(dev, -EPROBE_DEFER, "waiting for %pOF\n", gpu_np);
+
+	gpu = &gpu_pdev->dev;
+	if (!device_link_add(dev, gpu, DL_FLAG_AUTOPROBE_CONSUMER))
+		return dev_err_probe(dev, -EINVAL, "cannot link GPU supplier\n");
 
 	devfreq_cdev = devm_kzalloc(dev, sizeof(*devfreq_cdev), GFP_KERNEL);
 	if (!devfreq_cdev)
 		return -ENOMEM;
-
 	devfreq_cdev->dev = dev;
-	devfreq_cdev->gpu_np = of_parse_phandle(pdev->dev.of_node,
-				"qcom,devfreq", 0);
 
-	gpu_pdev = of_find_device_by_node(devfreq_cdev->gpu_np);
-	if (!gpu_pdev) {
-		dev_dbg(devfreq_cdev->dev, "Cannot find device node %s\n",
-			devfreq_cdev->gpu_np->name);
-		return -ENODEV;
-	}
-
-	link = device_link_add(devfreq_cdev->dev, &gpu_pdev->dev,
-		DL_FLAG_AUTOPROBE_CONSUMER);
-
-	put_device(&gpu_pdev->dev);
-	of_node_put(devfreq_cdev->gpu_np);
-
-	if (!link) {
-		dev_err(devfreq_cdev->dev, "add gpu device_link fail\n");
-		return -ENODEV;
-	}
-	if (link->status == DL_STATE_DORMANT) {
-		dev_dbg(devfreq_cdev->dev, "kgsl not probed yet:%d\n", ret);
-		return -EPROBE_DEFER;
-	}
-
-	devfreq_cdev->gpu_dev = &gpu_pdev->dev;
-	freq_ct = dev_pm_opp_get_opp_count(devfreq_cdev->gpu_dev);
+	/* A managed link belongs to the core. Wait for KGSL's actual OPP table. */
+	freq_ct = dev_pm_opp_get_opp_count(gpu);
 	if (freq_ct <= 0) {
 		dev_dbg(devfreq_cdev->dev, "GPU OPP table not ready: %d\n",
 			freq_ct);
@@ -136,25 +121,27 @@ static int devfreq_cdev_probe(struct platform_device *pdev)
 
 	for (i = 0, freq = ULONG_MAX; i < freq_ct; i++, freq--) {
 
-		opp = dev_pm_opp_find_freq_floor(devfreq_cdev->gpu_dev, &freq);
+		opp = dev_pm_opp_find_freq_floor(gpu, &freq);
 		if (IS_ERR(opp)) {
 			ret = PTR_ERR(opp);
 			return ret;
 		}
 		dev_pm_opp_put(opp);
+		if (!freq || freq > (unsigned long)S32_MAX * 1000)
+			return -ERANGE;
 
-		freq_table[i] = DIV_ROUND_UP(freq, 1000); //hz to khz
+		freq_table[i] = DIV_ROUND_UP(freq, 1000);
 		dev_dbg(devfreq_cdev->dev, "%d. freq table:%lu\n", i,
 						freq_table[i]);
 	}
 	devfreq_cdev->max_state = freq_ct-1;
 	devfreq_cdev->freq_table = freq_table;
-	ret = dev_pm_qos_add_request(devfreq_cdev->gpu_dev,
+	ret = dev_pm_qos_add_request(gpu,
 					&devfreq_cdev->qos_max_freq_req,
 					DEV_PM_QOS_MAX_FREQUENCY,
 					PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
 	if (ret < 0)
-		goto qos_exit;
+		return dev_err_probe(dev, ret, "cannot add GPU QoS request\n");
 	devfreq_cdev->cdev = thermal_cooling_device_register(DEVFREQ_CDEV_NAME,
 					devfreq_cdev, &devfreq_cdev_ops);
 	if (IS_ERR(devfreq_cdev->cdev)) {
