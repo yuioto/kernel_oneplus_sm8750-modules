@@ -20,7 +20,6 @@ int synx_util_init_coredata(struct synx_coredata *synx_obj,
 	u64 dma_context)
 {
 	int rc = -SYNX_INVALID;
-	spinlock_t *fence_lock;
 	struct dma_fence *fence;
 	struct synx_fence_entry *entry;
 
@@ -63,26 +62,13 @@ int synx_util_init_coredata(struct synx_coredata *synx_obj,
 		dma_fence_get(fence);
 		synx_obj->fence = fence;
 	} else {
-		/*
-		 * lock and fence memory will be released in fence
-		 * release function
-		 */
-		fence_lock = kzalloc(sizeof(*fence_lock), GFP_KERNEL);
-		if (IS_ERR_OR_NULL(fence_lock)) {
-			rc = -SYNX_NOMEM;
-			goto free;
-		}
-
 		fence = kzalloc(sizeof(*fence), GFP_KERNEL);
-		if (IS_ERR_OR_NULL(fence)) {
-			kfree(fence_lock);
+		if (!fence) {
 			rc = -SYNX_NOMEM;
 			goto free;
 		}
 
-		spin_lock_init(fence_lock);
-		dma_fence_init(fence, ops, fence_lock, dma_context, 1);
-
+		dma_fence_init(fence, ops, NULL, dma_context, 1);
 		synx_obj->fence = fence;
 		synx_util_activate(synx_obj);
 		dprintk(SYNX_MEM,
@@ -151,8 +137,12 @@ int synx_util_add_callback(struct synx_coredata *synx_obj,
 	 * get notified on signal from clients using
 	 * native dma fence operations.
 	 */
+	mutex_lock(&synx_obj->obj_lock);
 	rc = dma_fence_add_callback(synx_obj->fence,
 			&signal_cb->fence_cb, synx_fence_callback);
+	if (!rc)
+		synx_obj->signal_cb = signal_cb;
+	mutex_unlock(&synx_obj->obj_lock);
 	if (rc != 0) {
 		if (rc == -ENOENT) {
 			if (synx_util_is_global_object(synx_obj)) {
@@ -176,10 +166,6 @@ int synx_util_add_callback(struct synx_coredata *synx_obj,
 		kfree(signal_cb);
 		return rc;
 	}
-
-	synx_obj->signal_cb = signal_cb;
-	dprintk(SYNX_VERB, "added callback %pK to fence %pK\n",
-		signal_cb, synx_obj->fence);
 
 	return SYNX_SUCCESS;
 }
@@ -1165,48 +1151,6 @@ fail:
 	synx_put_client(client);
 free:
 	kfree(synx_cb);
-}
-
-int synx_get_child_coredata(struct synx_coredata *synx_obj, struct synx_coredata ***child_synx_obj, int *num_fences)
-{
-	int rc = SYNX_SUCCESS;
-	int i = 0, handle_count = 0;
-	u32 h_child = 0;
-	struct dma_fence_array *array = NULL;
-	struct synx_coredata **synx_datas = NULL;
-	struct synx_map_entry *fence_entry = NULL;
-
-	if (IS_ERR_OR_NULL(synx_obj) || IS_ERR_OR_NULL(num_fences))
-		return -SYNX_INVALID;
-	if (dma_fence_is_array(synx_obj->fence)) {
-		array = to_dma_fence_array(synx_obj->fence);
-		if (IS_ERR_OR_NULL(array))
-			return -SYNX_INVALID;
-		synx_datas = kcalloc(array->num_fences, sizeof(*synx_datas), GFP_KERNEL);
-		if (IS_ERR_OR_NULL(synx_datas))
-			return -SYNX_NOMEM;
-
-		for (i = 0; i < array->num_fences; i++) {
-			h_child = synx_util_get_fence_entry((u64)array->fences[i], 1);
-			fence_entry = synx_util_get_map_entry(h_child);
-			if (IS_ERR_OR_NULL(fence_entry) || IS_ERR_OR_NULL(fence_entry->synx_obj))
-			{
-				dprintk(SYNX_ERR, "Invalid handle access %u", h_child);
-				rc = -SYNX_NOENT;
-				goto fail;
-			}
-
-			synx_datas[handle_count++] = fence_entry->synx_obj;
-			synx_util_release_map_entry(fence_entry);
-		}
-	}
-
-	*child_synx_obj = synx_datas;
-	*num_fences = handle_count;
-	return rc;
-fail:
-	kfree(synx_datas);
-	return rc;
 }
 
 u32 synx_util_get_fence_entry(u64 key, u32 global)

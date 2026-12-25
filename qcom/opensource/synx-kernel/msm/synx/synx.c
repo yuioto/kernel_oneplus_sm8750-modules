@@ -71,10 +71,7 @@ const char *synx_fence_driver_name(struct dma_fence *fence)
 
 void synx_fence_release(struct dma_fence *fence)
 {
-	/* release the memory allocated during create */
-	kfree(dma_fence_spinlock(fence));
-	kfree(fence);
-	dprintk(SYNX_MEM, "released backing fence %pK\n", fence);
+	dma_fence_free(fence);
 }
 EXPORT_SYMBOL(synx_fence_release);
 
@@ -511,41 +508,54 @@ int synx_native_signal_fence(struct synx_coredata *synx_obj,
 	return SYNX_SUCCESS;
 }
 
-int synx_native_signal_merged_fence(struct synx_coredata *synx_obj, u32 status)
+static int synx_native_signal_merged_fence(struct synx_coredata *synx_obj)
 {
+	struct dma_fence_array *array = to_dma_fence_array(synx_obj->fence);
+	struct synx_map_entry **entries;
+	u32 i, held = 0;
 	int rc = SYNX_SUCCESS;
-	unsigned long flags;
-	int i = 0, num_fences = 0;
-	struct synx_coredata **synx_child_obj = NULL;
 
-	rc = synx_get_child_coredata(synx_obj, &synx_child_obj, &num_fences);
-	if (rc != SYNX_SUCCESS)
-		return rc;
-	for(i = 0; i < num_fences; i++)
-	{
-		if (IS_ERR_OR_NULL(synx_child_obj[i]) || IS_ERR_OR_NULL(synx_child_obj[i]->fence)) {
-			dprintk(SYNX_ERR, "Invalid child coredata %d\n", i);
+	if (!array)
+		return -SYNX_INVALID;
+	entries = kcalloc(array->num_fences, sizeof(*entries), GFP_KERNEL);
+	if (!entries)
+		return -SYNX_NOMEM;
+
+	/* A child may lose its last client while the parent is signaled. */
+	for (i = 0; i < array->num_fences; i++) {
+		u32 handle = synx_util_get_fence_entry((u64)array->fences[i], 1);
+		struct synx_map_entry *entry = synx_util_get_map_entry(handle);
+
+		if (IS_ERR_OR_NULL(entry) || IS_ERR_OR_NULL(entry->synx_obj) ||
+		    entry->synx_obj->fence != array->fences[i]) {
+			synx_util_release_map_entry(entry);
 			rc = -SYNX_NOENT;
-			goto fail;
+			goto out;
 		}
-
-		mutex_lock(&synx_child_obj[i]->obj_lock);
-		spin_lock_irqsave(dma_fence_spinlock(synx_child_obj[i]->fence), flags);
-		if (synx_util_get_object_status_locked(synx_child_obj[i]) != SYNX_STATE_ACTIVE ||
-			!synx_util_is_global_object(synx_child_obj[i]))
-		{
-			spin_unlock_irqrestore(dma_fence_spinlock(synx_child_obj[i]->fence), flags);
-			mutex_unlock(&synx_child_obj[i]->obj_lock);
-			continue;
-		}
-		spin_unlock_irqrestore(dma_fence_spinlock(synx_child_obj[i]->fence), flags);
-
-		status = synx_global_get_status(synx_child_obj[i]->global_idx);
-		rc = synx_native_signal_fence(synx_child_obj[i], status);
-		mutex_unlock(&synx_child_obj[i]->obj_lock);
+		entries[held++] = entry;
 	}
-fail:
-	kfree(synx_child_obj);
+
+	for (i = 0; i < held; i++) {
+		struct synx_coredata *child = entries[i]->synx_obj;
+		u32 status;
+
+		mutex_lock(&child->obj_lock);
+		if (synx_util_is_global_object(child) &&
+		    synx_util_get_object_status(child) == SYNX_STATE_ACTIVE) {
+			status = synx_global_get_status(child->global_idx);
+			if ((s32)status > SYNX_STATE_ACTIVE) {
+				int err = synx_native_signal_fence(child, status);
+
+				if (err && !rc)
+					rc = err;
+			}
+		}
+		mutex_unlock(&child->obj_lock);
+	}
+out:
+	while (held)
+		synx_util_release_map_entry(entries[--held]);
+	kfree(entries);
 	return rc;
 }
 
@@ -573,7 +583,9 @@ u32 synx_get_child_status(struct synx_coredata *synx_obj)
 			continue;
 
 		fence_entry = synx_util_get_map_entry(h_child);
-		if (IS_ERR_OR_NULL(fence_entry) || IS_ERR_OR_NULL(fence_entry->synx_obj)) {
+		if (IS_ERR_OR_NULL(fence_entry) || IS_ERR_OR_NULL(fence_entry->synx_obj) ||
+		    fence_entry->synx_obj->fence != array->fences[i]) {
+			synx_util_release_map_entry(fence_entry);
 			dprintk(SYNX_ERR, "Invalid handle access %u", h_child);
 			goto bail;
 		}
@@ -692,7 +704,7 @@ void synx_signal_handler(struct work_struct *cb_dispatch)
 	if (signal_cb->flag & SYNX_SIGNAL_FROM_IPC &&
 		synx_util_get_object_status(synx_obj) == SYNX_STATE_ACTIVE) {
 		if (synx_util_is_merged_object(synx_obj))
-			rc = synx_native_signal_merged_fence(synx_obj, status);
+			rc = synx_native_signal_merged_fence(synx_obj);
 		else
 			rc = synx_native_signal_fence(synx_obj, status);
 	}
@@ -718,6 +730,12 @@ void synx_signal_handler(struct work_struct *cb_dispatch)
 			h_synx, rc);
 
 fail:
+	if (signal_cb->flag & SYNX_SIGNAL_FROM_FENCE) {
+		mutex_lock(&synx_obj->obj_lock);
+		if (synx_obj->signal_cb == signal_cb)
+			synx_obj->signal_cb = NULL;
+		mutex_unlock(&synx_obj->obj_lock);
+	}
 	/* release reference held by signal cb */
 	synx_util_put_object(synx_obj);
 	dprintk(SYNX_MEM, "signal cb destroyed %pK\n", signal_cb);
@@ -1043,7 +1061,7 @@ int synx_internal_async_wait(struct synx_session *session,
 					SYNX_CORE_APSS);
 		if (status != SYNX_STATE_ACTIVE) {
 			if (synx_util_is_merged_object(synx_obj))
-				synx_native_signal_merged_fence(synx_obj, status);
+				synx_native_signal_merged_fence(synx_obj);
 			else
 				synx_native_signal_fence(synx_obj, status);
 		}
@@ -1440,7 +1458,7 @@ int synx_internal_wait(struct synx_session *session,
 		if (rc != SYNX_STATE_ACTIVE) {
 			mutex_lock(&synx_obj->obj_lock);
 			if (synx_util_is_merged_object(synx_obj))
-				synx_native_signal_merged_fence(synx_obj, rc);
+				synx_native_signal_merged_fence(synx_obj);
 			else
 				synx_native_signal_fence(synx_obj, rc);
 			mutex_unlock(&synx_obj->obj_lock);
