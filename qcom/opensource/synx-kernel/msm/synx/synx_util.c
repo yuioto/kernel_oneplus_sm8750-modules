@@ -184,36 +184,6 @@ int synx_util_add_callback(struct synx_coredata *synx_obj,
 	return SYNX_SUCCESS;
 }
 
-static int synx_util_count_dma_array_fences(struct dma_fence *fence)
-{
-	struct dma_fence_cb *cur, *tmp;
-	int32_t num_dma_array = 0;
-	struct dma_fence_array_cb *cb_array = NULL;
-	struct dma_fence_array *array = NULL;
-
-	if (IS_ERR_OR_NULL(fence)) {
-		dprintk(SYNX_ERR, "invalid fence passed\n");
-		return num_dma_array;
-	}
-
-	list_for_each_entry_safe(cur, tmp, &fence->cb_list, node) {
-		// count for parent fences
-		cb_array = container_of(cur, struct dma_fence_array_cb, cb);
-		if (IS_ERR_OR_NULL(cb_array)) {
-			dprintk(SYNX_VERB, "cb_array not found in fence %pK\n", fence);
-			continue;
-		}
-		array = cb_array->array;
-		if (!IS_ERR_OR_NULL(array) && dma_fence_is_array(&(array->base)))
-			num_dma_array++;
-	}
-
-	dprintk(SYNX_VERB, "number of fence_array found %d for child fence %pK\n",
-		num_dma_array, fence);
-
-	return num_dma_array;
-}
-
 int synx_util_init_group_coredata(struct synx_coredata *synx_obj,
 	struct dma_fence **fences,
 	struct synx_merge_params *params,
@@ -284,41 +254,31 @@ void synx_util_put_object(struct synx_coredata *synx_obj)
 	kref_put(&synx_obj->refcount, synx_util_destroy_coredata);
 }
 
-int synx_util_cleanup_merged_fence(struct synx_coredata *synx_obj, int status)
+static void synx_util_cleanup_merged_fence(struct synx_coredata *synx_obj)
 {
-	struct dma_fence_array *array = NULL;
+	struct dma_fence_array *array = to_dma_fence_array(synx_obj->fence);
 	u32 i;
-	int rc = 0;
 
-	if (IS_ERR_OR_NULL(synx_obj) || IS_ERR_OR_NULL(synx_obj->fence))
-		return -SYNX_INVALID;
+	if (!array)
+		return;
+	for (i = 0; i < array->num_fences; i++) {
+		struct dma_fence *child = array->fences[i];
 
-	if (dma_fence_is_array(synx_obj->fence)) {
-		array = to_dma_fence_array(synx_obj->fence);
-		if (IS_ERR_OR_NULL(array))
-			return -SYNX_INVALID;
-
-		for (i = 0; i < array->num_fences; i++) {
-			if (kref_read(&array->fences[i]->refcount) == 1 &&
-				__fence_state(array->fences[i], false) == SYNX_STATE_ACTIVE) {
-				dma_fence_set_error(array->fences[i],
-					-SYNX_STATE_SIGNALED_CANCEL);
-
-				rc = dma_fence_check_and_signal(array->fences[i]) ? 0 : -ENOENT;
-				if (rc)
-					dprintk(SYNX_ERR,
-						"signaling child fence %pK failed=%d\n",
-						array->fences[i], rc);
-			}
+		if (!synx_is_native_fence(child))
+			continue;
+		spin_lock(dma_fence_spinlock(child));
+		if (kref_read(&child->refcount) == 1 &&
+		    __fence_state(child, true) == SYNX_STATE_ACTIVE) {
+			dma_fence_set_error(child, -SYNX_STATE_SIGNALED_CANCEL);
+			dma_fence_signal_locked(child);
 		}
+		spin_unlock(dma_fence_spinlock(child));
 	}
-	return rc;
 }
 
 void synx_util_object_destroy(struct synx_coredata *synx_obj)
 {
 	int rc = 0;
-	int num_dma_array = 0;
 	u32 i;
 	s32 sync_id;
 	u32 type;
@@ -384,30 +344,20 @@ void synx_util_object_destroy(struct synx_coredata *synx_obj)
 	mutex_destroy(&synx_obj->obj_lock);
 	synx_util_release_fence_entry((u64)synx_obj->fence);
 
-	/* dma fence framework expects handles are signaled before release,
-	 * so signal if active handle and has last refcount. Synx handles
-	 * on other cores are still active to carry out usual callflow.
-	 */
-	if (!IS_ERR_OR_NULL(synx_obj->fence)) {
-		spin_lock_irqsave(dma_fence_spinlock(synx_obj->fence), flags);
-		if (synx_util_is_merged_object(synx_obj) &&
-			synx_util_get_object_status_locked(synx_obj) == SYNX_STATE_ACTIVE)
-			rc = synx_util_cleanup_merged_fence(synx_obj, -SYNX_STATE_SIGNALED_CANCEL);
-		else if (synx_util_get_object_status_locked(synx_obj) == SYNX_STATE_ACTIVE) {
-			num_dma_array = synx_util_count_dma_array_fences(synx_obj->fence);
-			if (kref_read(&synx_obj->fence->refcount) == 1 + num_dma_array) {
-				// set fence error to cancel
-				dma_fence_set_error(synx_obj->fence,
-					-SYNX_STATE_SIGNALED_CANCEL);
+	/* Cancel only Synx producers. Imported fences have their own signaler. */
+	if (!synx_util_is_external_object(synx_obj)) {
+		struct dma_fence *fence = synx_obj->fence;
 
-				rc = dma_fence_check_and_signal_locked(synx_obj->fence) ? 0 : -ENOENT;
-			}
+		spin_lock_irqsave(dma_fence_spinlock(fence), flags);
+		if (synx_util_is_merged_object(synx_obj)) {
+			synx_util_cleanup_merged_fence(synx_obj);
+		} else if ((!synx_util_is_global_object(synx_obj) ||
+			    kref_read(&fence->refcount) == 1) &&
+			   __fence_state(fence, true) == SYNX_STATE_ACTIVE) {
+			dma_fence_set_error(fence, -SYNX_STATE_SIGNALED_CANCEL);
+			dma_fence_signal_locked(fence);
 		}
-		spin_unlock_irqrestore(dma_fence_spinlock(synx_obj->fence), flags);
-		if (rc)
-			dprintk(SYNX_ERR,
-				"signaling fence %pK failed=%d\n",
-				synx_obj->fence, rc);
+		spin_unlock_irqrestore(dma_fence_spinlock(fence), flags);
 	}
 
 	dma_fence_put(synx_obj->fence);
@@ -690,7 +640,7 @@ u32 __fence_state(struct dma_fence *fence, bool locked)
 	return state;
 }
 
-static u32 __fence_group_state(struct dma_fence *fence, bool locked)
+static u32 __fence_group_state(struct dma_fence *fence)
 {
 	u32 i = 0;
 	u32 state = SYNX_STATE_INVALID, parent_state = SYNX_STATE_INVALID;
@@ -708,7 +658,8 @@ static u32 __fence_group_state(struct dma_fence *fence, bool locked)
 		return SYNX_STATE_INVALID;
 
 	for (i = 0; i < array->num_fences; i++) {
-		intr = __fence_state(array->fences[i], locked);
+		/* The array lock does not protect the child fence. */
+		intr = __fence_state(array->fences[i], false);
 		if (err_cnt == 0)
 			parent_state = intr;
 		switch (intr) {
@@ -747,7 +698,7 @@ u32 synx_util_get_object_status(struct synx_coredata *synx_obj)
 		return SYNX_STATE_INVALID;
 
 	if (synx_util_is_merged_object(synx_obj))
-		state = __fence_group_state(synx_obj->fence, false);
+		state = __fence_group_state(synx_obj->fence);
 	else
 		state = __fence_state(synx_obj->fence, false);
 
@@ -763,7 +714,7 @@ u32 synx_util_get_object_status_locked(struct synx_coredata *synx_obj)
 		return SYNX_STATE_INVALID;
 
 	if (synx_util_is_merged_object(synx_obj))
-		state = __fence_group_state(synx_obj->fence, true);
+		state = __fence_group_state(synx_obj->fence);
 	else
 		state = __fence_state(synx_obj->fence, true);
 

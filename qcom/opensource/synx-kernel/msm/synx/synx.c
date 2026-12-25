@@ -86,6 +86,11 @@ static struct dma_fence_ops synx_fence_ops = {
 	.release = synx_fence_release,
 };
 
+bool synx_is_native_fence(const struct dma_fence *fence)
+{
+	return fence->ops == &synx_fence_ops;
+}
+
 static int synx_create_sync_fd(struct dma_fence *fence)
 {
 	int fd;
@@ -440,7 +445,6 @@ int synx_native_signal_core(struct synx_coredata *synx_obj,
 int synx_native_signal_fence(struct synx_coredata *synx_obj,
 	u32 status)
 {
-	int rc = 0;
 	unsigned long flags;
 
 	if (IS_ERR_OR_NULL(synx_obj) || IS_ERR_OR_NULL(synx_obj->fence))
@@ -501,14 +505,10 @@ int synx_native_signal_fence(struct synx_coredata *synx_obj,
 	if (status != SYNX_STATE_SIGNALED_SUCCESS)
 		dma_fence_set_error(synx_obj->fence, -status);
 
-	rc = dma_fence_check_and_signal_locked(synx_obj->fence) ? 0 : -ENOENT;
-	if (rc)
-		dprintk(SYNX_ERR,
-			"signaling fence %pK failed=%d\n",
-			synx_obj->fence, rc);
+	dma_fence_signal_locked(synx_obj->fence);
 	spin_unlock_irqrestore(dma_fence_spinlock(synx_obj->fence), flags);
 
-	return rc;
+	return SYNX_SUCCESS;
 }
 
 int synx_native_signal_merged_fence(struct synx_coredata *synx_obj, u32 status)

@@ -83,6 +83,8 @@ static inline u32 synx_util_global_idx(u32 h_synx)
 	return (h_synx & SYNX_OBJ_HANDLE_MASK);
 }
 
+bool synx_is_native_fence(const struct dma_fence *fence);
+
 /* coredata memory functions */
 void synx_util_get_object(struct synx_coredata *synx_obj);
 void synx_util_put_object(struct synx_coredata *synx_obj);
