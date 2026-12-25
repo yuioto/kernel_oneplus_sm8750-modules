@@ -122,22 +122,37 @@ static void msm_fb_output_poll_changed(struct drm_device *dev)
 		DRM_DEBUG("fbdev hotplug ignored\n");
 }
 
-static void msm_drm_display_thread_priority_worker(struct kthread_work *work)
+static int msm_display_worker(void *worker)
 {
-	int ret = 0;
-	struct sched_param param = { 0 };
-	struct task_struct *task = current->group_leader;
+	struct sched_param param = { .sched_priority = 16 };
+	int ret;
 
-	/**
-	 * this priority was found during empiric testing to have appropriate
-	 * realtime scheduling to process display updates and interact with
-	 * other real time and normal priority task
-	 */
-	param.sched_priority = 16;
-	ret = sched_setscheduler(task, SCHED_FIFO, &param);
+	/* Match commit and frame-done priority before processing the first item. */
+	ret = sched_setscheduler(current, SCHED_FIFO, &param);
 	if (ret)
-		pr_warn("pid:%d name:%s priority update failed: %d\n",
-			current->tgid, task->comm, ret);
+		pr_warn("%s priority update failed: %d\n", current->comm, ret);
+	return kthread_worker_fn(worker);
+}
+
+static void msm_stop_worker(struct kthread_worker *worker, struct task_struct **task)
+{
+	if (!*task)
+		return;
+	kthread_flush_worker(worker);
+	kthread_stop(*task);
+	*task = NULL;
+}
+
+static void msm_display_workers_stop(struct msm_drm_private *priv)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(priv->disp_thread); i++)
+		msm_stop_worker(&priv->disp_thread[i].worker, &priv->disp_thread[i].thread);
+
+	msm_stop_worker(&priv->pp_event_worker, &priv->pp_event_thread);
+	for (i = 0; i < ARRAY_SIZE(priv->event_thread); i++)
+		msm_stop_worker(&priv->event_thread[i].worker, &priv->event_thread[i].thread);
 }
 
 /**
@@ -488,25 +503,11 @@ static int msm_drm_uninit(struct device *dev)
 	struct msm_drm_private *priv = ddev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	struct msm_vm_client_entry *client_entry, *tmp;
-	int i;
 
 	flush_workqueue(priv->wq);
 	pm_runtime_get_sync(dev);
 
-	/* clean up display commit/event worker threads */
-	for (i = 0; i < priv->num_crtcs; i++) {
-		if (priv->disp_thread[i].thread) {
-			kthread_flush_worker(&priv->disp_thread[i].worker);
-			kthread_stop(priv->disp_thread[i].thread);
-			priv->disp_thread[i].thread = NULL;
-		}
-
-		if (priv->event_thread[i].thread) {
-			kthread_flush_worker(&priv->event_thread[i].worker);
-			kthread_stop(priv->event_thread[i].thread);
-			priv->event_thread[i].thread = NULL;
-		}
-	}
+	msm_display_workers_stop(priv);
 
 	drm_kms_helper_poll_fini(ddev);
 	if (kms && kms->funcs)
@@ -714,94 +715,44 @@ static int msm_component_bind_all(struct device *dev,
 }
 #endif /* CONFIG_OF */
 
-static int msm_drm_display_thread_create(struct msm_drm_private *priv, struct drm_device *ddev,
-	struct device *dev)
+static int msm_start_crtc_worker(struct msm_drm_thread *thread,
+				 struct drm_crtc *crtc, const char *name)
 {
-	int i, ret = 0;
+	struct task_struct *task;
 
+	thread->crtc_id = crtc->base.id;
+	thread->dev = crtc->dev;
+	kthread_init_worker(&thread->worker);
+	task = kthread_run(msm_display_worker, &thread->worker, "%s:%u", name, thread->crtc_id);
+	if (IS_ERR(task))
+		return PTR_ERR(task);
+	thread->thread = task;
+	return 0;
+}
+
+static int msm_drm_display_thread_create(struct msm_drm_private *priv)
+{
+	struct task_struct *task;
+	unsigned int i;
+	int ret;
+
+	if (priv->num_crtcs > ARRAY_SIZE(priv->disp_thread))
+		return -EINVAL;
 	for (i = 0; i < priv->num_crtcs; i++) {
-		/* initialize display thread */
-		priv->disp_thread[i].crtc_id = priv->crtcs[i]->base.id;
-		kthread_init_worker(&priv->disp_thread[i].worker);
-		priv->disp_thread[i].dev = ddev;
-		priv->disp_thread[i].thread =
-			kthread_run(kthread_worker_fn,
-				&priv->disp_thread[i].worker,
-				"crtc_commit:%d", priv->disp_thread[i].crtc_id);
-		kthread_init_work(&priv->thread_priority_work,
-				  msm_drm_display_thread_priority_worker);
-		kthread_queue_work(&priv->disp_thread[i].worker, &priv->thread_priority_work);
-		kthread_flush_work(&priv->thread_priority_work);
+		ret = msm_start_crtc_worker(&priv->disp_thread[i], priv->crtcs[i], "crtc_commit");
+		if (ret)
+			return ret;
 
-		if (IS_ERR(priv->disp_thread[i].thread)) {
-			DISP_DEV_ERR(dev, "failed to create crtc_commit kthread\n");
-			priv->disp_thread[i].thread = NULL;
-		}
-
-		/* initialize event thread */
-		priv->event_thread[i].crtc_id = priv->crtcs[i]->base.id;
-		kthread_init_worker(&priv->event_thread[i].worker);
-		priv->event_thread[i].dev = ddev;
-		priv->event_thread[i].thread =
-			kthread_run(kthread_worker_fn,
-				&priv->event_thread[i].worker,
-				"crtc_event:%d", priv->event_thread[i].crtc_id);
-		/**
-		 * event thread should also run at same priority as disp_thread
-		 * because it is handling frame_done events. A lower priority
-		 * event thread and higher priority disp_thread can causes
-		 * frame_pending counters beyond 2. This can lead to commit
-		 * failure at crtc commit level.
-		 */
-		kthread_init_work(&priv->thread_priority_work,
-				  msm_drm_display_thread_priority_worker);
-		kthread_queue_work(&priv->event_thread[i].worker, &priv->thread_priority_work);
-		kthread_flush_work(&priv->thread_priority_work);
-
-		if (IS_ERR(priv->event_thread[i].thread)) {
-			DISP_DEV_ERR(dev, "failed to create crtc_event kthread\n");
-			priv->event_thread[i].thread = NULL;
-		}
-
-		if ((!priv->disp_thread[i].thread) ||
-				!priv->event_thread[i].thread) {
-			/* clean up previously created threads if any */
-			for ( ; i >= 0; i--) {
-				if (priv->disp_thread[i].thread) {
-					kthread_stop(
-						priv->disp_thread[i].thread);
-					priv->disp_thread[i].thread = NULL;
-				}
-
-				if (priv->event_thread[i].thread) {
-					kthread_stop(
-						priv->event_thread[i].thread);
-					priv->event_thread[i].thread = NULL;
-				}
-			}
-			return -EINVAL;
-		}
+		ret = msm_start_crtc_worker(&priv->event_thread[i], priv->crtcs[i], "crtc_event");
+		if (ret)
+			return ret;
 	}
 
-	/**
-	 * Since pp interrupt is heavy weight, try to queue the work
-	 * into a dedicated worker thread, so that they dont interrupt
-	 * other important events.
-	 */
 	kthread_init_worker(&priv->pp_event_worker);
-	priv->pp_event_thread = kthread_run(kthread_worker_fn,
-			&priv->pp_event_worker, "pp_event");
-	kthread_init_work(&priv->thread_priority_work, msm_drm_display_thread_priority_worker);
-	kthread_queue_work(&priv->pp_event_worker, &priv->thread_priority_work);
-	kthread_flush_work(&priv->thread_priority_work);
-
-	if (IS_ERR(priv->pp_event_thread)) {
-		DISP_DEV_ERR(dev, "failed to create pp_event kthread\n");
-		ret = PTR_ERR(priv->pp_event_thread);
-		priv->pp_event_thread = NULL;
-		return ret;
-	}
-
+	task = kthread_run(msm_display_worker, &priv->pp_event_worker, "pp_event");
+	if (IS_ERR(task))
+		return PTR_ERR(task);
+	priv->pp_event_thread = task;
 	return 0;
 }
 
@@ -989,7 +940,7 @@ static int msm_drm_component_init(struct device *dev)
 	sde_rotator_register();
 	sde_rotator_smmu_driver_register();
 
-	ret = msm_drm_display_thread_create(priv, ddev, dev);
+	ret = msm_drm_display_thread_create(priv);
 	if (ret) {
 		DISP_DEV_ERR(dev, "msm_drm_display_thread_create failed\n");
 		goto fail;
@@ -1106,7 +1057,8 @@ void msm_atomic_flush_display_threads(struct msm_drm_private *priv)
 			kthread_flush_worker(&priv->event_thread[i].worker);
 	}
 
-	kthread_flush_worker(&priv->pp_event_worker);
+	if (priv->pp_event_thread)
+		kthread_flush_worker(&priv->pp_event_worker);
 }
 
 /*
