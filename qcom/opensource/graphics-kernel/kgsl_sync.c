@@ -6,6 +6,8 @@
 
 #include <dt-bindings/soc/qcom,ipcc.h>
 #include <linux/file.h>
+#include <linux/module.h>
+#include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/sync_file.h>
 
@@ -18,117 +20,230 @@ static const struct dma_fence_ops kgsl_sync_fence_ops;
 static DEFINE_RATELIMIT_STATE(_rs, HZ, 1);
 
 #ifdef CONFIG_QCOM_KGSL_SYNX
-
 #include <synx_api.h>
+#elif KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE
+#include <msm_hw_fence.h>
+#else
+#include <linux/soc/qcom/msm_hw_fence.h>
+#endif
 
-static struct synx_hw_fence_descriptor {
-	/** @handle: Handle for hardware fences */
-	struct synx_session *handle;
-	/** @descriptor: Memory descriptor for hardware fences */
-	struct synx_queue_desc mem_descriptor;
-} kgsl_synx;
+/* A sync_file can keep a fence alive after the GPU closes or reopens its client. */
+struct kgsl_hw_fence_client {
+	refcount_t refs;
+	struct work_struct release;
+	void *handle;
+	void *queue;
+	phys_addr_t phys;
+	u64 size;
+};
+
+static struct kgsl_hw_fence_client __rcu *kgsl_fence_client;
+
+static void kgsl_hw_client_destroy(struct kgsl_hw_fence_client *client)
+{
+#ifdef CONFIG_QCOM_KGSL_SYNX
+	synx_uninitialize(client->handle);
+#else
+	msm_hw_fence_deregister(client->handle);
+#endif
+	kfree(client);
+}
+
+static void kgsl_hw_client_release(struct work_struct *work)
+{
+	kgsl_hw_client_destroy(container_of(work, struct kgsl_hw_fence_client, release));
+}
+
+static struct kgsl_hw_fence_client *kgsl_hw_client_get(void)
+{
+	struct kgsl_hw_fence_client *client;
+
+	rcu_read_lock();
+	client = rcu_dereference(kgsl_fence_client);
+	if (client)
+		refcount_inc(&client->refs);
+	rcu_read_unlock();
+	return client;
+}
+
+static void kgsl_hw_client_put(struct kgsl_hw_fence_client *client)
+{
+	/* The final fence can be released while holding a spinlock. */
+	if (refcount_dec_and_test(&client->refs))
+		kgsl_schedule_work(&client->release);
+}
 
 int kgsl_hw_fence_init(struct kgsl_device *device)
 {
-	struct synx_initialization_params params;
+	struct kgsl_hw_fence_client *client;
+#ifdef CONFIG_QCOM_KGSL_SYNX
+	struct synx_queue_desc desc = {};
+	struct synx_initialization_params params = {
+		.id = (enum synx_client_id)SYNX_CLIENT_HW_FENCE_GFX_CTX0,
+		.ptr = &desc,
+	};
+#else
+	struct msm_hw_fence_mem_addr desc = {};
+#endif
 
-	params.id = (enum synx_client_id)SYNX_CLIENT_HW_FENCE_GFX_CTX0;
-	params.ptr = &kgsl_synx.mem_descriptor;
-	kgsl_synx.handle = synx_initialize(&params);
+	client = kzalloc(sizeof(*client), GFP_KERNEL);
+	if (!client)
+		return -ENOMEM;
 
-	if (IS_ERR_OR_NULL(kgsl_synx.handle)) {
-		dev_err(device->dev, "HW fences not supported: %d\n",
-			PTR_ERR_OR_ZERO(kgsl_synx.handle));
-		kgsl_synx.handle = NULL;
-		return -EINVAL;
+#ifdef CONFIG_QCOM_KGSL_SYNX
+	client->handle = synx_initialize(&params);
+	client->phys = desc.dev_addr;
+	client->queue = desc.vaddr;
+#else
+	client->handle = msm_hw_fence_register(HW_FENCE_CLIENT_ID_CTX0, &desc);
+	client->phys = desc.device_addr;
+	client->queue = desc.virtual_addr;
+#endif
+	if (IS_ERR_OR_NULL(client->handle)) {
+		int ret = client->handle ? PTR_ERR(client->handle) : -ENODEV;
+
+		dev_err(device->dev, "HW fences not supported: %d\n", ret);
+		kfree(client);
+		return ret;
 	}
 
+	if (!client->queue || !desc.size) {
+		kgsl_hw_client_destroy(client);
+		return -EINVAL;
+	}
+	client->size = desc.size;
+	refcount_set(&client->refs, 1);
+	INIT_WORK(&client->release, kgsl_hw_client_release);
+	rcu_assign_pointer(kgsl_fence_client, client);
 	return 0;
 }
 
 void kgsl_hw_fence_close(struct kgsl_device *device)
 {
-	synx_uninitialize(kgsl_synx.handle);
+	struct kgsl_hw_fence_client *client;
+
+	client = rcu_replace_pointer(kgsl_fence_client, NULL, 1);
+	if (!client)
+		return;
+
+	synchronize_rcu();
+	if (refcount_dec_and_test(&client->refs))
+		kgsl_hw_client_destroy(client);
 }
 
 void kgsl_hw_fence_populate_md(struct kgsl_device *device, struct kgsl_memdesc *md)
 {
-	md->physaddr = kgsl_synx.mem_descriptor.dev_addr;
-	md->size = kgsl_synx.mem_descriptor.size;
-	md->hostptr = kgsl_synx.mem_descriptor.vaddr;
+	struct kgsl_hw_fence_client *client;
+
+	rcu_read_lock();
+	client = rcu_dereference(kgsl_fence_client);
+	if (client) {
+		md->physaddr = client->phys;
+		md->size = client->size;
+		md->hostptr = client->queue;
+	}
+	rcu_read_unlock();
 }
 
 int kgsl_hw_fence_create(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
 {
-	struct synx_create_params params = {0};
+	struct kgsl_hw_fence_client *client = kgsl_hw_client_get();
 	int ret;
+#ifdef CONFIG_QCOM_KGSL_SYNX
+	u32 handle;
+	struct synx_create_params params = {
+		.fence = &kfence->fence,
+		.h_synx = &handle,
+		.flags = SYNX_CREATE_DMA_FENCE,
+	};
+#else
+	struct msm_hw_fence_create_params params = {
+		.fence = &kfence->fence,
+		.handle = &kfence->hw_fence_index,
+	};
+#endif
 
-	params.fence = &kfence->fence;
-	params.h_synx = (u32 *)&kfence->hw_fence_index;
-	params.flags = SYNX_CREATE_DMA_FENCE;
+	if (!client)
+		return -ENODEV;
 
-	ret = synx_create(kgsl_synx.handle, &params);
+#ifdef CONFIG_QCOM_KGSL_SYNX
+	ret = synx_create(client->handle, &params);
 	if (!ret)
-		return 0;
+		kfence->hw_fence_index = handle;
+#else
+	ret = msm_hw_fence_create(client->handle, &params);
+#endif
+	if (ret) {
+		if (__ratelimit(&_rs))
+			dev_err(device->dev, "Failed to create ctx:%d ts:%d hardware fence:%d\n",
+				kfence->context_id, kfence->timestamp, ret);
+		kgsl_hw_client_put(client);
+		return ret;
+	}
 
-	if (__ratelimit(&_rs))
-		dev_err(device->dev, "Failed to create ctx:%d ts:%d hardware fence:%d\n",
-			kfence->context_id, kfence->timestamp, ret);
-
-	return -EINVAL;
+	kfence->hw_client = client;
+	return 0;
 }
 
 int kgsl_hw_fence_add_waiter(struct kgsl_device *device, struct dma_fence *fence, u32 *hash_index)
 {
-	struct synx_import_params params;
-	u32 handle = 0;
+	struct kgsl_hw_fence_client *client = kgsl_hw_client_get();
 	int ret;
+#ifdef CONFIG_QCOM_KGSL_SYNX
+	struct synx_import_params params = {};
+	u32 handle = 0;
+#else
+	u64 handle = 0;
+#endif
 
+	if (!client)
+		return -ENODEV;
+
+#ifdef CONFIG_QCOM_KGSL_SYNX
 	params.indv.fence = fence;
 	params.type = SYNX_IMPORT_INDV_PARAMS;
 	params.indv.new_h_synx = &handle;
 	params.indv.flags = SYNX_IMPORT_DMA_FENCE;
 
-	ret = synx_import(kgsl_synx.handle, &params);
-	if (ret) {
+	ret = synx_import(client->handle, &params);
+	if (!ret)
+		ret = synx_release(client->handle, handle);
+#else
+	ret = msm_hw_fence_wait_update_v2(client->handle, &fence, &handle, NULL, 1, true);
+#endif
+	kgsl_hw_client_put(client);
+	if (ret)
 		dev_err_ratelimited(device->dev,
-			"Failed to add GMU as waiter ret:%d fence ctx:%llu ts:%llu\n",
+			"Failed to add GMU waiter ret:%d fence ctx:%llu ts:%llu\n",
 			ret, fence->context, fence->seqno);
-		return ret;
-	}
-
-	/* release reference held by synx_import */
-	ret = synx_release(kgsl_synx.handle, handle);
-	if (ret) {
-		dev_err_ratelimited(device->dev,
-			"Failed to release wait fences ret:%d fence ctx:%llu ts:%llu\n",
-			ret, fence->context, fence->seqno);
-	} else {
-		if (hash_index)
-			*hash_index = handle;
-	}
+	else if (hash_index)
+		*hash_index = handle;
 
 	return ret;
 }
 
 void kgsl_hw_fence_destroy(struct kgsl_sync_fence *kfence)
 {
-	synx_release(kgsl_synx.handle, kfence->hw_fence_index);
+	struct kgsl_hw_fence_client *client = xchg(&kfence->hw_client, NULL);
 
-	/*
-	 * synx_release() doesn't have a way to get to the dma fence. Hence, the client must clear
-	 * this bit from the dma fence flags.
-	 */
+	if (!client)
+		return;
+
+#ifdef CONFIG_QCOM_KGSL_SYNX
+	synx_release(client->handle, kfence->hw_fence_index);
 	clear_bit(SYNX_HW_FENCE_FLAG_ENABLED_BIT, &kfence->fence.flags);
+#else
+	msm_hw_fence_destroy(client->handle, &kfence->fence);
+#endif
+	kgsl_hw_client_put(client);
 }
 
+#ifdef CONFIG_QCOM_KGSL_SYNX
 void kgsl_hw_fence_trigger_cpu(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
 {
-	/* soccp should be powered on */
-	WARN_RATELIMIT(!test_bit(GMU_PRIV_SOCCP_VOTE_ON, &device->gmu_core.flags),
-		"signaling hw fence via cpu without soccp powered up\n");
-
-	synx_signal(kgsl_synx.handle, (u32)kfence->hw_fence_index, SYNX_STATE_SIGNALED_SUCCESS);
+	if (kfence->hw_client)
+		synx_signal(kfence->hw_client->handle, (u32)kfence->hw_fence_index,
+			SYNX_STATE_SIGNALED_SUCCESS);
 }
 
 bool kgsl_hw_fence_signaled(struct dma_fence *fence)
@@ -140,96 +255,16 @@ bool kgsl_is_hw_fence(struct dma_fence *fence)
 {
 	return test_bit(SYNX_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags);
 }
-
 #else
-
-#if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
-#include <msm_hw_fence.h>
-#else
-#include <linux/soc/qcom/msm_hw_fence.h>
-#endif
-
-static struct msm_hw_fence_descriptor {
-	/** @handle: Handle for hardware fences */
-	void *handle;
-	/** @descriptor: Memory descriptor for hardware fences */
-	struct msm_hw_fence_mem_addr mem_descriptor;
-} kgsl_msm_hw_fence;
-
-int kgsl_hw_fence_init(struct kgsl_device *device)
-{
-	kgsl_msm_hw_fence.handle = msm_hw_fence_register(HW_FENCE_CLIENT_ID_CTX0,
-				&kgsl_msm_hw_fence.mem_descriptor);
-
-	if (IS_ERR_OR_NULL(kgsl_msm_hw_fence.handle)) {
-		dev_err(device->dev, "HW fences not supported: %d\n",
-			PTR_ERR_OR_ZERO(kgsl_msm_hw_fence.handle));
-		kgsl_msm_hw_fence.handle = NULL;
-		return -EINVAL;
-	}
-
-	return 0;
-}
-
-void kgsl_hw_fence_close(struct kgsl_device *device)
-{
-	msm_hw_fence_deregister(kgsl_msm_hw_fence.handle);
-}
-
-void kgsl_hw_fence_populate_md(struct kgsl_device *device, struct kgsl_memdesc *md)
-{
-	md->physaddr = kgsl_msm_hw_fence.mem_descriptor.device_addr;
-	md->size = kgsl_msm_hw_fence.mem_descriptor.size;
-	md->hostptr = kgsl_msm_hw_fence.mem_descriptor.virtual_addr;
-}
-
-int kgsl_hw_fence_create(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
-{
-	struct msm_hw_fence_create_params params = {0};
-	int ret;
-
-	params.fence = &kfence->fence;
-	params.handle = &kfence->hw_fence_index;
-
-	ret = msm_hw_fence_create(kgsl_msm_hw_fence.handle, &params);
-	if ((ret || IS_ERR_OR_NULL(params.handle))) {
-		if (__ratelimit(&_rs))
-			dev_err(device->dev, "Failed to create ctx:%d ts:%d hardware fence:%d\n",
-				kfence->context_id, kfence->timestamp, ret);
-			return -EINVAL;
-	}
-
-	return 0;
-}
-
-int kgsl_hw_fence_add_waiter(struct kgsl_device *device, struct dma_fence *fence, u32 *hash_index)
-{
-	u64 handle = 0;
-	int ret = msm_hw_fence_wait_update_v2(kgsl_msm_hw_fence.handle, &fence, &handle, NULL, 1,
-			true);
-
-	if (ret)
-		dev_err_ratelimited(device->dev,
-			"Failed to add GMU as waiter ret:%d fence ctx:%llu ts:%llu\n",
-			ret, fence->context, fence->seqno);
-	else {
-		if (hash_index)
-			*hash_index = (u32)handle;
-	}
-
-	return ret;
-}
-
-void kgsl_hw_fence_destroy(struct kgsl_sync_fence *kfence)
-{
-	msm_hw_fence_destroy(kgsl_msm_hw_fence.handle, &kfence->fence);
-}
-
 #define IPCC_GPU_PHYS_ID 4
 void kgsl_hw_fence_trigger_cpu(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
 {
-	int ret = msm_hw_fence_update_txq(kgsl_msm_hw_fence.handle, kfence->hw_fence_index,
-				0, 0);
+	struct kgsl_hw_fence_client *client = kfence->hw_client;
+	int ret;
+
+	if (!client)
+		return;
+	ret = msm_hw_fence_update_txq(client->handle, kfence->hw_fence_index, 0, 0);
 	if (ret) {
 		dev_err_ratelimited(device->dev,
 			"Failed to trigger hw fence via cpu: ctx:%d ts:%d ret:%d\n",
@@ -237,8 +272,7 @@ void kgsl_hw_fence_trigger_cpu(struct kgsl_device *device, struct kgsl_sync_fenc
 		return;
 	}
 
-	msm_hw_fence_trigger_signal(kgsl_msm_hw_fence.handle, IPCC_GPU_PHYS_ID,
-		IPCC_CLIENT_APSS, 0);
+	msm_hw_fence_trigger_signal(client->handle, IPCC_GPU_PHYS_ID, IPCC_CLIENT_APSS, 0);
 }
 
 bool kgsl_hw_fence_signaled(struct dma_fence *fence)
@@ -250,20 +284,16 @@ bool kgsl_is_hw_fence(struct dma_fence *fence)
 {
 	return test_bit(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags);
 }
-
 #endif
 
-bool kgsl_hw_fence_tx_slot_available(struct kgsl_device *device, const atomic_t *hw_fence_count)
+static bool kgsl_hw_fence_has_room(const void *queue, u64 len, const atomic_t *hw_fence_count)
 {
 #ifdef CONFIG_QCOM_KGSL_SYNX
-	const struct synx_hw_fence_hfi_queue_table_header *table = kgsl_synx.mem_descriptor.vaddr;
+	const struct synx_hw_fence_hfi_queue_table_header *table = queue;
 	const struct synx_hw_fence_hfi_queue_header *hdr;
-	u64 len = kgsl_synx.mem_descriptor.size;
 #else
-	const struct msm_hw_fence_hfi_queue_table_header *table =
-		kgsl_msm_hw_fence.mem_descriptor.virtual_addr;
+	const struct msm_hw_fence_hfi_queue_table_header *table = queue;
 	const struct msm_hw_fence_hfi_queue_header *hdr;
-	u64 len = kgsl_msm_hw_fence.mem_descriptor.size;
 #endif
 	u32 offset, size, packet, read_idx, write_idx, free_dwords;
 	int reserved;
@@ -295,6 +325,18 @@ bool kgsl_hw_fence_tx_slot_available(struct kgsl_device *device, const atomic_t 
 
 	/* Leave a gap between the producer and the consumer even after reservations. */
 	return ((u64)reserved + 1) * packet < free_dwords;
+}
+
+bool kgsl_hw_fence_tx_slot_available(struct kgsl_device *device, const atomic_t *hw_fence_count)
+{
+	struct kgsl_hw_fence_client *client;
+	bool available;
+
+	rcu_read_lock();
+	client = rcu_dereference(kgsl_fence_client);
+	available = client && kgsl_hw_fence_has_room(client->queue, client->size, hw_fence_count);
+	rcu_read_unlock();
+	return available;
 }
 
 static struct kgsl_sync_fence *kgsl_sync_fence_create(
@@ -335,6 +377,8 @@ static struct kgsl_sync_fence *kgsl_sync_fence_create(
 		return NULL;
 	}
 
+	/* sync_file can outlive the KGSL file that pins these fence operations. */
+	__module_get(THIS_MODULE);
 	spin_lock_irqsave(&ktimeline->lock, flags);
 	list_add_tail(&kfence->child_list, &ktimeline->child_list_head);
 	spin_unlock_irqrestore(&ktimeline->lock, flags);
@@ -346,11 +390,12 @@ static void kgsl_sync_fence_release(struct dma_fence *fence)
 {
 	struct kgsl_sync_fence *kfence = (struct kgsl_sync_fence *)fence;
 
-	if (kgsl_is_hw_fence(fence))
+	if (kfence->hw_client)
 		kgsl_hw_fence_destroy(kfence);
 
 	kgsl_sync_timeline_put(kfence->parent);
-	kfree(kfence);
+	dma_fence_free(fence);
+	module_put(THIS_MODULE);
 }
 
 /* Called with ktimeline->lock held */

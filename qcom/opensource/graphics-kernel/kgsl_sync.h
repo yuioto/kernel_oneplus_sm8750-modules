@@ -54,6 +54,7 @@ struct kgsl_sync_fence {
 	unsigned int timestamp;
 	/** @hw_fence_index: Index of hw fence in hw fence table */
 	u64 hw_fence_index;
+	struct kgsl_hw_fence_client *hw_client;
 };
 
 /**
