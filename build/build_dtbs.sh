@@ -206,6 +206,9 @@ done
 wait_for_overlays
 (( failed == 0 )) || { echo "ERROR: failed to apply a hummer DTBO" >&2; exit 1; }
 
+python3 "$BUILD_DIR/verify_hummer_dtb.py" --fdtget "$FDTGET" \
+  "$DTBOUT"/merged/{sun,sun-v2}-hummer-24811{,-evb}.dtb
+
 echo "==> [5/5] Packing Android dtbo.img (page_size=4096)"
 "$MKDTBOIMG" create "$DTBOUT/merged/dtbo.img" --page_size=4096 \
   "$DTBOUT/merged/hummer-24811-T0.dtbo" \
