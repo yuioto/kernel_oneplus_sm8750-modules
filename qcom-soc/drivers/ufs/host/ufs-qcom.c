@@ -1712,12 +1712,11 @@ static void ufs_qcom_set_esi_affinity_hint(struct ufs_hba *hba)
 	__msi_unlock_descs(hba->dev);
 }
 
-static int ufs_qcom_cpu_online(unsigned int cpu)
+static int ufs_qcom_cpu_online(unsigned int cpu, struct hlist_node *node)
 {
-	struct ufs_hba *hba = ufs_qcom_hosts[0]->hba;
+	struct ufs_qcom_host *host = hlist_entry(node, struct ufs_qcom_host, esi_hp_node);
 
-	ufs_qcom_set_esi_affinity_hint(hba);
-
+	ufs_qcom_set_esi_affinity_hint(host->hba);
 	return 0;
 }
 
@@ -5087,68 +5086,104 @@ static irqreturn_t ufs_qcom_mcq_esi_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static void ufs_qcom_free_esi(struct ufs_qcom_host *host, struct msi_desc *failed)
+{
+	struct device *dev = host->hba->dev;
+	struct msi_desc *desc;
+
+	if (host->esi_hp_state > 0) {
+		cpuhp_state_remove_instance_nocalls(host->esi_hp_state, &host->esi_hp_node);
+		cpuhp_remove_multi_state(host->esi_hp_state);
+		host->esi_hp_state = 0;
+	}
+
+	__msi_lock_descs(dev);
+	msi_for_each_desc(desc, dev, MSI_DESC_ALL) {
+		if (desc == failed)
+			break;
+		if (host->esi_enabled && desc->msi_index < host->num_esi_affinities) {
+			irq_set_affinity_hint(desc->irq, NULL);
+			irq_modify_status(desc->irq, IRQ_NO_BALANCING, 0);
+		}
+		free_irq(desc->irq, desc);
+	}
+	__msi_unlock_descs(dev);
+	platform_device_msi_free_irqs_all(dev);
+	host->esi_enabled = false;
+}
+
+static void ufs_qcom_release_esi(void *data)
+{
+	ufs_qcom_free_esi(data, NULL);
+}
+
+static void ufs_qcom_init_esi_affinity(struct ufs_qcom_host *host)
+{
+	int state, ret;
+
+	if (!host->esi_affinity_mask)
+		return;
+
+	state = cpuhp_setup_state_multi(CPUHP_AP_ONLINE_DYN, "ufs_qcom:online",
+					ufs_qcom_cpu_online, NULL);
+	if (state > 0) {
+		ret = cpuhp_state_add_instance_nocalls(state, &host->esi_hp_node);
+		if (ret)
+			cpuhp_remove_multi_state(state);
+		else
+			host->esi_hp_state = state;
+	}
+	if (!host->esi_hp_state)
+		dev_warn(host->hba->dev, "UFS ESI hotplug updates unavailable\n");
+
+	ufs_qcom_set_esi_affinity_hint(host->hba);
+}
+
 static int ufs_qcom_config_esi(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	struct msi_desc *desc;
-	struct msi_desc *failed_desc = NULL;
 	int nr_irqs, ret;
 
 	if (host->esi_enabled)
 		return 0;
 
-	/*
-	 * 1. We only handle CQs as of now.
-	 * 2. Poll queues do not need ESI.
-	 */
 	nr_irqs = hba->nr_hw_queues - hba->nr_queues[HCTX_TYPE_POLL];
+	if (nr_irqs <= 0 || nr_irqs > MAX_ESI_VEC)
+		return -EINVAL;
+
 	ret = platform_device_msi_init_and_alloc_irqs(hba->dev, nr_irqs,
 						      ufs_qcom_write_msi_msg);
-	if (ret) {
-		dev_err(hba->dev, "Failed to request Platform MSI %d\n", ret);
+	if (ret)
 		return ret;
-	}
 
 	__msi_lock_descs(hba->dev);
 	msi_for_each_desc(desc, hba->dev, MSI_DESC_ALL) {
-		ret = devm_request_irq(hba->dev, desc->irq,
-				       ufs_qcom_mcq_esi_handler,
-				       IRQF_SHARED, "qcom-mcq-esi", desc);
+		/* IRQ handlers must be gone before freeing the MSI descriptors. */
+		ret = request_irq(desc->irq, ufs_qcom_mcq_esi_handler, IRQF_SHARED,
+				  "qcom-mcq-esi", desc);
 		if (ret) {
-			dev_err(hba->dev, "%s: Fail to request IRQ for %d, err = %d\n",
-				__func__, desc->irq, ret);
-			failed_desc = desc;
+			dev_err(hba->dev, "Failed to request ESI %d: %d\n", desc->irq, ret);
 			break;
 		}
 	}
 	__msi_unlock_descs(hba->dev);
-
 	if (ret) {
-		/* Rewind */
-		__msi_lock_descs(hba->dev);
-		msi_for_each_desc(desc, hba->dev, MSI_DESC_ALL) {
-			if (desc == failed_desc)
-				break;
-			devm_free_irq(hba->dev, desc->irq, hba);
-		}
-		__msi_unlock_descs(hba->dev);
-		platform_device_msi_free_irqs_all(hba->dev);
-	} else {
-		if (host->hw_ver.major == 6)
-			ufshcd_rmwl(hba, ESI_VEC_MASK,
-				    FIELD_PREP(ESI_VEC_MASK, MAX_ESI_VEC - 1),
-				      REG_UFS_CFG3);
-		ufshcd_mcq_enable_esi(hba);
+		ufs_qcom_free_esi(host, desc);
+		return ret;
 	}
 
-	if (!ret) {
-		ufs_qcom_set_esi_affinity_hint(hba);
-		cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
-					"ufs_qcom:online", ufs_qcom_cpu_online, NULL);
-		host->esi_enabled = true;
-	}
+	ret = devm_add_action_or_reset(hba->dev, ufs_qcom_release_esi, host);
+	if (ret)
+		return ret;
 
-	return ret;
+	if (host->hw_ver.major == 6)
+		ufshcd_rmwl(hba, ESI_VEC_MASK, FIELD_PREP(ESI_VEC_MASK, MAX_ESI_VEC - 1),
+			    REG_UFS_CFG3);
+	ufshcd_mcq_enable_esi(hba);
+	host->esi_enabled = true;
+	ufs_qcom_init_esi_affinity(host);
+	return 0;
 }
 
 static void ufs_qcom_config_scsi_dev(struct scsi_device *sdev)
@@ -6314,7 +6349,6 @@ static void ufs_qcom_remove(struct platform_device *pdev)
 				&host->ufs_qcom_panic_nb);
 
 	ufshcd_remove(hba);
-	platform_device_msi_free_irqs_all(hba->dev);
 }
 
 static void ufs_qcom_shutdown(struct platform_device *pdev)
