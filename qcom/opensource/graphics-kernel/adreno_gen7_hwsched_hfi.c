@@ -3241,7 +3241,10 @@ static struct adreno_hw_fence_entry *allocate_hw_fence_entry(struct adreno_devic
 	struct adreno_hwsched *hwsched = &adreno_dev->hwsched;
 	struct adreno_hw_fence_entry *entry;
 
-	if (!DRAWCTXT_SLOT_AVAILABLE(drawctxt->hw_fence_count))
+	/* Recheck after the wait, under the shared hardware fence lock. */
+	if (!test_bit(ADRENO_HWSCHED_HW_FENCE, &hwsched->flags) ||
+	    !DRAWCTXT_SLOT_AVAILABLE(drawctxt->hw_fence_count) ||
+	    !kgsl_hw_fence_tx_slot_available(KGSL_DEVICE(adreno_dev), &hwsched->hw_fence_count))
 		return NULL;
 
 	if (!_kgsl_context_get(&drawctxt->base))

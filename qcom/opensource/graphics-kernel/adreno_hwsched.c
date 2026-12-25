@@ -1979,10 +1979,6 @@ static void adreno_hwsched_create_hw_fence(struct adreno_device *adreno_dev,
 	if (kgsl_context_is_bad(context))
 		return;
 
-	if (!kgsl_hw_fence_tx_slot_available(KGSL_DEVICE(adreno_dev),
-		&adreno_dev->hwsched.hw_fence_count))
-		return;
-
 	hwsched_ops->create_hw_fence(adreno_dev, kfence);
 }
 

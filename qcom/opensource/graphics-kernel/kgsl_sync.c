@@ -111,26 +111,6 @@ int kgsl_hw_fence_add_waiter(struct kgsl_device *device, struct dma_fence *fence
 	return ret;
 }
 
-bool kgsl_hw_fence_tx_slot_available(struct kgsl_device *device, const atomic_t *hw_fence_count)
-{
-	void *ptr = kgsl_synx.mem_descriptor.vaddr;
-	struct synx_hw_fence_hfi_queue_header *hdr = (struct synx_hw_fence_hfi_queue_header *)
-		(ptr + sizeof(struct synx_hw_fence_hfi_queue_table_header));
-	u32 queue_size_dwords = hdr->queue_size / sizeof(u32);
-	u32 payload_size_dwords = hdr->pkt_size / sizeof(u32);
-	u32 free_dwords, write_idx = hdr->write_index, read_idx = hdr->read_index;
-	u32 reserved_dwords = atomic_read(hw_fence_count) * payload_size_dwords;
-
-	free_dwords = read_idx <= write_idx ?
-		queue_size_dwords - (write_idx - read_idx) :
-		read_idx - write_idx;
-
-	if (free_dwords - reserved_dwords <= payload_size_dwords)
-		return false;
-
-	return true;
-}
-
 void kgsl_hw_fence_destroy(struct kgsl_sync_fence *kfence)
 {
 	synx_release(kgsl_synx.handle, kfence->hw_fence_index);
@@ -240,26 +220,6 @@ int kgsl_hw_fence_add_waiter(struct kgsl_device *device, struct dma_fence *fence
 	return ret;
 }
 
-bool kgsl_hw_fence_tx_slot_available(struct kgsl_device *device, const atomic_t *hw_fence_count)
-{
-	void *ptr = kgsl_msm_hw_fence.mem_descriptor.virtual_addr;
-	struct msm_hw_fence_hfi_queue_header *hdr = (struct msm_hw_fence_hfi_queue_header *)
-		(ptr + sizeof(struct msm_hw_fence_hfi_queue_table_header));
-	u32 queue_size_dwords = hdr->queue_size / sizeof(u32);
-	u32 payload_size_dwords = hdr->pkt_size / sizeof(u32);
-	u32 free_dwords, write_idx = hdr->write_index, read_idx = hdr->read_index;
-	u32 reserved_dwords = atomic_read(hw_fence_count) * payload_size_dwords;
-
-	free_dwords = read_idx <= write_idx ?
-		queue_size_dwords - (write_idx - read_idx) :
-		read_idx - write_idx;
-
-	if (free_dwords - reserved_dwords <= payload_size_dwords)
-		return false;
-
-	return true;
-}
-
 void kgsl_hw_fence_destroy(struct kgsl_sync_fence *kfence)
 {
 	msm_hw_fence_destroy(kgsl_msm_hw_fence.handle, &kfence->fence);
@@ -292,6 +252,50 @@ bool kgsl_is_hw_fence(struct dma_fence *fence)
 }
 
 #endif
+
+bool kgsl_hw_fence_tx_slot_available(struct kgsl_device *device, const atomic_t *hw_fence_count)
+{
+#ifdef CONFIG_QCOM_KGSL_SYNX
+	const struct synx_hw_fence_hfi_queue_table_header *table = kgsl_synx.mem_descriptor.vaddr;
+	const struct synx_hw_fence_hfi_queue_header *hdr;
+	u64 len = kgsl_synx.mem_descriptor.size;
+#else
+	const struct msm_hw_fence_hfi_queue_table_header *table =
+		kgsl_msm_hw_fence.mem_descriptor.virtual_addr;
+	const struct msm_hw_fence_hfi_queue_header *hdr;
+	u64 len = kgsl_msm_hw_fence.mem_descriptor.size;
+#endif
+	u32 offset, size, packet, read_idx, write_idx, free_dwords;
+	int reserved;
+
+	if (!table || len < sizeof(*table) + sizeof(*hdr))
+		return false;
+
+	offset = READ_ONCE(table->qhdr0_offset);
+	if (offset < sizeof(*table) || offset > len - sizeof(*hdr) ||
+	    !IS_ALIGNED(offset, sizeof(u32)) || READ_ONCE(table->qhdr_size) != sizeof(*hdr))
+		return false;
+
+	hdr = (const void *)table + offset;
+	size = READ_ONCE(hdr->queue_size);
+	packet = READ_ONCE(hdr->pkt_size);
+	if (!packet || !IS_ALIGNED(size | packet, sizeof(u32)) ||
+	    size > len - offset - sizeof(*hdr))
+		return false;
+
+	size /= sizeof(u32);
+	packet /= sizeof(u32);
+	read_idx = READ_ONCE(hdr->read_index);
+	write_idx = READ_ONCE(hdr->write_index);
+	reserved = atomic_read(hw_fence_count);
+	if (read_idx >= size || write_idx >= size || reserved < 0)
+		return false;
+
+	free_dwords = read_idx <= write_idx ? size - (write_idx - read_idx) : read_idx - write_idx;
+
+	/* Leave a gap between the producer and the consumer even after reservations. */
+	return ((u64)reserved + 1) * packet < free_dwords;
+}
 
 static struct kgsl_sync_fence *kgsl_sync_fence_create(
 					struct kgsl_context *context,
