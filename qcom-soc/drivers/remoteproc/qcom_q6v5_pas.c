@@ -544,36 +544,61 @@ exit:
 	trace_rproc_qcom_event(dev_name(adsp->dev), "adsp_minidump", "exit");
 }
 
+static void adsp_drop_regulators(struct qcom_adsp *adsp, int count)
+{
+	while (count > 0) {
+		struct reg_info *info = &adsp->regs[--count];
+
+		if (info->uV)
+			regulator_set_voltage(info->reg, 0, INT_MAX);
+		if (info->uA)
+			regulator_set_load(info->reg, 0);
+		regulator_disable(info->reg);
+	}
+}
+
 static void disable_regulators(struct qcom_adsp *adsp)
 {
-	int i;
-
-	for (i = (adsp->reg_cnt - 1); i >= 0; i--) {
-		regulator_set_voltage(adsp->regs[i].reg, 0, INT_MAX);
-		regulator_set_load(adsp->regs[i].reg, 0);
-		regulator_disable(adsp->regs[i].reg);
-	}
+	adsp_drop_regulators(adsp, adsp->reg_cnt);
 }
+
 static int enable_regulators(struct qcom_adsp *adsp)
 {
-	int i, rc = 0;
+	struct reg_info *info;
+	int i, ret;
 
 	for (i = 0; i < adsp->reg_cnt; i++) {
-		regulator_set_voltage(adsp->regs[i].reg, adsp->regs[i].uV, INT_MAX);
-		regulator_set_load(adsp->regs[i].reg, adsp->regs[i].uA);
-		rc = regulator_enable(adsp->regs[i].reg);
-		if (rc) {
-			dev_err(adsp->dev, "Regulator enable failed(rc:%d)\n",
-				rc);
-			goto err_enable;
+		info = &adsp->regs[i];
+		if (info->uV) {
+			ret = regulator_set_voltage(info->reg, info->uV, INT_MAX);
+			if (ret)
+				goto drop_previous;
 		}
-	}
-	return rc;
 
-err_enable:
-	disable_regulators(adsp);
-	return rc;
+		if (info->uA) {
+			ret = regulator_set_load(info->reg, info->uA);
+			if (ret)
+				goto reset_voltage;
+		}
+
+		ret = regulator_enable(info->reg);
+		if (ret)
+			goto reset_load;
+	}
+	return 0;
+
+reset_load:
+	if (info->uA)
+		regulator_set_load(info->reg, 0);
+reset_voltage:
+	if (info->uV)
+		regulator_set_voltage(info->reg, 0, INT_MAX);
+drop_previous:
+	dev_err(adsp->dev, "failed to enable regulator %d: %d\n", i, ret);
+	adsp_drop_regulators(adsp, i);
+	return ret;
 }
+
 static int adsp_pds_enable(struct qcom_adsp *adsp, struct device **pds,
 			   size_t pd_count)
 {
@@ -1574,22 +1599,22 @@ static int adsp_init_regulator(struct qcom_adsp *adsp)
 	u32 uv_ua_vals[2];
 	const char *reg_name;
 
-	adsp->reg_cnt = of_property_count_strings(adsp->dev->of_node,
-						  "reg-names");
-	if (adsp->reg_cnt <= 0) {
-		dev_err(adsp->dev, "No regulators added!\n");
+	if (!of_find_property(adsp->dev->of_node, "reg-names", NULL))
 		return 0;
-	}
 
-	adsp->regs = devm_kzalloc(adsp->dev,
-				  sizeof(struct reg_info) * adsp->reg_cnt,
-				  GFP_KERNEL);
+	rc = of_property_count_strings(adsp->dev->of_node, "reg-names");
+	if (rc <= 0)
+		return rc;
+
+	adsp->reg_cnt = rc;
+	adsp->regs = devm_kcalloc(adsp->dev, adsp->reg_cnt, sizeof(*adsp->regs), GFP_KERNEL);
 	if (!adsp->regs)
 		return -ENOMEM;
 
 	for (i = 0; i < adsp->reg_cnt; i++) {
-		of_property_read_string_index(adsp->dev->of_node, "reg-names",
-					      i, &reg_name);
+		rc = of_property_read_string_index(adsp->dev->of_node, "reg-names", i, &reg_name);
+		if (rc)
+			return rc;
 
 		adsp->regs[i].reg = devm_regulator_get(adsp->dev, reg_name);
 		if (IS_ERR(adsp->regs[i].reg)) {
@@ -1598,7 +1623,8 @@ static int adsp_init_regulator(struct qcom_adsp *adsp)
 		}
 
 		/* Read current(uA) and voltage(uV) value */
-		snprintf(uv_ua, sizeof(uv_ua), "%s-uV-uA", reg_name);
+		if (snprintf(uv_ua, sizeof(uv_ua), "%s-uV-uA", reg_name) >= sizeof(uv_ua))
+			return -ENAMETOOLONG;
 		if (!of_find_property(adsp->dev->of_node, uv_ua, &len))
 			continue;
 
@@ -1611,6 +1637,8 @@ static int adsp_init_regulator(struct qcom_adsp *adsp)
 			return rc;
 		}
 
+		if (uv_ua_vals[0] > INT_MAX || uv_ua_vals[1] > INT_MAX)
+			return -ERANGE;
 		if (uv_ua_vals[0] > 0)
 			adsp->regs[i].uV = uv_ua_vals[0];
 		if (uv_ua_vals[1] > 0)
