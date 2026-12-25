@@ -1870,44 +1870,80 @@ static void ufs_qcom_genpd_setup(struct ufs_hba *hba, bool always_on)
 	}
 }
 
+static int ufs_qcom_suspend_power(struct ufs_qcom_host *host)
+{
+	struct ufs_hba *hba = host->hba;
+	struct device *dev = hba->dev;
+	struct ufs_vreg *ref = host->vddp_ref_clk;
+	struct ufs_vreg *parent = host->vccq_parent;
+	bool ref_on = ref && ref->enabled;
+	bool parent_on = parent && parent->enabled;
+	bool lanes_on = host->is_lane_clks_enabled;
+	int err;
+
+	if (ufs_qcom_is_link_active(hba)) {
+		err = ufs_qcom_ice_suspend(host);
+		if (!err)
+			ufs_qcom_genpd_setup(hba, true);
+		return err;
+	}
+
+	ufs_qcom_disable_lane_clks(host);
+	if (ref_on && ufs_qcom_is_link_off(hba)) {
+		err = ufs_qcom_disable_vreg(dev, ref);
+		if (err)
+			goto restore;
+	}
+	if (parent_on && !hba->auto_bkops_enabled) {
+		err = ufs_qcom_disable_vreg(dev, parent);
+		if (err)
+			goto restore;
+	}
+
+	err = ufs_qcom_ice_suspend(host);
+	if (err)
+		goto restore;
+
+	/* The latency votes are advisory, the hardware is already suspended. */
+	ufs_qcom_unvote_qos_all(hba);
+	return 0;
+
+restore:
+	/* The core reactivates the link without calling the variant resume. */
+	if (ref_on && ufs_qcom_enable_vreg(dev, ref))
+		dev_err(dev, "Failed to restore vddp-ref-clk\n");
+	if (parent_on && ufs_qcom_enable_vreg(dev, parent))
+		dev_err(dev, "Failed to restore vccq-parent\n");
+	if (lanes_on && ufs_qcom_enable_lane_clks(host))
+		dev_err(dev, "Failed to restore lane clocks\n");
+	return err;
+}
+
 static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	enum ufs_notify_change_status status)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-	int err = 0;
+	int err;
 
-	#ifdef CONFIG_OPLUS_UFS_DRIVER
+#ifdef CONFIG_OPLUS_UFS_DRIVER
 	ufs_sleep_time_get(hba);
-	#endif
+#endif
 	if (status == PRE_CHANGE)
 		return 0;
 
-	/*
-	 * If UniPro link is not active or OFF, PHY ref_clk, main PHY
-	 * analog power rail and low noise analog power rail for PLL
-	 * can be switched off. Otherwise, If UniPro link is active,
-	 * keep UFS_PHY_GDSC and UFS_PHY_MEM_GDSC always on.
-	 */
-	if (!ufs_qcom_is_link_active(hba)) {
-		ufs_qcom_disable_lane_clks(host);
-		if (host->vddp_ref_clk && ufs_qcom_is_link_off(hba))
-			err = ufs_qcom_disable_vreg(hba->dev,
-					host->vddp_ref_clk);
-		if (host->vccq_parent && !hba->auto_bkops_enabled)
-			ufs_qcom_disable_vreg(hba->dev, host->vccq_parent);
-		if (!err)
-			err = ufs_qcom_unvote_qos_all(hba);
-	} else {
-		ufs_qcom_genpd_setup(hba, true);
-	}
+	err = ufs_qcom_suspend_power(host);
+	if (err)
+		goto out;
 
-	if (!err && ufs_qcom_is_link_off(hba) && host->device_reset)
+	if (ufs_qcom_is_link_off(hba) && host->device_reset)
 		ufs_qcom_device_reset_ctrl(hba, true);
 
 	/* put a proxy vote on UFS VCCQ LDO in shutdown case */
 	if (pm_op == UFS_SHUTDOWN_PM)
 		ufs_qcom_enable_vccq_proxy_vote(hba);
 
+	ufs_qcom_update_monitor(host, UFS_MONITOR_PAUSE);
+out:
 	ufs_qcom_log_str(host, "&,%d,%d,%d,%d,%d,%d\n",
 			pm_op, hba->rpm_lvl, hba->spm_lvl, hba->uic_link_state,
 			hba->curr_dev_pwr_mode, err);
@@ -1916,36 +1952,42 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 			hba->spm_lvl, hba->uic_link_state,
 			hba->curr_dev_pwr_mode, err);
 
-	if (!err)
-		ufs_qcom_update_monitor(host, UFS_MONITOR_PAUSE);
-	ufs_qcom_ice_suspend(host);
-
 	return err;
 }
 
 static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	struct ufs_vreg *ref = host->vddp_ref_clk;
+	struct ufs_vreg *parent = host->vccq_parent;
+	struct device *dev = hba->dev;
+	bool ref_off = ref && !ref->enabled;
+	bool parent_off = parent && !parent->enabled;
 	int err;
 
-	#ifdef CONFIG_OPLUS_UFS_DRIVER
+#ifdef CONFIG_OPLUS_UFS_DRIVER
 	ufs_active_time_get(hba);
-	#endif
+#endif
 
-	if (host->vddp_ref_clk && (hba->rpm_lvl > UFS_PM_LVL_3 ||
-				   hba->spm_lvl > UFS_PM_LVL_3))
-		ufs_qcom_enable_vreg(hba->dev,
-				      host->vddp_ref_clk);
-
-	if (host->vccq_parent)
-		ufs_qcom_enable_vreg(hba->dev, host->vccq_parent);
+	if (ref_off) {
+		err = ufs_qcom_enable_vreg(dev, ref);
+		if (err)
+			return err;
+	}
+	if (parent_off) {
+		err = ufs_qcom_enable_vreg(dev, parent);
+		if (err)
+			goto disable_ref;
+	}
 
 	err = ufs_qcom_ice_resume(host);
 	if (err)
-		return err;
+		goto disable_parent;
 	err = ufs_qcom_enable_lane_clks(host);
-	if (err)
-		return err;
+	if (err) {
+		ufs_qcom_ice_suspend(host);
+		goto disable_parent;
+	}
 
 	ufs_qcom_genpd_setup(hba, false);
 	ufs_qcom_update_monitor(host, UFS_MONITOR_RESUME);
@@ -1958,6 +2000,14 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 				hba->uic_link_state, hba->curr_dev_pwr_mode, err);
 
 	return 0;
+
+disable_parent:
+	if (parent_off && ufs_qcom_disable_vreg(dev, parent))
+		dev_err(dev, "Failed to unwind vccq-parent\n");
+disable_ref:
+	if (ref_off && ufs_qcom_disable_vreg(dev, ref))
+		dev_err(dev, "Failed to unwind vddp-ref-clk\n");
+	return err;
 }
 
 static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, u32 mem_bw, u32 cfg_bw)
