@@ -184,8 +184,11 @@ static void qcom_add_glink_spss_subdev(struct rproc *rproc,
 		return;
 
 	glink->ssr_name = kstrdup_const(ssr_name, GFP_KERNEL);
-	if (!glink->ssr_name)
+	if (!glink->ssr_name) {
+		of_node_put(glink->node);
+		glink->node = NULL;
 		return;
+	}
 
 	glink->dev = dev;
 	glink->subdev.start = glink_spss_subdev_start;
@@ -208,7 +211,9 @@ static void qcom_remove_glink_spss_subdev(struct rproc *rproc,
 
 	rproc_remove_subdev(rproc, &glink->subdev);
 	kfree_const(glink->ssr_name);
+	glink->ssr_name = NULL;
 	of_node_put(glink->node);
+	glink->node = NULL;
 }
 
 static void clear_pbl_done(struct qcom_spss *spss)
@@ -785,6 +790,7 @@ static int spss_alloc_memory_region(struct qcom_spss *spss)
 	}
 
 	ret = of_address_to_resource(node, 0, &r);
+	of_node_put(node);
 	if (ret)
 		return ret;
 
@@ -853,7 +859,7 @@ int qcom_spss_set_fw_name(struct rproc *rproc, const char *fw_name)
 		return -ENOMEM;
 
 	mutex_lock(&rproc->lock);
-	kfree(rproc->firmware);
+	kfree_const(rproc->firmware);
 	rproc->firmware = p;
 	mutex_unlock(&rproc->lock);
 
@@ -871,6 +877,8 @@ static int qcom_spss_probe(struct platform_device *pdev)
 #ifdef CONFIG_ARCH_SUN
 	void __iomem *sp_pbl_ver_reg = ioremap(QC_SPARE_0_8_ADDR, QC_SPARE_0_8_SIZE_IN_BYTES);
 
+	if (!sp_pbl_ver_reg)
+		return -ENOMEM;
 	sp_pbl_patch_version = readl(sp_pbl_ver_reg) & QC_SPARE_0_8_SP_PBL_PATCH_VERSION_MASK;
 	dev_info(&pdev->dev, "SP-PBL patch version is %d\n", sp_pbl_patch_version);
 	iounmap(sp_pbl_ver_reg);
@@ -934,9 +942,11 @@ static int qcom_spss_probe(struct platform_device *pdev)
 
 	spss->qmp = qmp_get(spss->dev);
 	if (IS_ERR(spss->qmp)) {
-		if (PTR_ERR(spss->qmp) != -ENODEV)
-			return dev_err_probe(&pdev->dev, PTR_ERR(spss->qmp),
-					     "failed to acquire load state\n");
+		if (PTR_ERR(spss->qmp) != -ENODEV) {
+			ret = dev_err_probe(&pdev->dev, PTR_ERR(spss->qmp),
+					    "failed to acquire load state\n");
+			goto deinit_wakeup_source;
+		}
 		spss->qmp = NULL;
 	}
 
@@ -944,12 +954,17 @@ static int qcom_spss_probe(struct platform_device *pdev)
 	qcom_add_ssr_subdev(rproc, &spss->ssr_subdev, desc->ssr_name);
 	spss->sysmon_subdev = qcom_add_sysmon_subdev(rproc, desc->ssr_name, -EINVAL);
 	if (IS_ERR(spss->sysmon_subdev)) {
-		dev_err(spss->dev, "failed to add sysmon subdevice\n");
-		goto deinit_wakeup_source;
+		ret = dev_err_probe(spss->dev, PTR_ERR(spss->sysmon_subdev),
+				    "failed to add sysmon subdevice\n");
+		goto remove_ssr;
 	}
 
 	mask_scsr_irqs(spss);
 	spss->generic_irq = platform_get_irq(pdev, 0);
+	if (spss->generic_irq < 0) {
+		ret = spss->generic_irq;
+		goto remove_subdev;
+	}
 	ret = devm_request_threaded_irq(&pdev->dev, spss->generic_irq, NULL, spss_generic_handler,
 					IRQF_TRIGGER_RISING | IRQF_ONESHOT, "generic-irq", spss);
 	if (ret) {
@@ -959,15 +974,22 @@ static int qcom_spss_probe(struct platform_device *pdev)
 
 	ret = rproc_add(rproc);
 	if (ret)
-		goto remove_subdev;
+		goto free_irq;
 
 	return 0;
 
+free_irq:
+	devm_free_irq(&pdev->dev, spss->generic_irq, spss);
 remove_subdev:
 	qcom_remove_sysmon_subdev(spss->sysmon_subdev);
+remove_ssr:
+	qcom_remove_ssr_subdev(rproc, &spss->ssr_subdev);
+	qcom_remove_glink_spss_subdev(rproc, &spss->glink_subdev);
+	qmp_put(spss->qmp);
 deinit_wakeup_source:
 	device_init_wakeup(spss->dev, false);
 free_rproc:
+	platform_set_drvdata(pdev, NULL);
 	rproc_free(rproc);
 
 	return ret;
@@ -978,10 +1000,13 @@ static void qcom_spss_remove(struct platform_device *pdev)
 	struct qcom_spss *spss = platform_get_drvdata(pdev);
 
 	rproc_del(spss->rproc);
-	qcom_remove_glink_spss_subdev(spss->rproc, &spss->glink_subdev);
-	qcom_remove_ssr_subdev(spss->rproc, &spss->ssr_subdev);
+	devm_free_irq(&pdev->dev, spss->generic_irq, spss);
 	qcom_remove_sysmon_subdev(spss->sysmon_subdev);
+	qcom_remove_ssr_subdev(spss->rproc, &spss->ssr_subdev);
+	qcom_remove_glink_spss_subdev(spss->rproc, &spss->glink_subdev);
+	qmp_put(spss->qmp);
 	device_init_wakeup(spss->dev, false);
+	platform_set_drvdata(pdev, NULL);
 	rproc_free(spss->rproc);
 }
 
