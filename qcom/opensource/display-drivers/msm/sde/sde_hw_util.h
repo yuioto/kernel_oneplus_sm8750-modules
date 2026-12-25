@@ -308,20 +308,6 @@ struct sde_qtimer {
 	unsigned long time_in_ns;
 };
 
-/**
- * sde_qtimer_start - (re)start a qtimer
- * sde_qtimer -  basic qtimer structure, which stores
- *               qtimer handle, expiry time and qtimer mmio
- */
-void sde_qtimer_start(struct sde_qtimer *sde_qtimer);
-
-/**
- * sde_qtimer_stop - stop a qtimer
- * sde_qtimer -  basic qtimer structure, which stores
- *               qtimer handle, expiry time and qtimer mmio
- */
-void sde_qtimer_stop(struct sde_qtimer *sde_qtimer);
-
 static inline bool is_qseed3_rev_qseed3lite(struct sde_mdss_cfg *sde_cfg)
 {
 	return ((sde_cfg->qseed_sw_lib_rev == SDE_SSPP_SCALER_QSEED3LITE) ?

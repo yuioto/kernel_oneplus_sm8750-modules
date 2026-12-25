@@ -220,8 +220,6 @@ static inline int msm_mdss_disable(struct msm_mdss *mdss)
 
 struct msm_kms *sde_kms_init(struct drm_device *dev);
 
-void msm_sde_qtimer_install(struct device *dev);
-
 /**
  * Mode Set Utility Functions
  */

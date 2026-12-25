@@ -972,8 +972,6 @@ static int msm_drm_component_init(struct device *dev)
 #else
 		ret = drm_irq_install(ddev, platform_get_irq(pdev, 0));
 #endif
-		if (!ret)
-			msm_sde_qtimer_install(dev);
 		pm_runtime_put_sync(dev);
 		if (ret < 0) {
 			DISP_DEV_ERR(dev, "failed to install IRQ handler\n");
