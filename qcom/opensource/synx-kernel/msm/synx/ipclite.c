@@ -31,7 +31,7 @@ static struct ipclite_debug_info *ipclite_dbg_info;
 static struct ipclite_debug_struct *ipclite_dbg_struct;
 static struct ipclite_debug_inmem_buf *ipclite_dbg_inmem;
 static struct mutex ssr_mutex;
-static struct kobject *sysfs_kobj;
+static bool ipclite_online;
 
 static uint32_t ipclite_debug_level = IPCLITE_ERR | IPCLITE_WARN | IPCLITE_INFO;
 static uint32_t ipclite_debug_control = IPCLITE_DMESG_LOG, ipclite_debug_dump;
@@ -53,6 +53,8 @@ static void ipclite_inmem_log(const char *psztStr, ...)
 	uint32_t local_index = 0;
 	va_list pArgs;
 
+	if (!ipclite_dbg_info || !ipclite_dbg_inmem)
+		return;
 	va_start(pArgs, psztStr);
 
 	/* Incrementing the index atomically and storing the index in local variable */
@@ -164,13 +166,13 @@ static void ipclite_dump_inmem_logs(void)
 	/* Printing from current index till the end of buffer */
 	for (i = local_index % IPCLITE_LOG_BUF_SIZE; i < IPCLITE_LOG_BUF_SIZE; i++) {
 		if (ipclite_dbg_inmem->IPCLITELog[i][0])
-			pr_info("%s\n", ipclite_dbg_inmem->IPCLITELog[i]);
+			pr_info("%.*s\n", IPCLITE_LOG_MSG_SIZE, ipclite_dbg_inmem->IPCLITELog[i]);
 	}
 
 	/* Printing from 0th index to current-1 index */
 	for (i = 0; i < local_index % IPCLITE_LOG_BUF_SIZE; i++) {
 		if (ipclite_dbg_inmem->IPCLITELog[i][0])
-			pr_info("%s\n", ipclite_dbg_inmem->IPCLITELog[i]);
+			pr_info("%.*s\n", IPCLITE_LOG_MSG_SIZE, ipclite_dbg_inmem->IPCLITELog[i]);
 	}
 
 	return;
@@ -181,7 +183,7 @@ int ipclite_hw_mutex_acquire(void)
 	unsigned long flags;
 	int ret;
 
-	if (unlikely(!ipclite)) {
+	if (unlikely(!ipclite || !ipclite->ipcmem.toc_data.host_info)) {
 		pr_err("IPCLite not initialized\n");
 		return -ENOMEM;
 	}
@@ -201,7 +203,7 @@ int ipclite_hw_mutex_release(void)
 {
 	unsigned long flags;
 
-	if (unlikely(!ipclite)) {
+	if (unlikely(!ipclite || !ipclite->ipcmem.toc_data.host_info)) {
 		pr_err("IPCLite not initialized\n");
 		return -ENOMEM;
 	}
@@ -655,6 +657,8 @@ static int map_ipcmem(struct ipclite_info *ipclite, const char *name)
 	if (ret)
 		return ret;
 
+	if (!resource_size(&r) || resource_size(&r) > U32_MAX)
+		return -EINVAL;
 	ipclite->ipcmem.mem.aux_base = (u64)r.start;
 	ipclite->ipcmem.mem.size = resource_size(&r);
 	ipclite->ipcmem.mem.virt_base = devm_ioremap_wc(dev, r.start,
@@ -679,11 +683,15 @@ static void insert_magic_number(void)
 {
 	uint32_t *block = ipclite->ipcmem.mem.virt_base;
 	size_t size = sizeof(struct ipcmem_toc_header) / sizeof(uint32_t);
+	u32 checksum = IPCMEM_INIT_COMPLETED;
 
-	for (int i = 1; i < size; i++)
-		block[0] ^= block[i];
-
-	block[0] = ~block[0];
+	/* Include the final ready bit, but publish it only after the layout is complete. */
+	for (int i = 2; i < size; i++)
+		checksum ^= block[i];
+	WRITE_ONCE(block[0], ~checksum);
+	wmb();
+	WRITE_ONCE(ipclite->ipcmem.toc->hdr.init_done, IPCMEM_INIT_COMPLETED);
+	wmb();
 }
 
 static int32_t setup_toc(struct ipclite_mem *ipcmem)
@@ -789,7 +797,8 @@ static int32_t setup_partitions(struct ipclite_mem *ipcmem, uint32_t base_offset
 	}
 	IPCLITE_OS_LOG(IPCLITE_DBG, "total partitions = %u", num_entry);
 
-	ipcmem->partition = kcalloc(num_entry, sizeof(*ipcmem->partition), GFP_KERNEL);
+	ipcmem->partition = devm_kcalloc(ipclite->dev, num_entry, sizeof(*ipcmem->partition),
+					 GFP_KERNEL);
 	if (!ipcmem->partition) {
 		IPCLITE_OS_LOG(IPCLITE_ERR, "Partition Allocation failed");
 		return -ENOMEM;
@@ -806,22 +815,55 @@ static int32_t setup_partitions(struct ipclite_mem *ipcmem, uint32_t base_offset
 	return 0;
 }
 
+static int ipclite_validate_layout(struct device_node *root, u32 size, u32 *host_mask)
+{
+	u32 hosts = 0, count, entries;
+
+	for_each_available_child_of_node_scoped(root, channel) {
+		u32 host, signals = 0;
+
+		if (of_property_read_u32(channel, "qcom,remote-pid", &host) ||
+		    host >= IPCMEM_NUM_HOSTS || (hosts & BIT(host)))
+			return -EINVAL;
+		hosts |= BIT(host);
+		for_each_available_child_of_node_scoped(channel, irq) {
+			u32 index;
+
+			if (of_property_read_u32(irq, "index", &index) ||
+			    index >= MAX_CHANNEL_SIGNALS || (signals & BIT(index)))
+				return -EINVAL;
+			signals |= BIT(index);
+		}
+		if (!(signals & BIT(IPCLITE_MSG_SIGNAL)) ||
+		    (host == IPCMEM_APPS && !(signals & BIT(IPCLITE_MEM_INIT_SIGNAL))))
+			return -EINVAL;
+	}
+	if (!(hosts & BIT(IPCMEM_APPS)))
+		return -EINVAL;
+
+	/* One APSS loopback, then a partition for each unordered pair of hosts. */
+	count = hweight32(hosts);
+	entries = 1 + count * (count - 1) / 2;
+	if (IPCMEM_TOC_VAR_OFFSET + sizeof(struct ipcmem_host_info) +
+	    sizeof(struct ipcmem_partition_info) +
+	    (entries + 1) * sizeof(struct ipcmem_partition_entry) > IPCMEM_TOC_SIZE ||
+	    IPCMEM_TOC_SIZE + GLOBAL_PARTITION_SIZE + entries * DEFAULT_PARTITION_SIZE +
+	    DEBUG_PARTITION_SIZE > size)
+		return -ENOSPC;
+
+	*host_mask = hosts;
+	return 0;
+}
+
 static int32_t ipcmem_init(struct ipclite_mem *ipcmem, struct device_node *pn)
 {
-	int ret = 0;
-	uint32_t remote_pid = 0, host_count = 0, gmem_offset = 0;
-	struct device_node *cn;
+	u32 gmem_offset = 0;
+	int ret;
 
-	for_each_available_child_of_node(pn, cn) {
-		of_property_read_u32(cn, "qcom,remote-pid", &remote_pid);
-		if (remote_pid < IPCMEM_NUM_HOSTS) {
-			enabled_hosts |= BIT_MASK(remote_pid);
-			host_count++;
-		}
-	}
-	IPCLITE_OS_LOG(IPCLITE_DBG, "enabled_hosts = 0x%X", enabled_hosts);
-	IPCLITE_OS_LOG(IPCLITE_DBG, "host_count = %u", host_count);
-
+	ret = ipclite_validate_layout(pn, ipcmem->mem.size, &enabled_hosts);
+	if (ret)
+		return ret;
+	memset_io(ipcmem->mem.virt_base, 0, ipcmem->mem.size);
 	ipcmem->toc = ipcmem->mem.virt_base;
 	IPCLITE_OS_LOG(IPCLITE_DBG, "toc_base = %p\n", ipcmem->toc);
 
@@ -845,255 +887,165 @@ static int32_t ipcmem_init(struct ipclite_mem *ipcmem, struct device_node *pn)
 		return ret;
 	}
 
-	/*Making sure all writes for ipcmem configurations are completed*/
-	wmb();
-
-	ipcmem->toc->hdr.init_done = IPCMEM_INIT_COMPLETED;
-	IPCLITE_OS_LOG(IPCLITE_DBG, "Ipcmem init completed\n");
-
 	return 0;
 }
 
 static void ipclite_device_release(struct device *dev)
 {
-	IPCLITE_OS_LOG(IPCLITE_INFO, "Releasing ipclite device\n");
+	of_node_put(dev->of_node);
 	kfree(dev);
 }
 
+static void ipclite_unregister_device(void *data)
+{
+	device_unregister(data);
+}
+
+static struct device *ipclite_add_child(struct device *parent, struct device_node *node)
+{
+	struct device *dev;
+	int ret;
+
+	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
+	if (!dev)
+		return ERR_PTR(-ENOMEM);
+
+	device_initialize(dev);
+	dev->parent = parent;
+	dev->release = ipclite_device_release;
+	device_set_node(dev, of_fwnode_handle(of_node_get(node)));
+	ret = dev_set_name(dev, "%s:%pOFn", dev_name(parent->parent ?: parent), node);
+	if (!ret)
+		ret = device_add(dev);
+	if (ret) {
+		put_device(dev);
+		return ERR_PTR(ret);
+	}
+
+	/* Root devres releases IRQ, mailbox and signal device before the channel. */
+	ret = devm_add_action_or_reset(ipclite->dev, ipclite_unregister_device, dev);
+	return ret ? ERR_PTR(ret) : dev;
+}
+
+static void ipclite_free_mbox(void *data)
+{
+	mbox_free_channel(data);
+}
+
 static int ipclite_channel_irq_init(struct device *parent, struct device_node *node,
-								struct ipclite_channel *channel)
+				     struct ipclite_channel *channel)
 {
-	int ret = 0;
-	u32 index = 0;
-	struct ipclite_irq_info *irq_info;
+	static const char * const labels[] = { "msg", "mem-init", "version", "test", "ssr", "debug" };
+	struct ipclite_irq_info *info;
 	struct device *dev;
-	char strs[MAX_CHANNEL_SIGNALS][IPCLITE_SIGNAL_LABEL_SIZE] = {
-			"msg", "mem-init", "version", "test", "ssr", "debug"};
+	u32 index;
+	int ret;
 
-	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
-	if (!dev)
+	ret = of_property_read_u32(node, "index", &index);
+	if (ret || index >= ARRAY_SIZE(labels) || index >= ARRAY_SIZE(channel->irq_info))
+		return -EINVAL;
+	info = &channel->irq_info[index];
+	if (info->mbox_chan)
+		return -EEXIST;
+
+	dev = ipclite_add_child(parent, node);
+	if (IS_ERR(dev))
+		return PTR_ERR(dev);
+	info->irq = of_irq_get(node, 0);
+	if (info->irq <= 0)
+		return info->irq ?: -EINVAL;
+
+	info->mbox_client.dev = dev;
+	info->mbox_client.knows_txdone = true;
+	info->mbox_chan = mbox_request_channel(&info->mbox_client, 0);
+	if (IS_ERR(info->mbox_chan))
+		return PTR_ERR(info->mbox_chan);
+	ret = devm_add_action_or_reset(ipclite->dev, ipclite_free_mbox, info->mbox_chan);
+	if (ret)
+		return ret;
+
+	snprintf(info->irqname, sizeof(info->irqname), "ipclite-signal-%s", labels[index]);
+	info->signal_id = index;
+	info->channel = channel;
+	return devm_request_irq(ipclite->dev, info->irq, ipclite_intr,
+				IRQF_NO_SUSPEND | IRQF_SHARED, info->irqname, info);
+}
+
+static int ipclite_channel_init(struct device *parent, struct device_node *node)
+{
+	struct ipcmem_partition_header *partition;
+	const struct ipcmem_partition_header *layout;
+	struct ipclite_channel *channel;
+	struct ipclite_fifo *rx, *tx;
+	struct device *dev;
+	u32 remote, p, *descs;
+	int ret;
+
+	ret = of_property_read_u32(node, "qcom,remote-pid", &remote);
+	if (ret || remote >= IPCMEM_NUM_HOSTS)
+		return -EINVAL;
+	channel = &ipclite->channel[remote];
+	if (channel->rx_fifo)
+		return -EEXIST;
+
+	dev = ipclite_add_child(parent, node);
+	if (IS_ERR(dev))
+		return PTR_ERR(dev);
+
+	rx = devm_kzalloc(parent, sizeof(*rx), GFP_KERNEL);
+	tx = devm_kzalloc(parent, sizeof(*tx), GFP_KERNEL);
+	if (!rx || !tx)
 		return -ENOMEM;
 
-	dev->parent = parent;
-	dev->of_node = node;
-	dev->release = ipclite_device_release;
-	dev_set_name(dev, "%s:%pOFn", dev_name(parent->parent), node);
-	IPCLITE_OS_LOG(IPCLITE_DBG, "Registering %s device\n", dev_name(parent->parent));
-	ret = device_register(dev);
-	if (ret) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "failed to register ipclite child node\n");
-		put_device(dev);
-		return ret;
+	/* APSS owns the first partition for each enabled host in ascending host order. */
+	p = hweight32(enabled_hosts & (BIT(remote) - 1));
+	if (p >= partitions)
+		return -EINVAL;
+	partition = &ipclite->ipcmem.partition[p]->hdr;
+	layout = remote == LOCAL_HOST ? &loopback_partition_hdr : &default_partition_hdr;
+	descs = ADD_OFFSET(partition, layout->desc_offset);
+	tx->fifo = ADD_OFFSET(partition, layout->fifo0_offset);
+	tx->length = layout->fifo0_size;
+	tx->tail = &descs[0];
+	tx->head = &descs[1];
+	rx->fifo = ADD_OFFSET(partition, layout->fifo1_offset);
+	rx->length = layout->fifo1_size;
+	rx->tail = remote == LOCAL_HOST ? tx->tail : &descs[2];
+	rx->head = remote == LOCAL_HOST ? tx->head : &descs[3];
+
+	rx->avail = ipcmem_rx_avail;
+	rx->peak = ipcmem_rx_peak;
+	rx->advance = ipcmem_rx_advance;
+	tx->avail = ipcmem_tx_avail;
+	tx->write = ipcmem_tx_write;
+
+	channel->remote_pid = remote;
+	channel->tx_fifo = tx;
+	channel->rx_fifo = rx;
+	channel->gstatus_ptr = &partition->status;
+	spin_lock_init(&channel->tx_lock);
+	spin_lock_init(&channel->rx_lock);
+
+	for_each_available_child_of_node_scoped(node, child) {
+		ret = ipclite_channel_irq_init(dev, child, channel);
+		if (ret)
+			return ret;
 	}
+	if (!channel->irq_info[IPCLITE_MSG_SIGNAL].mbox_chan ||
+	    (remote == IPCMEM_APPS && !channel->irq_info[IPCLITE_MEM_INIT_SIGNAL].mbox_chan))
+		return -EINVAL;
 
-	ret = of_property_read_u32(dev->of_node, "index", &index);
-	if (ret) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "failed to parse index\n");
-		goto err_dev;
-	}
-
-	irq_info = &channel->irq_info[index];
-	IPCLITE_OS_LOG(IPCLITE_DBG, "irq_info[%d]=%p\n", index, irq_info);
-
-	irq_info->mbox_client.dev = dev;
-	irq_info->mbox_client.knows_txdone = true;
-	irq_info->mbox_chan = mbox_request_channel(&irq_info->mbox_client, 0);
-	IPCLITE_OS_LOG(IPCLITE_DBG, "irq_info[%d].mbox_chan=%p\n", index, irq_info->mbox_chan);
-	if (IS_ERR(irq_info->mbox_chan)) {
-		ret = PTR_ERR(irq_info->mbox_chan);
-		if (ret != -EPROBE_DEFER)
-			IPCLITE_OS_LOG(IPCLITE_ERR, "failed to acquire IPC channel\n");
-		else
-			IPCLITE_OS_LOG(IPCLITE_WARN, "IPCC Probe Deferred\n");
-		goto err_dev;
-	}
-
-	snprintf(irq_info->irqname, 32, "ipclite-signal-%s", strs[index]);
-	irq_info->irq = of_irq_get(dev->of_node, 0);
-	IPCLITE_OS_LOG(IPCLITE_DBG, "irq[%d] = %d\n", index, irq_info->irq);
-	irq_info->signal_id = index;
-	irq_info->channel = channel;
-	ret = devm_request_irq(dev, irq_info->irq,
-			       ipclite_intr,
-			       IRQF_NO_SUSPEND | IRQF_SHARED,
-			       irq_info->irqname, irq_info);
-	if (ret) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "failed to request IRQ\n");
-		goto err_dev;
-	}
-	IPCLITE_OS_LOG(IPCLITE_DBG, "Interrupt init completed, ret = %d\n", ret);
-
-	return ret;
-
-err_dev:
-	device_unregister(dev);
-	return ret;
+	WRITE_ONCE(channel->status, remote == IPCMEM_APPS ? ACTIVE : IN_PROGRESS);
+	return 0;
 }
 
-static struct ipcmem_partition_header *get_ipcmem_partition_hdr(struct ipclite_mem ipcmem, int local_pid,
-								int remote_pid)
-{
-	uint32_t p = 0, found = -1;
-
-	for (p = 0; p < partitions; p++) {
-		if (ipcmem.toc_data.partition_entry[p].host0 == local_pid
-			&& ipcmem.toc_data.partition_entry[p].host1 == remote_pid) {
-			found = p;
-			break;
-		}
-	}
-
-	if (found < partitions)
-		return (struct ipcmem_partition_header *)((char *)ipcmem.mem.virt_base +
-					ipcmem.toc_data.partition_entry[found].base_offset);
-	else
-		return NULL;
-}
-
-
-/* Sets up following fields of IPCLite channel structure:
- *	remote_pid,tx_fifo, rx_fifo
- */
-static int ipclite_channel_init(struct device *parent,
-								struct device_node *node)
-{
-	int ret = 0;
-	u32 local_pid = 0, remote_pid = 0;
-	u32 *descs = NULL;
-	struct ipclite_fifo *rx_fifo;
-	struct ipclite_fifo *tx_fifo;
-	struct device *dev;
-	struct device_node *child;
-	struct ipcmem_partition_header *partition_hdr;
-
-	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
-	if (!dev)
-		return -ENOMEM;
-
-	dev->parent = parent;
-	dev->of_node = node;
-	dev->release = ipclite_device_release;
-	dev_set_name(dev, "%s:%pOFn", dev_name(parent->parent), node);
-	IPCLITE_OS_LOG(IPCLITE_DBG, "Registering %s device\n", dev_name(parent->parent));
-	ret = device_register(dev);
-	if (ret) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "failed to register ipclite device\n");
-		put_device(dev);
-		kfree(dev);
-		return ret;
-	}
-
-	local_pid = LOCAL_HOST;
-
-	ret = of_property_read_u32(dev->of_node, "qcom,remote-pid",
-				   &remote_pid);
-	if (ret) {
-		dev_err(dev, "failed to parse qcom,remote-pid\n");
-		goto err_put_dev;
-	}
-	IPCLITE_OS_LOG(IPCLITE_DBG, "remote_pid = %d, local_pid=%d\n", remote_pid, local_pid);
-
-	rx_fifo = devm_kzalloc(dev, sizeof(*rx_fifo), GFP_KERNEL);
-	tx_fifo = devm_kzalloc(dev, sizeof(*tx_fifo), GFP_KERNEL);
-	if (!rx_fifo || !tx_fifo) {
-		ret = -ENOMEM;
-		goto err_put_dev;
-	}
-	IPCLITE_OS_LOG(IPCLITE_DBG, "rx_fifo = %p, tx_fifo=%p\n", rx_fifo, tx_fifo);
-
-	partition_hdr = get_ipcmem_partition_hdr(ipclite->ipcmem, local_pid, remote_pid);
-	IPCLITE_OS_LOG(IPCLITE_DBG, "partition_hdr = %p\n", partition_hdr);
-	if (!partition_hdr) {
-		ret = -ENOMEM;
-		goto err_put_dev;
-	}
-
-	descs = (u32 *)((char *)partition_hdr + partition_hdr->desc_offset);
-	IPCLITE_OS_LOG(IPCLITE_DBG, "descs = %p\n", descs);
-
-	if (local_pid < remote_pid) {
-		tx_fifo->fifo = (char *)partition_hdr + partition_hdr->fifo0_offset;
-		tx_fifo->length = partition_hdr->fifo0_size;
-		rx_fifo->fifo = (char *)partition_hdr + partition_hdr->fifo1_offset;
-		rx_fifo->length = partition_hdr->fifo1_size;
-
-		tx_fifo->tail = &descs[0];
-		tx_fifo->head = &descs[1];
-		rx_fifo->tail = &descs[2];
-		rx_fifo->head = &descs[3];
-
-	} else {
-		tx_fifo->fifo = (char *)partition_hdr + partition_hdr->fifo1_offset;
-		tx_fifo->length = partition_hdr->fifo1_size;
-		rx_fifo->fifo = (char *)partition_hdr + partition_hdr->fifo0_offset;
-		rx_fifo->length = partition_hdr->fifo0_size;
-
-		rx_fifo->tail = &descs[0];
-		rx_fifo->head = &descs[1];
-		tx_fifo->tail = &descs[2];
-		tx_fifo->head = &descs[3];
-	}
-
-	if (partition_hdr->type == LOOPBACK_PARTITION_TYPE) {
-		rx_fifo->tail = tx_fifo->tail;
-		rx_fifo->head = tx_fifo->head;
-	}
-
-	/* rx_fifo->reset = ipcmem_rx_reset;*/
-	rx_fifo->avail = ipcmem_rx_avail;
-	rx_fifo->peak = ipcmem_rx_peak;
-	rx_fifo->advance = ipcmem_rx_advance;
-
-	/* tx_fifo->reset = ipcmem_tx_reset;*/
-	tx_fifo->avail = ipcmem_tx_avail;
-	tx_fifo->write = ipcmem_tx_write;
-
-	*rx_fifo->tail = 0;
-	*tx_fifo->head = 0;
-
-	/*Store Channel Information*/
-	ipclite->channel[remote_pid].remote_pid = remote_pid;
-	ipclite->channel[remote_pid].tx_fifo = tx_fifo;
-	ipclite->channel[remote_pid].rx_fifo = rx_fifo;
-	ipclite->channel[remote_pid].gstatus_ptr = &partition_hdr->status;
-
-	spin_lock_init(&ipclite->channel[remote_pid].tx_lock);
-	spin_lock_init(&ipclite->channel[remote_pid].rx_lock);
-
-	for_each_available_child_of_node(dev->of_node, child) {
-		ret = ipclite_channel_irq_init(dev, child,
-				&ipclite->channel[remote_pid]);
-		if (ret) {
-			IPCLITE_OS_LOG(IPCLITE_ERR, "irq setup for ipclite channel failed\n");
-			goto err_put_dev;
-		}
-	}
-
-	/* Updating Local & Global Channel Status */
-	if (remote_pid == IPCMEM_APPS) {
-		*ipclite->channel[remote_pid].gstatus_ptr = ACTIVE;
-		ipclite->channel[remote_pid].status = ACTIVE;
-	} else {
-		*ipclite->channel[remote_pid].gstatus_ptr = IN_PROGRESS;
-		ipclite->channel[remote_pid].status = IN_PROGRESS;
-	}
-	IPCLITE_OS_LOG(IPCLITE_DBG, "Channel init completed, ret = %d\n", ret);
-	return ret;
-
-err_put_dev:
-	ipclite->channel[remote_pid].status = INACTIVE;
-	device_unregister(dev);
-	return ret;
-}
-
-/* IPCLite Debug related functions start */
 static ssize_t ipclite_dbg_lvl_write(struct kobject *kobj,
 				struct kobj_attribute *attr, const char *buf, size_t count)
 {
 	int ret = 0, host = 0;
 
 	/* Parse the string from Sysfs Interface */
-	ret = kstrtoint(buf, 0, &ipclite_debug_level);
+	ret = kstrtou32(buf, 0, &ipclite_debug_level);
 	if (ret < 0) {
 		IPCLITE_OS_LOG(IPCLITE_ERR, "Error parsing the sysfs value");
 		return ret;
@@ -1131,7 +1083,7 @@ static ssize_t ipclite_dbg_ctrl_write(struct kobject *kobj,
 	int ret = 0, host = 0;
 
 	/* Parse the string from Sysfs Interface */
-	ret = kstrtoint(buf, 0, &ipclite_debug_control);
+	ret = kstrtou32(buf, 0, &ipclite_debug_control);
 	if (ret < 0) {
 		IPCLITE_OS_LOG(IPCLITE_ERR, "Error parsing the sysfs value");
 		return ret;
@@ -1169,7 +1121,7 @@ static ssize_t ipclite_dbg_dump_write(struct kobject *kobj,
 	int ret = 0;
 
 	/* Parse the string from Sysfs Interface */
-	ret = kstrtoint(buf, 0, &ipclite_debug_dump);
+	ret = kstrtou32(buf, 0, &ipclite_debug_dump);
 	if (ret < 0) {
 		IPCLITE_OS_LOG(IPCLITE_ERR, "Error parsing the sysfs value");
 		return ret;
@@ -1191,99 +1143,63 @@ static ssize_t ipclite_dbg_dump_write(struct kobject *kobj,
 	return count;
 }
 
-struct kobj_attribute sysfs_dbg_lvl = __ATTR(ipclite_debug_level, 0660,
+static struct kobj_attribute sysfs_dbg_lvl = __ATTR(ipclite_debug_level, 0660,
 					NULL, ipclite_dbg_lvl_write);
-struct kobj_attribute sysfs_dbg_ctrl = __ATTR(ipclite_debug_control, 0660,
+static struct kobj_attribute sysfs_dbg_ctrl = __ATTR(ipclite_debug_control, 0660,
 					NULL, ipclite_dbg_ctrl_write);
-struct kobj_attribute sysfs_dbg_dump = __ATTR(ipclite_debug_dump, 0660,
+static struct kobj_attribute sysfs_dbg_dump = __ATTR(ipclite_debug_dump, 0660,
 					NULL, ipclite_dbg_dump_write);
+
+static struct attribute *ipclite_attrs[] = {
+	&sysfs_dbg_lvl.attr,
+	&sysfs_dbg_ctrl.attr,
+	&sysfs_dbg_dump.attr,
+	NULL,
+};
+
+static const struct attribute_group ipclite_group = {
+	.attrs = ipclite_attrs,
+};
+
+static void ipclite_debug_remove(void *data)
+{
+	struct kobject *kobj = data;
+
+	sysfs_remove_group(kobj, &ipclite_group);
+	kobject_put(kobj);
+}
 
 static int ipclite_debug_sysfs_setup(void)
 {
-	int ret = 0;
+	struct kobject *kobj;
+	int ret;
 
-	/* Creating a directory in /sys/kernel/ */
-	sysfs_kobj = kobject_create_and_add("ipclite", kernel_kobj);
-	if (!sysfs_kobj) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Cannot create and add sysfs directory\n");
+	kobj = kobject_create_and_add("ipclite", kernel_kobj);
+	if (!kobj)
 		return -ENOMEM;
-	}
-
-	/* Creating sysfs files/interfaces for debug */
-	ret = sysfs_create_file(sysfs_kobj, &sysfs_dbg_lvl.attr);
+	ret = sysfs_create_group(kobj, &ipclite_group);
 	if (ret) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Cannot create sysfs debug level file\n");
+		kobject_put(kobj);
 		return ret;
 	}
-
-	ret = sysfs_create_file(sysfs_kobj, &sysfs_dbg_ctrl.attr);
-	if (ret) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Cannot create sysfs debug control file\n");
-		return ret;
-	}
-
-	ret = sysfs_create_file(sysfs_kobj, &sysfs_dbg_dump.attr);
-	if (ret) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Cannot create sysfs debug dump file\n");
-		return ret;
-	}
-
-	return ret;
+	return devm_add_action_or_reset(ipclite->dev, ipclite_debug_remove, kobj);
 }
 
-static int ipclite_debug_mem_setup(void)
+static void ipclite_debug_mem_setup(void)
 {
-	/* Setting up the Debug Structures */
-	ipclite_dbg_info = (struct ipclite_debug_info *)(((char *)ipclite->ipcmem.mem.virt_base +
-						ipclite->ipcmem.mem.size) - DEBUG_PARTITION_SIZE);
-	if (!ipclite_dbg_info)
-		return -EADDRNOTAVAIL;
+	u8 *base = (u8 *)ipclite->ipcmem.mem.virt_base;
+	size_t offset = IPCLITE_DEBUG_INFO_SIZE + sizeof(*ipclite_dbg_struct) * IPCMEM_NUM_HOSTS;
 
-	ipclite_dbg_struct = (struct ipclite_debug_struct *)
-					(((char *)ipclite_dbg_info + IPCLITE_DEBUG_INFO_SIZE) +
-					(sizeof(*ipclite_dbg_struct) * IPCMEM_APPS));
-	if (!ipclite_dbg_struct)
-		return -EADDRNOTAVAIL;
-
-	ipclite_dbg_inmem = (struct ipclite_debug_inmem_buf *)
-					(((char *)ipclite_dbg_info + IPCLITE_DEBUG_INFO_SIZE) +
-					(sizeof(*ipclite_dbg_struct) * IPCMEM_NUM_HOSTS));
-
-	if (!ipclite_dbg_inmem)
-		return -EADDRNOTAVAIL;
-
-	IPCLITE_OS_LOG(IPCLITE_DBG, "virtual_base_ptr = %p total_size : %d debug_size : %d\n",
-		ipclite->ipcmem.mem.virt_base, ipclite->ipcmem.mem.size, DEBUG_PARTITION_SIZE);
-	IPCLITE_OS_LOG(IPCLITE_DBG, "dbg_info : %p dbg_struct : %p dbg_inmem : %p\n",
-					ipclite_dbg_info, ipclite_dbg_struct, ipclite_dbg_inmem);
-
-	return 0;
-}
-
-static int ipclite_debug_setup(void)
-{
-	int ret = 0;
-
-	/* Set up sysfs for debug */
-	ret = ipclite_debug_sysfs_setup();
-	if (ret != 0) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Failed to Set up IPCLite Debug Sysfs\n");
-		return ret;
-	}
-
-	/* Mapping Debug Memory */
-	ret = ipclite_debug_mem_setup();
-	if (ret != 0) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Failed to Set up IPCLite Debug Structures\n");
-		return ret;
-	}
-
-	/* Update the Global Debug variable for FW cores */
+	BUILD_BUG_ON(IPCLITE_DEBUG_INFO_SIZE + sizeof(*ipclite_dbg_struct) * IPCMEM_NUM_HOSTS +
+		     sizeof(*ipclite_dbg_inmem) > DEBUG_PARTITION_SIZE);
+	base += ipclite->ipcmem.mem.size - DEBUG_PARTITION_SIZE;
+	ipclite_dbg_info = (struct ipclite_debug_info *)base;
+	ipclite_dbg_struct = (struct ipclite_debug_struct *)(base + IPCLITE_DEBUG_INFO_SIZE);
+	ipclite_dbg_inmem = (struct ipclite_debug_inmem_buf *)(base + offset);
 	ipclite_dbg_info->debug_level = ipclite_debug_level;
 	ipclite_dbg_info->debug_control = ipclite_debug_control;
-
-	return ret;
 }
+
 /* IPCLite Debug related functions end */
 
 /* IPCLite Features setup related functions start */
@@ -1324,119 +1240,85 @@ static int ipclite_feature_setup(struct device_node *pn)
 /* IPCLite Features setup related functions end */
 
 /* API Definition Start - Minor Version 0*/
+static void ipclite_clear_state(void *data)
+{
+	ipclite_dbg_info = NULL;
+	ipclite_dbg_struct = NULL;
+	ipclite_dbg_inmem = NULL;
+	ipclite_debug_control = IPCLITE_DMESG_LOG;
+	ipclite_debug_level = IPCLITE_ERR | IPCLITE_WARN | IPCLITE_INFO;
+	ipclite_debug_dump = 0;
+	enabled_hosts = 0;
+	partitions = 0;
+	feature_mask = 0;
+	mutex_destroy(&ssr_mutex);
+	ipclite = NULL;
+}
+
+static void ipclite_unpublish(void *data)
+{
+	struct ipcmem_toc *toc = data;
+
+	WRITE_ONCE(toc->hdr.init_done, 0);
+	wmb();
+}
+
 static int ipclite_init_v0(struct platform_device *pdev)
 {
-	int ret = 0, hwlock_id = 0;
-	struct ipcmem_region *mem;
-	struct device_node *cn;
-	struct device_node *pn = pdev->dev.of_node;
-	struct ipclite_channel broadcast;
+	struct device *dev = &pdev->dev;
+	struct device_node *pn = dev->of_node;
+	struct ipcmem_toc *toc;
+	int ret, id;
 
-	/* Allocate memory for IPCLite */
-	ipclite = kzalloc(sizeof(*ipclite), GFP_KERNEL);
-	if (!ipclite) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "IPCLite Memory Allocation Failed\n");
+	id = of_hwspin_lock_get_id(pn, 0);
+	if (id < 0)
+		return id;
+
+	ipclite = devm_kzalloc(dev, sizeof(*ipclite), GFP_KERNEL);
+	if (!ipclite)
 		return -ENOMEM;
-	}
-
-	ipclite->dev = &pdev->dev;
-
-	/* Parse HW Lock from DT */
-	hwlock_id = of_hwspin_lock_get_id(pn, 0);
-	if (hwlock_id < 0) {
-		if (hwlock_id != -EPROBE_DEFER)
-			dev_err(&pdev->dev, "failed to retrieve hwlock\n");
-		ret = hwlock_id;
-		goto free_ipclite;
-	}
-	IPCLITE_OS_LOG(IPCLITE_DBG, "Hwlock id retrieved, hwlock_id=%d\n", hwlock_id);
-
-	/* Reserve a HWSpinLock for later use */
-	ipclite->hwlock = hwspin_lock_request_specific(hwlock_id);
-	if (!ipclite->hwlock) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Failed to assign hwlock_id\n");
-		ret = -ENXIO;
-		goto free_ipclite;
-	}
-	IPCLITE_OS_LOG(IPCLITE_DBG, "Hwlock id assigned successfully, hwlock=%p\n",
-									ipclite->hwlock);
-
-	/* Initializing Local Mutex Lock for SSR functionality */
+	ipclite->dev = dev;
 	mutex_init(&ssr_mutex);
+	ret = devm_add_action_or_reset(dev, ipclite_clear_state, NULL);
+	if (ret)
+		return ret;
 
-	/* Map to IPCLite Memory */
+	ipclite->hwlock = devm_hwspin_lock_request_specific(dev, id);
+	if (!ipclite->hwlock)
+		return -ENXIO;
+
 	ret = map_ipcmem(ipclite, "memory-region");
-	if (ret) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "failed to map ipcmem\n");
-		goto release;
-	}
-	mem = &(ipclite->ipcmem.mem);
-	memset(mem->virt_base, 0, mem->size);
-
+	if (ret)
+		return ret;
 	ret = ipcmem_init(&ipclite->ipcmem, pn);
-	if (ret) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "Failed to set up IPCMEM");
-		goto release;
-	}
-
-	/* Setup Channel for each Remote Subsystem */
-	for_each_available_child_of_node(pn, cn) {
-		ret = ipclite_channel_init(&pdev->dev, cn);
-		if (ret == -EPROBE_DEFER)
-			goto release;
-	}
-
-	/* Broadcast init_done signal to all subsystems once mbox channels are set up */
-	if (ipclite->channel[IPCMEM_APPS].status == ACTIVE) {
-		broadcast = ipclite->channel[IPCMEM_APPS];
-		ret = mbox_send_message(broadcast.irq_info[IPCLITE_MEM_INIT_SIGNAL].mbox_chan, NULL);
-		if (ret < 0)
-			goto mem_release;
-
-		mbox_client_txdone(broadcast.irq_info[IPCLITE_MEM_INIT_SIGNAL].mbox_chan, 0);
-	}
-
-	/* Debug Setup */
-	ret = ipclite_debug_setup();
-	if (ret != 0) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "IPCLite Debug Setup Failed\n");
-		goto release;
-	}
-
-	/* Features Setup */
+	if (ret)
+		return ret;
 	ret = ipclite_feature_setup(pn);
-	if (ret != 0) {
-		IPCLITE_OS_LOG(IPCLITE_ERR, "IPCLite Features Setup Failed\n");
-		goto release;
+	if (ret)
+		return ret;
+	ipclite_debug_mem_setup();
+
+	for_each_available_child_of_node_scoped(pn, cn) {
+		ret = ipclite_channel_init(dev, cn);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to initialize %pOFn\n", cn);
 	}
 
-	/* Update TOC with version entries for FW */
-	ipclite->ipcmem.toc->hdr.major_version = major_ver;
-	ipclite->ipcmem.toc->hdr.minor_version = minor_ver;
-
-	/* Should be called after all Global TOC related init is done */
+	toc = ipclite->ipcmem.toc;
+	ret = devm_add_action_or_reset(dev, ipclite_unpublish, toc);
+	if (ret)
+		return ret;
+	toc->hdr.major_version = major_ver;
+	toc->hdr.minor_version = minor_ver;
 	insert_magic_number();
+	ret = ipclite_notify_core(IPCMEM_APPS, IPCLITE_MEM_INIT_SIGNAL);
+	if (ret)
+		return ret;
 
-	IPCLITE_OS_LOG(IPCLITE_INFO, "IPCLite Version : %d.%d Feature Mask : 0x%llx\n",
-						major_ver, minor_ver, feature_mask);
-
-	IPCLITE_OS_LOG(IPCLITE_INFO, "IPCLite Probe Completed Successfully\n");
-
-	return ret;
-
-mem_release:
-	/* If the remote subsystem has already completed the init and actively
-	 * using IPCMEM, re-assigning IPCMEM memory back to HLOS can lead to crash
-	 * Solution: Either we don't take back the memory or make sure APPS completes
-	 * init before any other subsystem initializes IPCLite (we won't have to send
-	 * braodcast)
-	 */
-release:
-	hwspin_lock_free(ipclite->hwlock);
-free_ipclite:
-	kfree(ipclite);
-	ipclite = NULL;
-	return ret;
+	ret = ipclite_debug_sysfs_setup();
+	if (ret)
+		dev_warn(dev, "debug controls unavailable: %d\n", ret);
+	return 0;
 }
 
 static int ipclite_update_client(struct ipclite_client __rcu **slot,
@@ -1630,6 +1512,8 @@ static int ipclite_init(struct platform_device *pdev)
 
 int ipclite_register_client(IPCLite_Client cb_func_ptr, void *priv)
 {
+	if (!smp_load_acquire(&ipclite_online))
+		return -ENODEV;
 	if (api_list_t.register_client == NULL) {
 		IPCLITE_OS_LOG(IPCLITE_ERR, "Unassigned function : %s", __func__);
 		return -EINVAL;
@@ -1641,6 +1525,8 @@ EXPORT_SYMBOL(ipclite_register_client);
 
 int ipclite_register_test_client(IPCLite_Client cb_func_ptr, void *priv)
 {
+	if (!smp_load_acquire(&ipclite_online))
+		return -ENODEV;
 	if (api_list_t.register_test_client == NULL) {
 		IPCLITE_OS_LOG(IPCLITE_ERR, "Unassigned function : %s", __func__);
 		return -EINVAL;
@@ -1652,6 +1538,8 @@ EXPORT_SYMBOL(ipclite_register_test_client);
 
 int ipclite_msg_send(int32_t proc_id, uint64_t data)
 {
+	if (!smp_load_acquire(&ipclite_online))
+		return -ENODEV;
 	if (api_list_t.msg_send == NULL) {
 		IPCLITE_OS_LOG(IPCLITE_ERR, "Unassigned function : %s", __func__);
 		return -EINVAL;
@@ -1663,6 +1551,8 @@ EXPORT_SYMBOL(ipclite_msg_send);
 
 int ipclite_test_msg_send(int32_t proc_id, uint64_t data)
 {
+	if (!smp_load_acquire(&ipclite_online))
+		return -ENODEV;
 	if (api_list_t.test_msg_send == NULL) {
 		IPCLITE_OS_LOG(IPCLITE_ERR, "Unassigned function : %s", __func__);
 		return -EINVAL;
@@ -1674,6 +1564,8 @@ EXPORT_SYMBOL(ipclite_test_msg_send);
 
 void ipclite_recover(enum ipcmem_host_type core_id)
 {
+	if (!smp_load_acquire(&ipclite_online))
+		return;
 	if (api_list_t.recover == NULL) {
 		IPCLITE_OS_LOG(IPCLITE_ERR, "Unassigned function : %s", __func__);
 		return;
@@ -1685,6 +1577,8 @@ EXPORT_SYMBOL(ipclite_recover);
 
 int32_t get_global_partition_info(struct global_region_info *global_ipcmem)
 {
+	if (!smp_load_acquire(&ipclite_online))
+		return -ENODEV;
 	if (api_list_t.partition_info == NULL) {
 		IPCLITE_OS_LOG(IPCLITE_ERR, "Unassigned function : %s", __func__);
 		return -EINVAL;
@@ -1769,8 +1663,9 @@ static int ipclite_version_setup(struct device_node *pn)
 		return ret;
 	}
 
-	/* Verify IPCLite Version - if version does not match crash the system */
-	BUG_ON(major_ver != MAJOR_VERSION || minor_ver > MINOR_VERSION);
+	if (major_ver != MAJOR_VERSION || minor_ver > MINOR_VERSION ||
+	    minor_ver >= ARRAY_SIZE(api_list_version))
+		return -EINVAL;
 
 	return ret;
 }
@@ -1780,6 +1675,9 @@ static int ipclite_version_setup(struct device_node *pn)
 static int ipclite_probe(struct platform_device *pdev)
 {
 	int ret = 0;
+
+	if (ipclite)
+		return -EBUSY;
 
 	/* Version Setup */
 	ret = ipclite_version_setup(pdev->dev.of_node);
@@ -1802,11 +1700,19 @@ static int ipclite_probe(struct platform_device *pdev)
 		goto error;
 	}
 
-	return ret;
+	smp_store_release(&ipclite_online, true);
+	return 0;
 
 error:
 	IPCLITE_OS_LOG(IPCLITE_ERR, "IPCLite probe failed\n");
 	return ret;
+}
+
+static void ipclite_remove(struct platform_device *pdev)
+{
+	smp_store_release(&ipclite_online, false);
+	ipclite_register_client_v0(NULL, NULL);
+	ipclite_register_test_client_v0(NULL, NULL);
 }
 
 static const struct of_device_id ipclite_of_match[] = {
@@ -1817,7 +1723,10 @@ MODULE_DEVICE_TABLE(of, ipclite_of_match);
 
 static struct platform_driver ipclite_driver = {
 	.probe = ipclite_probe,
+	.remove = ipclite_remove,
 	.driver = {
+		/* Synx retains a pointer to shared RAM for the lifetime of the provider. */
+		.suppress_bind_attrs = true,
 		.name = "ipclite",
 		.of_match_table = ipclite_of_match,
 	},
