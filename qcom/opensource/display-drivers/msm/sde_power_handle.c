@@ -1040,11 +1040,14 @@ reg_bus_hdl_err:
 cesta_err:
 	msm_dss_enable_vreg(mp->vreg_config, mp->num_vreg, 0);
 bus_err:
-	for (i-- ; i >= 0 && phandle->data_bus_handle[i].data_paths_cnt > 0; i--)
+	while (--i >= SDE_POWER_HANDLE_DBUS_ID_MNOC) {
+		if (!phandle->data_bus_handle[i].data_paths_cnt)
+			continue;
 		_sde_power_data_bus_set_quota(
 			&phandle->data_bus_handle[i],
 			SDE_POWER_HANDLE_DISABLE_BUS_AB_QUOTA,
 			SDE_POWER_HANDLE_DISABLE_BUS_IB_QUOTA);
+	}
 
 	SDE_ATRACE_END("sde_power_resource_enable");
 	mutex_unlock(&phandle->phandle_lock);
