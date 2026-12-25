@@ -199,7 +199,7 @@ static struct ufs_hba *ufs_qcom_primary;
 
 static void ufs_qcom_get_default_testbus_cfg(struct ufs_qcom_host *host);
 static int ufs_qcom_core_clk_ctrl(struct ufs_hba *hba, unsigned long freq);
-static void ufs_qcom_parse_limits(struct ufs_qcom_host *host);
+static int ufs_qcom_parse_limits(struct ufs_qcom_host *host);
 static void ufs_qcom_parse_lpm(struct ufs_qcom_host *host);
 static void ufs_qcom_parse_wb(struct ufs_qcom_host *host);
 static int ufs_qcom_set_dme_vs_core_clk_ctrl_max_freq_mode(struct ufs_hba *hba);
@@ -3548,64 +3548,35 @@ static void ufs_qcom_parse_broken_ahit_workaround_flag(struct ufs_qcom_host *hos
  * Read sdam register for ufs device identification using
  * nvmem interface and accordingly set phy submode.
  */
-static void ufs_qcom_read_nvmem_cell(struct ufs_qcom_host *host)
+static int ufs_qcom_read_nvmem_cell(struct ufs_qcom_host *host)
 {
+	struct device *dev = host->hba->dev;
+	struct device_node *np = dev->of_node;
+	struct nvmem_cell *cell;
 	size_t len;
 	u8 *data;
-	struct nvmem_cell *nvmem_cell;
-	struct device_node *np = host->hba->dev->of_node;
 
-	nvmem_cell = nvmem_cell_get(host->hba->dev, "ufs_dev");
-	if (IS_ERR(nvmem_cell)) {
-		dev_err(host->hba->dev, "(%s) Failed to get nvmem cell\n", __func__);
-		return;
+	cell = nvmem_cell_get(dev, "ufs_dev");
+	if (IS_ERR(cell))
+		return PTR_ERR(cell);
+
+	data = nvmem_cell_read(cell, &len);
+	nvmem_cell_put(cell);
+	if (IS_ERR(data))
+		return PTR_ERR(data);
+	if (!len) {
+		kfree(data);
+		return -ENODATA;
 	}
 
-	data = (u8 *)nvmem_cell_read(nvmem_cell, &len);
-	if (IS_ERR(data)) {
-		dev_err(host->hba->dev, "(%s) Failed to read from nvmem\n", __func__);
-		goto cell_put;
-	}
-
-	/*
-	 * data equal to zero shows that ufs 2.x card is connected while
-	 * non-zero value shows that ufs 3.x card is connected. Below are
-	 * the default values
-	 * sdam Value = 0 : UFS 2.x, phy_submode = 0.
-	 * sdam Value = 1 : UFS 3.x, phy_submode = 1.
-	 *
-	 * But also bit value to identify ufs device is not consistent
-	 * across the targets it could be bit[0] = 0/1 for UFS2.x/3x
-	 * and vice versa. If the bit[x] value is not same as default
-	 * value used in driver and if its reverted then use flag
-	 * qcom,ufs-dev-revert to identify ufs device.
-	 * Then revert values to get as below
-	 * data = 0 : UFS 2.x
-	 * data = 1 : UFS 3.x
-	 */
-	if (of_property_read_bool(np, "qcom,ufs-dev-revert"))
-		host->host_pwr_cap.phy_submode = !(*data);
-	else
-		host->host_pwr_cap.phy_submode = *data;
-
-	if (host->host_pwr_cap.phy_submode) {
-		dev_info(host->hba->dev, "(%s) UFS device is 3.x, phy_submode = %d\n",
-				__func__, host->host_pwr_cap.phy_submode);
-
-		if (of_property_read_bool(np, "limit-rate-ufs3")) {
-			host->host_pwr_cap.hs_rate = PA_HS_MODE_A;
-			dev_dbg(host->hba->dev, "UFS 3.x device Mode is set to RATE A\n");
-		}
-	}
-
-	else
-		dev_info(host->hba->dev, "(%s) UFS device is 2.x, phy_submode = %d\n",
-				__func__, host->host_pwr_cap.phy_submode);
-
+	/* Some boards invert the UFS device type stored in SDAM. */
+	host->host_pwr_cap.phy_submode = of_property_read_bool(np, "qcom,ufs-dev-revert") ?
+					 !data[0] : data[0];
 	kfree(data);
+	if (host->host_pwr_cap.phy_submode && of_property_read_bool(np, "limit-rate-ufs3"))
+		host->host_pwr_cap.hs_rate = PA_HS_MODE_A;
 
-cell_put:
-	nvmem_cell_put(nvmem_cell);
+	return 0;
 }
 
 /*
@@ -3796,7 +3767,11 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	ufs_qcom_get_device_id(host);
 	ufs_qcom_parse_pm_levels(hba);
-	ufs_qcom_parse_limits(host);
+	err = ufs_qcom_parse_limits(host);
+	if (err) {
+		dev_err_probe(dev, err, "Failed to determine UFS device limits\n");
+		goto out_disable_vccq_parent;
+	}
 	ufs_qcom_parse_g4_workaround_flag(host);
 	ufs_qcom_parse_lpm(host);
 
@@ -4741,11 +4716,11 @@ static void ufs_qcom_dump_dbg_regs(struct ufs_hba *hba)
 /*
  * ufs_qcom_parse_limits - read limits from DTS
  */
-static void ufs_qcom_parse_limits(struct ufs_qcom_host *host)
+static int ufs_qcom_parse_limits(struct ufs_qcom_host *host)
 {
 	struct ufs_qcom_dev_params *host_pwr_cap = &host->host_pwr_cap;
 	struct device_node *np = host->hba->dev->of_node;
-	u32 dev_major = 0, dev_minor = 0;
+	u32 dev_major = 0;
 	u32 val;
 	u32 ufs_dev_types = 0;
 
@@ -4777,23 +4752,22 @@ static void ufs_qcom_parse_limits(struct ufs_qcom_host *host)
 	if (host->hw_ver.major >= 0x5) {
 		val = ufshcd_readl(host->hba, REG_UFS_DEBUG_SPARE_CFG);
 		dev_major = FIELD_GET(GENMASK(7, 4), val);
-		dev_minor = FIELD_GET(GENMASK(3, 0), val);
 	}
 
-	if (host->hw_ver.major == 0x5 && dev_major >= 0x4 && dev_minor >= 0) {
+	if (host->hw_ver.major == 0x5 && dev_major >= 0x4) {
 		host_pwr_cap->hs_rate = PA_HS_MODE_A;
 		host_pwr_cap->phy_submode = UFS_QCOM_PHY_SUBMODE_G5;
-	} else if (host->hw_ver.major >= 0x6 && dev_major >= 0x4 && dev_minor >= 0) {
+	} else if (host->hw_ver.major >= 0x6 && dev_major >= 0x4) {
 		host_pwr_cap->hs_rate = PA_HS_MODE_B;
 		host_pwr_cap->phy_submode = UFS_QCOM_PHY_SUBMODE_G5;
 	}
 
 	if (!np) {
 		dev_info(host->hba->dev, "%s: device_node NULL\n", __func__);
-		return;
+		return 0;
 	}
 
-	/* DT settings will over ride any other settings */
+	/* DT settings override the hardware defaults. */
 	of_property_read_u32(np, "limit-tx-hs-gear", &host_pwr_cap->hs_tx_gear);
 	of_property_read_u32(np, "limit-rx-hs-gear", &host_pwr_cap->hs_rx_gear);
 	of_property_read_u32(np, "limit-tx-pwm-gear", &host_pwr_cap->pwm_tx_gear);
@@ -4813,7 +4787,9 @@ static void ufs_qcom_parse_limits(struct ufs_qcom_host *host)
 	of_property_read_u32(np, "ufs-dev-types", &ufs_dev_types);
 
 	if (of_property_read_bool(np, "limit-rate-ufs3") || ufs_dev_types)
-		ufs_qcom_read_nvmem_cell(host);
+		return ufs_qcom_read_nvmem_cell(host);
+
+	return 0;
 }
 
 /*
