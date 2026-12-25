@@ -119,28 +119,25 @@ static void init_project_version(void)
     char *PCB_version_name = NULL;
     uint16_t index = 0;
 
-    if (g_project) {
+    if (smp_load_acquire(&g_project)) {
         return;
     } else {
         smem_addr = qcom_smem_get(QCOM_SMEM_HOST_ANY,
         SMEM_PROJECT,
         &smem_size);
-        if (IS_ERR(smem_addr)) {
-            pr_err("unable to acquire smem SMEM_PROJECT entry\n");
+        if (IS_ERR_OR_NULL(smem_addr)) {
+            pr_err_ratelimited("unable to acquire smem SMEM_PROJECT entry\n");
             return;
         }
 
-        pr_info("get smem size=%d, size of ocdt=%d\n", smem_size, sizeof(ProjectInfoOCDT));
-        if (smem_size != sizeof(ProjectInfoOCDT)) {
-            old_midplat_version = true;
-            pr_info("get smem size=%d, size of ocdt=%d\n", smem_size, sizeof(ProjectInfoOCDT));
-        }
-
-        g_project = (ProjectInfoOCDT *)smem_addr;
-        if (g_project == ERR_PTR(-EPROBE_DEFER)) {
-            g_project = NULL;
+        if (smem_size < offsetof(ProjectInfoOCDT, nDataMidPlat)) {
+            pr_err_ratelimited("short SMEM_PROJECT entry (%zu bytes)\n", smem_size);
             return;
         }
+        pr_info("get smem size=%zu, size of ocdt=%zu\n", smem_size, sizeof(ProjectInfoOCDT));
+        WRITE_ONCE(old_midplat_version, smem_size != sizeof(ProjectInfoOCDT));
+        if (cmpxchg(&g_project, NULL, (ProjectInfoOCDT *)smem_addr))
+            return;
         midplat_debug();
         do {
             if(pcb_str[index].version == g_project->nDataSCDT.PCB){
@@ -359,7 +356,7 @@ EXPORT_SYMBOL(get_serialID);
 int get_midplat_version(void)
 {
     init_project_version();
-    if (!old_midplat_version) {
+    if (!READ_ONCE(old_midplat_version)) {
         return g_project ? g_project->nDataMidPlat.nVersion : MIDPLAT_INFO_UNSUPPORTED;
     }
     return MIDPLAT_INFO_UNSUPPORTED;
@@ -369,10 +366,12 @@ EXPORT_SYMBOL(get_midplat_version);
 int get_midplat_feature_info(OPLUS_MID_PLAT_FEATURE_T feature)
 {
     init_project_version();
-    if (!old_midplat_version && (g_project->nDataMidPlat.nVersion != MIDPLAT_INFO_UNSUPPORTED)) {
-        return g_project ? g_project->nDataMidPlat.infoMidPlat[feature] : -EINVAL;
-    }
-    return -1;
+    if ((unsigned int)feature >= OPLUS_FEAUTRE_MAX)
+        return -EINVAL;
+    if (!g_project || READ_ONCE(old_midplat_version) ||
+        g_project->nDataMidPlat.nVersion == MIDPLAT_INFO_UNSUPPORTED)
+        return -1;
+    return g_project->nDataMidPlat.infoMidPlat[feature];
 }
 EXPORT_SYMBOL(get_midplat_feature_info);
 
@@ -428,12 +427,11 @@ unsigned int get_kernel_version_code(void) {
 EXPORT_SYMBOL(get_kernel_version_code);
 
 int get_vnd_platform(char *buf, int len) {
+    if (!buf || len <= 0)
+        return -EINVAL;
+    buf[0] = '\0';
 #if defined(OPLUS_VND_BUILD_PLATFORM)
-    int info_len = strlen(OPLUS_VND_BUILD_PLATFORM);
-    if (NULL == buf) {
-        return -1;
-    }
-    memcpy(buf, OPLUS_VND_BUILD_PLATFORM, len > info_len ? info_len : len);
+    strscpy(buf, OPLUS_VND_BUILD_PLATFORM, len);
     pr_info("OPLUS_VND_BUILD_PLATFORM=%s\n", OPLUS_VND_BUILD_PLATFORM);
 #endif
 
@@ -442,12 +440,11 @@ int get_vnd_platform(char *buf, int len) {
 EXPORT_SYMBOL(get_vnd_platform);
 
 int get_vnd_chipset_brand(char *buf, int len) {
+    if (!buf || len <= 0)
+        return -EINVAL;
+    buf[0] = '\0';
 #if defined(OPLUS_VND_BUILD_CHIPSET_COMPANY)
-    int info_len = strlen(OPLUS_VND_BUILD_CHIPSET_COMPANY);
-    if (NULL == buf) {
-        return -1;
-    }
-    memcpy(buf, OPLUS_VND_BUILD_CHIPSET_COMPANY, len > info_len ? info_len : len);
+    strscpy(buf, OPLUS_VND_BUILD_CHIPSET_COMPANY, len);
     pr_info("OPLUS_VND_BUILD_CHIPSET_COMPANY=%s\n", OPLUS_VND_BUILD_CHIPSET_COMPANY);
 #endif
 
