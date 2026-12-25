@@ -37,7 +37,7 @@ struct qcom_rng {
 	void __iomem *base;
 	struct clk *clk;
 	struct hwrng hwrng;
-	struct qcom_rng_match_data *match_data;
+	const struct qcom_rng_match_data *match_data;
 };
 
 struct qcom_rng_ctx {
@@ -49,7 +49,11 @@ struct qcom_rng_match_data {
 	bool hwrng_support;
 };
 
+#define QCOM_LEGACY_RNG (IS_ENABLED(CONFIG_CRYPTO_RNG) && (LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)))
+
+#if QCOM_LEGACY_RNG
 static struct qcom_rng *qcom_rng_dev;
+#endif
 
 static int qcom_rng_read(struct qcom_rng *rng, u8 *data, unsigned int max)
 {
@@ -83,6 +87,7 @@ static int qcom_rng_read(struct qcom_rng *rng, u8 *data, unsigned int max)
 	return currsize;
 }
 
+#if QCOM_LEGACY_RNG
 static int qcom_rng_generate(struct crypto_rng *tfm,
 			     const u8 *src, unsigned int slen,
 			     u8 *dstn, unsigned int dlen)
@@ -113,6 +118,7 @@ static int qcom_rng_seed(struct crypto_rng *tfm, const u8 *seed,
 {
 	return 0;
 }
+#endif
 
 static int qcom_hwrng_read(struct hwrng *hwrng, void *data, size_t max, bool wait)
 {
@@ -121,6 +127,7 @@ static int qcom_hwrng_read(struct hwrng *hwrng, void *data, size_t max, bool wai
 	return qcom_rng_read(qrng, data, max);
 }
 
+#if QCOM_LEGACY_RNG
 static int qcom_rng_enable(struct qcom_rng *rng)
 {
 	u32 val;
@@ -176,6 +183,7 @@ static struct rng_alg qcom_rng_alg = {
 		.cra_init		= qcom_rng_init,
 	}
 };
+#endif
 
 static int qcom_rng_probe(struct platform_device *pdev)
 {
@@ -185,6 +193,10 @@ static int qcom_rng_probe(struct platform_device *pdev)
 	rng = devm_kzalloc(&pdev->dev, sizeof(*rng), GFP_KERNEL);
 	if (!rng)
 		return -ENOMEM;
+
+	rng->match_data = device_get_match_data(&pdev->dev);
+	if (!rng->match_data || (!QCOM_LEGACY_RNG && !rng->match_data->hwrng_support))
+		return -ENODEV;
 
 	platform_set_drvdata(pdev, rng);
 	mutex_init(&rng->lock);
@@ -197,10 +209,8 @@ static int qcom_rng_probe(struct platform_device *pdev)
 	if (IS_ERR(rng->clk))
 		return PTR_ERR(rng->clk);
 
-	rng->match_data = (struct qcom_rng_match_data *)device_get_match_data(&pdev->dev);
-
+#if QCOM_LEGACY_RNG
 	qcom_rng_dev = rng;
-#if IS_ENABLED(CONFIG_CRYPTO_RNG) && (LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0))
 	ret = crypto_register_rng(&qcom_rng_alg);
 	if (ret) {
 		dev_err(&pdev->dev, "Register crypto rng failed: %d\n", ret);
@@ -216,26 +226,23 @@ static int qcom_rng_probe(struct platform_device *pdev)
 		ret = devm_hwrng_register(&pdev->dev, &rng->hwrng);
 		if (ret) {
 			dev_err(&pdev->dev, "Register hwrng failed: %d\n", ret);
+#if QCOM_LEGACY_RNG
+			crypto_unregister_rng(&qcom_rng_alg);
 			qcom_rng_dev = NULL;
-			goto fail;
+#endif
+			return ret;
 		}
 	}
 
-	return ret;
-fail:
-#if IS_ENABLED(CONFIG_CRYPTO_RNG) && (LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0))
-	crypto_unregister_rng(&qcom_rng_alg);
-#endif
-	return ret;
+	return 0;
 }
 
 static void qcom_rng_remove(struct platform_device *pdev)
 {
-#if IS_ENABLED(CONFIG_CRYPTO_RNG) && (LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0))
+#if QCOM_LEGACY_RNG
 	crypto_unregister_rng(&qcom_rng_alg);
-#endif
-
 	qcom_rng_dev = NULL;
+#endif
 }
 
 static struct qcom_rng_match_data qcom_prng_match_data = {
