@@ -46,6 +46,7 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_auth.h>
 #include <drm/drm_probe_helper.h>
 #include <linux/version.h>
@@ -106,6 +107,27 @@
 	} while (0)
 
 static DEFINE_MUTEX(msm_release_lock);
+static struct drm_driver msm_driver;
+
+struct msm_drm_binding {
+	struct msm_drm_private priv;
+	void *vram_cookie;
+	bool initial_vote;
+	bool wakeup_enabled;
+};
+
+static struct msm_drm_binding *msm_binding(struct drm_device *ddev)
+{
+	struct msm_drm_private *priv = ddev->dev_private;
+
+	return container_of(priv, struct msm_drm_binding, priv);
+}
+
+void msm_drm_put_initial_vote(struct drm_device *ddev)
+{
+	if (xchg(&msm_binding(ddev)->initial_vote, false))
+		pm_runtime_put_sync(ddev->dev);
+}
 
 static void msm_fb_output_poll_changed(struct drm_device *dev)
 {
@@ -501,78 +523,119 @@ int msm_get_src_bpc(int chroma_format,
 	return src_bpp;
 }
 
-static int msm_drm_uninit(struct device *dev)
+static void msm_drm_device_cleanup(struct drm_device *ddev)
 {
+	struct device *dev = ddev->dev;
 	struct platform_device *pdev = to_platform_device(dev);
-	struct drm_device *ddev = platform_get_drvdata(pdev);
+	struct msm_drm_private *priv = ddev->dev_private;
+
+	if (priv->wq)
+		destroy_workqueue(priv->wq);
+	if (msm_binding(ddev)->wakeup_enabled)
+		device_init_wakeup(dev, false);
+
+	msm_drm_put_initial_vote(ddev);
+	pm_runtime_disable(dev);
+	if (!pm_runtime_status_suspended(dev)) {
+		if (priv->mdss)
+			msm_mdss_disable(priv->mdss);
+		else
+			sde_power_resource_enable(&priv->phandle, false, DPUID(ddev));
+		pm_runtime_set_suspended(dev);
+	}
+
+	sde_dbg_destroy();
+	sde_power_resource_deinit(pdev, &priv->phandle);
+	if (priv->mdss)
+		msm_mdss_destroy(ddev);
+
+	platform_set_drvdata(pdev, NULL);
+	drm_dev_put(ddev);
+}
+
+static void msm_drm_drop_file_votes(struct drm_device *ddev)
+{
+	struct drm_file *file;
+
+	mutex_lock(&ddev->filelist_mutex);
+	list_for_each_entry(file, &ddev->filelist, lhead) {
+		struct msm_file_private *ctx = file->driver_priv;
+
+		if (!ctx)
+			continue;
+		mutex_lock(&ctx->power_lock);
+		if (ctx->enable_refcnt) {
+			ctx->enable_refcnt = 0;
+			pm_runtime_put_noidle(ddev->dev);
+		}
+		mutex_unlock(&ctx->power_lock);
+	}
+	mutex_unlock(&ddev->filelist_mutex);
+}
+
+static void msm_drm_uninit(struct device *dev)
+{
+	struct drm_device *ddev = dev_get_drvdata(dev);
 	struct msm_drm_private *priv = ddev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	struct msm_vm_client_entry *client_entry, *tmp;
+	struct msm_fence_error_client_entry *entry, *next;
+	bool powered = pm_runtime_resume_and_get(dev) >= 0;
 
-	flush_workqueue(priv->wq);
-	pm_runtime_get_sync(dev);
-
-	msm_display_workers_stop(priv);
-
-	drm_kms_helper_poll_fini(ddev);
-	if (kms && kms->funcs)
+	if (ddev->mode_config.poll_enabled)
+		drm_kms_helper_poll_fini(ddev);
+	if (kms && kms->funcs->debugfs_destroy)
 		kms->funcs->debugfs_destroy(kms);
-
-	sde_dbg_destroy();
 	debugfs_remove_recursive(priv->debug_root);
-	drm_mode_config_cleanup(ddev);
+	priv->debug_root = NULL;
+	sde_dbg_quiesce();
 
 	if (priv->registered) {
-		drm_dev_unregister(ddev);
 		priv->registered = false;
+		drm_dev_unplug(ddev);
+		if (powered)
+			drm_atomic_helper_shutdown(ddev);
 	}
 
 #if IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION)
 	if (fbdev && priv->fbdev)
 		msm_fbdev_free(ddev);
-#endif /* CONFIG_DRM_FBDEV_EMULATION */
-	drm_atomic_helper_shutdown(ddev);
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
-	msm_irq_uninstall(ddev);
-#else
-	drm_irq_uninstall(ddev);
 #endif
 
-	if (kms && kms->funcs) {
+	mutex_lock(&msm_release_lock);
+	msm_drm_drop_file_votes(ddev);
+	flush_workqueue(priv->wq);
+	if (kms)
+		sde_kms_quiesce(kms);
+	msm_display_workers_stop(priv);
+	flush_workqueue(priv->wq);
+	msm_irq_uninstall(ddev);
+
+	if (kms) {
 		kms->funcs->destroy(kms);
 		priv->kms = NULL;
 	}
-
-	if (priv->vram.paddr) {
-		unsigned long attrs = DMA_ATTR_NO_KERNEL_MAPPING;
-		drm_mm_takedown(&priv->vram.mm);
-		dma_free_attrs(dev, priv->vram.size, NULL,
-			       priv->vram.paddr, attrs);
-	}
+	mutex_unlock(&msm_release_lock);
 
 	component_unbind_all(dev, ddev);
-	pm_runtime_put_sync(dev);
-
-	sde_power_resource_deinit(pdev, &priv->phandle);
+	if (powered)
+		pm_runtime_put_sync(dev);
 
 	mutex_lock(&priv->vm_client_lock);
-
-	/* clean up any unregistered clients */
-	list_for_each_entry_safe(client_entry, tmp, &priv->vm_client_list,
-				 list) {
+	list_for_each_entry_safe(client_entry, tmp, &priv->vm_client_list, list) {
 		list_del(&client_entry->list);
 		kfree(client_entry);
 	}
-
 	mutex_unlock(&priv->vm_client_lock);
 
-	msm_mdss_destroy(ddev);
+	mutex_lock(&priv->fence_error_client_lock);
+	list_for_each_entry_safe(entry, next, &priv->fence_error_client_list, list) {
+		list_del(&entry->list);
+		kfree(entry);
+	}
+	mutex_unlock(&priv->fence_error_client_lock);
 
-	destroy_workqueue(priv->wq);
-
-	drm_dev_put(ddev);
-
-	return 0;
+	msm_drm_device_cleanup(ddev);
 }
 
 #define KMS_MDP4 4
@@ -621,6 +684,23 @@ bool msm_iommu_present_on_bus(const struct bus_type *bus)
 	return present;
 }
 
+#define MSM_VRAM_ATTRS (DMA_ATTR_NO_KERNEL_MAPPING | DMA_ATTR_WRITE_COMBINE)
+
+static void msm_release_vram(struct drm_device *dev, void *data)
+{
+	struct msm_drm_binding *binding = data;
+	struct msm_drm_private *priv = &binding->priv;
+
+	if (!binding->vram_cookie)
+		return;
+
+	drm_mm_takedown(&priv->vram.mm);
+	dma_free_attrs(dev->dev, priv->vram.size, binding->vram_cookie,
+			priv->vram.paddr, MSM_VRAM_ATTRS);
+	binding->vram_cookie = NULL;
+	priv->vram.size = 0;
+}
+
 static int msm_init_vram(struct drm_device *dev)
 {
 	struct msm_drm_private *priv = dev->dev_private;
@@ -652,7 +732,9 @@ static int msm_init_vram(struct drm_device *dev)
 		of_node_put(node);
 		if (ret)
 			return ret;
-		size = r.end - r.start;
+		size = resource_size(&r);
+		if (!size || !PAGE_ALIGNED(r.start))
+			return -EINVAL;
 		DRM_INFO("using VRAM carveout: %lx@%pa\n", size, &r.start);
 
 		/* if we have no IOMMU, then we need to use carveout allocator.
@@ -670,31 +752,20 @@ static int msm_init_vram(struct drm_device *dev)
 	}
 
 	if (size) {
-		unsigned long attrs = 0;
-		void *p;
+		void *cookie;
 
-		priv->vram.size = size;
-
-		drm_mm_init(&priv->vram.mm, 0, (size >> PAGE_SHIFT) - 1);
-		spin_lock_init(&priv->vram.lock);
-
-		attrs |= DMA_ATTR_NO_KERNEL_MAPPING;
-		attrs |= DMA_ATTR_WRITE_COMBINE;
-
-		/* note that for no-kernel-mapping, the vaddr returned
-		 * is bogus, but non-null if allocation succeeded:
-		 */
-		p = dma_alloc_attrs(dev->dev, size,
-				&priv->vram.paddr, GFP_KERNEL, attrs);
-		if (!p) {
-			DISP_DEV_ERR(dev->dev, "failed to allocate VRAM\n");
-			priv->vram.paddr = 0;
+		if (!PAGE_ALIGNED(size))
+			return -EINVAL;
+		cookie = dma_alloc_attrs(dev->dev, size, &priv->vram.paddr,
+				GFP_KERNEL, MSM_VRAM_ATTRS);
+		if (!cookie)
 			return -ENOMEM;
-		}
 
-		dev_info(dev->dev, "VRAM: %08x->%08x\n",
-				(uint32_t)priv->vram.paddr,
-				(uint32_t)(priv->vram.paddr + size));
+		msm_binding(dev)->vram_cookie = cookie;
+		priv->vram.size = size;
+		drm_mm_init(&priv->vram.mm, 0, size >> PAGE_SHIFT);
+		spin_lock_init(&priv->vram.lock);
+		dev_info(dev->dev, "VRAM: %lu bytes at %pad\n", size, &priv->vram.paddr);
 	}
 
 	return ret;
@@ -819,6 +890,7 @@ static int msm_drm_device_init(struct platform_device *pdev,
 {
 	struct device *dev = &pdev->dev;
 	struct drm_device *ddev;
+	struct msm_drm_binding *binding;
 	struct msm_drm_private *priv;
 	int i, ret;
 
@@ -828,16 +900,24 @@ static int msm_drm_device_init(struct platform_device *pdev,
 		return PTR_ERR(ddev);
 	}
 
-	drm_mode_config_init(ddev);
-	platform_set_drvdata(pdev, ddev);
-
-	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
-	if (!priv) {
+	binding = drmm_kzalloc(ddev, sizeof(*binding), GFP_KERNEL);
+	if (!binding) {
 		ret = -ENOMEM;
-		goto priv_alloc_fail;
+		goto put_device;
 	}
 
+	/* DRM releases modeset objects before their VRAM and private state. */
+	priv = &binding->priv;
 	ddev->dev_private = priv;
+	ret = drmm_add_action(ddev, msm_release_vram, binding);
+	if (ret)
+		goto put_device;
+
+	ret = drmm_mode_config_init(ddev);
+	if (ret)
+		goto put_device;
+
+	platform_set_drvdata(pdev, ddev);
 	priv->dev = ddev;
 	mutex_init(&priv->struct_mutex);
 
@@ -860,6 +940,7 @@ static int msm_drm_device_init(struct platform_device *pdev,
 		DISP_DEV_ERR(dev, "failed to enable power resource %d\n", ret);
 		goto pm_runtime_error;
 	}
+	binding->initial_vote = true;
 
 	for (i = 0; i < SDE_POWER_HANDLE_DBUS_ID_MAX; i++)
 		sde_power_data_bus_set_quota(&priv->phandle, i,
@@ -873,17 +954,21 @@ static int msm_drm_device_init(struct platform_device *pdev,
 			DISP_DEV_ERR(dev, "failed to enable wakeup on device  %d\n", ret);
 			device_set_wakeup_capable(dev, false);
 			ret = 0;
+		} else {
+			binding->wakeup_enabled = true;
 		}
 	}
 
 	return ret;
 
 pm_runtime_error:
+	pm_runtime_disable(dev);
 	sde_dbg_destroy();
 dbg_init_fail:
 	sde_power_resource_deinit(pdev, &priv->phandle);
 power_init_fail:
-priv_alloc_fail:
+	platform_set_drvdata(pdev, NULL);
+put_device:
 	drm_dev_put(ddev);
 	return ret;
 }
@@ -899,9 +984,13 @@ static int msm_drm_component_init(struct device *dev)
 
 	ret = msm_mdss_init(ddev);
 	if (ret)
-		goto mdss_init_fail;
+		goto cleanup;
 
 	priv->wq = alloc_ordered_workqueue("msm_drm", 0);
+	if (!priv->wq) {
+		ret = -ENOMEM;
+		goto cleanup;
+	}
 	init_waitqueue_head(&priv->pending_crtcs_event);
 
 	INIT_LIST_HEAD(&priv->client_event_list);
@@ -920,12 +1009,8 @@ static int msm_drm_component_init(struct device *dev)
 
 	/* Bind all our sub-components: */
 	ret = msm_component_bind_all(dev, ddev);
-	if (ret == -EPROBE_DEFER) {
-		destroy_workqueue(priv->wq);
-		return ret;
-	} else if (ret) {
-		goto bind_fail;
-	}
+	if (ret)
+		goto cleanup;
 
 	ret = msm_init_vram(ddev);
 	if (ret)
@@ -936,14 +1021,12 @@ static int msm_drm_component_init(struct device *dev)
 
 	kms = _msm_drm_component_init_helper(priv, ddev, dev, pdev);
 	if (IS_ERR_OR_NULL(kms)) {
-		DISP_DEV_ERR(dev, "msm_drm_component_init_helper failed\n");
+		ret = kms ? PTR_ERR(kms) : -ENODEV;
+		DISP_DEV_ERR(dev, "msm_drm_component_init_helper failed: %d\n", ret);
 		goto fail;
 	}
 
 	msm_drm_notify_components(ddev, MSM_COMP_OBJECT_CREATED);
-	/* Register rotator platform driver only after genpd init */
-	sde_rotator_register();
-	sde_rotator_smmu_driver_register();
 
 	ret = msm_drm_display_thread_create(priv);
 	if (ret) {
@@ -1035,13 +1118,8 @@ static int msm_drm_component_init(struct device *dev)
 fail:
 	msm_drm_uninit(dev);
 	return ret;
-bind_fail:
-	msm_mdss_destroy(ddev);
-mdss_init_fail:
-	sde_dbg_destroy();
-	sde_power_resource_deinit(pdev, &priv->phandle);
-	drm_dev_put(ddev);
-
+cleanup:
+	msm_drm_device_cleanup(ddev);
 	return ret;
 }
 
@@ -1103,16 +1181,6 @@ static void context_close(struct msm_file_private *ctx)
 	kfree(ctx);
 }
 
-static void msm_drm_release(struct drm_device *dev)
-{
-	struct msm_drm_private *priv = dev->dev_private;
-	struct platform_device *pdev = to_platform_device(dev->dev);
-
-	dev->dev_private = NULL;
-	kfree(priv);
-	platform_set_drvdata(pdev, NULL);
-}
-
 static void msm_preclose(struct drm_device *dev, struct drm_file *file)
 {
 	struct msm_drm_private *priv = dev->dev_private;
@@ -1128,10 +1196,7 @@ static void msm_postclose(struct drm_device *dev, struct drm_file *file)
 	struct msm_file_private *ctx = file->driver_priv;
 	struct msm_kms *kms = priv->kms;
 
-	if (!kms)
-		return;
-
-	if (kms->funcs && kms->funcs->postclose)
+	if (kms && kms->funcs && kms->funcs->postclose)
 		kms->funcs->postclose(kms, file);
 
 	mutex_lock(&priv->struct_mutex);
@@ -1155,7 +1220,7 @@ static void msm_lastclose(struct drm_device *dev)
 	struct msm_kms *kms;
 	int i, rc;
 
-	if (!priv || !priv->kms)
+	if (!priv || !priv->registered || !priv->kms)
 		return;
 
 	kms = priv->kms;
@@ -1643,7 +1708,7 @@ static int msm_release(struct inode *inode, struct file *filp)
 					node->event.info.object_id)
 				count++;
 		}
-		if (!count)
+		if (!count && priv->registered)
 			msm_register_event(dev, &node->event.info, file_priv,
 						false);
 		kfree(node);
@@ -1654,7 +1719,7 @@ static int msm_release(struct inode *inode, struct file *filp)
 	 * refcount > 1. This operation is not triggered from upstream
 	 * drm as msm_driver does not support DRIVER_LEGACY feature.
 	 */
-	if (drm_is_current_master(file_priv)) {
+	if (priv->registered && drm_is_current_master(file_priv)) {
 		msm_wait_event_timeout(priv->pending_crtcs_event, !priv->pending_crtcs,
 			LASTCLOSE_TIMEOUT_MS, ret);
 		if (!ret)
@@ -1731,10 +1796,9 @@ int msm_ioctl_power_ctrl(struct drm_device *dev, void *data,
 			struct drm_file *file_priv)
 {
 	struct msm_file_private *ctx = file_priv->driver_priv;
-	struct msm_drm_private *priv;
 	struct drm_msm_power_ctrl *power_ctrl = data;
 	bool vote_req = false;
-	int old_cnt;
+	int old_cnt, idx;
 	int rc = 0;
 
 	if (unlikely(!power_ctrl)) {
@@ -1742,12 +1806,17 @@ int msm_ioctl_power_ctrl(struct drm_device *dev, void *data,
 		return -EINVAL;
 	}
 
-	priv = dev->dev_private;
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
 
 	mutex_lock(&ctx->power_lock);
 
 	old_cnt = ctx->enable_refcnt;
 	if (power_ctrl->enable) {
+		if (ctx->enable_refcnt == USHRT_MAX) {
+			rc = -EOVERFLOW;
+			goto out;
+		}
 		if (!ctx->enable_refcnt)
 			vote_req = true;
 		ctx->enable_refcnt++;
@@ -1776,7 +1845,9 @@ int msm_ioctl_power_ctrl(struct drm_device *dev, void *data,
 			vote_req);
 	SDE_EVT32(current->pid, power_ctrl->enable, ctx->enable_refcnt,
 			vote_req);
+out:
 	mutex_unlock(&ctx->power_lock);
+	drm_dev_exit(idx);
 	return rc;
 }
 
@@ -1911,7 +1982,6 @@ static struct drm_driver msm_driver = {
 				DRIVER_MODESET,
 	.open               = msm_open,
 	.postclose          = msm_postclose,
-	.release	    = msm_drm_release,
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0))
 	.irq_handler        = msm_irq,
 	.irq_preinstall     = msm_irq_preinstall,
@@ -1957,9 +2027,11 @@ static int msm_pm_suspend(struct device *dev)
 
 	ddev = dev_get_drvdata(dev);
 	if (!ddev || !ddev->dev_private)
-		return -EINVAL;
+		return 0;
 
 	priv = ddev->dev_private;
+	if (!priv->registered)
+		return 0;
 	kms = priv->kms;
 
 	if (kms && kms->funcs && kms->funcs->pm_suspend)
@@ -1982,9 +2054,11 @@ static int msm_pm_resume(struct device *dev)
 
 	ddev = dev_get_drvdata(dev);
 	if (!ddev || !ddev->dev_private)
-		return -EINVAL;
+		return 0;
 
 	priv = ddev->dev_private;
+	if (!priv->registered)
+		return 0;
 	kms = priv->kms;
 
 	if (kms && kms->funcs && kms->funcs->pm_resume)
@@ -2339,9 +2413,25 @@ int msm_get_dsc_count(struct msm_drm_private *priv,
 	return funcs->get_dsc_count(priv->kms, hdisplay, num_dsc);
 }
 
+static bool msm_rotator_registered;
+
 static int msm_drm_bind(struct device *dev)
 {
-	return msm_drm_component_init(dev);
+	int ret;
+
+	if (!dev_get_drvdata(dev)) {
+		ret = msm_drm_device_init(to_platform_device(dev), &msm_driver);
+		if (ret)
+			return ret;
+	}
+
+	ret = msm_drm_component_init(dev);
+	if (!ret && !msm_rotator_registered) {
+		sde_rotator_register();
+		sde_rotator_smmu_driver_register();
+		msm_rotator_registered = true;
+	}
+	return ret;
 }
 
 static void msm_drm_unbind(struct device *dev)
@@ -2398,18 +2488,22 @@ static int msm_pdev_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = add_display_components(&pdev->dev, &match);
-	if (ret)
-		return ret;
-	if (!match)
-		return -ENODEV;
-
-	pdev->dev.coherent_dma_mask = DMA_BIT_MASK(32);
-	return component_master_add_with_match(&pdev->dev, &msm_drm_ops, match);
+	if (!ret && !match)
+		ret = -ENODEV;
+	if (!ret) {
+		pdev->dev.coherent_dma_mask = DMA_BIT_MASK(32);
+		ret = component_master_add_with_match(&pdev->dev, &msm_drm_ops, match);
+	}
+	if (ret && platform_get_drvdata(pdev))
+		msm_drm_device_cleanup(platform_get_drvdata(pdev));
+	return ret;
 }
 
 static void msm_pdev_remove(struct platform_device *pdev)
 {
 	component_master_del(&pdev->dev, &msm_drm_ops);
+	if (platform_get_drvdata(pdev))
+		msm_drm_device_cleanup(platform_get_drvdata(pdev));
 	of_platform_depopulate(&pdev->dev);
 }
 
@@ -2500,8 +2594,10 @@ static void __exit msm_drm_unregister(void)
 	sde_wb_unregister();
 	msm_edp_unregister();
 	msm_dsi_unregister();
-	sde_rotator_smmu_driver_unregister();
-	sde_rotator_unregister();
+	if (msm_rotator_registered) {
+		sde_rotator_smmu_driver_unregister();
+		sde_rotator_unregister();
+	}
 	msm_smmu_driver_cleanup();
 	msm_hdcp_unregister();
 	hdmi_display_unregister();

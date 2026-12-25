@@ -1531,7 +1531,7 @@ static void _sde_kms_release_splash_resource(struct sde_kms *sde_kms,
 				SDE_POWER_HANDLE_ENABLE_BUS_IB_QUOTA);
 
 		sde_cesta_splash_release(DPUID(sde_kms->dev));
-		pm_runtime_put_sync(sde_kms->dev->dev);
+		msm_drm_put_initial_vote(sde_kms->dev);
 	}
 }
 
@@ -2047,6 +2047,19 @@ static void _sde_kms_release_displays(struct sde_kms *sde_kms)
 		return;
 	}
 
+	kfree(sde_kms->hdmi_displays);
+	sde_kms->hdmi_displays = NULL;
+	sde_kms->hdmi_display_count = 0;
+
+	kfree(sde_kms->lb_displays);
+	sde_kms->lb_displays = NULL;
+	sde_kms->lb_disp_count = 0;
+
+	kfree(sde_kms->dp_displays);
+	sde_kms->dp_displays = NULL;
+	sde_kms->dp_display_count = 0;
+	sde_kms->dp_stream_count = 0;
+
 	kfree(sde_kms->wb_displays);
 	sde_kms->wb_displays = NULL;
 	sde_kms->wb_display_count = 0;
@@ -2140,7 +2153,7 @@ int setup_hdmi_displays(struct drm_device *dev,
 					&hdmi_ops,
 					connector_poll,
 					DRM_MODE_CONNECTOR_HDMIA, false);
-		if (connector) {
+		if (!IS_ERR_OR_NULL(connector)) {
 			priv->encoders[priv->num_encoders++] = encoder;
 			priv->connectors[priv->num_connectors++] = connector;
 		} else {
@@ -2328,7 +2341,7 @@ static int _sde_kms_setup_displays(struct drm_device *dev,
 				&wb_ops,
 				DRM_CONNECTOR_POLL_HPD,
 				DRM_MODE_CONNECTOR_VIRTUAL, false);
-		if (connector) {
+		if (!IS_ERR_OR_NULL(connector)) {
 			priv->encoders[priv->num_encoders++] = encoder;
 			priv->connectors[priv->num_connectors++] = connector;
 		} else {
@@ -2373,10 +2386,7 @@ static int _sde_kms_setup_displays(struct drm_device *dev,
 					&dsi_ops,
 					DRM_CONNECTOR_POLL_HPD,
 					DRM_MODE_CONNECTOR_DSI, false);
-		if (connector) {
-			priv->encoders[priv->num_encoders++] = encoder;
-			priv->connectors[priv->num_connectors++] = connector;
-		} else {
+		if (IS_ERR_OR_NULL(connector)) {
 			SDE_ERROR("dsi %d connector init failed\n", i);
 			dsi_display_drm_bridge_deinit(display);
 			sde_encoder_destroy(encoder);
@@ -2390,8 +2400,11 @@ static int _sde_kms_setup_displays(struct drm_device *dev,
 			dsi_display_drm_bridge_deinit(display);
 			sde_connector_destroy(connector);
 			sde_encoder_destroy(encoder);
+			continue;
 		}
 
+		priv->encoders[priv->num_encoders++] = encoder;
+		priv->connectors[priv->num_connectors++] = connector;
 		dsc_count += info.dsc_count;
 		mixer_count += info.lm_count;
 
@@ -2405,6 +2418,8 @@ static int _sde_kms_setup_displays(struct drm_device *dev,
 		encoder = NULL;
 		memset(&info, 0x0, sizeof(info));
 		rc = sde_lb_display_get_info(NULL, &info, display);
+		if (rc)
+			continue;
 
 		encoder = sde_encoder_init(dev, &info, NULL);
 		if (IS_ERR_OR_NULL(encoder)) {
@@ -2415,7 +2430,7 @@ static int _sde_kms_setup_displays(struct drm_device *dev,
 		connector = sde_connector_init(dev, encoder, 0, display,
 				&virt_ops, DRM_CONNECTOR_POLL_HPD,
 				DRM_MODE_CONNECTOR_VIRTUAL, false);
-		if (connector) {
+		if (!IS_ERR_OR_NULL(connector)) {
 			priv->encoders[priv->num_encoders++] = encoder;
 			priv->connectors[priv->num_connectors++] = connector;
 		} else {
@@ -2489,13 +2504,14 @@ static int _sde_kms_setup_displays(struct drm_device *dev,
 					&dp_ops,
 					DRM_CONNECTOR_POLL_HPD,
 					info.intf_type, false);
-		if (connector) {
+		if (!IS_ERR_OR_NULL(connector)) {
 			priv->encoders[priv->num_encoders++] = encoder;
 			priv->connectors[priv->num_connectors++] = connector;
 		} else {
 			SDE_ERROR("dp %d connector init failed\n", i);
 			dp_drm_bridge_deinit(display);
 			sde_encoder_destroy(encoder);
+			continue;
 		}
 
 		/* update display cap to MST_MODE for DP MST encoders */
@@ -2778,7 +2794,7 @@ static int sde_kms_postinit(struct msm_kms *kms)
 				SDE_POWER_HANDLE_ENABLE_BUS_IB_QUOTA);
 
 		sde_cesta_splash_release(DPUID(sde_kms->dev));
-		pm_runtime_put_sync(sde_kms->dev->dev);
+		msm_drm_put_initial_vote(sde_kms->dev);
 	}
 
 	rc = _sde_debugfs_init(sde_kms);
@@ -5794,6 +5810,28 @@ static int sde_kms_hw_init(struct msm_kms *kms)
 	return 0;
 end:
 	return rc;
+}
+
+void sde_kms_quiesce(struct msm_kms *kms)
+{
+	struct msm_drm_private *priv;
+	struct sde_kms *sde_kms;
+	unsigned int i;
+
+	if (kms->funcs != &kms_funcs)
+		return;
+	sde_kms = to_sde_kms(kms);
+	priv = sde_kms->dev->dev_private;
+	sde_irq_update(kms, false);
+
+	for (i = 0; i < priv->num_connectors; i++)
+		if (priv->connectors[i]->funcs->destroy == sde_connector_destroy)
+			sde_connector_quiesce(priv->connectors[i]);
+	for (i = 0; i < priv->num_encoders; i++)
+		if (priv->encoders[i]->funcs->destroy == sde_encoder_destroy)
+			sde_encoder_quiesce(priv->encoders[i]);
+	for (i = 0; i < priv->num_crtcs; i++)
+		sde_crtc_cancel_delayed_work(priv->crtcs[i]);
 }
 
 struct msm_kms *sde_kms_init(struct drm_device *dev)

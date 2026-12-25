@@ -1378,6 +1378,7 @@ void msm_atomic_state_clear(struct drm_atomic_commit *state);
 void msm_atomic_state_free(struct drm_atomic_commit *state);
 
 void msm_atomic_flush_display_threads(struct msm_drm_private *priv);
+void msm_drm_put_initial_vote(struct drm_device *ddev);
 
 /**
  * msm_register_fence_error_event - api for display dependent drivers(clients) to

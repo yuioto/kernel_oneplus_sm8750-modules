@@ -219,6 +219,7 @@ static inline int msm_mdss_disable(struct msm_mdss *mdss)
 #endif /* CONFIG_DRM_MSM_MDP5 */
 
 struct msm_kms *sde_kms_init(struct drm_device *dev);
+void sde_kms_quiesce(struct msm_kms *kms);
 
 /**
  * Mode Set Utility Functions

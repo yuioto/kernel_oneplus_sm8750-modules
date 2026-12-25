@@ -5218,7 +5218,8 @@ static void sde_plane_destroy(struct drm_plane *plane)
 	SDE_DEBUG_PLANE(psde, "\n");
 
 	if (psde) {
-		_sde_plane_set_qos_ctrl(plane, false, SDE_PLANE_QOS_PANIC_CTRL);
+		if (ddev_to_msm_kms(plane->dev))
+			_sde_plane_set_qos_ctrl(plane, false, SDE_PLANE_QOS_PANIC_CTRL);
 
 		if (psde->blob_info)
 			drm_property_blob_put(psde->blob_info);
