@@ -224,6 +224,7 @@ static void sde_kms_debugfs_destroy(struct msm_kms *kms)
 	if (sde_kms) {
 		sde_debugfs_vbif_destroy(sde_kms);
 		sde_debugfs_core_irq_destroy(sde_kms);
+		sde_core_perf_debugfs_destroy(&sde_kms->perf);
 	}
 }
 
@@ -2762,6 +2763,11 @@ static int sde_kms_postinit(struct msm_kms *kms)
 			SDE_POWER_EVENT_POST_ENABLE |
 			SDE_POWER_EVENT_PRE_DISABLE,
 			sde_kms_handle_power_event, sde_kms, "kms");
+	if (IS_ERR(sde_kms->power_event)) {
+		rc = PTR_ERR(sde_kms->power_event);
+		sde_kms->power_event = NULL;
+		return rc;
+	}
 
 	if (sde_kms->splash_data.num_splash_displays) {
 		SDE_DEBUG("Skipping MDP Resources disable\n");
@@ -2817,8 +2823,8 @@ static void _sde_kms_hw_destroy(struct sde_kms *sde_kms,
 
 	if (sde_kms->genpd_init) {
 		sde_kms->genpd_init = false;
-		pm_genpd_remove(&sde_kms->genpd);
 		of_genpd_del_provider(pdev->dev.of_node);
+		pm_genpd_remove(&sde_kms->genpd);
 	}
 
 	vm_ops = sde_vm_get_ops(sde_kms);
@@ -2838,14 +2844,12 @@ static void _sde_kms_hw_destroy(struct sde_kms *sde_kms,
 
 	_sde_kms_unmap_all_splash_regions(sde_kms);
 
-	if (sde_kms->catalog) {
-		for (i = 0; i < sde_kms->catalog->vbif_count; i++) {
-			u32 vbif_idx = sde_kms->catalog->vbif[i].id;
-
-			if ((vbif_idx < VBIF_MAX) && sde_kms->hw_vbif[vbif_idx])
-				sde_hw_vbif_destroy(sde_kms->hw_vbif[vbif_idx]);
-		}
-	}
+	sde_core_perf_destroy(&sde_kms->perf);
+	kfree(sde_kms->hw_sid);
+	kfree(sde_kms->hw_uidle);
+	for (i = 0; i < ARRAY_SIZE(sde_kms->hw_vbif); i++)
+		if (sde_kms->hw_vbif[i])
+			sde_hw_vbif_destroy(sde_kms->hw_vbif[i]);
 
 	if (sde_kms->rm_init)
 		sde_rm_destroy(&sde_kms->rm);
@@ -5476,7 +5480,7 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
 	rc = _sde_kms_hw_init_power_helper(dev, sde_kms);
 	if (rc) {
 		SDE_ERROR("_sde_kms_hw_init_power_helper failed: %d\n", rc);
-		goto genpd_err;
+		goto power_error;
 	}
 
 	rc = _sde_kms_mmu_init(sde_kms);
@@ -5506,10 +5510,10 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
 
 	sde_kms->hw_intr = sde_hw_intr_init(sde_kms->mmio, sde_kms->catalog);
 	if (IS_ERR_OR_NULL(sde_kms->hw_intr)) {
-		rc = PTR_ERR(sde_kms->hw_intr);
+		rc = sde_kms->hw_intr ? PTR_ERR(sde_kms->hw_intr) : -EINVAL;
 		SDE_ERROR("hw_intr init failed: %d\n", rc);
 		sde_kms->hw_intr = NULL;
-		goto hw_intr_init_err;
+		goto power_error;
 	}
 
 	/*
@@ -5550,7 +5554,13 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
 	for (i = 0; i < sde_kms->catalog->vbif_count; i++) {
 		u32 vbif_idx = sde_kms->catalog->vbif[i].id;
 
-		sde_kms->hw_vbif[i] = sde_hw_vbif_init(vbif_idx,
+		if (vbif_idx >= ARRAY_SIZE(sde_kms->hw_vbif) ||
+		    sde_kms->hw_vbif[vbif_idx] || !sde_kms->vbif[vbif_idx]) {
+			rc = -EINVAL;
+			goto power_error;
+		}
+
+		sde_kms->hw_vbif[vbif_idx] = sde_hw_vbif_init(vbif_idx,
 				sde_kms->vbif[vbif_idx], sde_kms->catalog);
 		if (IS_ERR_OR_NULL(sde_kms->hw_vbif[vbif_idx])) {
 			rc = PTR_ERR(sde_kms->hw_vbif[vbif_idx]);
@@ -5582,7 +5592,7 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
 		sde_kms->hw_sid = sde_hw_sid_init(sde_kms->sid,
 				sde_kms->sid_len, sde_kms->catalog);
 		if (IS_ERR_OR_NULL(sde_kms->hw_sid)) {
-			rc = PTR_ERR(sde_kms->hw_sid);
+			rc = sde_kms->hw_sid ? PTR_ERR(sde_kms->hw_sid) : -EINVAL;
 			SDE_ERROR("failed to init sid %d\n", rc);
 			sde_kms->hw_sid = NULL;
 			goto power_error;
@@ -5593,7 +5603,7 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
 			&priv->phandle, "core_clk");
 	if (rc) {
 		SDE_ERROR("failed to init perf %d\n", rc);
-		goto perf_err;
+		goto power_error;
 	}
 
 	if (sde_kms->sw_fuse) {
@@ -5622,7 +5632,7 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
 	rc = _sde_kms_drm_obj_init(sde_kms);
 	if (rc) {
 		SDE_ERROR("modeset init failed: %d\n", rc);
-		goto drm_obj_init_err;
+		goto power_error;
 	}
 
 	if (!priv->phandle.hw_fence_enable) {
@@ -5632,11 +5642,6 @@ static int _sde_kms_hw_init_blocks(struct sde_kms *sde_kms,
 
 	return 0;
 
-genpd_err:
-drm_obj_init_err:
-	sde_core_perf_destroy(&sde_kms->perf);
-hw_intr_init_err:
-perf_err:
 power_error:
 	return rc;
 }
@@ -5737,7 +5742,7 @@ static int sde_kms_hw_init(struct msm_kms *kms)
 
 	rc = _sde_kms_hw_init_ioremap(sde_kms, platformdev);
 	if (rc)
-		goto error;
+		goto end;
 
 	rc = _sde_kms_get_splash_data(dev, &sde_kms->splash_data);
 	if (rc)
@@ -5745,7 +5750,7 @@ static int sde_kms_hw_init(struct msm_kms *kms)
 
 	rc = _sde_kms_hw_init_blocks(sde_kms, dev, priv);
 	if (rc)
-		goto error;
+		goto end;
 
 	dev->mode_config.min_width = sde_kms->catalog->min_display_width;
 	dev->mode_config.min_height = sde_kms->catalog->min_display_height;
@@ -5783,12 +5788,10 @@ static int sde_kms_hw_init(struct msm_kms *kms)
 	}
 	if (rc) {
 		SDE_ERROR("failed to initialize VM ops, rc: %d\n", rc);
-		goto error;
+		goto end;
 	}
 
 	return 0;
-error:
-	_sde_kms_hw_destroy(sde_kms, platformdev);
 end:
 	return rc;
 }

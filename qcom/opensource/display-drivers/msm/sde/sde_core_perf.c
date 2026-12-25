@@ -1471,7 +1471,7 @@ static const struct file_operations sde_core_perf_mmrm_fops = {
 	.write = _sde_core_perf_mmrm_write,
 };
 
-static void sde_core_perf_debugfs_destroy(struct sde_core_perf *perf)
+void sde_core_perf_debugfs_destroy(struct sde_core_perf *perf)
 {
 	debugfs_remove_recursive(perf->debugfs_root);
 	perf->debugfs_root = NULL;
@@ -1547,7 +1547,7 @@ int sde_core_perf_debugfs_init(struct sde_core_perf *perf,
 	return 0;
 }
 #else
-static void sde_core_perf_debugfs_destroy(struct sde_core_perf *perf)
+void sde_core_perf_debugfs_destroy(struct sde_core_perf *perf)
 {
 }
 

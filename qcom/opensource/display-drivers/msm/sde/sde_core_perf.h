@@ -194,6 +194,7 @@ void sde_core_perf_uidle_setup_ctl(struct drm_crtc *crtc, bool enable);
  * @perf: Pointer to core performance context
  */
 void sde_core_perf_destroy(struct sde_core_perf *perf);
+void sde_core_perf_debugfs_destroy(struct sde_core_perf *perf);
 
 /**
  * sde_core_perf_init - initialize the given core performance context
