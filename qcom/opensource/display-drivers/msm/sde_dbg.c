@@ -293,6 +293,8 @@ struct sde_dbg_base {
 	u32 panic_on_err;
 	struct work_struct dump_work;
 	bool work_panic;
+	bool quiesced;
+	bool md_registered;
 	u32 dump_option;
 	bool coredump_pending;
 	bool coredump_reading;
@@ -708,13 +710,22 @@ static void sde_dbg_add_dbg_buses_to_minidump_va(void)
 static int sde_md_notify_handler(struct notifier_block *this,
 				unsigned long event, void *ptr)
 {
-	struct device *dev = sde_dbg_base.dev;
-	struct platform_device *pdev = to_platform_device(dev);
-	struct drm_device *ddev = platform_get_drvdata(pdev);
-	struct msm_drm_private *priv = ddev->dev_private;
-	struct sde_kms *sde_kms = to_sde_kms(priv->kms);
+	struct drm_device *ddev;
+	struct msm_drm_private *priv;
+	struct sde_kms *sde_kms;
 	struct sde_dbg_base *dbg_base = &sde_dbg_base;
-	u32 reg_dump_size = _sde_dbg_get_reg_dump_size();
+	u32 reg_dump_size;
+
+	if (!dbg_base->dev || READ_ONCE(dbg_base->quiesced))
+		return NOTIFY_DONE;
+	ddev = dev_get_drvdata(dbg_base->dev);
+	if (!ddev || !ddev->dev_private)
+		return NOTIFY_DONE;
+	priv = ddev->dev_private;
+	if (!priv->kms || !priv->registered)
+		return NOTIFY_DONE;
+	sde_kms = to_sde_kms(priv->kms);
+	reg_dump_size = _sde_dbg_get_reg_dump_size();
 
 	sde_mini_dump_add_va_region("msm_drm_priv", sizeof(*priv), priv);
 	sde_mini_dump_add_va_region("sde_evtlog",
@@ -737,8 +748,7 @@ static struct notifier_block sde_md_notify_blk = {
 
 static int sde_register_md_panic_notifer(void)
 {
-	qcom_va_md_register("display", &sde_md_notify_blk);
-	return 0;
+	return qcom_va_md_register("display", &sde_md_notify_blk);
 }
 
 void sde_mini_dump_add_va_region(const char *name, u32 size, void *virt_addr)
@@ -760,7 +770,7 @@ void sde_mini_dump_add_va_region(const char *name, u32 size, void *virt_addr)
 #else
 static int sde_register_md_panic_notifer(void)
 {
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 void sde_mini_dump_add_va_region(const char *name, u32 size, void *virt_addr)
@@ -1474,7 +1484,7 @@ static void _sde_dump_array(bool do_panic, const char *name, bool dump_secure, u
 		pm_runtime_put_sync(dbg_base->dev);
 
 	if (do_panic && dbg_base->panic_on_err && (!in_dump))
-		panic(name);
+		panic("%s", name);
 
 	mutex_unlock(&dbg_base->mutex);
 }
@@ -1552,7 +1562,7 @@ static ssize_t sde_devcoredump_read(char *buffer, loff_t offset,
 
 static void sde_devcoredump_free(void *data)
 {
-	if (sde_dbg_base.evtlog->dumped_evtlog) {
+	if (sde_dbg_base.evtlog && sde_dbg_base.evtlog->dumped_evtlog) {
 		kvfree(sde_dbg_base.evtlog->dumped_evtlog);
 		sde_dbg_base.evtlog->dumped_evtlog = NULL;
 	}
@@ -1607,6 +1617,9 @@ void sde_dbg_dump(enum sde_dbg_dump_context dump_mode, const char *name, u64 dum
 	bool dump_secure = false;
 	va_list args;
 	char *str = NULL;
+
+	if (READ_ONCE(sde_dbg_base.quiesced))
+		return;
 
 	if (!sde_evtlog_is_enabled(sde_dbg_base.evtlog, SDE_EVTLOG_ALWAYS))
 		return;
@@ -2901,6 +2914,8 @@ void sde_dbg_init_dbg_buses(u32 hw_rev)
 
 int sde_dbg_init(struct device *dev)
 {
+	int ret;
+
 	if (!dev) {
 		pr_err("invalid params\n");
 		return -EINVAL;
@@ -2911,16 +2926,17 @@ int sde_dbg_init(struct device *dev)
 	sde_dbg_base.dev = dev;
 
 	sde_dbg_base.evtlog = sde_evtlog_init();
-	if (IS_ERR_OR_NULL(sde_dbg_base.evtlog))
-		return PTR_ERR(sde_dbg_base.evtlog);
-
-	sde_dbg_base_evtlog = sde_dbg_base.evtlog;
+	if (IS_ERR_OR_NULL(sde_dbg_base.evtlog)) {
+		ret = sde_dbg_base.evtlog ? PTR_ERR(sde_dbg_base.evtlog) : -ENOMEM;
+		goto fail;
+	}
 
 	sde_dbg_base.reglog = sde_reglog_init();
-	if (IS_ERR_OR_NULL(sde_dbg_base.reglog))
-		return PTR_ERR(sde_dbg_base.reglog);
-
-	sde_dbg_base_reglog = sde_dbg_base.reglog;
+	if (IS_ERR_OR_NULL(sde_dbg_base.reglog)) {
+		ret = sde_dbg_base.reglog ? PTR_ERR(sde_dbg_base.reglog) : -ENOMEM;
+		sde_evtlog_destroy(sde_dbg_base.evtlog);
+		goto fail;
+	}
 
 	INIT_WORK(&sde_dbg_base.dump_work, _sde_dump_work);
 	sde_dbg_base.work_panic = false;
@@ -2929,13 +2945,20 @@ int sde_dbg_init(struct device *dev)
 	sde_dbg_base.dump_option = SDE_DBG_DEFAULT_DUMP_MODE;
 	sde_dbg_base.dump_blk_mask = SDE_DBG_BUILT_IN_ALL;
 	memset(&sde_dbg_base.regbuf, 0, sizeof(sde_dbg_base.regbuf));
-	sde_register_md_panic_notifer();
+	sde_dbg_base_evtlog = sde_dbg_base.evtlog;
+	sde_dbg_base_reglog = sde_dbg_base.reglog;
+	sde_dbg_base.md_registered = !sde_register_md_panic_notifer();
 
 	pr_info("evtlog_status: enable:%d, panic:%d, dump:%d\n",
 		sde_dbg_base.evtlog->enable, sde_dbg_base.panic_on_err,
 		sde_dbg_base.dump_option);
 
 	return 0;
+
+fail:
+	mutex_destroy(&sde_dbg_base.mutex);
+	memset(&sde_dbg_base, 0, sizeof(sde_dbg_base));
+	return ret;
 }
 
 static void sde_dbg_reg_base_destroy(void)
@@ -2984,11 +3007,26 @@ static void sde_dbg_buses_destroy(void)
 	vfree(dbg_base->dbgbus_dp.cmn.dumped_content);
 }
 
+void sde_dbg_quiesce(void)
+{
+	if (READ_ONCE(sde_dbg_base.quiesced))
+		return;
+	WRITE_ONCE(sde_dbg_base.quiesced, true);
+#if IS_ENABLED(CONFIG_QCOM_VA_MINIDUMP)
+	if (sde_dbg_base.md_registered)
+		qcom_va_md_unregister("display", &sde_md_notify_blk);
+#endif
+	disable_work_sync(&sde_dbg_base.dump_work);
+	if (sde_dbg_base.coredump_pending)
+		dev_coredump_put(sde_dbg_base.dev);
+}
+
 /**
  * sde_dbg_destroy - destroy sde debug facilities
  */
 void sde_dbg_destroy(void)
 {
+	sde_dbg_quiesce();
 	vfree(sde_dbg_base.regbuf.buf);
 	memset(&sde_dbg_base.regbuf, 0, sizeof(sde_dbg_base.regbuf));
 	_sde_dbg_debugfs_destroy();
@@ -3002,6 +3040,7 @@ void sde_dbg_destroy(void)
 	sde_dbg_dsi_ctrl_destroy();
 	sde_dbg_buses_destroy();
 	mutex_destroy(&sde_dbg_base.mutex);
+	memset(&sde_dbg_base, 0, sizeof(sde_dbg_base));
 }
 
 int sde_dbg_dsi_ctrl_register(void __iomem *base, const char *name)

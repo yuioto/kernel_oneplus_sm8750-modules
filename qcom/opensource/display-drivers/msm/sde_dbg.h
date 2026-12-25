@@ -431,6 +431,7 @@ int sde_dbg_debugfs_register(struct device *dev);
  * Returns:	none
  */
 void sde_dbg_destroy(void);
+void sde_dbg_quiesce(void);
 
 /**
  * sde_dbg_dump - trigger dumping of all sde_dbg facilities
