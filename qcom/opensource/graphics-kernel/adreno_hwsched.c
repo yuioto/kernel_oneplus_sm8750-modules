@@ -1291,23 +1291,28 @@ static const struct attribute *_hwsched_attr_list[] = {
 	NULL,
 };
 
-void adreno_hwsched_deregister_hw_fence(struct adreno_device *adreno_dev)
+static void adreno_hwsched_free_hw_fence(struct adreno_device *adreno_dev)
 {
 	struct adreno_hwsched *hwsched = &adreno_dev->hwsched;
 
-	if (!test_bit(ADRENO_HWSCHED_HW_FENCE, &hwsched->flags))
-		return;
+	if (hwsched->hw_fence_cache) {
+		kmem_cache_destroy(hwsched->hw_fence_cache);
+		hwsched->hw_fence_cache = NULL;
+	}
+
+	if (hwsched->hw_fence_md.sgt) {
+		sg_free_table(hwsched->hw_fence_md.sgt);
+		kfree(hwsched->hw_fence_md.sgt);
+	}
 
 	kgsl_hw_fence_close(KGSL_DEVICE(adreno_dev));
+	memset(&hwsched->hw_fence_md, 0, sizeof(hwsched->hw_fence_md));
+}
 
-	if (hwsched->hw_fence_md.sgt)
-		sg_free_table(hwsched->hw_fence_md.sgt);
-
-	memset(&hwsched->hw_fence_md, 0x0, sizeof(hwsched->hw_fence_md));
-
-	kmem_cache_destroy(hwsched->hw_fence_cache);
-
-	clear_bit(ADRENO_HWSCHED_HW_FENCE, &hwsched->flags);
+void adreno_hwsched_deregister_hw_fence(struct adreno_device *adreno_dev)
+{
+	if (test_and_clear_bit(ADRENO_HWSCHED_HW_FENCE, &adreno_dev->hwsched.flags))
+		adreno_hwsched_free_hw_fence(adreno_dev);
 }
 
 static void adreno_hwsched_dispatcher_close(struct adreno_device *adreno_dev)
@@ -2295,12 +2300,15 @@ void adreno_hwsched_register_hw_fence(struct adreno_device *adreno_dev)
 	if (ret) {
 		dev_err(device->dev, "Failed to setup HW fences memdesc: %d\n",
 			ret);
-		kgsl_hw_fence_close(device);
-		memset(&hwsched->hw_fence_md, 0x0, sizeof(hwsched->hw_fence_md));
+		adreno_hwsched_free_hw_fence(adreno_dev);
 		return;
 	}
 
 	hwsched->hw_fence_cache = KMEM_CACHE(adreno_hw_fence_entry, 0);
+	if (!hwsched->hw_fence_cache) {
+		adreno_hwsched_free_hw_fence(adreno_dev);
+		return;
+	}
 
 	set_bit(ADRENO_HWSCHED_HW_FENCE, &hwsched->flags);
 }

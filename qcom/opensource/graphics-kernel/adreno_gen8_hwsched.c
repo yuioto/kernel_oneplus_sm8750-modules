@@ -215,11 +215,10 @@ static void gen8_hwsched_soccp_vote_init(struct adreno_device *adreno_dev)
 		return;
 
 	hw_hfi->hw_fence.soccp_rproc = gmu_core_soccp_vote_init(gmu_pdev_dev);
-	if (!IS_ERR(hw_hfi->hw_fence.soccp_rproc))
-		return;
-
-	/* Disable hw fences */
-	clear_bit(ADRENO_HWSCHED_HW_FENCE, &adreno_dev->hwsched.flags);
+	if (IS_ERR(hw_hfi->hw_fence.soccp_rproc)) {
+		hw_hfi->hw_fence.soccp_rproc = NULL;
+		adreno_hwsched_deregister_hw_fence(adreno_dev);
+	}
 }
 
 void gen8_hwsched_soccp_vote(struct adreno_device *adreno_dev, bool pwr_on)
