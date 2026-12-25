@@ -2044,6 +2044,17 @@ static int compare_of(struct device *dev, void *data)
 	return dev->of_node == data;
 }
 
+static int msm_match_node(struct device *dev, struct component_match **match,
+			  struct device_node *node)
+{
+	drm_of_component_match_add(dev, match, compare_of, node);
+	if (IS_ERR(*match)) {
+		of_node_put(node);
+		return PTR_ERR(*match);
+	}
+	return 0;
+}
+
 /*
  * Identify what components need to be added by parsing what remote-endpoints
  * our MDP output ports are connected to. In the case of LVDS on MDP4, there
@@ -2100,9 +2111,12 @@ static int add_components_mdp(struct device *mdp_dev,
 			continue;
 
 		if (of_device_is_available(intf))
-			drm_of_component_match_add(master_dev, matchptr,
-						   compare_of, intf);
+			ret = msm_match_node(master_dev, matchptr, intf);
 		of_node_put(intf);
+		if (ret) {
+			of_node_put(ep_node);
+			return ret;
+		}
 	}
 
 	return 0;
@@ -2117,21 +2131,28 @@ static int add_display_components(struct device *dev,
 				  struct component_match **matchptr)
 {
 	struct device *mdp_dev = NULL;
-	struct device_node *node;
+	struct device *child __free(put_device) = NULL;
 	int ret;
 
 	if (of_device_is_compatible(dev->of_node, "qcom,sde-kms")) {
 		struct device_node *np = dev->of_node;
-		unsigned int i;
+		int count, i;
 
-		for (i = 0; ; i++) {
-			node = of_parse_phandle(np, "connectors", i);
+		count = of_count_phandle_with_args(np, "connectors", NULL);
+		if (count < 0)
+			return count;
+		for (i = 0; i < count; i++) {
+			struct device_node *node __free(device_node) =
+				of_parse_phandle(np, "connectors", i);
+
 			if (!node)
-				break;
-
-			component_match_add(dev, matchptr, compare_of, node);
+				return -EINVAL;
+			if (!of_device_is_available(node))
+				continue;
+			ret = msm_match_node(dev, matchptr, node);
+			if (ret)
+				return ret;
 		}
-
 		return 0;
 	}
 
@@ -2148,18 +2169,19 @@ static int add_display_components(struct device *dev,
 			return ret;
 		}
 
-		mdp_dev = device_find_child(dev, NULL, compare_name_mdp);
-		if (!mdp_dev) {
+		child = device_find_child(dev, NULL, compare_name_mdp);
+		if (!child) {
 			DISP_DEV_ERR(dev, "failed to find MDSS MDP node\n");
 			of_platform_depopulate(dev);
 			return -ENODEV;
 		}
 
-		put_device(mdp_dev);
-
-		/* add the MDP component itself */
-		component_match_add(dev, matchptr, compare_of,
-				   mdp_dev->of_node);
+		mdp_dev = child;
+		ret = msm_match_node(dev, matchptr, mdp_dev->of_node);
+		if (ret) {
+			of_platform_depopulate(dev);
+			return ret;
+		}
 	} else {
 		/* MDP4 */
 		mdp_dev = dev;
@@ -2330,31 +2352,26 @@ static const struct component_master_ops msm_drm_ops = {
 
 static int msm_drm_component_dependency_check(struct device *dev)
 {
-	struct device_node *node;
 	struct device_node *np = dev->of_node;
 	unsigned int i;
 
-	if (!of_device_is_compatible(dev->of_node, "qcom,sde-kms"))
+	if (!of_device_is_compatible(np, "qcom,sde-kms"))
 		return 0;
 
 	for (i = 0; ; i++) {
-		node = of_parse_phandle(np, "connectors", i);
+		struct device_node *node __free(device_node) =
+			of_parse_phandle(np, "connectors", i);
+		struct platform_device *pdev __free(platform_device_put) = NULL;
+
 		if (!node)
 			break;
-
-		if ((of_node_name_eq(node, "qcom,sde_rscc")
-			|| of_node_name_eq(node, "qcom,sde_cesta"))
-				&& of_device_is_available(node)
-				&& of_node_check_flag(node, OF_POPULATED)) {
-			struct platform_device *pdev = of_find_device_by_node(node);
-
-			if (!platform_get_drvdata(pdev)) {
-				DISP_DEV_ERR(dev, "qcom,sde_rscc/qcom,sde_cesta not probed yet\n");
-				return -EPROBE_DEFER;
-			} else {
-				return 0;
-			}
-		}
+		if (!of_device_is_available(node) ||
+		    !(of_node_name_eq(node, "qcom,sde_rscc") ||
+		      of_node_name_eq(node, "qcom,sde_cesta")))
+			continue;
+		pdev = of_find_device_by_node(node);
+		if (!pdev || !platform_get_drvdata(pdev))
+			return dev_err_probe(dev, -EPROBE_DEFER, "waiting for %pOF\n", node);
 	}
 
 	return 0;
