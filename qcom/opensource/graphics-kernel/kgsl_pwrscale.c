@@ -589,7 +589,7 @@ static void pwrscale_of_get_ca_target_pwrlevel(struct kgsl_device *device,
 	of_property_read_u32(node, "qcom,ca-target-pwrlevel", &pwrlevel);
 
 	if (pwrlevel >= device->pwrctrl.num_pwrlevels)
-		pwrlevel = 1;
+		pwrlevel = min(1U, device->pwrctrl.num_pwrlevels - 1);
 
 	device->pwrscale.ctxt_aware_target_pwrlevel = pwrlevel;
 }
@@ -612,9 +612,9 @@ static void pwrscale_of_ca_aware(struct kgsl_device *device)
 		&pwrscale->ctxt_aware_busy_penalty);
 
 
-	pwrscale->ctxt_aware_target_pwrlevel = 1;
+	pwrscale->ctxt_aware_target_pwrlevel = min(1U, device->pwrctrl.num_pwrlevels - 1);
 
-	node = of_find_node_by_name(parent, "qcom,gpu-pwrlevel-bins");
+	node = of_get_child_by_name(parent, "qcom,gpu-pwrlevel-bins");
 	if (node == NULL) {
 		pwrscale_of_get_ca_target_pwrlevel(device, parent);
 		return;

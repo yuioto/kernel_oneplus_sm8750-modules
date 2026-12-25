@@ -9,6 +9,7 @@
 #include <linux/iopoll.h>
 #include <linux/of_device.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -1931,9 +1932,40 @@ err:
 	return ret;
 }
 
+static void kgsl_remove_opps(void *dev)
+{
+	dev_pm_opp_remove_all_dynamic(dev);
+}
+
+static int kgsl_add_opps(struct device *dev, const struct kgsl_pwrctrl *pwr)
+{
+	unsigned int i;
+	int ret;
+
+	if (dev_pm_opp_get_opp_count(dev) > 0)
+		return 0;
+
+	for (i = 0; i < pwr->num_pwrlevels; i++) {
+		u32 freq = pwr->pwrlevels[i].gpu_freq;
+
+		/* Some Sun bins have two hardware levels at the same frequency. */
+		if (i && freq == pwr->pwrlevels[i - 1].gpu_freq)
+			continue;
+		ret = dev_pm_opp_add(dev, freq, 0);
+		if (ret) {
+			if (i)
+				dev_pm_opp_remove_all_dynamic(dev);
+			return dev_err_probe(dev, ret, "Cannot add GPU OPP %u Hz\n", freq);
+		}
+	}
+
+	return devm_add_action_or_reset(dev, kgsl_remove_opps, dev);
+}
+
 int kgsl_pwrctrl_init(struct kgsl_device *device)
 {
-	int i, result, freq;
+	int i, result;
+	long freq;
 	struct platform_device *pdev = device->pdev;
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
@@ -1948,9 +1980,13 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	/* Getting gfx-bimc-interface-clk frequency */
 	if (!of_property_read_u32(pdev->dev.of_node,
 			"qcom,gpu-bimc-interface-clk-freq",
-			&pwr->gpu_bimc_int_clk_freq))
+			&pwr->gpu_bimc_int_clk_freq)) {
 		pwr->gpu_bimc_int_clk = devm_clk_get(&pdev->dev,
 					"bimc_gpu_clk");
+		if (IS_ERR(pwr->gpu_bimc_int_clk))
+			return dev_err_probe(&pdev->dev, PTR_ERR(pwr->gpu_bimc_int_clk),
+					     "Cannot get BIMC GPU clock\n");
+	}
 
 	if (pwr->num_pwrlevels == 0) {
 		dev_err(device->dev, "No power levels are defined\n");
@@ -1965,9 +2001,13 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 		if (freq > 0)
 			freq = clk_round_rate(pwr->grp_clks[0], freq);
 
-		if (freq > 0 && freq >= pwr->pwrlevels[i].gpu_freq)
+		if (freq > 0 && freq <= U32_MAX && freq >= pwr->pwrlevels[i].gpu_freq)
 			pwr->pwrlevels[i].gpu_freq = freq;
 	}
+
+	result = kgsl_add_opps(&pdev->dev, pwr);
+	if (result)
+		return result;
 
 	clk_set_rate(pwr->grp_clks[0],
 		pwr->pwrlevels[pwr->num_pwrlevels - 1].gpu_freq);

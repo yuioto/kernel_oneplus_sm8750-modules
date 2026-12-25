@@ -600,26 +600,14 @@ static const struct of_device_id adreno_match_table[] = {
 
 MODULE_DEVICE_TABLE(of, adreno_match_table);
 
-/* Dynamically build the OPP table for the GPU device */
-static void adreno_build_opp_table(struct device *dev, struct kgsl_pwrctrl *pwr)
-{
-	int i;
-
-	/* Skip if the table has already been populated */
-	if (dev_pm_opp_get_opp_count(dev) > 0)
-		return;
-
-	/* Add all the supported frequencies into the tree */
-	for (i = 0; i < pwr->num_pwrlevels; i++)
-		dev_pm_opp_add(dev, pwr->pwrlevels[i].gpu_freq, 0);
-}
-
 static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 		struct device_node *node)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct device_node *child;
+	DECLARE_BITMAP(seen, KGSL_MAX_PWRLEVELS) = {};
+	unsigned int i;
 	int ret;
 
 	pwr->num_pwrlevels = 0;
@@ -661,10 +649,10 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 			goto out;
 		}
 
-		if (index >= ARRAY_SIZE(pwr->pwrlevels)) {
-			dev_err(device->dev, "%pOF: Pwrlevel index %d is out of range\n",
-				child, index);
-			continue;
+		if (index >= ARRAY_SIZE(pwr->pwrlevels) || __test_and_set_bit(index, seen)) {
+			dev_err(device->dev, "%pOF: Invalid power level index %u\n", child, index);
+			ret = -EINVAL;
+			goto out;
 		}
 
 		if (index >= pwr->num_pwrlevels)
@@ -692,7 +680,15 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 			"qcom,bus-max", &level->bus_max);
 	}
 
-	adreno_build_opp_table(&device->pdev->dev, pwr);
+	if (!pwr->num_pwrlevels)
+		return -EINVAL;
+	for (i = 0; i < pwr->num_pwrlevels; i++) {
+		u32 freq = pwr->pwrlevels[i].gpu_freq;
+
+		if (!test_bit(i, seen) || (i && freq > pwr->pwrlevels[i - 1].gpu_freq))
+			return dev_err_probe(&device->pdev->dev, -EINVAL,
+					     "%pOF: Invalid frequency at level %u\n", node, i);
+	}
 	return 0;
 out:
 	of_node_put(child);
@@ -707,7 +703,7 @@ static void adreno_of_get_initial_pwrlevels(struct kgsl_pwrctrl *pwr,
 	/* Get and set the initial power level */
 	if (WARN_ON(of_property_read_u32(node, "qcom,initial-pwrlevel", &level) ||
 		level < 0 || level >= pwr->num_pwrlevels))
-		level = 1;
+		level = min(1U, pwr->num_pwrlevels - 1);
 
 	pwr->active_pwrlevel = level;
 	pwr->default_pwrlevel = level;
@@ -752,7 +748,7 @@ static int adreno_of_get_legacy_pwrlevels(struct adreno_device *adreno_dev,
 	struct device_node *node;
 	int ret;
 
-	node = of_find_node_by_name(parent, "qcom,gpu-pwrlevels");
+	node = of_get_child_by_name(parent, "qcom,gpu-pwrlevels");
 
 	if (node == NULL) {
 		dev_err(&device->pdev->dev,
@@ -775,19 +771,21 @@ static int adreno_of_get_pwrlevels(struct adreno_device *adreno_dev,
 		struct device_node *parent)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	struct device_node *node, *child;
+	struct device_node *node __free(device_node) =
+		of_get_child_by_name(parent, "qcom,gpu-pwrlevel-bins");
+	struct device_node *child;
 
-	node = of_find_node_by_name(parent, "qcom,gpu-pwrlevel-bins");
 	if (node == NULL)
 		return adreno_of_get_legacy_pwrlevels(adreno_dev, parent);
 
 	for_each_child_of_node(node, child) {
-		bool match = false;
+		bool match = false, has_bin;
 		int tbl_size;
 		u32 bin = 0;
 
 		/* Check if the bin has a speed-bin requirement */
-		if (!of_property_read_u32(child, "qcom,speed-bin", &bin))
+		has_bin = !of_property_read_u32(child, "qcom,speed-bin", &bin);
+		if (has_bin)
 			match = (bin == device->speed_bin);
 
 		/* Check if the bin has a sku-code requirement */
@@ -800,7 +798,7 @@ static int adreno_of_get_pwrlevels(struct adreno_device *adreno_dev,
 			 * If we have a speed-bin requirement that did not match
 			 * keep searching.
 			 */
-			if (bin && !match)
+			if (has_bin && !match)
 				continue;
 
 			/* Check if the soc_code matches any of the sku codes */
@@ -995,7 +993,7 @@ adreno_get_gpu_model_node(struct platform_device *pdev)
 	if (fuse_model < 0)
 		return NULL;
 
-	node = of_find_node_by_name(pdev->dev.of_node, "qcom,gpu-models");
+	node = of_get_child_by_name(pdev->dev.of_node, "qcom,gpu-models");
 	if (node == NULL)
 		return NULL;
 
