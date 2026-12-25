@@ -614,6 +614,7 @@ struct ufs_qcom_host {
 		struct resource *resource;
 		void __iomem *base;
 	} res[7];
+	unsigned int num_esi_affinities;
 };
 
 enum ufs_qcom_res {
