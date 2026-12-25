@@ -30,7 +30,7 @@
 #define MAX_Q_LEN 1000
 
 #if !defined(__arch_um__)
-static struct rmnet_ll_endpoint *rmnet_ll_ipa_ep;
+static struct net_device __rcu *rmnet_ll_ipa_dev;
 static struct sk_buff_head tx_pending_list;
 extern spinlock_t rmnet_ll_tx_lock;
 
@@ -62,7 +62,6 @@ static void rmnet_ll_ipa_tx_pending(struct tasklet_struct *t)
 
 static void rmnet_ll_ipa_rx(void *arg, void *rx_data)
 {
-	struct rmnet_ll_endpoint *ll_ep = rmnet_ll_ipa_ep;
 	struct rmnet_ll_stats *stats = rmnet_ll_get_stats();
 	struct sk_buff *skb, *tmp;
 
@@ -78,8 +77,14 @@ static void rmnet_ll_ipa_rx(void *arg, void *rx_data)
 	}
 
 	skb = rx_data;
-	/* Odds are IPA does this, but just to be safe */
-	skb->dev = ll_ep->phys_dev;
+	rcu_read_lock();
+	skb->dev = rcu_dereference(rmnet_ll_ipa_dev);
+	if (unlikely(!skb->dev)) {
+		rcu_read_unlock();
+		stats->rx_null++;
+		kfree_skb(skb);
+		return;
+	}
 	skb->protocol = htons(ETH_P_MAP);
 	skb_record_rx_queue(skb, 1);
 
@@ -95,41 +100,42 @@ static void rmnet_ll_ipa_rx(void *arg, void *rx_data)
 
 	stats->rx_pkts++;
 	netif_rx(skb);
+	rcu_read_unlock();
 }
 
 static void rmnet_ll_ipa_probe(void *arg)
 {
-	struct rmnet_ll_endpoint *ll_ep;
+	struct net_device *dev;
 
-	ll_ep = kzalloc(sizeof(*ll_ep), GFP_KERNEL);
-	if (!ll_ep) {
-		pr_err("%s(): allocating LL CTX failed\n", __func__);
-		return;
-	}
-
-	ll_ep->phys_dev = dev_get_by_name(&init_net, "rmnet_ipa0");
-	if (!ll_ep->phys_dev) {
+	dev = dev_get_by_name(&init_net, "rmnet_ipa0");
+	if (!dev) {
 		pr_err("%s(): Invalid physical device\n", __func__);
-		kfree(ll_ep);
 		return;
 	}
 
-	*((struct rmnet_ll_endpoint **)arg) = ll_ep;
+	spin_lock_bh(&rmnet_ll_tx_lock);
+	if (!rcu_access_pointer(rmnet_ll_ipa_dev))
+		rcu_assign_pointer(rmnet_ll_ipa_dev, dev);
+	else
+		dev_put(dev);
+	spin_unlock_bh(&rmnet_ll_tx_lock);
 }
 
 static void rmnet_ll_ipa_remove(void *arg)
 {
-	struct rmnet_ll_endpoint **ll_ep = arg;
-	struct sk_buff *skb;
-
-	dev_put((*ll_ep)->phys_dev);
-	kfree(*ll_ep);
-	*ll_ep = NULL;
+	struct net_device *dev;
 
 	spin_lock_bh(&rmnet_ll_tx_lock);
-	while ((skb = __skb_dequeue(&tx_pending_list)))
-		kfree_skb(skb);
+	dev = rcu_replace_pointer(rmnet_ll_ipa_dev, NULL,
+				  lockdep_is_held(&rmnet_ll_tx_lock));
+	__skb_queue_purge(&tx_pending_list);
 	spin_unlock_bh(&rmnet_ll_tx_lock);
+
+	/* IPA calls stop before it tears down the receive pipe. */
+	if (dev) {
+		synchronize_net();
+		dev_put(dev);
+	}
 }
 
 static void rmnet_ll_ipa_ready(void * __unused)
@@ -137,12 +143,9 @@ static void rmnet_ll_ipa_ready(void * __unused)
 	int rc;
 	int *status = rmnet_ll_get_ipa_ready_status();
 
-	rc = ipa_register_rmnet_ll_cb(rmnet_ll_ipa_probe,
-				      (void *)&rmnet_ll_ipa_ep,
-				      rmnet_ll_ipa_remove,
-				      (void *)&rmnet_ll_ipa_ep,
-				      rmnet_ll_ipa_rx,
-				      (void *)&rmnet_ll_ipa_ep);
+	rc = ipa_register_rmnet_ll_cb(rmnet_ll_ipa_probe, NULL,
+				      rmnet_ll_ipa_remove, NULL,
+				      rmnet_ll_ipa_rx, NULL);
 	if (rc) {
 		pr_err("%s(): Registering IPA LL callback failed with rc %d\n",
 		       __func__, rc);
@@ -161,8 +164,10 @@ static int rmnet_ll_ipa_tx(struct sk_buff *skb)
 	struct rmnet_ll_stats *stats = rmnet_ll_get_stats();
 	int rc;
 
-	if (!rmnet_ll_ipa_ep)
+	if (!rcu_access_pointer(rmnet_ll_ipa_dev)) {
+		kfree_skb(skb);
 		return -ENODEV;
+	}
 
 	if (!skb_queue_empty(&tx_pending_list))
 		goto queue_skb;
@@ -209,11 +214,11 @@ static int rmnet_ll_ipa_init(void)
 
 static int rmnet_ll_ipa_exit(void)
 {
-	if (rmnet_ll_ipa_ep) {
+	if (*rmnet_ll_get_ipa_ready_status() == RMNET_LL_PIPE_SUCCESS)
 		ipa_unregister_rmnet_ll_cb();
-		/* Teardown? */
-		rmnet_ll_ipa_ep = NULL;
-	}
+
+	rmnet_ll_ipa_remove(NULL);
+	tasklet_kill(&tx_pending_task);
 
 	return 0;
 }
