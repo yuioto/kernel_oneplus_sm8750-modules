@@ -5,6 +5,7 @@
  */
 
 #include <linux/iommu.h>
+#include <linux/remoteproc.h>
 #include <soc/qcom/msm_performance.h>
 
 #include "adreno.h"
@@ -2578,8 +2579,15 @@ void gen8_hwsched_hfi_remove(struct adreno_device *adreno_dev)
 {
 	struct gen8_hwsched_hfi *hw_hfi = to_gen8_hwsched_hfi(adreno_dev);
 
-	if (hw_hfi->f2h_task)
+	if (!IS_ERR_OR_NULL(hw_hfi->f2h_task))
 		kthread_stop(hw_hfi->f2h_task);
+	hw_hfi->f2h_task = NULL;
+
+	if (hw_hfi->hw_fence.soccp_rproc) {
+		gen8_hwsched_soccp_vote(adreno_dev, false);
+		rproc_put(hw_hfi->hw_fence.soccp_rproc);
+		hw_hfi->hw_fence.soccp_rproc = NULL;
+	}
 }
 
 static void init_gmu_context_queue(struct adreno_context *drawctxt)
@@ -3542,6 +3550,8 @@ int gen8_hwsched_send_recurring_cmdobj(struct adreno_device *adreno_dev,
 static void drain_context_hw_fence_cpu(struct adreno_device *adreno_dev,
 	struct adreno_context *drawctxt)
 {
+	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
+	bool held = test_bit(GMU_PRIV_SOCCP_VOTE_ON, &gmu->flags);
 	struct adreno_hw_fence_entry *entry, *tmp;
 
 	/*
@@ -3557,7 +3567,8 @@ static void drain_context_hw_fence_cpu(struct adreno_device *adreno_dev,
 		adreno_hwsched_remove_hw_fence_entry(adreno_dev, entry);
 	}
 
-	gen8_hwsched_soccp_vote(adreno_dev, false);
+	if (!held)
+		gen8_hwsched_soccp_vote(adreno_dev, false);
 }
 
 static void drain_context_hw_fences(struct adreno_device *adreno_dev,
