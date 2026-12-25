@@ -23,6 +23,7 @@
 #include <drm/drm_fixed.h>
 #include <drm/drm_panel.h>
 #include <linux/debugfs.h>
+#include <linux/irq.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/dma-buf.h>
@@ -1181,60 +1182,63 @@ static struct drm_crtc *sde_kms_vm_get_vm_crtc(
 	return vm_crtc;
 }
 
-static void _sde_kms_update_pm_qos_irq_request(struct sde_kms *sde_kms, const cpumask_t *mask)
-{
-	struct device *cpu_dev;
-	int cpu = 0;
-	u32 cpu_irq_latency = sde_kms->catalog->perf.cpu_irq_latency;
+/* MAX_ENCODERS low bits identify voters. Keep the VM handoff vote independent. */
+#define SDE_IRQ_QOS_VM BIT(31)
 
-	// save irq cpu mask
-	sde_kms->irq_cpu_mask = *mask;
-	if (cpumask_empty(&sde_kms->irq_cpu_mask)) {
-		SDE_DEBUG("%s: irq_cpu_mask is empty\n", __func__);
-		return;
+static void sde_kms_sync_irq_qos(struct sde_kms *sde_kms, const cpumask_t *hint)
+{
+	const cpumask_t *mask;
+	cpumask_t wanted;
+	struct dev_pm_qos_request *req;
+	u32 votes = atomic_read(&sde_kms->irq_vote_count);
+	s32 latency = sde_kms->catalog->perf.cpu_irq_latency;
+	int cpu;
+
+	BUILD_BUG_ON(MAX_ENCODERS >= 32);
+	cpumask_clear(&wanted);
+	if (latency >= 0 && (votes & SDE_IRQ_QOS_VM)) {
+		cpumask_copy(&wanted, cpu_possible_mask);
+	} else if (latency >= 0 && votes && sde_kms->irq_enabled) {
+		mask = irq_get_effective_affinity_mask(sde_kms->irq_num);
+		if (!mask || !cpumask_intersects(mask, cpu_online_mask))
+			mask = hint ?: irq_get_affinity_mask(sde_kms->irq_num);
+		if (mask)
+			cpumask_and(&wanted, mask, cpu_online_mask);
 	}
 
-	for_each_cpu(cpu, &sde_kms->irq_cpu_mask) {
-		cpu_dev = get_cpu_device(cpu);
-		if (!cpu_dev) {
-			SDE_DEBUG("%s: failed to get cpu%d device\n", __func__,
-				cpu);
-			continue;
-		}
+	if (cpumask_empty(&wanted) && cpumask_empty(&sde_kms->irq_cpu_mask))
+		return;
 
-		if (dev_pm_qos_request_active(&sde_kms->pm_qos_irq_req[cpu]))
-			dev_pm_qos_update_request(&sde_kms->pm_qos_irq_req[cpu],
-					cpu_irq_latency);
-		else
-			dev_pm_qos_add_request(cpu_dev,
-				&sde_kms->pm_qos_irq_req[cpu],
-				DEV_PM_QOS_RESUME_LATENCY,
-				cpu_irq_latency);
+	for_each_possible_cpu(cpu) {
+		struct device *dev;
+		bool active;
+
+		req = &sde_kms->pm_qos_irq_req[cpu];
+		active = dev_pm_qos_request_active(req);
+		if (cpumask_test_cpu(cpu, &wanted)) {
+			if (active)
+				continue;
+			dev = get_cpu_device(cpu);
+			if (dev && dev_pm_qos_add_request(dev, req,
+					DEV_PM_QOS_RESUME_LATENCY, latency) >= 0)
+				cpumask_set_cpu(cpu, &sde_kms->irq_cpu_mask);
+		} else if (!active || dev_pm_qos_remove_request(req) >= 0) {
+			cpumask_clear_cpu(cpu, &sde_kms->irq_cpu_mask);
+		}
 	}
 }
 
-static void _sde_kms_remove_pm_qos_irq_request(struct sde_kms *sde_kms, const cpumask_t *mask)
+void sde_kms_cpu_vote_for_irq(struct sde_kms *sde_kms, u32 voter, bool enable)
 {
-	struct device *cpu_dev;
-	int cpu = 0;
+	struct msm_drm_private *priv = sde_kms->dev->dev_private;
 
-	if (cpumask_empty(mask)) {
-		SDE_DEBUG("%s: irq_cpu_mask is empty\n", __func__);
-		return;
-	}
-
-	for_each_cpu(cpu, mask) {
-		cpu_dev = get_cpu_device(cpu);
-		if (!cpu_dev) {
-			SDE_DEBUG("%s: failed to get cpu%d device\n", __func__,
-				cpu);
-			continue;
-		}
-
-		if (dev_pm_qos_request_active(&sde_kms->pm_qos_irq_req[cpu]))
-			dev_pm_qos_remove_request(
-					&sde_kms->pm_qos_irq_req[cpu]);
-	}
+	mutex_lock(&priv->phandle.phandle_lock);
+	if (enable)
+		atomic_or(voter, &sde_kms->irq_vote_count);
+	else
+		atomic_andnot(voter, &sde_kms->irq_vote_count);
+	sde_kms_sync_irq_qos(sde_kms, NULL);
+	mutex_unlock(&priv->phandle.phandle_lock);
 }
 
 int sde_kms_vm_primary_prepare_commit(struct sde_kms *sde_kms,
@@ -1284,7 +1288,7 @@ int sde_kms_vm_primary_prepare_commit(struct sde_kms *sde_kms,
 	if (sde_kms->hw_intr && sde_kms->hw_intr->ops.clear_all_irqs)
 		sde_kms->hw_intr->ops.clear_all_irqs(sde_kms->hw_intr);
 
-	_sde_kms_remove_pm_qos_irq_request(sde_kms, &CPU_MASK_ALL);
+	sde_kms_cpu_vote_for_irq(sde_kms, SDE_IRQ_QOS_VM, false);
 
 	/* enable the display path IRQ's */
 	drm_for_each_encoder_mask(encoder, crtc->dev,
@@ -1610,7 +1614,7 @@ int sde_kms_vm_pre_release(struct sde_kms *sde_kms,
 
 	if (is_primary) {
 
-		_sde_kms_update_pm_qos_irq_request(sde_kms, &CPU_MASK_ALL);
+		sde_kms_cpu_vote_for_irq(sde_kms, SDE_IRQ_QOS_VM, true);
 		/* disable vblank events */
 		drm_crtc_vblank_off(crtc);
 
@@ -2751,7 +2755,9 @@ static int sde_kms_postinit(struct msm_kms *kms)
 	 * Handle (re)initializations during power enable, the sde power
 	 * event call has to be after drm_irq_install to handle irq update.
 	 */
+	mutex_lock(&priv->phandle.phandle_lock);
 	sde_kms_handle_power_event(SDE_POWER_EVENT_POST_ENABLE, sde_kms);
+	mutex_unlock(&priv->phandle.phandle_lock);
 	sde_kms->power_event = sde_power_handle_register_event(&priv->phandle,
 			SDE_POWER_EVENT_POST_ENABLE |
 			SDE_POWER_EVENT_PRE_DISABLE,
@@ -5040,20 +5046,6 @@ static int _sde_kms_active_override(struct sde_kms *sde_kms, bool enable)
 	return 0;
 }
 
-void sde_kms_cpu_vote_for_irq(struct sde_kms *sde_kms, bool enable)
-{
-	struct msm_drm_private *priv = sde_kms->dev->dev_private;
-
-	mutex_lock(&priv->phandle.phandle_lock);
-
-	if (enable && atomic_inc_return(&sde_kms->irq_vote_count) == 1)
-		_sde_kms_update_pm_qos_irq_request(sde_kms, &sde_kms->irq_cpu_mask);
-	else if (!enable && atomic_dec_return(&sde_kms->irq_vote_count) == 0)
-		_sde_kms_remove_pm_qos_irq_request(sde_kms, &sde_kms->irq_cpu_mask);
-
-	mutex_unlock(&priv->phandle.phandle_lock);
-}
-
 static void sde_kms_irq_affinity_notify(
 		struct irq_affinity_notify *affinity_notify,
 		const cpumask_t *mask)
@@ -5068,13 +5060,7 @@ static void sde_kms_irq_affinity_notify(
 	priv = sde_kms->dev->dev_private;
 
 	mutex_lock(&priv->phandle.phandle_lock);
-
-	_sde_kms_remove_pm_qos_irq_request(sde_kms, &sde_kms->irq_cpu_mask);
-
-	// request vote with updated irq cpu mask
-	if (atomic_read(&sde_kms->irq_vote_count))
-		_sde_kms_update_pm_qos_irq_request(sde_kms, mask);
-
+	sde_kms_sync_irq_qos(sde_kms, mask);
 	mutex_unlock(&priv->phandle.phandle_lock);
 }
 
@@ -5103,8 +5089,8 @@ void sde_kms_irq_affinity_fini(struct sde_kms *sde_kms)
 	}
 
 	mutex_lock(&priv->phandle.phandle_lock);
-	_sde_kms_remove_pm_qos_irq_request(sde_kms, &CPU_MASK_ALL);
 	atomic_set(&sde_kms->irq_vote_count, 0);
+	sde_kms_sync_irq_qos(sde_kms, NULL);
 	mutex_unlock(&priv->phandle.phandle_lock);
 }
 
@@ -5113,15 +5099,16 @@ static void sde_kms_handle_power_event(u32 event_type, void *usr)
 	struct sde_kms *sde_kms = usr;
 	struct msm_kms *msm_kms;
 
-	msm_kms = &sde_kms->base;
 	if (!sde_kms)
 		return;
+	msm_kms = &sde_kms->base;
 
 	SDE_DEBUG("event_type:%d\n", event_type);
 	SDE_EVT32_VERBOSE(event_type);
 
 	if (event_type == SDE_POWER_EVENT_POST_ENABLE) {
 		sde_irq_update(msm_kms, true);
+		sde_kms_sync_irq_qos(sde_kms, NULL);
 		sde_kms->first_kickoff = true;
 
 		/**
@@ -5140,6 +5127,7 @@ static void sde_kms_handle_power_event(u32 event_type, void *usr)
 		sde_kms_reset_cesta_resource(sde_kms);
 	} else if (event_type == SDE_POWER_EVENT_PRE_DISABLE) {
 		sde_irq_update(msm_kms, false);
+		sde_kms_sync_irq_qos(sde_kms, NULL);
 		sde_kms->first_kickoff = false;
 		if (sde_in_trusted_vm(sde_kms))
 			return;

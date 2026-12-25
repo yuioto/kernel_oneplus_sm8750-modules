@@ -325,7 +325,7 @@ struct sde_kms {
 	bool pm_suspend_clk_dump;
 
 	cpumask_t irq_cpu_mask;
-	atomic_t irq_vote_count;
+	atomic_t irq_vote_count; /* bitmap of encoder and VM votes */
 	struct dev_pm_qos_request pm_qos_irq_req[NR_CPUS];
 	struct irq_affinity_notify affinity_notify;
 
@@ -744,9 +744,10 @@ int sde_kms_handle_recovery(struct drm_encoder *encoder);
  * sde_kms_cpu_vote_for_irq() - API to keep pm_qos latency vote on cpu
  * where mdss_irq is scheduled
  * @sde_kms: pointer to sde_kms structure
+ * @voter: encoder mask or VM handoff bit
  * @enable: true if enable request, false otherwise.
  */
-void sde_kms_cpu_vote_for_irq(struct sde_kms *sde_kms, bool enable);
+void sde_kms_cpu_vote_for_irq(struct sde_kms *sde_kms, u32 voter, bool enable);
 void sde_kms_irq_affinity_init(struct sde_kms *sde_kms);
 void sde_kms_irq_affinity_fini(struct sde_kms *sde_kms);
 
