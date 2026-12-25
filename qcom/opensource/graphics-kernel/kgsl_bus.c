@@ -49,7 +49,7 @@ static u32 _ab_buslevel_update(struct kgsl_pwrctrl *pwr,
 	 * where the ib vote is in kbps
 	 */
 	if ((!pwr->bus_percent_ab) && (!pwr->bus_ab_mbytes))
-		return 25 * ib / 100000;
+		return ib / 4000;
 
 	if (pwr->bus_width)
 		return pwr->bus_ab_mbytes;
@@ -75,6 +75,7 @@ int kgsl_bus_update(struct kgsl_device *device,
 	switch (vote_state) {
 	case KGSL_BUS_VOTE_OFF:
 		/* If the bus is being turned off, reset to default level */
+		pwr->rt_bus_hint_active = false;
 		pwr->cur_dcvs_buslevel = 0;
 		pwr->bus_mod = 0;
 		pwr->bus_percent_ab = 0;
@@ -124,6 +125,8 @@ int kgsl_bus_update(struct kgsl_device *device,
 			pwr->ddr_table[pwr->cur_dcvs_buslevel]);
 		break;
 	case KGSL_BUS_VOTE_RT_HINT_ON:
+		if (pwr->rt_bus_hint >= pwr->ddr_table_count)
+			return -EINVAL;
 		pwr->rt_bus_hint_active = true;
 		/* Only update IB during bus hint */
 		ab = pwr->cur_ab;
@@ -139,6 +142,9 @@ int kgsl_bus_update(struct kgsl_device *device,
 		max(pwr->cur_dcvs_buslevel, pwr->rt_bus_hint) :
 		pwr->cur_dcvs_buslevel;
 
+	if (buslevel < 0 || buslevel >= pwr->ddr_table_count)
+		return -EINVAL;
+
 	return device->ftbl->gpu_bus_set(device, buslevel, ab);
 }
 
@@ -150,13 +156,12 @@ void kgsl_icc_set_tag(struct kgsl_pwrctrl *pwr, int buslevel)
 		icc_set_tag(pwr->icc_path, QCOM_ICC_TAG_ALWAYS);
 }
 
-static void validate_pwrlevels(struct kgsl_device *device, u32 *ibs,
-		int count)
+static void validate_pwrlevels(struct kgsl_device *device, int count)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	int i;
 
-	for (i = 0; i < pwr->num_pwrlevels - 1; i++) {
+	for (i = 0; i < pwr->num_pwrlevels; i++) {
 		struct kgsl_pwrlevel *pwrlevel = &pwr->pwrlevels[i];
 
 		if (pwrlevel->bus_freq >= count) {
@@ -185,74 +190,74 @@ static void validate_pwrlevels(struct kgsl_device *device, u32 *ibs,
 	}
 }
 
-u32 *kgsl_bus_get_table(struct platform_device *pdev,
-		const char *name, int *count)
-{
-	u32 *levels;
-	int i, num = of_property_count_elems_of_size(pdev->dev.of_node,
-		name, sizeof(u32));
-
-	/* If the bus wasn't specified, then build a static table */
-	if (num <= 0)
-		return ERR_PTR(-EINVAL);
-
-	levels = kcalloc(num, sizeof(*levels), GFP_KERNEL);
-	if (!levels)
-		return ERR_PTR(-ENOMEM);
-
-	for (i = 0; i < num; i++)
-		of_property_read_u32_index(pdev->dev.of_node,
-			name, i, &levels[i]);
-
-	*count = num;
-	return levels;
-}
-
 int kgsl_bus_init(struct kgsl_device *device, struct platform_device *pdev)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	int count;
+	struct device_node *np = pdev->dev.of_node;
+	const char *name = "qcom,bus-table-ddr";
+	char variant[32];
+	struct icc_path *path;
+	u32 *levels;
+	int count, i, ret;
 	int ddr = of_fdt_get_ddrtype();
 
 	if (ddr >= 0) {
-		char str[32];
-
-		snprintf(str, sizeof(str), "qcom,bus-table-ddr%d", ddr);
-
-		pwr->ddr_table = kgsl_bus_get_table(pdev, str, &count);
-		if (!IS_ERR(pwr->ddr_table))
-			goto done;
+		snprintf(variant, sizeof(variant), "qcom,bus-table-ddr%d", ddr);
+		if (of_property_present(np, variant))
+			name = variant;
 	}
 
-	/* Look if a generic table is present */
-	pwr->ddr_table = kgsl_bus_get_table(pdev, "qcom,bus-table-ddr", &count);
-	if (IS_ERR(pwr->ddr_table)) {
-		int ret = PTR_ERR(pwr->ddr_table);
+	count = of_property_count_u32_elems(np, name);
+	if (count < 2)
+		return -EINVAL;
 
-		pwr->ddr_table = NULL;
-		return ret;
+	levels = kcalloc(count, sizeof(*levels), GFP_KERNEL);
+	if (!levels)
+		return -ENOMEM;
+
+	ret = of_property_read_u32_array(np, name, levels, count);
+	if (ret)
+		goto free_table;
+
+	ret = -EINVAL;
+	if (levels[0] || !levels[1])
+		goto free_table;
+	for (i = 2; i < count; i++)
+		if (levels[i] < levels[i - 1])
+			goto free_table;
+
+	path = of_icc_get(&pdev->dev, "gpu_icc_path");
+	if (IS_ERR(path)) {
+		ret = PTR_ERR(path);
+		goto free_table;
 	}
-done:
+	if (!path && !gmu_core_scales_bandwidth(device)) {
+		ret = -ENODEV;
+		goto free_table;
+	}
+
 	pwr->ddr_table_count = count;
-
-	validate_pwrlevels(device, pwr->ddr_table, pwr->ddr_table_count);
-
-	pwr->icc_path = of_icc_get(&pdev->dev, "gpu_icc_path");
-	if (IS_ERR(pwr->icc_path) && !gmu_core_scales_bandwidth(device)) {
-		WARN(1, "The CPU has no way to set the GPU bus levels\n");
-
-		kfree(pwr->ddr_table);
-		pwr->ddr_table = NULL;
-		return PTR_ERR(pwr->icc_path);
-	}
-
+	pwr->ddr_table = levels;
+	pwr->icc_path = path;
+	validate_pwrlevels(device, count);
 	return 0;
+
+free_table:
+	kfree(levels);
+	return ret;
 }
 
 void kgsl_bus_close(struct kgsl_device *device)
 {
-	kfree(device->pwrctrl.ddr_table);
-	device->pwrctrl.ddr_table = NULL;
-	icc_put(device->pwrctrl.icc_path);
-	device->pwrctrl.icc_path = NULL;
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+
+	kfree(pwr->ddr_table);
+	pwr->ddr_table = NULL;
+	pwr->ddr_table_count = 0;
+	pwr->cur_buslevel = 0;
+	pwr->cur_dcvs_buslevel = 0;
+	pwr->cur_ab = 0;
+	pwr->rt_bus_hint_active = false;
+	icc_put(pwr->icc_path);
+	pwr->icc_path = NULL;
 }

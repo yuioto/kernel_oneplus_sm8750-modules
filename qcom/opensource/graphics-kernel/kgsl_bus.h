@@ -24,7 +24,4 @@ void kgsl_bus_close(struct kgsl_device *device);
 int kgsl_bus_update(struct kgsl_device *device, enum kgsl_bus_vote vote_state);
 void kgsl_icc_set_tag(struct kgsl_pwrctrl *pwr, int buslevel);
 
-u32 *kgsl_bus_get_table(struct platform_device *pdev,
-		const char *name, int *count);
-
 #endif

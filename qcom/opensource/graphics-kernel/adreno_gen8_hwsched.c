@@ -305,7 +305,9 @@ static int gen8_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
 	/* Vote for minimal DDR BW for GMU to init */
 	level = pwr->pwrlevels[pwr->default_pwrlevel].bus_min;
 
-	icc_set_bw(pwr->icc_path, 0, kBps_to_icc(pwr->ddr_table[level]));
+	ret = icc_set_bw(pwr->icc_path, 0, kBps_to_icc(pwr->ddr_table[level]));
+	if (ret)
+		goto irq_off;
 
 	/* This is the minimum GMU FW HFI version required to enable hw fences */
 	if (GMU_VER_MINOR(gmu->ver.hfi) >= 7)
@@ -348,7 +350,8 @@ static int gen8_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
 		adreno_dev->gmu_ab = false;
 	}
 
-	icc_set_bw(pwr->icc_path, 0, 0);
+	if (icc_set_bw(pwr->icc_path, 0, 0))
+		dev_warn(device->dev, "Failed to drop GMU boot bandwidth\n");
 
 	device->gmu_fault = false;
 
@@ -357,6 +360,9 @@ static int gen8_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
 	return 0;
 
 err:
+	if (icc_set_bw(pwr->icc_path, 0, 0))
+		dev_warn(device->dev, "Failed to drop GMU boot bandwidth\n");
+irq_off:
 	gen8_gmu_irq_disable(adreno_dev);
 	gen8_hwsched_soccp_vote(adreno_dev, false);
 
@@ -1255,8 +1261,11 @@ static int gen8_hwsched_bus_set(struct adreno_device *adreno_dev, int buslevel,
 	}
 
 	if (ab != INVALID_AB_VALUE) {
-		if (!adreno_dev->gmu_ab)
-			icc_set_bw(pwr->icc_path, MBps_to_icc(ab), 0);
+		if (!adreno_dev->gmu_ab) {
+			ret = icc_set_bw(pwr->icc_path, MBps_to_icc(ab), 0);
+			if (ret)
+				return ret;
+		}
 		pwr->cur_ab = ab;
 	}
 

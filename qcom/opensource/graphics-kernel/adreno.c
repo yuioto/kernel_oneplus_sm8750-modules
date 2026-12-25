@@ -3507,16 +3507,21 @@ static int adreno_interconnect_bus_set(struct adreno_device *adreno_dev,
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	int ret;
 
 	if ((level == pwr->cur_buslevel) && (ab == pwr->cur_ab))
 		return 0;
 
 	kgsl_icc_set_tag(pwr, level);
+	ret = icc_set_bw(pwr->icc_path, MBps_to_icc(ab),
+			kBps_to_icc(pwr->ddr_table[level]));
+	if (ret) {
+		kgsl_icc_set_tag(pwr, pwr->cur_buslevel);
+		return ret;
+	}
+
 	pwr->cur_buslevel = level;
 	pwr->cur_ab = ab;
-
-	icc_set_bw(pwr->icc_path, MBps_to_icc(ab),
-		kBps_to_icc(pwr->ddr_table[level]));
 
 	trace_kgsl_buslevel(device, pwr->active_pwrlevel, level, ab);
 
@@ -3537,7 +3542,7 @@ static int adreno_gpu_bus_set(struct kgsl_device *device, int level, u32 ab)
 u32 adreno_gmu_bus_ab_quantize(struct adreno_device *adreno_dev, u32 ab)
 {
 	u16 vote = 0;
-	u32 max_bw, max_ab;
+	u64 max_bw, max_ab;
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
@@ -3548,7 +3553,8 @@ u32 adreno_gmu_bus_ab_quantize(struct adreno_device *adreno_dev, u32 ab)
 	 * max ddr bandwidth (kbps) = (Max bw in kbps per channel * number of channel)
 	 * max ab (Mbps) = max ddr bandwidth (kbps) / 1000
 	 */
-	max_bw = pwr->ddr_table[pwr->ddr_table_count - 1] * adreno_dev->gpucore->num_ddr_channels;
+	max_bw = (u64)pwr->ddr_table[pwr->ddr_table_count - 1] *
+		adreno_dev->gpucore->num_ddr_channels;
 	max_ab = max_bw / 1000;
 
 	/*
@@ -3564,7 +3570,7 @@ u32 adreno_gmu_bus_ab_quantize(struct adreno_device *adreno_dev, u32 ab)
 	if (ab >= max_ab)
 		vote = MAX_AB_VALUE;
 	else
-		vote = (u16)(((u64)ab * 1000 * (1 << 16)) / max_bw);
+		vote = min_t(u64, MAX_AB_VALUE, div64_u64((u64)ab * 1000 << 16, max_bw));
 
 	/*
 	 * Vote will be calculated as 0 for smaller AB values.
