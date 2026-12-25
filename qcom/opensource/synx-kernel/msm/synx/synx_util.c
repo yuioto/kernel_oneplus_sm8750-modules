@@ -817,22 +817,24 @@ static void synx_util_cleanup_fence(
 			dprintk(SYNX_DBG, "signaling fence %pK with status %u\n",
 				synx_obj->fence, g_status);
 			synx_native_signal_fence(synx_obj, g_status);
-		} else {
+		} else if (!synx_global_fetch_handle_details(synx_obj->global_idx, &h_synx) &&
+			   synx_util_is_global_handle(h_synx) &&
+			   !synx_global_get_ref(synx_obj->global_idx)) {
+			bool detached = false;
+
 			spin_lock_irqsave(dma_fence_spinlock(synx_obj->fence), flags);
 			if (synx_util_get_object_status_locked(synx_obj) ==
 				SYNX_STATE_ACTIVE) {
 				signal_cb->synx_obj = NULL;
-				synx_global_fetch_handle_details(synx_obj->global_idx, &h_synx);
 				signal_cb->handle = h_synx;
-				synx_obj->signal_cb =  NULL;
-				/*
-				 * release reference held by signal cb and
-				 * get reference on global index instead.
-				 */
-				synx_util_put_object(synx_obj);
-				synx_global_get_ref(synx_obj->global_idx);
+				synx_obj->signal_cb = NULL;
+				detached = true;
 			}
 			spin_unlock_irqrestore(dma_fence_spinlock(synx_obj->fence), flags);
+			if (detached)
+				synx_util_put_object(synx_obj);
+			else
+				synx_global_put_ref(synx_obj->global_idx);
 		}
 	} else if (synx_obj->map_count == 0 && signal_cb &&
 		(f_status == SYNX_STATE_ACTIVE)) {

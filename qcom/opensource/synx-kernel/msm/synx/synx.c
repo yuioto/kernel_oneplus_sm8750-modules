@@ -1225,17 +1225,81 @@ fail:
 	return rc;
 }
 
+static int synx_register_merge_children(struct dma_fence **fences, u32 count, u32 parent)
+{
+	struct synx_map_entry **maps, *entry;
+	struct synx_coredata *child;
+	u32 *indices;
+	u32 i, held = 0, handle, status;
+	int rc = SYNX_SUCCESS;
+
+	maps = kcalloc(count, sizeof(*maps), GFP_KERNEL);
+	if (!maps)
+		return -SYNX_NOMEM;
+
+	for (i = 0; i < count; i++) {
+		handle = synx_util_get_fence_entry((u64)fences[i], 1);
+		if (!synx_util_is_global_handle(handle))
+			continue;
+		entry = synx_util_get_map_entry(handle);
+		if (IS_ERR_OR_NULL(entry) || entry->synx_obj->fence != fences[i]) {
+			synx_util_release_map_entry(entry);
+			rc = -SYNX_EAGAIN;
+			goto out;
+		}
+		maps[held++] = entry;
+	}
+
+	if (synx_util_is_global_handle(parent) && held == count) {
+		indices = kcalloc(count, sizeof(*indices), GFP_KERNEL);
+		if (!indices) {
+			rc = -SYNX_NOMEM;
+			goto out;
+		}
+		for (i = 0; i < count; i++)
+			indices[i] = synx_util_global_idx(maps[i]->key);
+		rc = synx_global_merge(indices, count, synx_util_global_idx(parent));
+		kfree(indices);
+		goto out;
+	}
+
+	/* Mixed groups must wait for the complete local DMA array, including local children. */
+	for (i = 0; i < held; i++) {
+		child = maps[i]->synx_obj;
+		status = synx_global_test_status_set_wait(synx_util_global_idx(maps[i]->key),
+							  SYNX_CORE_APSS);
+		if (status == SYNX_STATE_INVALID) {
+			rc = -SYNX_EAGAIN;
+			break;
+		}
+		if (status == SYNX_STATE_ACTIVE)
+			continue;
+
+		mutex_lock(&child->obj_lock);
+		if (synx_util_get_object_status(child) == SYNX_STATE_ACTIVE)
+			rc = synx_native_signal_fence(child, status);
+		mutex_unlock(&child->obj_lock);
+		if (rc == -SYNX_ALREADY)
+			rc = SYNX_SUCCESS;
+		if (rc)
+			break;
+	}
+out:
+	while (held)
+		synx_util_release_map_entry(maps[--held]);
+	kfree(maps);
+	return rc;
+}
+
 int synx_internal_merge(struct synx_session *session,
 	struct synx_merge_params *params)
 {
-	int rc = SYNX_SUCCESS, i, num_signaled = 0;
-	u32 count = 0, h_child, status = SYNX_STATE_ACTIVE;
-	u32 *h_child_list = NULL, *h_child_idx_list = NULL;
+	int rc;
+	u32 count = 0, i;
 	struct synx_client *client;
 	struct dma_fence **fences = NULL;
 	struct synx_map_entry *map_entry;
-	struct synx_coredata *synx_obj, *synx_obj_child;
-	struct synx_handle_coredata *synx_data_child;
+	struct synx_coredata *synx_obj;
 	struct synx_handle_coredata *synx_data_merged = NULL;
 
 	if (IS_ERR_OR_NULL(session) || IS_ERR_OR_NULL(params))
@@ -1307,71 +1371,14 @@ int synx_internal_merge(struct synx_session *session,
 		goto clean_up;
 	}
 
-	h_child_list = kcalloc(count, sizeof(*h_child_list), GFP_KERNEL);
-	if (IS_ERR_OR_NULL(h_child_list)) {
-		rc = -SYNX_NOMEM;
+	rc = synx_register_merge_children(fences, count, *params->h_merged_obj);
+	if (rc)
 		goto clear;
-	}
-
-	h_child_idx_list = kcalloc(count, sizeof(*h_child_idx_list), GFP_KERNEL);
-	if (IS_ERR_OR_NULL(h_child_idx_list)) {
-		kfree(h_child_list);
-		rc = -SYNX_NOMEM;
-		goto clear;
-	}
-
-	for (i = 0; i < count; i++) {
-		h_child = synx_util_get_fence_entry((u64)fences[i], 1);
-		if (!synx_util_is_global_handle(h_child))
-			continue;
-
-		h_child_list[num_signaled] = h_child;
-		h_child_idx_list[num_signaled++] = synx_util_global_idx(h_child);
-	}
-
-	if (params->flags & SYNX_MERGE_GLOBAL_FENCE) {
-		rc = synx_global_merge(h_child_idx_list, num_signaled,
-			synx_util_global_idx(*params->h_merged_obj));
-		if (rc != SYNX_SUCCESS) {
-			dprintk(SYNX_ERR, "global merge failed\n");
-			kfree(h_child_list);
-			kfree(h_child_idx_list);
-			goto clear;
-		}
-	}
-	else {
-		for(i = 0; i < num_signaled; i++) {
-			status = synx_global_test_status_set_wait(synx_util_global_idx(h_child_list[i]), SYNX_CORE_APSS);
-
-			if (status != SYNX_STATE_ACTIVE) {
-				synx_data_child = synx_util_acquire_handle(client, h_child_list[i]);
-				synx_obj_child = synx_util_obtain_object(synx_data_child);
-
-				if (IS_ERR_OR_NULL(synx_obj_child)) {
-					dprintk(SYNX_ERR,
-						"[sess :%llu] invalid child handle %u\n",
-						client->id, h_child_list[i]);
-					synx_util_release_handle(synx_data_child);
-					continue;
-				}
-				mutex_lock(&synx_obj_child->obj_lock);
-				rc = synx_obj_child->status == SYNX_STATE_ACTIVE ?
-					synx_native_signal_fence(synx_obj_child, status) : SYNX_SUCCESS;
-				mutex_unlock(&synx_obj_child->obj_lock);
-				if (rc != SYNX_SUCCESS)
-					dprintk(SYNX_ERR, "h_synx %u failed with status %d\n", h_child_list[i], rc);
-
-				synx_util_release_handle(synx_data_child);
-			}
-		}
-	}
 
 	dprintk(SYNX_MEM,
 		"[sess :%llu] merge allocated %u, core %pK, fence %pK\n",
 		client->id, *params->h_merged_obj, synx_obj,
 		synx_obj->fence);
-	kfree(h_child_list);
-	kfree(h_child_idx_list);
 	if (synx_data_merged)
 		synx_util_release_handle(synx_data_merged);
 	synx_put_client(client);

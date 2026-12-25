@@ -98,9 +98,7 @@ struct synx_shared_mem {
 
 static inline bool synx_is_valid_idx(u32 idx)
 {
-	if (idx < SYNX_GLOBAL_MAX_OBJS)
-		return true;
-	return false;
+	return idx && idx < SYNX_GLOBAL_MAX_OBJS;
 }
 
 /**

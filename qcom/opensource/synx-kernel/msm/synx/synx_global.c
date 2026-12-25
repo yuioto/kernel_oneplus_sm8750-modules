@@ -500,7 +500,7 @@ u32 synx_global_get_status(u32 idx)
 
 	rc = synx_gmem_lock(idx, &flags);
 	if (rc)
-		return rc;
+		return SYNX_STATE_INVALID;
 	synx_g_obj = &synx_gmem.table[idx];
 	if (synx_g_obj->status != SYNX_STATE_ACTIVE && synx_g_obj->num_child == 0)
 		status = synx_g_obj->status;
@@ -542,8 +542,7 @@ u32 synx_global_test_status_set_wait(u32 idx,
 	return status;
 }
 
-static int synx_global_update_status_core(u32 idx,
-	u32 status)
+static int synx_global_update_status_core(u32 idx, u32 status, bool from_child)
 {
 	u32 i, p_idx;
 	int rc;
@@ -554,11 +553,21 @@ static int synx_global_update_status_core(u32 idx,
 	u32 h_parents[SYNX_GLOBAL_MAX_PARENTS] = {0};
 	bool wait_cores[SYNX_CORE_MAX] = {false};
 
+	if (!idx || !synx_is_valid_idx(idx) || status <= SYNX_STATE_ACTIVE)
+		return -SYNX_INVALID;
 	rc = synx_gmem_lock(idx, &flags);
 	if (rc)
 		return rc;
 	synx_g_obj = &synx_gmem.table[idx];
-	synx_global_print_data(synx_g_obj, __func__);
+	if (!synx_g_obj->handle || !synx_g_obj->refcount || !synx_g_obj->status ||
+	    from_child != !!synx_g_obj->num_child) {
+		synx_gmem_unlock(idx, &flags);
+		return -SYNX_INVALID;
+	}
+	if (!from_child && synx_g_obj->status != SYNX_STATE_ACTIVE) {
+		synx_gmem_unlock(idx, &flags);
+		return -SYNX_ALREADY;
+	}
 	/* prepare for cross core signaling */
 	data = synx_g_obj->handle;
 	data <<= 32;
@@ -571,7 +580,8 @@ static int synx_global_update_status_core(u32 idx,
 			synx_g_obj->status = status;
 
 		if (synx_g_obj->num_child == 0) {
-			data |= synx_g_obj->status;
+			status = synx_g_obj->status;
+			data |= status;
 			synx_global_get_waiting_cores_locked(synx_g_obj,
 				wait_cores);
 			synx_global_get_parents_locked(synx_g_obj, h_parents);
@@ -625,7 +635,7 @@ static int synx_global_update_status_core(u32 idx,
 				continue;
 			dprintk(SYNX_DBG,
 				"invoking ipc signal handle %u, status %u\n",
-				synx_g_obj->handle, synx_g_obj->status);
+				(u32)(data >> 32), (u32)data);
 			if (ipclite_msg_send(
 				synx_global_map_core_id(i),
 				data))
@@ -640,7 +650,7 @@ static int synx_global_update_status_core(u32 idx,
 		p_idx = h_parents[i];
 		if (p_idx == 0)
 			continue;
-		synx_global_update_status_core(p_idx, status);
+		synx_global_update_status_core(p_idx, status, true);
 	}
 
 	return SYNX_SUCCESS;
@@ -648,34 +658,9 @@ static int synx_global_update_status_core(u32 idx,
 
 int synx_global_update_status(u32 idx, u32 status)
 {
-	int rc = -SYNX_INVALID;
-	unsigned long flags;
-	struct synx_global_coredata *synx_g_obj;
-
 	if (!synx_gmem.table)
 		return -SYNX_NOMEM;
-
-	if (!synx_is_valid_idx(idx) || status <= SYNX_STATE_ACTIVE)
-		return -SYNX_INVALID;
-
-	rc = synx_gmem_lock(idx, &flags);
-	if (rc)
-		return rc;
-	synx_g_obj = &synx_gmem.table[idx];
-	if (synx_g_obj->num_child != 0) {
-		/* composite handle cannot be signaled */
-		goto fail;
-	} else if (synx_g_obj->status != SYNX_STATE_ACTIVE) {
-		rc = -SYNX_ALREADY;
-		goto fail;
-	}
-	synx_gmem_unlock(idx, &flags);
-
-	return synx_global_update_status_core(idx, status);
-
-fail:
-	synx_gmem_unlock(idx, &flags);
-	return rc;
+	return synx_global_update_status_core(idx, status, false);
 }
 
 int synx_global_get_ref(u32 idx)
@@ -695,10 +680,12 @@ int synx_global_get_ref(u32 idx)
 		return rc;
 	synx_g_obj = &synx_gmem.table[idx];
 	synx_global_print_data(synx_g_obj, __func__);
-	if (synx_g_obj->handle && synx_g_obj->refcount)
-		synx_g_obj->refcount++;
-	else
+	if (!synx_g_obj->handle || !synx_g_obj->refcount)
 		rc = -SYNX_NOENT;
+	else if (synx_g_obj->refcount == U16_MAX)
+		rc = -SYNX_NOMEM;
+	else
+		synx_g_obj->refcount++;
 	synx_gmem_unlock(idx, &flags);
 
 	return rc;
@@ -721,6 +708,10 @@ void synx_global_put_ref(u32 idx)
 	if (rc)
 		return;
 	synx_g_obj = &synx_gmem.table[idx];
+	if (!synx_g_obj->handle || !synx_g_obj->refcount) {
+		synx_gmem_unlock(idx, &flags);
+		return;
+	}
 	synx_g_obj->refcount--;
 	if (synx_g_obj->refcount == 0) {
 		memset(synx_g_obj, 0, sizeof(*synx_g_obj));
@@ -737,93 +728,85 @@ void synx_global_put_ref(u32 idx)
 
 int synx_global_merge(u32 *idx_list, u32 num_list, u32 p_idx)
 {
-	int rc = -SYNX_INVALID;
+	DECLARE_BITMAP(seen, SYNX_GLOBAL_MAX_OBJS);
+	struct synx_global_coredata *parent, *child;
+	u32 i, j, pending = 0, status = SYNX_STATE_ACTIVE;
 	unsigned long flags;
-	struct synx_global_coredata *synx_g_obj;
-	u32 i, j = 0;
-	u32 idx;
-	u32 num_child = 0;
-	u32 parent_status = SYNX_STATE_ACTIVE;
+	int rc;
 
 	if (!synx_gmem.table)
 		return -SYNX_NOMEM;
-
-	if (!synx_is_valid_idx(p_idx))
+	if (!p_idx || !synx_is_valid_idx(p_idx) || num_list >= SYNX_GLOBAL_MAX_OBJS ||
+	    (num_list && !idx_list))
 		return -SYNX_INVALID;
-
-	if (num_list == 0)
+	if (!num_list)
 		return SYNX_SUCCESS;
 
-	while (j < num_list) {
-		idx = idx_list[j];
+	bitmap_zero(seen, SYNX_GLOBAL_MAX_OBJS);
+	__set_bit(p_idx, seen);
+	for (j = 0; j < num_list; j++) {
+		u32 idx = idx_list[j];
 
-		if (!synx_is_valid_idx(idx))
-			goto fail;
-
-		rc = synx_gmem_lock(idx, &flags);
-		if (rc)
-			goto fail;
-
-		synx_g_obj = &synx_gmem.table[idx];
-		for (i = 0; i < SYNX_GLOBAL_MAX_PARENTS; i++) {
-			if (synx_g_obj->parents[i] == 0) {
-				synx_g_obj->parents[i] = p_idx;
-				break;
-			}
-		}
-		if (synx_g_obj->status == SYNX_STATE_ACTIVE)
-			num_child++;
-		else if (synx_g_obj->status >
-			SYNX_STATE_SIGNALED_SUCCESS &&
-			synx_g_obj->status <= SYNX_STATE_SIGNALED_MAX)
-			parent_status = synx_g_obj->status;
-		else if (parent_status == SYNX_STATE_ACTIVE)
-			parent_status = synx_g_obj->status;
-
-		if (synx_g_obj->status != SYNX_STATE_ACTIVE && synx_g_obj->num_child != 0)
-			num_child++;
-
-		dprintk(SYNX_MEM, "synx_obj->status %d parent status %d\n",
-			synx_g_obj->status, parent_status);
-		synx_gmem_unlock(idx, &flags);
-
-		if (i >= SYNX_GLOBAL_MAX_PARENTS) {
-			rc = -SYNX_NOMEM;
-			goto fail;
-		}
-
-		j++;
+		if (!idx || !synx_is_valid_idx(idx) || __test_and_set_bit(idx, seen))
+			return -SYNX_INVALID;
 	}
 
+	/* All entries use one hardware lock. Publish links together with the pending count. */
 	rc = synx_gmem_lock(p_idx, &flags);
 	if (rc)
-		goto fail;
-	synx_g_obj = &synx_gmem.table[p_idx];
-	synx_g_obj->num_child += num_child;
-	if (synx_g_obj->num_child != 0)
-		synx_g_obj->refcount++;
-	synx_g_obj->status = parent_status;
-	synx_global_print_data(synx_g_obj, __func__);
-	synx_gmem_unlock(p_idx, &flags);
+		return rc;
 
-	return SYNX_SUCCESS;
-
-fail:
-	while (num_child--) {
-		idx = idx_list[num_child];
-
-		if (synx_gmem_lock(idx, &flags))
-			continue;
-		synx_g_obj = &synx_gmem.table[idx];
-		for (i = 0; i < SYNX_GLOBAL_MAX_PARENTS; i++) {
-			if (synx_g_obj->parents[i] == p_idx) {
-				synx_g_obj->parents[i] = 0;
-				break;
-			}
-		}
-		synx_gmem_unlock(idx, &flags);
+	parent = &synx_gmem.table[p_idx];
+	if (!parent->handle || !parent->refcount || !parent->status || parent->num_child) {
+		rc = -SYNX_INVALID;
+		goto out;
 	}
+	/* The local DMA array callback may already have completed the parent. */
+	if (parent->status != SYNX_STATE_ACTIVE)
+		goto out;
 
+	for (j = 0; j < num_list; j++) {
+		child = &synx_gmem.table[idx_list[j]];
+		if (!child->handle || !child->refcount || !child->status) {
+			rc = -SYNX_NOENT;
+			goto rollback;
+		}
+		if (child->status != SYNX_STATE_ACTIVE && !child->num_child) {
+			if (status == SYNX_STATE_ACTIVE ||
+			    (child->status > SYNX_STATE_SIGNALED_SUCCESS &&
+			     child->status <= SYNX_STATE_SIGNALED_MAX))
+				status = child->status;
+			continue;
+		}
+		for (i = 0; i < SYNX_GLOBAL_MAX_PARENTS; i++)
+			if (!child->parents[i])
+				break;
+		if (i == SYNX_GLOBAL_MAX_PARENTS) {
+			rc = -SYNX_NOMEM;
+			goto rollback;
+		}
+		child->parents[i] = p_idx;
+		pending++;
+	}
+	if (pending && parent->refcount == U16_MAX) {
+		rc = -SYNX_NOMEM;
+		goto rollback;
+	}
+	parent->status = status;
+	parent->num_child = pending;
+	if (pending)
+		parent->refcount++;
+	goto out;
+
+rollback:
+	while (j) {
+		child = &synx_gmem.table[idx_list[--j]];
+		for (i = 0; i < SYNX_GLOBAL_MAX_PARENTS; i++)
+			if (child->parents[i] == p_idx)
+				child->parents[i] = 0;
+	}
+out:
+	synx_gmem_unlock(p_idx, &flags);
 	return rc;
 }
 
@@ -864,6 +847,7 @@ int synx_global_recover(enum synx_core_id core_id)
 		if (synx_g_obj->refcount &&
 			 synx_g_obj->subscribers & (1UL << core_id)) {
 			synx_g_obj->subscribers &= ~(1UL << core_id);
+			synx_g_obj->waiters &= ~(1UL << core_id);
 			synx_g_obj->refcount--;
 			if (synx_g_obj->refcount == 0) {
 				memset(synx_g_obj, 0, sizeof(*synx_g_obj));
@@ -916,8 +900,20 @@ int synx_global_test_status_update_coredata(u32 idx,
 	status = synx_g_obj->status;
 	/* if handle is still ACTIVE */
 	if (status == SYNX_STATE_ACTIVE || synx_g_obj->num_child != 0) {
-		synx_g_obj->refcount++;
-		synx_g_obj->subscribers |= (1UL << id);
+		/* One remote reference per core, matching the subscriber bit and SSR cleanup. */
+		if (synx_g_obj->subscribers & BIT(id)) {
+			if (synx_g_obj->h_hwfence != h_hwfence) {
+				synx_gmem_unlock(idx, &flags);
+				return -SYNX_ALREADY;
+			}
+		} else {
+			if (!synx_g_obj->refcount || synx_g_obj->refcount == U16_MAX) {
+				synx_gmem_unlock(idx, &flags);
+				return -SYNX_NOMEM;
+			}
+			synx_g_obj->refcount++;
+			synx_g_obj->subscribers |= BIT(id);
+		}
 		if (is_waiter)
 			synx_g_obj->waiters |= (1UL << id);
 		synx_g_obj->h_hwfence = h_hwfence;
