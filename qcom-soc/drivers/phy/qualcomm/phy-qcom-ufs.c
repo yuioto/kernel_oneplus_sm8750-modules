@@ -179,18 +179,10 @@ struct phy *ufs_qcom_phy_generic_probe(struct platform_device *pdev,
 		goto out;
 	}
 
-	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
-	if (IS_ERR(phy_provider)) {
-		err = PTR_ERR(phy_provider);
-		dev_err(dev, "%s: failed to register phy %d\n", __func__, err);
-		goto out;
-	}
-
 	generic_phy = devm_phy_create(dev, NULL, ufs_qcom_phy_gen_ops);
 	if (IS_ERR(generic_phy)) {
 		err =  PTR_ERR(generic_phy);
 		dev_err(dev, "%s: failed to create phy %d\n", __func__, err);
-		generic_phy = NULL;
 		goto out;
 	}
 
@@ -219,9 +211,14 @@ struct phy *ufs_qcom_phy_generic_probe(struct platform_device *pdev,
 	 * to save UFS PHY register value.
 	 */
 	INIT_LIST_HEAD(&common_cfg->regs_list_head);
+	phy_set_drvdata(generic_phy, common_cfg);
+	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+	if (IS_ERR(phy_provider))
+		return ERR_CAST(phy_provider);
 
-out:
 	return generic_phy;
+out:
+	return ERR_PTR(err);
 }
 EXPORT_SYMBOL(ufs_qcom_phy_generic_probe);
 
@@ -232,7 +229,7 @@ int ufs_qcom_phy_get_reset(struct ufs_qcom_phy *phy_common)
 	if (phy_common->ufs_reset)
 		return 0;
 
-	reset = devm_reset_control_get_exclusive_by_index(phy_common->dev, 0);
+	reset = reset_control_get_optional_exclusive(phy_common->dev, NULL);
 	if (IS_ERR(reset))
 		return PTR_ERR(reset);
 
@@ -241,123 +238,60 @@ int ufs_qcom_phy_get_reset(struct ufs_qcom_phy *phy_common)
 }
 EXPORT_SYMBOL(ufs_qcom_phy_get_reset);
 
-static int __ufs_qcom_phy_clk_get(struct device *dev,
-			 const char *name, struct clk **clk_out, bool err_print)
-{
-	struct clk *clk;
-	int err = 0;
-
-	clk = devm_clk_get(dev, name);
-	if (IS_ERR(clk)) {
-		err = PTR_ERR(clk);
-		if (err_print)
-			dev_err(dev, "failed get %s, %d\n", name, err);
-	} else {
-		*clk_out = clk;
-	}
-
-	return err;
-}
-
-static int ufs_qcom_phy_clk_get(struct device *dev,
-			 const char *name, struct clk **clk_out)
-{
-	return __ufs_qcom_phy_clk_get(dev, name, clk_out, true);
-}
-
 int ufs_qcom_phy_init_clks(struct ufs_qcom_phy *phy_common)
 {
-	int err;
+	struct device *dev = phy_common->dev;
+	bool sun = of_device_is_compatible(dev->of_node, "qcom,ufs-phy-qmp-v4-sun");
+	const struct {
+		const char *name;
+		struct clk **out;
+		bool required;
+	} clocks[] = {
+		{ "ref_clk_src", &phy_common->ref_clk_src, true },
+		{ "ref_clk_parent", &phy_common->ref_clk_parent },
+		{ "ref_clk", &phy_common->ref_clk },
+		{ "ref_aux_clk", &phy_common->ref_aux_clk, sun },
+		{ "qref_clk", &phy_common->qref_clk, sun },
+		{ "rx_sym0_mux_clk", &phy_common->rx_sym0_mux_clk, sun },
+		{ "rx_sym1_mux_clk", &phy_common->rx_sym1_mux_clk, sun },
+		{ "tx_sym0_mux_clk", &phy_common->tx_sym0_mux_clk, sun },
+		{ "rx_sym0_phy_clk", &phy_common->rx_sym0_phy_clk, sun },
+		{ "rx_sym1_phy_clk", &phy_common->rx_sym1_phy_clk, sun },
+		{ "tx_sym0_phy_clk", &phy_common->tx_sym0_phy_clk, sun },
+		{ "tx_iface_clk", &phy_common->tx_iface_clk },
+		{ "rx_iface_clk", &phy_common->rx_iface_clk },
+	};
+	unsigned int i;
+	struct clk *clk;
 
-	if (of_device_is_compatible(phy_common->dev->of_node,
-				"qcom,msm8996-ufs-phy-qmp-14nm"))
-		goto skip_txrx_clk;
-	/*
-	 * tx_iface_clk does not exist in newer version of ufs-phy HW,
-	 * so don't return error if it is not found
-	 */
-	__ufs_qcom_phy_clk_get(phy_common->dev, "tx_iface_clk",
-				   &phy_common->tx_iface_clk, false);
+	for (i = 0; i < ARRAY_SIZE(clocks); i++) {
+		if (!clocks[i].required &&
+		    of_property_match_string(dev->of_node, "clock-names", clocks[i].name) < 0)
+			continue;
 
-	/*
-	 * rx_iface_clk does not exist in newer version of ufs-phy HW,
-	 * so don't return error if it is not found
-	 */
-	__ufs_qcom_phy_clk_get(phy_common->dev, "rx_iface_clk",
-				   &phy_common->rx_iface_clk, false);
+		clk = devm_clk_get(dev, clocks[i].name);
+		if (IS_ERR(clk))
+			return dev_err_probe(dev, PTR_ERR(clk), "failed to get %s\n",
+					     clocks[i].name);
+		*clocks[i].out = clk;
+	}
 
-skip_txrx_clk:
-	err = ufs_qcom_phy_clk_get(phy_common->dev, "ref_clk_src",
-				   &phy_common->ref_clk_src);
-	if (err)
-		goto out;
-
-	/*
-	 * "ref_clk_parent" is optional hence don't abort init if it's not
-	 * found.
-	 */
-	__ufs_qcom_phy_clk_get(phy_common->dev, "ref_clk_parent",
-				   &phy_common->ref_clk_parent, false);
-
-	/*
-	 * Some platforms may not have the ON/OFF control for reference clock,
-	 * hence this clock may be optional.
-	 */
-	__ufs_qcom_phy_clk_get(phy_common->dev, "ref_clk",
-				   &phy_common->ref_clk, false);
-
-	/*
-	 * "ref_aux_clk" is optional and only supported by certain
-	 * phy versions, don't abort init if it's not found.
-	 */
-	 __ufs_qcom_phy_clk_get(phy_common->dev, "ref_aux_clk",
-				   &phy_common->ref_aux_clk, false);
-
-	 /*
-	  * "qref_clk_signal" is optional. It is needed for certain platforms.
-	  * No need to abort if it's not present.
-	  */
-	 __ufs_qcom_phy_clk_get(phy_common->dev, "qref_clk",
-				   &phy_common->qref_clk, false);
-
-	 __ufs_qcom_phy_clk_get(phy_common->dev, "rx_sym0_mux_clk",
-				   &phy_common->rx_sym0_mux_clk, false);
-	 __ufs_qcom_phy_clk_get(phy_common->dev, "rx_sym1_mux_clk",
-				   &phy_common->rx_sym1_mux_clk, false);
-	 __ufs_qcom_phy_clk_get(phy_common->dev, "tx_sym0_mux_clk",
-				   &phy_common->tx_sym0_mux_clk, false);
-	 __ufs_qcom_phy_clk_get(phy_common->dev, "rx_sym0_phy_clk",
-				   &phy_common->rx_sym0_phy_clk, false);
-	 __ufs_qcom_phy_clk_get(phy_common->dev, "rx_sym1_phy_clk",
-				   &phy_common->rx_sym1_phy_clk, false);
-	 __ufs_qcom_phy_clk_get(phy_common->dev, "tx_sym0_phy_clk",
-				   &phy_common->tx_sym0_phy_clk, false);
-	if (!phy_common->rx_sym0_mux_clk ||
-		!phy_common->rx_sym1_mux_clk ||
-		!phy_common->tx_sym0_mux_clk ||
-		!phy_common->ref_clk_src ||
-		!phy_common->rx_sym0_phy_clk ||
-		!phy_common->rx_sym1_phy_clk ||
-		!phy_common->tx_sym0_phy_clk)
-		dev_err(phy_common->dev, "%s: null clock\n", __func__);
-out:
-	return err;
+	return 0;
 }
 EXPORT_SYMBOL(ufs_qcom_phy_init_clks);
 
 static int ufs_qcom_phy_init_vreg(struct device *dev,
 				  struct ufs_qcom_phy_vreg *vreg,
-				  const char *name)
+				  const char *name, bool optional)
 {
-	int err = 0;
-
 	char prop_name[MAX_PROP_NAME];
+	int err = 0;
 
 	if (dev->of_node) {
 		snprintf(prop_name, MAX_PROP_NAME, "%s-supply", name);
-		if (!of_parse_phandle(dev->of_node, prop_name, 0)) {
+		if (!of_property_present(dev->of_node, prop_name)) {
 			dev_dbg(dev, "No vreg data found for %s\n", prop_name);
-			return -ENODATA;
+			return optional ? 0 : -ENODATA;
 		}
 	}
 
@@ -365,8 +299,8 @@ static int ufs_qcom_phy_init_vreg(struct device *dev,
 	vreg->reg = devm_regulator_get(dev, name);
 	if (IS_ERR(vreg->reg)) {
 		err = PTR_ERR(vreg->reg);
-		dev_err(dev, "failed to get %s, %d\n", name, err);
-		goto out;
+		vreg->reg = NULL;
+		return dev_err_probe(dev, err, "failed to get %s\n", name);
 	}
 
 	if (dev->of_node) {
@@ -422,33 +356,29 @@ out:
 
 int ufs_qcom_phy_init_vregulators(struct ufs_qcom_phy *phy_common)
 {
+	const struct {
+		const char *name;
+		struct ufs_qcom_phy_vreg *vreg;
+		bool optional;
+	} supplies[] = {
+		{ "vdda-pll", &phy_common->vdda_pll },
+		{ "vdda-phy", &phy_common->vdda_phy },
+		{ "vddp-ref-clk", &phy_common->vddp_ref_clk, true },
+		{ "vdd-phy-gdsc", &phy_common->vdd_phy_gdsc, true },
+		{ "vdda-qref", &phy_common->vdda_qref, true },
+		{ "vdda-refgen", &phy_common->vdda_refgen, true },
+	};
+	unsigned int i;
 	int err;
 
-	err = ufs_qcom_phy_init_vreg(phy_common->dev, &phy_common->vdda_pll,
-		"vdda-pll");
-	if (err)
-		goto out;
+	for (i = 0; i < ARRAY_SIZE(supplies); i++) {
+		err = ufs_qcom_phy_init_vreg(phy_common->dev, supplies[i].vreg, supplies[i].name,
+					      supplies[i].optional);
+		if (err)
+			return err;
+	}
 
-	err = ufs_qcom_phy_init_vreg(phy_common->dev, &phy_common->vdda_phy,
-		"vdda-phy");
-
-	if (err)
-		goto out;
-
-	ufs_qcom_phy_init_vreg(phy_common->dev, &phy_common->vddp_ref_clk,
-				     "vddp-ref-clk");
-
-	ufs_qcom_phy_init_vreg(phy_common->dev, &phy_common->vdd_phy_gdsc,
-			       "vdd-phy-gdsc");
-
-	ufs_qcom_phy_init_vreg(phy_common->dev, &phy_common->vdda_qref,
-			       "vdda-qref");
-
-	ufs_qcom_phy_init_vreg(phy_common->dev, &phy_common->vdda_refgen,
-			       "vdda-refgen");
-
-out:
-	return err;
+	return 0;
 }
 EXPORT_SYMBOL(ufs_qcom_phy_init_vregulators);
 

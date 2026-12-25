@@ -78,33 +78,16 @@ out:
 
 static int ufs_qcom_phy_qmp_v4_init(struct phy *generic_phy)
 {
-	struct ufs_qcom_phy_qmp_v4 *phy = phy_get_drvdata(generic_phy);
-	struct ufs_qcom_phy *phy_common = &phy->common_cfg;
-	int err;
-
-	err = ufs_qcom_phy_init_clks(phy_common);
-	if (err) {
-		dev_err(phy_common->dev, "%s: ufs_qcom_phy_init_clks() failed %d\n",
-			__func__, err);
-		goto out;
-	}
-
-	err = ufs_qcom_phy_init_vregulators(phy_common);
-	if (err) {
-		dev_err(phy_common->dev, "%s: ufs_qcom_phy_init_vregulators() failed %d\n",
-			__func__, err);
-		goto out;
-	}
-
-	/* Optional */
-	ufs_qcom_phy_get_reset(phy_common);
-
-out:
-	return err;
+	/* The host publishes the reset controller just before phy_init(). */
+	return ufs_qcom_phy_get_reset(get_ufs_qcom_phy(generic_phy));
 }
 
 static int ufs_qcom_phy_qmp_v4_exit(struct phy *generic_phy)
 {
+	struct ufs_qcom_phy *phy = get_ufs_qcom_phy(generic_phy);
+
+	reset_control_put(phy->ufs_reset);
+	phy->ufs_reset = NULL;
 	return 0;
 }
 
@@ -315,31 +298,28 @@ static int ufs_qcom_phy_qmp_v4_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct phy *generic_phy;
 	struct ufs_qcom_phy_qmp_v4 *phy;
-	int err = 0;
+	int err;
 
 	phy = devm_kzalloc(dev, sizeof(*phy), GFP_KERNEL);
-	if (!phy) {
-		err = -ENOMEM;
-		goto out;
-	}
+	if (!phy)
+		return -ENOMEM;
+
+	phy->common_cfg.dev = dev;
+	strscpy(phy->common_cfg.name, UFS_PHY_NAME,
+		sizeof(phy->common_cfg.name));
+
+	err = ufs_qcom_phy_init_clks(&phy->common_cfg);
+	if (err)
+		return err;
+
+	err = ufs_qcom_phy_init_vregulators(&phy->common_cfg);
+	if (err)
+		return err;
 
 	generic_phy = ufs_qcom_phy_generic_probe(pdev, &phy->common_cfg,
 				&ufs_qcom_phy_qmp_v4_phy_ops, &phy_v4_ops);
 
-	if (!generic_phy) {
-		dev_err(dev, "%s: ufs_qcom_phy_generic_probe() failed\n",
-			__func__);
-		err = -EIO;
-		goto out;
-	}
-
-	phy_set_drvdata(generic_phy, phy);
-
-	strscpy(phy->common_cfg.name, UFS_PHY_NAME,
-		sizeof(phy->common_cfg.name));
-
-out:
-	return err;
+	return PTR_ERR_OR_ZERO(generic_phy);
 }
 
 static const struct of_device_id ufs_qcom_phy_qmp_v4_of_match[] = {
