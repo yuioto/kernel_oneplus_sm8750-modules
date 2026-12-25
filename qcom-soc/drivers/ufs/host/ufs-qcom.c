@@ -211,7 +211,7 @@ static int ufs_qcom_config_shared_ice(struct ufs_qcom_host *host);
 static int ufs_qcom_ber_threshold_set(const char *val, const struct kernel_param *kp);
 static int ufs_qcom_ber_duration_set(const char *val, const struct kernel_param *kp);
 static void ufs_qcom_ber_mon_init(struct ufs_hba *hba);
-static void ufs_qcom_enable_vccq_proxy_vote(struct ufs_hba *hba);
+static void ufs_qcom_set_vccq_proxy_vote(struct ufs_hba *hba, bool on);
 
 static s64 idle_time[UFS_QCOM_BER_MODE_MAX];
 static ktime_t idle_start;
@@ -1940,7 +1940,7 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 
 	/* put a proxy vote on UFS VCCQ LDO in shutdown case */
 	if (pm_op == UFS_SHUTDOWN_PM)
-		ufs_qcom_enable_vccq_proxy_vote(hba);
+		ufs_qcom_set_vccq_proxy_vote(hba, true);
 
 	ufs_qcom_update_monitor(host, UFS_MONITOR_PAUSE);
 out:
@@ -1989,6 +1989,7 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		goto disable_parent;
 	}
 
+	ufs_qcom_set_vccq_proxy_vote(hba, false);
 	ufs_qcom_genpd_setup(hba, false);
 	ufs_qcom_update_monitor(host, UFS_MONITOR_RESUME);
 
@@ -3202,26 +3203,28 @@ static int ufs_qcom_set_cur_therm_state(struct thermal_cooling_device *tcd,
 	return 0;
 }
 
-/**
- * ufs_qcom_enable_vccq_proxy_vote - read Device tree for
- * qcom,vccq-proxy-vote handle for additional vote on VCCQ
- * LDO during shutdown.
- * @hba: per adapter instance
- */
-static void ufs_qcom_enable_vccq_proxy_vote(struct ufs_hba *hba)
+static void ufs_qcom_set_vccq_proxy_vote(struct ufs_hba *hba, bool on)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	struct ufs_vreg *proxy;
 	int err;
 
-	ufs_qcom_parse_reg_info(host, "qcom,vccq-proxy-vote",
-			&host->vccq_proxy_client);
-
-	if (host->vccq_proxy_client) {
-		err = ufs_qcom_enable_vreg(hba->dev, host->vccq_proxy_client);
+	if (on && !host->vccq_proxy_client) {
+		err = ufs_qcom_parse_reg_info(host, "qcom,vccq-proxy-vote",
+					      &host->vccq_proxy_client);
 		if (err)
-			dev_err(hba->dev, "%s: failed enable vccq_proxy err=%d\n",
-						__func__, err);
+			goto out;
 	}
+
+	proxy = host->vccq_proxy_client;
+	if (!proxy)
+		return;
+
+	err = on ? ufs_qcom_enable_vreg(hba->dev, proxy) :
+		   ufs_qcom_disable_vreg(hba->dev, proxy);
+out:
+	if (err)
+		dev_warn(hba->dev, "VCCQ proxy vote (on=%d) failed: %d\n", on, err);
 }
 
 struct thermal_cooling_device_ops ufs_thermal_ops = {
@@ -3858,6 +3861,7 @@ static void ufs_qcom_exit(struct ufs_hba *hba)
 
 	ufs_qcom_disable_lane_clks(host);
 	ufs_qcom_phy_power_off(hba);
+	ufs_qcom_set_vccq_proxy_vote(hba, false);
 	if (host->vccq_parent)
 		ufs_qcom_disable_vreg(hba->dev, host->vccq_parent);
 	if (host->vddp_ref_clk)
