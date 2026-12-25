@@ -9108,6 +9108,7 @@ int sde_crtc_post_init(struct drm_device *dev, struct drm_crtc *crtc)
 			rc = -EINVAL;
 		else
 			rc = PTR_ERR(sde_crtc->sysfs_dev);
+		sde_crtc->sysfs_dev = NULL;
 		goto end;
 	}
 

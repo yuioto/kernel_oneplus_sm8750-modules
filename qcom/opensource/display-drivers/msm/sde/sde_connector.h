@@ -1543,6 +1543,7 @@ void sde_connector_helper_bridge_post_disable(struct drm_connector *connector);
  * @connector: Pointer to DRM connector object
  */
 void sde_connector_destroy(struct drm_connector *connector);
+void sde_connector_quiesce(struct drm_connector *connector);
 
 /**
  * sde_connector_event_notify - signal hw recovery event to client

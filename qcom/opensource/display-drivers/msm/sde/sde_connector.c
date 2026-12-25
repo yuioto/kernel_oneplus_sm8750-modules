@@ -6,6 +6,7 @@
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include "msm_drv.h"
+#include <linux/idr.h>
 #include "sde_dbg.h"
 
 #include "sde_kms.h"
@@ -498,6 +499,29 @@ static int sde_backlight_cooling_cb(struct notifier_block *nb,
 	return 0;
 }
 
+struct sde_connector_binding {
+	struct sde_connector connector;
+	int backlight_id;
+};
+
+static DEFINE_IDA(sde_backlight_ids);
+
+static void sde_backlight_cleanup(struct sde_connector *conn)
+{
+	struct sde_connector_binding *binding =
+		container_of(conn, struct sde_connector_binding, connector);
+
+	if (conn->cdev) {
+		backlight_cdev_unregister(conn->cdev);
+		conn->cdev = NULL;
+	}
+	if (conn->bl_device) {
+		backlight_device_unregister(conn->bl_device);
+		conn->bl_device = NULL;
+		ida_free(&sde_backlight_ids, binding->backlight_id);
+	}
+}
+
 static int sde_backlight_setup(struct sde_connector *c_conn,
 					struct drm_device *dev)
 {
@@ -505,7 +529,8 @@ static int sde_backlight_setup(struct sde_connector *c_conn,
 	struct dsi_display *display;
 	struct dsi_backlight_config *bl_config;
 	struct sde_kms *sde_kms;
-	static int display_count;
+	struct sde_connector_binding *binding =
+		container_of(c_conn, struct sde_connector_binding, connector);
 
 	char bl_node_name[BL_NODE_NAME_SIZE];
 
@@ -538,14 +563,18 @@ static int sde_backlight_setup(struct sde_connector *c_conn,
 		oplus_display_ops.backlight_setup_pre(&props, display);
 	}
 #endif /* OPLUS_FEATURE_DISPLAY */
+	binding->backlight_id = ida_alloc(&sde_backlight_ids, GFP_KERNEL);
+	if (binding->backlight_id < 0)
+		return binding->backlight_id;
 	snprintf(bl_node_name, BL_NODE_NAME_SIZE, "panel%u-backlight",
-							display_count);
+			binding->backlight_id);
 	c_conn->bl_device = backlight_device_register(bl_node_name, dev->dev, c_conn,
 			&sde_backlight_device_ops, &props);
 	if (IS_ERR_OR_NULL(c_conn->bl_device)) {
 		SDE_ERROR("Failed to register backlight: %ld\n",
 				    PTR_ERR(c_conn->bl_device));
 		c_conn->bl_device = NULL;
+		ida_free(&sde_backlight_ids, binding->backlight_id);
 		return -ENODEV;
 	}
 	c_conn->thermal_max_brightness = bl_config->brightness_max_level;
@@ -571,7 +600,6 @@ static int sde_backlight_setup(struct sde_connector *c_conn,
 		c_conn->cdev = NULL;
 	}
 done:
-	display_count++;
 
 	return 0;
 }
@@ -2005,25 +2033,33 @@ int sde_connector_clk_get_rate_esync(struct drm_connector *connector,
 	return rc;
 }
 
+void sde_connector_quiesce(struct drm_connector *connector)
+{
+	struct sde_connector *c_conn = to_sde_connector(connector);
+
+	if (c_conn->status_work.work.func)
+		cancel_delayed_work_sync(&c_conn->status_work);
+	c_conn->esd_status_check = false;
+	if (c_conn->sysfs_dev) {
+		device_unregister(c_conn->sysfs_dev);
+		c_conn->sysfs_dev = NULL;
+	}
+	sde_backlight_cleanup(c_conn);
+	if (c_conn->ops.pre_destroy) {
+		c_conn->ops.pre_destroy(connector, c_conn->display);
+		c_conn->ops.pre_destroy = NULL;
+	}
+}
+
 void sde_connector_destroy(struct drm_connector *connector)
 {
 	struct sde_connector *c_conn;
 
-	if (!connector) {
-		SDE_ERROR("invalid connector\n");
+	if (!connector)
 		return;
-	}
 
 	c_conn = to_sde_connector(connector);
-
-	if (c_conn->sysfs_dev)
-		device_unregister(c_conn->sysfs_dev);
-
-	/* cancel if any pending esd work */
-	sde_connector_schedule_status_work(connector, false);
-
-	if (c_conn->ops.pre_destroy)
-		c_conn->ops.pre_destroy(connector, c_conn->display);
+	sde_connector_quiesce(connector);
 
 	if (c_conn->blob_caps)
 		drm_property_blob_put(c_conn->blob_caps);
@@ -2036,16 +2072,14 @@ void sde_connector_destroy(struct drm_connector *connector)
 	if (c_conn->blob_ext_hdr)
 		drm_property_blob_put(c_conn->blob_ext_hdr);
 
-	if (c_conn->cdev)
-		backlight_cdev_unregister(c_conn->cdev);
-	if (c_conn->bl_device)
-		backlight_device_unregister(c_conn->bl_device);
 	drm_connector_unregister(connector);
-	mutex_destroy(&c_conn->lock);
-	sde_fence_deinit(c_conn->retire_fence);
+	if (c_conn->retire_fence)
+		sde_fence_deinit(c_conn->retire_fence);
 	drm_connector_cleanup(connector);
 	msm_property_destroy(&c_conn->property_info);
-	kfree(c_conn);
+	mutex_destroy(&c_conn->bl_vrr.bl_lock);
+	mutex_destroy(&c_conn->lock);
+	kfree(container_of(c_conn, struct sde_connector_binding, connector));
 }
 
 /**
@@ -4425,6 +4459,7 @@ int sde_connector_post_init(struct drm_device *dev, struct drm_connector *conn)
 			rc = -EINVAL;
 		else
 			rc = PTR_ERR(c_conn->sysfs_dev);
+		c_conn->sysfs_dev = NULL;
 	}
 
 	return rc;
@@ -4438,6 +4473,7 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 		int connector_poll,
 		int connector_type, bool shared)
 {
+	struct sde_connector_binding *binding;
 	struct msm_drm_private *priv;
 	struct sde_kms *sde_kms;
 	struct sde_connector *c_conn = NULL;
@@ -4456,12 +4492,13 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 		return ERR_PTR(-EINVAL);
 	}
 
-	c_conn = kzalloc(sizeof(*c_conn), GFP_KERNEL);
-	if (!c_conn) {
+	binding = kzalloc(sizeof(*binding), GFP_KERNEL);
+	if (!binding) {
 		SDE_ERROR("failed to alloc sde connector\n");
 		return ERR_PTR(-ENOMEM);
 	}
 
+	c_conn = &binding->connector;
 	memset(&display_info, 0, sizeof(display_info));
 
 	rc = drm_connector_init(dev,
@@ -4516,7 +4553,7 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 
 	rc = sde_connector_get_info(&c_conn->base, &display_info);
 	if (rc)
-		return ERR_PTR(rc);
+		goto error_cleanup_conn;
 
 	if (sde_encoder_is_loopback_display(encoder))
 		c_conn->is_lb_conn = true;
@@ -4556,7 +4593,7 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 		rc = c_conn->ops.post_init(&c_conn->base, display);
 		if (rc) {
 			SDE_ERROR("post-init failed, %d\n", rc);
-			goto error_cleanup_fence;
+			goto error_destroy_property;
 		}
 	}
 
@@ -4571,7 +4608,7 @@ struct drm_connector *sde_connector_init(struct drm_device *dev,
 	rc = _sde_connector_install_properties(dev, sde_kms, c_conn,
 		connector_type, display, &display_info);
 	if (rc)
-		goto error_cleanup_fence;
+		goto error_destroy_property;
 
 	if (connector_type == DRM_MODE_CONNECTOR_DSI &&
 			test_bit(SDE_FEATURE_DEMURA, sde_kms->catalog->features)) {
@@ -4616,14 +4653,17 @@ error_destroy_property:
 	if (c_conn->blob_ext_hdr)
 		drm_property_blob_put(c_conn->blob_ext_hdr);
 
+	sde_backlight_cleanup(c_conn);
 	msm_property_destroy(&c_conn->property_info);
 error_cleanup_fence:
+	mutex_destroy(&c_conn->bl_vrr.bl_lock);
 	mutex_destroy(&c_conn->lock);
-	sde_fence_deinit(c_conn->retire_fence);
+	if (c_conn->retire_fence)
+		sde_fence_deinit(c_conn->retire_fence);
 error_cleanup_conn:
 	drm_connector_cleanup(&c_conn->base);
 error_free_conn:
-	kfree(c_conn);
+	kfree(binding);
 
 	return ERR_PTR(rc);
 }

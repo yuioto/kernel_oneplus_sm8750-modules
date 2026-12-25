@@ -1104,7 +1104,7 @@ static int shd_drm_obj_init(struct shd_display *display)
 	connector = sde_connector_init(dev, encoder, dsi_display_get_drm_panel(display->dsi_base),
 				       display, &shd_ops, DRM_CONNECTOR_POLL_HPD,
 				       info.intf_type, true);
-	if (connector) {
+	if (!IS_ERR_OR_NULL(connector)) {
 		priv->encoders[priv->num_encoders++] = encoder;
 		priv->connectors[priv->num_connectors++] = connector;
 	} else {
