@@ -1039,7 +1039,9 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 
 	if (host->hw_ver.major < 0x4)
 		submode = UFS_QCOM_PHY_SUBMODE_NON_G4;
-	phy_set_mode_ext(phy, mode, submode);
+	ret = phy_set_mode_ext(phy, mode, submode);
+	if (ret)
+		return ret;
 
 	/* Pass the ufs device manufacturer id to the PHY for tuning */
 	if (host->hw_ver.major == 0x6 && host->hw_ver.minor == 0x2)
@@ -1475,12 +1477,14 @@ static int ufs_qcom_enable_vreg(struct device *dev, struct ufs_vreg *vreg)
 		return ret;
 
 	ret = ufs_qcom_config_vreg(dev, vreg, true);
-	if (ret)
+	if (ret < 0)
 		goto out;
 
 	ret = regulator_enable(vreg->reg);
-	if (ret)
+	if (ret) {
+		ufs_qcom_config_vreg(dev, vreg, false);
 		goto out;
+	}
 
 	vreg->enabled = true;
 out:
@@ -1498,11 +1502,10 @@ static int ufs_qcom_disable_vreg(struct device *dev, struct ufs_vreg *vreg)
 	if (ret)
 		goto out;
 
-	ret = ufs_qcom_config_vreg(dev, vreg, false);
-	if (ret)
-		goto out;
-
 	vreg->enabled = false;
+	ret = ufs_qcom_config_vreg(dev, vreg, false);
+	if (ret > 0)
+		ret = 0;
 out:
 	return ret;
 }
@@ -2731,12 +2734,8 @@ static int ufs_qcom_parse_reg_info(struct ufs_qcom_host *host, char *name,
 	}
 
 	snprintf(prop_name, MAX_PROP_SIZE, "%s-supply", name);
-	if (!of_parse_phandle(np, prop_name, 0)) {
-		dev_info(dev, "%s: Unable to find %s regulator, assuming enabled\n",
-			 __func__, prop_name);
-		ret = -ENODEV;
+	if (!of_property_present(np, prop_name))
 		goto out;
-	}
 
 	vreg = devm_kzalloc(dev, sizeof(*vreg), GFP_KERNEL);
 	if (!vreg)
@@ -3589,14 +3588,16 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 		goto out_variant_clear;
 	}
 
-	/* Fire up the reset controller. Failure here is non-fatal. */
+	/* The Sun PHY acquires its reset from this host at phy_init(). */
 	host->rcdev.of_node = dev->of_node;
 	host->rcdev.ops = &ufs_qcom_reset_ops;
 	host->rcdev.owner = dev->driver->owner;
 	host->rcdev.nr_resets = 1;
 	err = devm_reset_controller_register(dev, &host->rcdev);
-	if (err)
-		dev_warn(dev, "Failed to register reset controller\n");
+	if (err && of_property_present(dev->of_node, "#reset-cells")) {
+		dev_err_probe(dev, err, "Failed to register reset controller\n");
+		goto out_variant_clear;
+	}
 
 	if (!has_acpi_companion(dev)) {
 		host->generic_phy = devm_phy_get(dev, "ufsphy");
@@ -3639,6 +3640,8 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	err = ufs_qcom_parse_reg_info(host, "qcom,vddp-ref-clk",
 				      &host->vddp_ref_clk);
+	if (err)
+		goto out_variant_clear;
 
 	err = phy_init(host->generic_phy);
 	if (err) {
@@ -3659,6 +3662,8 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	err = ufs_qcom_parse_reg_info(host, "qcom,vccq-parent",
 				      &host->vccq_parent);
+	if (err)
+		goto out_disable_vddp;
 	if (host->vccq_parent) {
 		err = ufs_qcom_enable_vreg(dev, host->vccq_parent);
 		if (err) {
@@ -3676,6 +3681,11 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 			host->ref_clki = clki;
 	}
 
+	if (!host->ref_clki || !host->core_unipro_clki) {
+		err = dev_err_probe(dev, -EINVAL, "missing ref_clk or core_clk_unipro\n");
+		goto out_disable_vccq_parent;
+	}
+
 	err = ufs_qcom_init_lane_clks(host);
 	if (err)
 		goto out_disable_vccq_parent;
@@ -3690,8 +3700,6 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	ufs_qcom_parse_limits(host);
 	ufs_qcom_parse_g4_workaround_flag(host);
 	ufs_qcom_parse_lpm(host);
-	if (host->disable_lpm)
-		pm_runtime_forbid(host->hba->dev);
 
 	ufs_qcom_parse_wb(host);
 	ufs_qcom_parse_pbl_rst_workaround_flag(host);
@@ -3707,7 +3715,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	err = ufs_qcom_ice_init(host);
 	if (err)
-		goto out_variant_clear;
+		goto out_disable_vccq_parent;
 
 	/*
 	 * Instantiate crypto capabilities for wrapped keys.
@@ -3715,7 +3723,12 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	 * If this is not defined, this API would return zero and
 	 * non-wrapped crypto capabilities will be instantiated.
 	 */
-	ufshcd_qti_hba_init_crypto_capabilities(hba);
+	err = ufshcd_qti_hba_init_crypto_capabilities(hba);
+	if (err)
+		goto out_disable_vccq_parent;
+
+	if (host->disable_lpm)
+		pm_runtime_forbid(dev);
 
 	/* enable the device ref clock for HS mode*/
 	if (ufshcd_is_hs_mode(&hba->pwr_info))
@@ -3798,7 +3811,13 @@ static void ufs_qcom_exit(struct ufs_hba *hba)
 
 	ufs_qcom_disable_lane_clks(host);
 	ufs_qcom_phy_power_off(hba);
+	if (host->vccq_parent)
+		ufs_qcom_disable_vreg(hba->dev, host->vccq_parent);
+	if (host->vddp_ref_clk)
+		ufs_qcom_disable_vreg(hba->dev, host->vddp_ref_clk);
 	phy_exit(host->generic_phy);
+	if (host->disable_lpm)
+		pm_runtime_allow(hba->dev);
 }
 
 static int __ufs_qcom_core_clk_ctrl(struct ufs_hba *hba, u32 clk_1us_cycles,
@@ -6333,7 +6352,7 @@ static void ufs_qcom_remove(struct platform_device *pdev)
 		atomic_notifier_chain_unregister(&panic_notifier_list,
 				&host->ufs_qcom_panic_nb);
 
-	ufshcd_remove(hba);
+	ufshcd_pltfrm_remove(pdev);
 }
 
 static void ufs_qcom_shutdown(struct platform_device *pdev)
