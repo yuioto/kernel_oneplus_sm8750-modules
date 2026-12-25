@@ -462,6 +462,14 @@ static int msm_cvp_load_allowed_clocks_table(
 	return 0;
 }
 
+static void msm_cvp_release_mem_cdsp(void *data)
+{
+	struct msm_cvp_platform_resources *res = data;
+
+	of_reserved_mem_device_release(res->mem_cdsp.dev);
+	res->mem_cdsp.dev = NULL;
+}
+
 static int msm_cvp_populate_mem_cdsp(struct device *dev,
 		struct msm_cvp_platform_resources *res)
 {
@@ -481,8 +489,7 @@ static int msm_cvp_populate_mem_cdsp(struct device *dev,
 		}
 	}
 	res->mem_cdsp.dev = dev;
-
-	return 0;
+	return devm_add_action_or_reset(dev, msm_cvp_release_mem_cdsp, res);
 }
 
 static int msm_cvp_populate_bus(struct device *dev,
@@ -1015,6 +1022,8 @@ static int msm_cvp_setup_context_bank(struct msm_cvp_platform_resources *res,
 	if (!dev->dma_parms)
 		dev->dma_parms =
 			devm_kzalloc(dev, sizeof(*dev->dma_parms), GFP_KERNEL);
+	if (!dev->dma_parms)
+		return -ENOMEM;
 	dma_set_max_seg_size(dev, DMA_BIT_MASK(32));
 	dma_set_seg_boundary(dev, DMA_BIT_MASK(64));
 
@@ -1081,6 +1090,15 @@ int msm_cvp_smmu_fault_handler(struct iommu_domain *domain,
 	return -ENOSYS;
 }
 
+static void msm_cvp_release_context_bank(void *data)
+{
+	struct context_bank_info *cb = data;
+
+	if (cb->domain && cb->domain->handler == msm_cvp_smmu_fault_handler)
+		iommu_set_fault_handler(cb->domain, NULL, NULL);
+	list_del(&cb->list);
+}
+
 static int msm_cvp_populate_context_bank(struct device *dev,
 		struct msm_cvp_core *core)
 {
@@ -1102,9 +1120,7 @@ static int msm_cvp_populate_context_bank(struct device *dev,
 
 	rc = of_property_read_string(np, "label", &cb->name);
 	if (rc) {
-		dprintk(CVP_CORE,
-			"Failed to read cb label from device tree\n");
-		rc = 0;
+		return dev_err_probe(dev, rc, "missing context bank label\n");
 	}
 
 	INIT_LIST_HEAD(&cb->list);
@@ -1120,7 +1136,7 @@ static int msm_cvp_populate_context_bank(struct device *dev,
 			goto err_setup_cb;
 		}
 
-		return 0;
+		goto setup_done;
 	}
 
 	/* Note: ensure address range match the ranges defined in devicetree */
@@ -1167,7 +1183,8 @@ static int msm_cvp_populate_context_bank(struct device *dev,
 	iommu_set_fault_handler(cb->domain,
 		msm_cvp_smmu_fault_handler, (void *)core);
 
-	return 0;
+setup_done:
+	return devm_add_action_or_reset(dev, msm_cvp_release_context_bank, cb);
 
 err_setup_cb:
 	list_del(&cb->list);

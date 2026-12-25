@@ -1758,6 +1758,9 @@ static int __interface_dsp_queues_init(struct iris_hfi_device *dev)
 	int count = 0;
 	const int max_retries = 10;
 
+	if (!dev->res->mem_cdsp.dev)
+		return -ENODEV;
+
 	q_size = ALIGN(QUEUE_SIZE, SZ_1M);
 	mem_data = &dev->dsp_iface_q_table.mem_data;
 
