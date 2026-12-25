@@ -56,6 +56,7 @@ int synx_util_init_coredata(struct synx_coredata *synx_obj,
 		fence = (struct dma_fence *)params->fence;
 		if (IS_ERR_OR_NULL(fence)) {
 			dprintk(SYNX_ERR, "invalid external fence\n");
+			rc = -SYNX_INVALID;
 			goto free;
 		}
 
@@ -225,21 +226,23 @@ int synx_util_init_group_coredata(struct synx_coredata *synx_obj,
 	if (IS_ERR_OR_NULL(synx_obj))
 		return -SYNX_INVALID;
 
-	if (params->flags & SYNX_MERGE_GLOBAL_FENCE) {
+	array = dma_fence_array_alloc(num_objs);
+	if (!array)
+		return -SYNX_NOMEM;
+
+	if (params->flags & SYNX_MERGE_GLOBAL_FENCE)
 		rc = synx_alloc_global_handle(params->h_merged_obj);
-		synx_obj->global_idx =
-			synx_util_global_idx(*params->h_merged_obj);
-	} else {
+	else
 		rc = synx_alloc_local_handle(params->h_merged_obj);
+	if (rc != SYNX_SUCCESS) {
+		kfree(array);
+		return rc;
 	}
 
-	if (rc != SYNX_SUCCESS)
-		return rc;
-
-	array = dma_fence_array_create(num_objs, fences,
-				dma_context, 1);
-	if (IS_ERR_OR_NULL(array))
-		return -SYNX_INVALID;
+	if (params->flags & SYNX_MERGE_GLOBAL_FENCE)
+		synx_obj->global_idx =
+			synx_util_global_idx(*params->h_merged_obj);
+	dma_fence_array_init(array, num_objs, fences, dma_context, 1);
 
 	synx_obj->fence = &array->base;
 	synx_obj->map_count = 1;
@@ -314,7 +317,7 @@ int synx_util_cleanup_merged_fence(struct synx_coredata *synx_obj, int status)
 
 void synx_util_object_destroy(struct synx_coredata *synx_obj)
 {
-	int rc;
+	int rc = 0;
 	int num_dma_array = 0;
 	u32 i;
 	s32 sync_id;
@@ -353,8 +356,8 @@ void synx_util_object_destroy(struct synx_coredata *synx_obj)
 		bind_ops = synx_util_get_bind_ops(type);
 		if (IS_ERR_OR_NULL(bind_ops)) {
 			dprintk(SYNX_ERR,
-				"bind ops fail id: %d, type: %u, err: %d\n",
-				sync_id, type, rc);
+				"bind ops fail id: %d, type: %u\n",
+				sync_id, type);
 			continue;
 		}
 
@@ -544,68 +547,6 @@ int synx_util_activate(struct synx_coredata *synx_obj)
 	return 0;
 }
 
-static u32 synx_util_get_references(struct synx_coredata *synx_obj)
-{
-	u32 count = 0;
-	u32 i = 0;
-	struct dma_fence_array *array = NULL;
-
-	/* obtain dma fence reference */
-	if (dma_fence_is_array(synx_obj->fence)) {
-		array = to_dma_fence_array(synx_obj->fence);
-		if (IS_ERR_OR_NULL(array))
-			return 0;
-
-		for (i = 0; i < array->num_fences; i++)
-			dma_fence_get(array->fences[i]);
-		count = array->num_fences;
-	} else {
-		dma_fence_get(synx_obj->fence);
-		count = 1;
-	}
-
-	return count;
-}
-
-static void synx_util_put_references(struct synx_coredata *synx_obj)
-{
-	u32 i = 0;
-	struct dma_fence_array *array = NULL;
-
-	if (dma_fence_is_array(synx_obj->fence)) {
-		array = to_dma_fence_array(synx_obj->fence);
-		if (IS_ERR_OR_NULL(array))
-			return;
-
-		for (i = 0; i < array->num_fences; i++)
-			dma_fence_put(array->fences[i]);
-	} else {
-		dma_fence_put(synx_obj->fence);
-	}
-}
-
-static u32 synx_util_add_fence(struct synx_coredata *synx_obj,
-	struct dma_fence **fences,
-	u32 idx)
-{
-	struct dma_fence_array *array = NULL;
-	u32 i = 0;
-
-	if (dma_fence_is_array(synx_obj->fence)) {
-		array = to_dma_fence_array(synx_obj->fence);
-		if (IS_ERR_OR_NULL(array))
-			return 0;
-
-		for (i = 0; i < array->num_fences; i++)
-			fences[idx+i] = array->fences[i];
-
-		return array->num_fences;
-	}
-
-	fences[idx] = synx_obj->fence;
-	return 1;
-}
-
 static u32 synx_util_remove_duplicates(struct dma_fence **arr, u32 num)
 {
 	int i, j;
@@ -633,107 +574,78 @@ static u32 synx_util_remove_duplicates(struct dma_fence **arr, u32 num)
 	return wr_idx;
 }
 
-s32 synx_util_merge_error(struct synx_client *client,
-	u32 *h_synxs,
-	u32 num_objs)
-{
-	u32 i = 0;
-	struct synx_handle_coredata *synx_data;
-	struct synx_coredata *synx_obj;
-
-	if (IS_ERR_OR_NULL(client) || IS_ERR_OR_NULL(h_synxs))
-		return -SYNX_INVALID;
-
-	for (i = 0; i < num_objs; i++) {
-		synx_data = synx_util_acquire_handle(client, h_synxs[i]);
-		synx_obj = synx_util_obtain_object(synx_data);
-		if (IS_ERR_OR_NULL(synx_obj) ||
-			IS_ERR_OR_NULL(synx_obj->fence)) {
-			dprintk(SYNX_ERR,
-				"[sess :%llu] invalid handle %d in cleanup\n",
-				client->id, h_synxs[i]);
-			continue;
-		}
-		/* release all references obtained during merge validatation */
-		synx_util_put_references(synx_obj);
-		synx_util_release_handle(synx_data);
-	}
-
-	return 0;
-}
-
 int synx_util_validate_merge(struct synx_client *client,
 	u32 *h_synxs,
 	u32 num_objs,
 	struct dma_fence ***fence_list,
 	u32 *fence_cnt)
 {
-	u32 count = 0;
-	u32 i = 0;
-	struct synx_handle_coredata **synx_datas;
-	struct synx_coredata **synx_objs;
-	struct dma_fence **fences = NULL;
+	struct synx_handle_coredata **handles;
+	struct synx_coredata *obj;
+	struct dma_fence_array *array;
+	struct dma_fence **fences;
+	u32 count = 0, held = 0, i, j;
+	int rc = -SYNX_INVALID;
 
-	if (num_objs <= 1) {
-		dprintk(SYNX_ERR, "single handle merge is not allowed\n");
+	*fence_list = NULL;
+	*fence_cnt = 0;
+	if (num_objs <= 1 || num_objs > INT_MAX)
 		return -SYNX_INVALID;
-	}
 
-	synx_datas = kcalloc(num_objs, sizeof(*synx_datas), GFP_KERNEL);
-	if (IS_ERR_OR_NULL(synx_datas))
+	handles = kcalloc(num_objs, sizeof(*handles), GFP_KERNEL);
+	if (!handles)
 		return -SYNX_NOMEM;
 
-	synx_objs = kcalloc(num_objs, sizeof(*synx_objs), GFP_KERNEL);
-	if (IS_ERR_OR_NULL(synx_objs)) {
-		kfree(synx_datas);
-		return -SYNX_NOMEM;
-	}
-
+	/* Pin each input until the flattened array owns its own references. */
 	for (i = 0; i < num_objs; i++) {
-		synx_datas[i] = synx_util_acquire_handle(client, h_synxs[i]);
-		synx_objs[i] = synx_util_obtain_object(synx_datas[i]);
-		if (IS_ERR_OR_NULL(synx_objs[i]) ||
-			IS_ERR_OR_NULL(synx_objs[i]->fence)) {
-			dprintk(SYNX_ERR,
-				"[sess :%llu] invalid handle %d in merge list\n",
-				client->id, h_synxs[i]);
-			*fence_cnt = i;
-			goto error;
+		handles[i] = synx_util_acquire_handle(client, h_synxs[i]);
+		obj = synx_util_obtain_object(handles[i]);
+		if (IS_ERR_OR_NULL(obj) || IS_ERR_OR_NULL(obj->fence)) {
+			synx_util_release_handle(handles[i]);
+			goto out;
 		}
-		count += synx_util_get_references(synx_objs[i]);
+		held++;
+		array = to_dma_fence_array(obj->fence);
+		if (array && !array->num_fences)
+			goto out;
+		if (check_add_overflow(count, array ? array->num_fences : 1U, &count) ||
+		    count > INT_MAX)
+			goto out;
+		/* dma_fence_array_init() only accepts leaf fences. */
+		if (!array && dma_fence_is_container(obj->fence))
+			goto out;
+		if (array) {
+			for (j = 0; j < array->num_fences; j++)
+				if (dma_fence_is_container(array->fences[j]))
+					goto out;
+		}
 	}
 
 	fences = kcalloc(count, sizeof(*fences), GFP_KERNEL);
-	if (IS_ERR_OR_NULL(fences)) {
-		*fence_cnt = num_objs;
-		goto error;
+	if (!fences) {
+		rc = -SYNX_NOMEM;
+		goto out;
 	}
 
-	/* memory will be released later in the invoking function */
-	*fence_list = fences;
 	count = 0;
-
 	for (i = 0; i < num_objs; i++) {
-		count += synx_util_add_fence(synx_objs[i], fences, count);
-		/* release the reference obtained earlier in the function */
-		synx_util_release_handle(synx_datas[i]);
+		obj = synx_util_obtain_object(handles[i]);
+		array = to_dma_fence_array(obj->fence);
+		if (array) {
+			for (j = 0; j < array->num_fences; j++)
+				fences[count++] = dma_fence_get(array->fences[j]);
+		} else {
+			fences[count++] = dma_fence_get(obj->fence);
+		}
 	}
-
+	*fence_list = fences;
 	*fence_cnt = synx_util_remove_duplicates(fences, count);
-	kfree(synx_objs);
-	kfree(synx_datas);
-	return 0;
-
-error:
-	/* release the reference/s obtained earlier in the function */
-	for (i = 0; i < *fence_cnt; i++) {
-		synx_util_put_references(synx_objs[i]);
-		synx_util_release_handle(synx_datas[i]);
-	}
-	*fence_cnt = 0;
-	kfree(synx_objs);
-	kfree(synx_datas);
-	return -SYNX_INVALID;
+	rc = SYNX_SUCCESS;
+out:
+	while (held)
+		synx_util_release_handle(handles[--held]);
+	kfree(handles);
+	return rc;
 }
 
 u32 __fence_state(struct dma_fence *fence, bool locked)
@@ -1580,7 +1492,6 @@ int synx_util_save_data(void *fence, u32 flags,
 		break;
 	default:
 		dprintk(SYNX_ERR, "invalid hash table selection\n");
-		kfree(entry);
 		rc = -SYNX_INVALID;
 	}
 

@@ -217,6 +217,9 @@ static int synx_native_create_core(struct synx_client *client,
 					*params->h_synx, 0);
 	if (IS_ERR_OR_NULL(map_entry)) {
 		rc = PTR_ERR(map_entry);
+		if (!synx_util_is_global_handle(*params->h_synx))
+			clear_bit(synx_util_global_idx(*params->h_synx),
+				  synx_dev->native->bitmap);
 		synx_util_put_object(synx_obj);
 		goto fail;
 	}
@@ -1241,8 +1244,6 @@ int synx_internal_merge(struct synx_session *session,
 		dprintk(SYNX_ERR,
 			"[sess :%llu] merge validation failed\n",
 			client->id);
-		rc = -SYNX_INVALID;
-
 		kfree(synx_obj);
 		goto fail;
 	}
@@ -1253,7 +1254,12 @@ int synx_internal_merge(struct synx_session *session,
 		dprintk(SYNX_ERR,
 		"[sess :%llu] error initializing merge handle\n",
 			client->id);
-		goto clean_up;
+		/* No array owns the deduplicated child references yet. */
+		for (i = 0; i < count; i++)
+			dma_fence_put(fences[i]);
+		kfree(fences);
+		kfree(synx_obj);
+		goto fail;
 	}
 
 	map_entry = synx_util_insert_to_map(synx_obj,
@@ -1261,12 +1267,10 @@ int synx_internal_merge(struct synx_session *session,
 	if (IS_ERR_OR_NULL(map_entry)) {
 		rc = PTR_ERR(map_entry);
 
-		/*
-		 * dma fence put will take care of removing the references taken
-		 * on child fences
-		 */
-		dma_fence_put(synx_obj->fence);
-		kfree(synx_obj);
+		if (!synx_util_is_global_handle(*params->h_merged_obj))
+			clear_bit(synx_util_global_idx(*params->h_merged_obj),
+				  synx_dev->native->bitmap);
+		synx_util_put_object(synx_obj);
 		goto fail;
 	}
 
@@ -1284,13 +1288,13 @@ int synx_internal_merge(struct synx_session *session,
 		goto clean_up;
 	}
 
-	h_child_list = kzalloc(count*4, GFP_KERNEL);
+	h_child_list = kcalloc(count, sizeof(*h_child_list), GFP_KERNEL);
 	if (IS_ERR_OR_NULL(h_child_list)) {
 		rc = -SYNX_NOMEM;
 		goto clear;
 	}
 
-	h_child_idx_list = kzalloc(count*4, GFP_KERNEL);
+	h_child_idx_list = kcalloc(count, sizeof(*h_child_idx_list), GFP_KERNEL);
 	if (IS_ERR_OR_NULL(h_child_idx_list)) {
 		kfree(h_child_list);
 		rc = -SYNX_NOMEM;
@@ -1328,11 +1332,12 @@ int synx_internal_merge(struct synx_session *session,
 					dprintk(SYNX_ERR,
 						"[sess :%llu] invalid child handle %u\n",
 						client->id, h_child_list[i]);
+					synx_util_release_handle(synx_data_child);
 					continue;
 				}
 				mutex_lock(&synx_obj_child->obj_lock);
-				if (synx_obj->status == SYNX_STATE_ACTIVE)
-					rc = synx_native_signal_fence(synx_obj_child, status);
+				rc = synx_obj_child->status == SYNX_STATE_ACTIVE ?
+					synx_native_signal_fence(synx_obj_child, status) : SYNX_SUCCESS;
 				mutex_unlock(&synx_obj_child->obj_lock);
 				if (rc != SYNX_SUCCESS)
 					dprintk(SYNX_ERR, "h_synx %u failed with status %d\n", h_child_list[i], rc);
@@ -1360,19 +1365,7 @@ clear:
 	return rc;
 
 clean_up:
-	/*
-	 * if map_entry is not created the cleanup of child fences have to be
-	 * handled manually
-	 */
-	if (IS_ERR_OR_NULL(map_entry)) {
-		kfree(synx_obj);
-		synx_util_merge_error(client, params->h_synxs, count);
-		if (params->num_objs && params->num_objs <= count)
-			kfree(fences);
-
-	} else {
-		synx_util_release_map_entry(map_entry);
-	}
+	synx_util_release_map_entry(map_entry);
 fail:
 	synx_put_client(client);
 	return rc;
