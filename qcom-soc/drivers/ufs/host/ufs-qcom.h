@@ -622,6 +622,8 @@ struct ufs_qcom_host {
 	wait_queue_head_t cqhp_wait;
 	bool sysfs_ready;
 	bool bus_sysfs_ready;
+	bool irq_hint_set;
+	bool panic_registered;
 };
 
 enum ufs_qcom_res {

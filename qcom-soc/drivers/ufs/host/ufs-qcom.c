@@ -1645,8 +1645,12 @@ static void ufs_qcom_set_affinity_hint(struct ufs_hba *hba, bool prime)
 
 	irq_modify_status(hba->irq, clear, set);
 	ret = irq_set_affinity_hint(hba->irq, affinity_mask);
-	if (ret < 0)
+	if (ret < 0) {
+		irq_modify_status(hba->irq, IRQ_NO_BALANCING, 0);
 		dev_err(host->hba->dev, "prime=%d, err=%d\n", prime, ret);
+	} else {
+		WRITE_ONCE(host->irq_hint_set, true);
+	}
 }
 
 static void ufs_qcom_set_esi_affinity_hint(struct ufs_hba *hba)
@@ -3557,6 +3561,28 @@ static void ufs_qcom_get_device_id(struct ufs_qcom_host *host)
 	}
 }
 
+static void ufs_qcom_destroy_ipc_log(void *data)
+{
+	struct ufs_qcom_host *host = data;
+
+	ipc_log_context_destroy(host->ufs_ipc_log_ctx);
+	host->ufs_ipc_log_ctx = NULL;
+}
+
+static void ufs_qcom_init_ipc_log(struct ufs_qcom_host *host)
+{
+	struct device *dev = host->hba->dev;
+	const char *name = dev_name(dev);
+
+	if (dev->of_node && of_alias_get_id(dev->of_node, "ufshc") == 1)
+		name = "ufs-qcom";
+
+	host->ufs_ipc_log_ctx = ipc_log_context_create(UFS_QCOM_MAX_LOG_SZ, name, 0);
+	if (!host->ufs_ipc_log_ctx ||
+	    devm_add_action_or_reset(dev, ufs_qcom_destroy_ipc_log, host))
+		dev_warn(dev, "UFS IPC logging unavailable\n");
+}
+
 /**
  * ufs_qcom_init - bind phy with controller
  * @hba: host controller instance
@@ -3572,7 +3598,6 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	int err;
 	struct device *dev = hba->dev;
 	struct ufs_qcom_host *host;
-	struct ufs_qcom_thermal *ut;
 	struct ufs_clk_info *clki;
 
 	host = devm_kzalloc(dev, sizeof(*host), GFP_KERNEL);
@@ -3583,7 +3608,6 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	host->hba = hba;
 	init_waitqueue_head(&host->cqhp_wait);
 	ufshcd_set_variant(hba, host);
-	ut = &host->uqt;
 #if defined(CONFIG_UFS_DBG)
 	host->dbg_en = true;
 #endif
@@ -3751,45 +3775,12 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 		dev_warn(dev, "%s: failed to configure the testbus %d\n",
 				__func__, err);
 
+	ufs_qcom_init_ipc_log(host);
 	ufs_qcom_populate_cluster_info(hba);
 	ufs_qcom_storage_boost_param_init(hba);
 	ufs_qcom_qos_init(hba);
 	ufs_qcom_parse_irq_affinity(hba);
 	ufs_qcom_ber_mon_init(hba);
-
-	ut->tcd = devm_thermal_of_cooling_device_register(dev,
-							  0,
-							  "ufs",
-							  dev,
-							  &ufs_thermal_ops);
-	if (IS_ERR(ut->tcd))
-		dev_warn(dev, "Thermal mitigation registration failed.\n");
-	else
-		host->uqt.curr_state = UFS_QCOM_LVL_NO_THERM;
-
-
-	host->ufs_ipc_log_ctx = ipc_log_context_create(UFS_QCOM_MAX_LOG_SZ,
-							"ufs-qcom", 0);
-	if (!host->ufs_ipc_log_ctx)
-		dev_warn(dev, "IPC Log init - failed\n");
-
-	/* register minidump */
-	if (msm_minidump_enabled()) {
-		ufs_qcom_register_minidump((uintptr_t)host,
-					sizeof(struct ufs_qcom_host), "UFS_QHOST", 0);
-		ufs_qcom_register_minidump((uintptr_t)hba,
-					sizeof(struct ufs_hba), "UFS_HBA", 0);
-		ufs_qcom_register_minidump((uintptr_t)hba->host,
-					sizeof(struct Scsi_Host), "UFS_SHOST", 0);
-
-		/* Register Panic handler to dump more information in case of kernel panic */
-		host->ufs_qcom_panic_nb.notifier_call = ufs_qcom_panic_handler;
-		host->ufs_qcom_panic_nb.priority = INT_MAX - 1;
-		err = atomic_notifier_chain_register(&panic_notifier_list,
-				&host->ufs_qcom_panic_nb);
-		if (err)
-			dev_err(host->hba->dev, "Fail to register UFS panic notifier\n");
-	}
 
 	#ifdef CONFIG_OPLUS_UFS_DRIVER
 	ufs_init_oplus_dbg(hba);
@@ -3814,6 +3805,12 @@ out_variant_clear:
 static void ufs_qcom_exit(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+
+	ufs_qcom_update_monitor(host, UFS_MONITOR_PAUSE);
+	if (READ_ONCE(host->irq_hint_set)) {
+		irq_set_affinity_hint(hba->irq, NULL);
+		irq_modify_status(hba->irq, IRQ_NO_BALANCING, 0);
+	}
 
 	ufs_qcom_disable_lane_clks(host);
 	ufs_qcom_phy_power_off(hba);
@@ -6168,6 +6165,30 @@ static int ufs_qcom_probe(struct platform_device *pdev)
 	host->sysfs_ready = !ufs_qcom_init_sysfs(hba);
 	host->bus_sysfs_ready = !ufs_qcom_init_bus_vote_sysfs(host);
 
+	host->uqt.tcd = thermal_of_cooling_device_register(np, 0, "ufs", dev, &ufs_thermal_ops);
+	if (IS_ERR(host->uqt.tcd))
+		dev_warn(dev, "Thermal mitigation unavailable: %ld\n", PTR_ERR(host->uqt.tcd));
+
+	/* register minidump */
+	if (msm_minidump_enabled()) {
+		ufs_qcom_register_minidump((uintptr_t)host,
+					sizeof(struct ufs_qcom_host), "UFS_QHOST", 0);
+		ufs_qcom_register_minidump((uintptr_t)hba,
+					sizeof(struct ufs_hba), "UFS_HBA", 0);
+		ufs_qcom_register_minidump((uintptr_t)hba->host,
+					sizeof(struct Scsi_Host), "UFS_SHOST", 0);
+
+		/* Register Panic handler to dump more information in case of kernel panic */
+		host->ufs_qcom_panic_nb.notifier_call = ufs_qcom_panic_handler;
+		host->ufs_qcom_panic_nb.priority = INT_MAX - 1;
+		err = atomic_notifier_chain_register(&panic_notifier_list,
+				&host->ufs_qcom_panic_nb);
+		if (err)
+			dev_err(dev, "Failed to register UFS panic notifier: %d\n", err);
+		else
+			host->panic_registered = true;
+	}
+
 	err = ufs_qcom_register_hooks(hba);
 	if (err)
 		dev_warn(dev, "UFS trace hooks unavailable: %d\n", err);
@@ -6193,7 +6214,9 @@ static void ufs_qcom_remove(struct platform_device *pdev)
 	ufs_remove_oplus_dbg();
 	#endif
 
-	if (msm_minidump_enabled())
+	if (!IS_ERR_OR_NULL(host->uqt.tcd))
+		thermal_cooling_device_unregister(host->uqt.tcd);
+	if (host->panic_registered)
 		atomic_notifier_chain_unregister(&panic_notifier_list,
 				&host->ufs_qcom_panic_nb);
 
