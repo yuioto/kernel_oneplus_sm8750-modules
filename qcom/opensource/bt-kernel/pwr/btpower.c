@@ -3178,7 +3178,7 @@ driver_err:
 int bt_aop_send_msg(struct platform_pwr_data *plat_priv, char *mbox_msg)
 {
 	int ret = 0;
-	ret = qmp_send(plat_priv->qmp, mbox_msg, BTPOWER_MBOX_MSG_MAX_LEN);
+	ret = qmp_send(plat_priv->qmp, "%s", mbox_msg);
 	if (ret < 0)
 		pr_err("Failed to send AOP qmp  xmsg: %s\n", mbox_msg);
 	else
@@ -3239,12 +3239,14 @@ static int btpower_aop_set_vreg_param(struct platform_pwr_data *pdata,
 	if (param > BTPOWER_VREG_ENABLE || seq > BTPOWER_TCS_ALL_SEQ || !vreg_name)
 		return -EINVAL;
 
-	snprintf(mbox_msg, BTPOWER_MBOX_MSG_MAX_LEN,
-		 "{class: wlan_pdc, res: %s.%s, %s: %d}", vreg_name,
-		 vreg_param_str[param], tcs_seq_str[seq], val);
+	ret = snprintf(mbox_msg, sizeof(mbox_msg),
+		       "{class: wlan_pdc, res: %s.%s, %s: %d}", vreg_name,
+		       vreg_param_str[param], tcs_seq_str[seq], val);
+	if (ret < 0 || ret >= sizeof(mbox_msg))
+		return -EMSGSIZE;
 
 	pr_info("%s: sending AOP Mbox msg: %s\n", __func__, mbox_msg);
-	ret = qmp_send(pdata->qmp, mbox_msg, BTPOWER_MBOX_MSG_MAX_LEN);
+	ret = qmp_send(pdata->qmp, "%s", mbox_msg);
 	if (ret < 0)
 		pr_err("%s:Failed to send AOP mbox msg(%s), err(%d)\n",
 					__func__, mbox_msg, ret);

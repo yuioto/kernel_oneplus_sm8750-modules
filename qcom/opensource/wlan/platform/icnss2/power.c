@@ -1036,7 +1036,7 @@ static int icnss_aop_set_vreg_param(struct icnss_priv *priv,
 				    enum icnss_tcs_seq seq, int val)
 {
 	struct qmp_pkt pkt;
-	char mbox_msg[ICNSS_MBOX_MSG_MAX_LEN];
+	char mbox_msg[ICNSS_MBOX_MSG_MAX_LEN] = {};
 	static const char * const vreg_param_str[] = {"v", "m", "e"};
 	static const char *const tcs_seq_str[] = {"upval", "dwnval", "enable"};
 	int ret = 0;
@@ -1044,12 +1044,14 @@ static int icnss_aop_set_vreg_param(struct icnss_priv *priv,
 	if (param > ICNSS_VREG_ENABLE || seq > ICNSS_TCS_ALL_SEQ || !vreg_name)
 		return -EINVAL;
 
-	snprintf(mbox_msg, ICNSS_MBOX_MSG_MAX_LEN,
-		 "{class: wlan_pdc, res: %s.%s, %s: %d}", vreg_name,
-		 vreg_param_str[param], tcs_seq_str[seq], val);
+	ret = snprintf(mbox_msg, sizeof(mbox_msg),
+		       "{class: wlan_pdc, res: %s.%s, %s: %d}", vreg_name,
+		       vreg_param_str[param], tcs_seq_str[seq], val);
+	if (ret < 0 || ret >= sizeof(mbox_msg))
+		return -EMSGSIZE;
 	if (priv->use_direct_qmp) {
 		icnss_pr_dbg("Sending AOP QMP msg: %s\n", mbox_msg);
-		ret = qmp_send(priv->qmp, mbox_msg, ICNSS_MBOX_MSG_MAX_LEN);
+		ret = qmp_send(priv->qmp, "%s", mbox_msg);
 		if (ret < 0)
 			icnss_pr_err("Failed to send AOP QMP msg: %s\n", mbox_msg);
 		else
@@ -1081,7 +1083,6 @@ int icnss_aop_pdc_reconfig(struct icnss_priv *priv)
 {
 	u32 i;
 	int ret;
-	char *mbox_msg;
 	struct qmp_pkt pkt;
 
 	if (priv->pdc_init_table_len <= 0 || !priv->pdc_init_table)
@@ -1090,11 +1091,13 @@ int icnss_aop_pdc_reconfig(struct icnss_priv *priv)
 	icnss_pr_dbg("Setting PDC defaults for device ID: (0x%lx)\n",
 		     priv->device_id);
 	for (i = 0; i < priv->pdc_init_table_len; i++) {
-		mbox_msg = (char *)priv->pdc_init_table[i];
+		char mbox_msg[ICNSS_MBOX_MSG_MAX_LEN] = {};
+
+		if (strscpy(mbox_msg, priv->pdc_init_table[i], sizeof(mbox_msg)) < 0)
+			return -EMSGSIZE;
 		if (priv->use_direct_qmp) {
 			icnss_pr_dbg("Sending AOP QMP msg: %s\n", mbox_msg);
-			ret = qmp_send(priv->qmp, mbox_msg,
-				       ICNSS_MBOX_MSG_MAX_LEN);
+			ret = qmp_send(priv->qmp, "%s", mbox_msg);
 			if (ret < 0)
 				icnss_pr_err("Failed to send AOP QMP msg: %s\n",
 					     mbox_msg);
@@ -1112,6 +1115,8 @@ int icnss_aop_pdc_reconfig(struct icnss_priv *priv)
 			else
 				ret = 0;
 		}
+		if (ret < 0)
+			break;
 	}
 	return ret;
 }

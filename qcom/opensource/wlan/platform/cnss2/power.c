@@ -1583,66 +1583,32 @@ int cnss_power_on_device(struct cnss_plat_data *plat_priv, bool reset)
 
 static int cnss_aop_update_mode(struct cnss_plat_data *plat_priv)
 {
-	struct device *dev = &plat_priv->plat_dev->dev;
-	u32 i;
-	int ret = 0;
+	struct device_node *np = plat_priv->plat_dev->dev.of_node;
+	const char *prop = "qcom,pdc_mode_vote_table";
+	const char *msg;
+	int count, i, ret;
 
-	cnss_pr_dbg("Reading PDC Mode Vote table\n");
+	count = of_property_count_strings(np, prop);
+	if (count <= 0)
+		return count;
 
-	/* common DT Entries */
-	plat_priv->pdc_mode_vote_table_len =
-				of_property_count_strings(dev->of_node,
-							  "qcom,pdc_mode_vote_table");
-	if (plat_priv->pdc_mode_vote_table_len > 0) {
-		plat_priv->pdc_mode_vote_table =
-			kcalloc(plat_priv->pdc_mode_vote_table_len,
-				sizeof(char *), GFP_KERNEL);
-		if (plat_priv->pdc_mode_vote_table) {
-			ret = of_property_read_string_array(dev->of_node,
-							    "qcom,pdc_mode_vote_table",
-							    plat_priv->pdc_mode_vote_table,
-							    plat_priv->pdc_mode_vote_table_len);
-			if (ret < 0) {
-				cnss_pr_err("Failed to get PDC Mode Vote Table\n");
-				goto out;
-			}
-		} else {
-			cnss_pr_err("Failed to alloc PDC Mode Vote Table mem\n");
-			ret = -1;
-			goto out;
-		}
-	} else {
-		cnss_pr_dbg("PDC Mode Vote Table not configured\n");
-		ret = -1;
-		goto out;
-	}
+	for (i = 0; i < count; i++) {
+		char buf[CNSS_MBOX_MSG_MAX_LEN];
 
-	cnss_pr_dbg("Updating PDC mode votes \n");
-
-	for (i = 0; i < plat_priv->pdc_mode_vote_table_len; i++) {
-		char buf[CNSS_MBOX_MSG_MAX_LEN] = {0x00};
-
-		if (strlen(plat_priv->pdc_mode_vote_table[i]) >
-		    CNSS_MBOX_MSG_MAX_LEN) {
-			cnss_pr_err("msg too long: %s\n",
-				    plat_priv->pdc_mode_vote_table[i]);
-			continue;
-		}
-
-		snprintf(buf, CNSS_MBOX_MSG_MAX_LEN,
-			 plat_priv->pdc_mode_vote_table[i]);
+		ret = of_property_read_string_index(np, prop, i, &msg);
+		if (ret)
+			return ret;
+		if (strscpy(buf, msg, sizeof(buf)) < 0)
+			return -EMSGSIZE;
 
 		ret = cnss_aop_send_msg(plat_priv, buf);
 		if (ret < 0) {
 			cnss_pr_err("Failed to send QMP message for line %d\n", i);
-			break;
+			return ret;
 		}
 	}
 
-	cnss_pr_dbg("Successfully updated regulator modes\n");
-
-out:
-	return ret;
+	return 0;
 }
 
 static void cnss_power_off_device_host(struct cnss_plat_data *plat_priv)
@@ -1874,23 +1840,22 @@ static int
 cnss_mbox_send_msg(struct cnss_plat_data *plat_priv, char *mbox_msg)
 {
 	struct qmp_pkt pkt;
-	int mbox_msg_size;
+	char data[CNSS_MBOX_MSG_MAX_LEN] = {};
+	ssize_t len;
 	int ret = 0;
 
 	if (!plat_priv->mbox_chan)
 		return -ENODEV;
 
-	/* 4 bytes aligment is MUST */
-	mbox_msg_size = ((strlen(mbox_msg) + 1) + 0x3) & ~0x3;
+	len = strscpy(data, mbox_msg, sizeof(data));
+	if (len < 0)
+		return -EMSGSIZE;
 
-	if (mbox_msg_size > CNSS_MBOX_MSG_MAX_LEN) {
-		cnss_pr_err("message length greater than max length\n");
-		return -EINVAL;
-	}
+	cnss_pr_dbg("Sending AOP Mbox msg: %s\n", data);
 
-	cnss_pr_dbg("Sending AOP Mbox msg: %s\n", mbox_msg);
-	pkt.size = mbox_msg_size;
-	pkt.data = mbox_msg;
+	pkt.size = ALIGN(len + 1, 4);
+	pkt.data = data;
+
 	ret = mbox_send_message(plat_priv->mbox_chan, &pkt);
 	if (ret < 0)
 		cnss_pr_err("Failed to send AOP mbox msg: %s\n", mbox_msg);
@@ -1972,7 +1937,7 @@ cnss_qmp_send_msg(struct cnss_plat_data *plat_priv, char *mbox_msg)
 		return -ENODEV;
 
 	cnss_pr_dbg("Sending AOP QMP msg: %s\n", mbox_msg);
-	ret = qmp_send(plat_priv->qmp, mbox_msg, CNSS_MBOX_MSG_MAX_LEN);
+	ret = qmp_send(plat_priv->qmp, "%s", mbox_msg);
 	if (ret)
 		cnss_pr_err("Failed to send AOP QMP msg: %d[%s]\n", ret, mbox_msg);
 
@@ -2068,17 +2033,21 @@ static int cnss_aop_pdc_disable_cx(struct cnss_plat_data *plat_priv)
 		cnss_pr_info("Disabling PDC control of WLAN CX on device: %d\n",
 			     plat_priv->device_id);
 
-		snprintf(pdc_mode, CNSS_MBOX_MSG_MAX_LEN,
-			 "{class: wlan_pdc, ss: bb, res: %s.m, enable: 0}",
-			 cx_reg_name);
+		ret = snprintf(pdc_mode, sizeof(pdc_mode),
+			       "{class: wlan_pdc, ss: bb, res: %s.m, enable: 0}",
+			       cx_reg_name);
+		if (ret < 0 || ret >= sizeof(pdc_mode))
+			return -EMSGSIZE;
 		cnss_pr_vdbg("PDC command: %s\n", pdc_mode);
 		ret = cnss_aop_send_msg(plat_priv, pdc_mode);
 		if (ret < 0)
 			return ret;
 
-		snprintf(pdc_voltage, CNSS_MBOX_MSG_MAX_LEN,
-			 "{class: wlan_pdc, ss: bb, res: %s.v, enable: 0}",
-			 cx_reg_name);
+		ret = snprintf(pdc_voltage, sizeof(pdc_voltage),
+			       "{class: wlan_pdc, ss: bb, res: %s.v, enable: 0}",
+			       cx_reg_name);
+		if (ret < 0 || ret >= sizeof(pdc_voltage))
+			return -EMSGSIZE;
 		cnss_pr_vdbg("PDC command: %s\n", pdc_voltage);
 		ret = cnss_aop_send_msg(plat_priv, pdc_voltage);
 		if (ret < 0)
@@ -2118,12 +2087,8 @@ int cnss_aop_pdc_reconfig(struct cnss_plat_data *plat_priv)
 	for (i = 0; i < plat_priv->pdc_init_table_len; i++) {
 		char buf[CNSS_MBOX_MSG_MAX_LEN] = {0x00};
 
-		if (strlen(plat_priv->pdc_init_table[i]) > CNSS_MBOX_MSG_MAX_LEN) {
-			cnss_pr_err("msg too long: %s\n", plat_priv->pdc_init_table[i]);
-			continue;
-		}
-
-		snprintf(buf, CNSS_MBOX_MSG_MAX_LEN, plat_priv->pdc_init_table[i]);
+		if (strscpy(buf, plat_priv->pdc_init_table[i], sizeof(buf)) < 0)
+			return -EMSGSIZE;
 		ret = cnss_aop_send_msg(plat_priv, buf);
 		if (ret < 0)
 			break;
@@ -2163,6 +2128,7 @@ static int cnss_aop_set_vreg_param(struct cnss_plat_data *plat_priv,
 				   int val)
 {
 	char msg[CNSS_MBOX_MSG_MAX_LEN];
+	int len;
 	static const char * const aop_vreg_param_str[] = {
 		[CNSS_VREG_VOLTAGE] = "v", [CNSS_VREG_MODE] = "m",
 		[CNSS_VREG_ENABLE] = "e",};
@@ -2174,11 +2140,13 @@ static int cnss_aop_set_vreg_param(struct cnss_plat_data *plat_priv,
 	    !vreg_name)
 		return -EINVAL;
 
-	snprintf(msg, CNSS_MBOX_MSG_MAX_LEN,
-		 "{class: wlan_pdc, ss: %s, res: %s.%s, %s: %d}",
-		 cnss_aop_pdc_name_str(plat_priv, vreg_name),
-		 vreg_name, aop_vreg_param_str[param],
-		 aop_tcs_seq_str[seq_param], val);
+	len = snprintf(msg, sizeof(msg),
+		       "{class: wlan_pdc, ss: %s, res: %s.%s, %s: %d}",
+		       cnss_aop_pdc_name_str(plat_priv, vreg_name),
+		       vreg_name, aop_vreg_param_str[param],
+		       aop_tcs_seq_str[seq_param], val);
+	if (len < 0 || len >= sizeof(msg))
+		return -EMSGSIZE;
 
 	return cnss_aop_send_msg(plat_priv, msg);
 }
