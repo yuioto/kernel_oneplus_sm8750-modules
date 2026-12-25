@@ -32,7 +32,7 @@ bool sde_cesta_is_enabled(u32 cesta_index)
 	if (cesta_index >= MAX_CESTA_COUNT)
 		return false;
 
-	return cesta_list[cesta_index] ? true : false;
+	return !!smp_load_acquire(&cesta_list[cesta_index]);
 }
 
 struct sde_power_handle *sde_cesta_get_phandle(u32 cesta_index)
@@ -929,6 +929,10 @@ int sde_cesta_resource_enable(u32 cesta_index)
 		ret = sde_cesta_sw_client_update(cesta_index, &sw_data, sw_update_flag);
 		if (ret) {
 			SDE_ERROR_CESTA("AOSS/BW sw-client voting failed, ret:%d", ret);
+			sw_data.data.bw_ib = 0;
+			sde_cesta_sw_client_update(cesta_index, &sw_data,
+						  SDE_CESTA_SW_CLIENT_BW_UPDATE);
+			msm_dss_enable_clk(mp->clk_config, mp->num_clk, false);
 			return ret;
 		}
 	}
@@ -1011,7 +1015,7 @@ static const struct file_operations debugfs_status_fops = {
 static void _sde_cesta_init_debugfs(struct sde_cesta *cesta, char *name)
 {
 	cesta->debugfs_root = debugfs_create_dir(name, NULL);
-	if (!cesta->debugfs_root)
+	if (IS_ERR_OR_NULL(cesta->debugfs_root))
 		return;
 
 	debugfs_create_file("status", 0400, cesta->debugfs_root, cesta, &debugfs_status_fops);
@@ -1037,6 +1041,14 @@ static int sde_cesta_get_io_resources(struct msm_io_res *io_res, void *data)
 	}
 
 	return 0;
+}
+
+static void sde_cesta_reset_debug_bases(void *unused)
+{
+	sde_crm_client_base = NULL;
+	sde_crmb_base = NULL;
+	sde_crmb_pt_base = NULL;
+	sde_crmc_base = NULL;
 }
 
 static void sde_cesta_vcd0_crmbw(struct sde_cesta *cesta)
@@ -1084,10 +1096,17 @@ int sde_cesta_bind(struct device *dev, struct device *master, void *data)
 			cesta->disp_cc_io.len, msm_get_phys_addr(pdev, "disp_cc"), SDE_DBG_RSC);
 
 	if (get_eng_version() == FACTORY || get_eng_version() == AGING || get_eng_version() == HIGH_TEMP_AGING) {
-		sde_crm_client_base = ioremap(0x0AF21000, 0x51e0);
-		sde_crmb_base = ioremap(0x0AF27000, 0x84);
-		sde_crmb_pt_base = ioremap(0x0AF27400, 0x8c);
-		sde_crmc_base = ioremap(0x0AF27800, 0x400);
+		sde_crm_client_base = devm_ioremap(dev, 0x0AF21000, 0x51e0);
+		sde_crmb_base = devm_ioremap(dev, 0x0AF27000, 0x84);
+		sde_crmb_pt_base = devm_ioremap(dev, 0x0AF27400, 0x8c);
+		sde_crmc_base = devm_ioremap(dev, 0x0AF27800, 0x400);
+
+		if (!sde_crm_client_base || !sde_crmb_base || !sde_crmb_pt_base || !sde_crmc_base) {
+			sde_cesta_reset_debug_bases(NULL);
+			return -ENOMEM;
+		}
+		if (devm_add_action_or_reset(dev, sde_cesta_reset_debug_bases, NULL))
+			return -ENOMEM;
 
 		sde_dbg_reg_register_base("sde_crm_client_base", sde_crm_client_base, 0x51e0, 0x0AF21000, SDE_DBG_RSC);
 		sde_dbg_reg_register_base("sde_crmb_base", sde_crmb_base, 0x84, 0x0AF27000, SDE_DBG_RSC);
@@ -1103,12 +1122,9 @@ int sde_cesta_bind(struct device *dev, struct device *master, void *data)
 			cesta->scc_io[i].len, msm_get_phys_addr(pdev, blk_name), SDE_DBG_RSC);
 	}
 
-	msm_register_vm_event(master, dev, &vm_event_ops, (void *)cesta);
-
-	if (get_eng_version() == FACTORY || get_eng_version() == AGING || get_eng_version() == HIGH_TEMP_AGING) {
+	if (sde_crmb_base)
 		sde_cesta_vcd0_crmbw(cesta);
-	}
-	return 0;
+	return msm_register_vm_event(master, dev, &vm_event_ops, cesta);
 }
 
 void sde_cesta_unbind(struct device *dev, struct device *master, void *data)
@@ -1142,6 +1158,11 @@ static void sde_cesta_deinit(struct platform_device *pdev, struct sde_cesta *ces
 	if (!cesta)
 		return;
 
+	for (i = 0; i < MAX_CESTA_COUNT; i++)
+		cmpxchg(&cesta_list[i], cesta, NULL);
+	platform_set_drvdata(pdev, NULL);
+	debugfs_remove_recursive(cesta->debugfs_root);
+
 	for (i = 0; i < cesta->scc_count; i++) {
 		if (cesta->bus_hdl[i])
 			icc_put(cesta->bus_hdl[i]);
@@ -1152,15 +1173,16 @@ static void sde_cesta_deinit(struct platform_device *pdev, struct sde_cesta *ces
 	if (cesta->sw_client_bus_hdl)
 		icc_put(cesta->sw_client_bus_hdl);
 
-	if (cesta->sw_fs_enabled) {
-		if (cesta->pd_fs)
+	if (cesta->pd_fs) {
+		if (cesta->sw_fs_enabled)
 			pm_runtime_put_sync(cesta->pd_fs);
-		else if (cesta->fs)
-			regulator_disable(cesta->fs);
+		pm_runtime_disable(cesta->pd_fs);
+	} else if (cesta->fs) {
+		regulator_disable(cesta->fs);
 	}
 
-	if (cesta->pd_fs)
-		dev_pm_domain_detach(cesta->pd_fs, false);
+	if (cesta->disp_cc_io.base)
+		msm_dss_iounmap(&cesta->disp_cc_io);
 
 	if (cesta->rscc_io.base)
 		msm_dss_iounmap(&cesta->rscc_io);
@@ -1179,7 +1201,8 @@ static void sde_cesta_deinit(struct platform_device *pdev, struct sde_cesta *ces
 static int sde_cesta_probe(struct platform_device *pdev)
 {
 	struct sde_cesta *cesta;
-	int ret, i, index;
+	int ret, i;
+	u32 index;
 	struct icc_path *path;
 	char name[MAX_CESTA_CLIENT_NAME_LEN];
 	struct clk *xo_clk;
@@ -1189,7 +1212,6 @@ static int sde_cesta_probe(struct platform_device *pdev)
 	if (!cesta)
 		return -ENOMEM;
 
-	platform_set_drvdata(pdev, cesta);
 	cesta->dev = &pdev->dev;
 
 	ret = of_property_read_u32(pdev->dev.of_node, "cell-index", &index);
@@ -1205,7 +1227,7 @@ static int sde_cesta_probe(struct platform_device *pdev)
 	ret = sde_power_resource_init(pdev, &cesta->phandle);
 	if (ret) {
 		SDE_ERROR_CESTA("power resource init failed, ret:%d\n", ret);
-		goto fail;
+		return ret;
 	}
 
 	ret = msm_dss_ioremap_byname(pdev, &cesta->rscc_io, "rscc");
@@ -1231,14 +1253,12 @@ static int sde_cesta_probe(struct platform_device *pdev)
 		char blk_name[32];
 
 		snprintf(blk_name, sizeof(blk_name), "scc_%u", i);
+		if (!platform_get_resource_byname(pdev, IORESOURCE_MEM, blk_name))
+			continue;
 		ret = msm_dss_ioremap_byname(pdev, &cesta->scc_io[cesta->scc_count], blk_name);
-		if (ret) {
-			SDE_DEBUG_CESTA("scc_%u io data mapping failed, ret:%d\n", i, ret);
-			ret = 0;
-		} else {
-			cesta->scc_index[cesta->scc_count] = i;
-			cesta->scc_count++;
-		}
+		if (ret)
+			goto fail;
+		cesta->scc_index[cesta->scc_count++] = i;
 	}
 
 	for (i = 0; i < cesta->scc_count; i++) {
@@ -1254,16 +1274,16 @@ static int sde_cesta_probe(struct platform_device *pdev)
 
 		path = of_icc_get(&pdev->dev, bus_name);
 		if (IS_ERR_OR_NULL(path)) {
-			SDE_ERROR_CESTA("of_icc_get failed for %s, ret:%ld\n",
-					bus_name, PTR_ERR(path));
+			ret = path ? PTR_ERR(path) : -ENODEV;
+			dev_err_probe(dev, ret, "cannot get interconnect %s\n", bus_name);
 			goto fail;
 		}
 		cesta->bus_hdl[i] = path;
 
 		path = of_icc_get(&pdev->dev, bus_name);
 		if (IS_ERR_OR_NULL(path)) {
-			SDE_ERROR_CESTA("of_icc_get for idle failed for %s, ret:%ld\n",
-					bus_name, PTR_ERR(path));
+			ret = path ? PTR_ERR(path) : -ENODEV;
+			dev_err_probe(dev, ret, "cannot get interconnect %s\n", bus_name);
 			goto fail;
 		}
 		cesta->bus_hdl_idle[i] = path;
@@ -1280,15 +1300,15 @@ static int sde_cesta_probe(struct platform_device *pdev)
 
 	path = of_icc_get(&pdev->dev, DATA_BUS_SW_CLIENT_0_NAME);
 	if (IS_ERR_OR_NULL(path)) {
-		SDE_ERROR_CESTA("of_icc_get failed for %s, ret:%ld\n",
-					DATA_BUS_SW_CLIENT_0_NAME, PTR_ERR(path));
+		ret = path ? PTR_ERR(path) : -ENODEV;
+		dev_err_probe(dev, ret, "cannot get interconnect %s\n", DATA_BUS_SW_CLIENT_0_NAME);
 		goto fail;
 	}
 	cesta->sw_client_bus_hdl = path;
 
 	cesta->crm_dev = crm_get_device("disp_crm");
 	if (IS_ERR_OR_NULL(cesta->crm_dev)) {
-		SDE_ERROR_CESTA("get crm_dev failed:%ld\n", PTR_ERR(cesta->crm_dev));
+		ret = dev_err_probe(dev, -EPROBE_DEFER, "waiting for display CRM\n");
 		cesta->crm_dev = NULL;
 		goto fail;
 	}
@@ -1299,19 +1319,20 @@ static int sde_cesta_probe(struct platform_device *pdev)
 		cesta->fs = NULL;
 	} else {
 		cesta->fs = devm_regulator_get(&pdev->dev, "vdd");
-		if (IS_ERR_OR_NULL(cesta->fs)) {
-			SDE_ERROR_CESTA("regulator get failed, ret:%d\n", ret);
+		if (IS_ERR(cesta->fs)) {
+			ret = dev_err_probe(dev, PTR_ERR(cesta->fs), "cannot get vdd\n");
 			cesta->fs = NULL;
+			goto fail;
 		}
-		cesta->pd_fs = NULL;
 	}
 
 	if (cesta->pd_fs)
-		ret = pm_runtime_get_sync(cesta->pd_fs);
-	else if (cesta->fs)
+		ret = pm_runtime_resume_and_get(cesta->pd_fs);
+	else
 		ret = regulator_enable(cesta->fs);
 	if (ret) {
-		SDE_ERROR_CESTA("regulator enabled failed, ret:%d\n", ret);
+		cesta->fs = NULL;
+		dev_err_probe(dev, ret, "cannot enable display supply\n");
 		goto fail;
 	}
 	cesta->sw_fs_enabled = true;
@@ -1319,22 +1340,27 @@ static int sde_cesta_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&cesta->client_list);
 	mutex_init(&cesta->client_lock);
 
-	cesta_list[index] = cesta;
-
 	xo_clk = devm_clk_get(dev, "xo");
 	if (IS_ERR(xo_clk)) {
-		SDE_ERROR_CESTA("failed to get xo clock");
+		ret = dev_err_probe(dev, PTR_ERR(xo_clk), "failed to get xo clock\n");
 		goto fail;
 	}
 	cesta->xo_freq = clk_get_rate(xo_clk);
+	if (!cesta->xo_freq) {
+		ret = -EINVAL;
+		goto fail;
+	}
 
 	sde_cesta_hw_init(cesta);
 	cesta->hw_ops.init(cesta);
+	if (cmpxchg(&cesta_list[index], NULL, cesta)) {
+		ret = -EBUSY;
+		goto fail;
+	}
+	platform_set_drvdata(pdev, cesta);
 
 	snprintf(name, MAX_CESTA_CLIENT_NAME_LEN, "%s%d", "sde_cesta_", index);
 	_sde_cesta_init_debugfs(cesta, name);
-
-	pr_info("sde cesta index:%d probed successfully\n", index);
 
 	ret = component_add(&pdev->dev, &sde_cesta_comp_ops);
 	if (ret) {
@@ -1354,9 +1380,8 @@ static void sde_cesta_remove(struct platform_device *pdev)
 {
 	struct sde_cesta *cesta = platform_get_drvdata(pdev);
 
+	component_del(&pdev->dev, &sde_cesta_comp_ops);
 	sde_cesta_deinit(pdev, cesta);
-
-	return;
 }
 
 static const struct of_device_id dt_match[] = {
