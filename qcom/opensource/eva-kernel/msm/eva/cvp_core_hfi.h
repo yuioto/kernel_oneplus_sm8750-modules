@@ -326,7 +326,7 @@ struct msm_cvp_inst *cvp_get_inst_from_id(struct msm_cvp_core *core,
 			stream_id, pkt_id, t_id, ktid); \
 		dprintk(CVP_INFO, \
 			"tracing_eva_frame_from_sw: AON_TIMESTAMP: %llu %s session_id = 0x%x "\
-			"stream_id = 0x%x packet_id = 0x%x transaction_id = 0x%x ktid = 0x%x\n",\
+			"stream_id = 0x%x packet_id = 0x%x transaction_id = 0x%x ktid = 0x%llx\n",\
 			aon_cycles, tag, sess_id, stream_id, pkt_id, t_id, ktid); \
 	} \
 })
@@ -351,7 +351,7 @@ struct msm_cvp_inst *cvp_get_inst_from_id(struct msm_cvp_core *core,
 			stream_id, pkt_id, t_id, ktid); \
 		dprintk(CVP_INFO,\
 			"tracing_eva_frame_from_sw: AON_TIMESTAMP: %llu %s session_id = 0x%x "\
-			"stream_id = 0x%x packet_id = 0x%x transaction_id = 0x%x ktid = 0x%x\n",\
+			"stream_id = 0x%x packet_id = 0x%x transaction_id = 0x%x ktid = 0x%llx\n",\
 			aon_cycles, tag, session_id, stream_id, pkt_id, t_id, ktid); \
 	} \
 })

@@ -142,7 +142,7 @@ static void put_inst_helper(struct kref *kref)
 void cvp_put_inst(struct msm_cvp_inst *inst)
 {
 	if (!inst || (kref_read(&inst->kref) < 1)) {
-		dprintk(CVP_ERR, "Invalid session %llx\n", inst);
+		dprintk(CVP_ERR, "Invalid session %p\n", inst);
 		WARN_ON(true);
 		return;
 	}
@@ -431,7 +431,7 @@ static void handle_session_init_done(enum hal_command_response cmd, void *data)
 	core = cvp_driver->cvp_core;
 	inst = cvp_get_inst(cvp_driver->cvp_core, response->session_id);
 	if (!inst) {
-		dprintk(CVP_WARN, "%s:Got a response for an inactive session %#x\n",
+		dprintk(CVP_WARN, "%s:Got a response for an inactive session %p\n",
 				__func__, response->session_id);
 		list_for_each_entry(inst, &core->instances, list) {
 			if (kref_get_unless_zero(&inst->kref)) {
@@ -772,7 +772,7 @@ static void handle_session_close(enum hal_command_response cmd, void *data)
 	core = cvp_driver->cvp_core;
 	inst = cvp_get_inst(cvp_driver->cvp_core, response->session_id);
 	if (!inst) {
-		dprintk(CVP_WARN, "%s: response for an inactive session %#x\n",
+		dprintk(CVP_WARN, "%s: response for an inactive session %p\n",
 				__func__, response->session_id);
 
 		list_for_each_entry_safe(inst, temp, &core->instances, list)
@@ -1343,7 +1343,7 @@ void msm_cvp_ssr_handler(struct work_struct *work)
 		mutex_lock(&core->lock);
 		list_for_each_entry_safe(inst, inst_temp, &core->instances, list) {
 			dprintk(CVP_WARN,
-				"Session to abort: inst %#x ref %x\n",
+				"Session to abort: inst %p ref %x\n",
 				inst, kref_read(&inst->kref));
 			if (inst != NULL) {
 				s = cvp_get_inst_validate(inst->core, inst);
@@ -1370,7 +1370,7 @@ void msm_cvp_ssr_handler(struct work_struct *work)
 		mutex_lock(&core->lock);
 		list_for_each_entry_safe(inst, inst_t, &core->instances, list) {
 			if (inst != NULL) {
-				dprintk(CVP_INFO, "Session to be taken for session error 0x%x\n",
+				dprintk(CVP_INFO, "Session to be taken for session error %p\n",
 					inst);
 				response.session_id = inst;
 				break;
@@ -1395,7 +1395,7 @@ void msm_cvp_ssr_handler(struct work_struct *work)
 		mutex_lock(&core->lock);
 		list_for_each_entry_safe(inst, inst_t,  &core->instances, list) {
 			if (inst != NULL) {
-				dprintk(CVP_INFO, "Session to be taken for session timeout 0x%x\n",
+				dprintk(CVP_INFO, "Session to be taken for session timeout %p\n",
 					inst);
 				handle_session_timeout(inst, false);
 				break;

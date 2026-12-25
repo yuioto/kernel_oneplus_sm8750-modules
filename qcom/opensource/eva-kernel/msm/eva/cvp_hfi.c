@@ -2348,7 +2348,7 @@ static int __hwfence_regs_map(struct iris_hfi_device *device)
 			device->res->reg_mappings.ipclite_size,
 			IOMMU_READ | IOMMU_WRITE);
 		if (rc) {
-			dprintk(CVP_ERR, "map ipclite fail %d %#x %#x %#x\n",
+			dprintk(CVP_ERR, "map ipclite fail %d %#llx %#llx %#x\n",
 				rc, device->res->reg_mappings.ipclite_iova,
 				device->res->reg_mappings.ipclite_phyaddr,
 				device->res->reg_mappings.ipclite_size);
@@ -2362,7 +2362,7 @@ static int __hwfence_regs_map(struct iris_hfi_device *device)
 			device->res->reg_mappings.hwmutex_size,
 			IOMMU_MMIO | IOMMU_READ | IOMMU_WRITE);
 		if (rc) {
-			dprintk(CVP_ERR, "map hwmutex fail %d %#x %#x %#x\n",
+			dprintk(CVP_ERR, "map hwmutex fail %d %#llx %#llx %#x\n",
 				rc, device->res->reg_mappings.hwmutex_iova,
 				device->res->reg_mappings.hwmutex_phyaddr,
 				device->res->reg_mappings.hwmutex_size);
@@ -2376,7 +2376,7 @@ static int __hwfence_regs_map(struct iris_hfi_device *device)
 			device->res->reg_mappings.aon_size,
 			IOMMU_MMIO | IOMMU_READ | IOMMU_WRITE);
 		if (rc) {
-			dprintk(CVP_ERR, "map aon fail %d %#x %#x %#x\n",
+			dprintk(CVP_ERR, "map aon fail %d %#llx %#llx %#x\n",
 				rc, device->res->reg_mappings.aon_iova,
 				device->res->reg_mappings.aon_phyaddr,
 				device->res->reg_mappings.aon_size);
@@ -2390,7 +2390,7 @@ static int __hwfence_regs_map(struct iris_hfi_device *device)
 			device->res->reg_mappings.timer_size,
 			IOMMU_MMIO | IOMMU_READ | IOMMU_WRITE);
 		if (rc) {
-			dprintk(CVP_ERR, "map timer fail %d %#x %#x %#x\n",
+			dprintk(CVP_ERR, "map timer fail %d %#llx %#llx %#x\n",
 				rc, device->res->reg_mappings.timer_iova,
 				device->res->reg_mappings.timer_phyaddr,
 				device->res->reg_mappings.timer_size);
@@ -3926,7 +3926,7 @@ static int __init_reset_clk(struct msm_cvp_platform_resources *res,
 			dprintk(CVP_ERR, "reset get exclusive fail %d\n", rc);
 			return rc;
 		}
-		dprintk(CVP_PWR, "reset_clk: name %s get exclusive rst %llx\n",
+		dprintk(CVP_PWR, "reset_clk: name %s get exclusive rst %p\n",
 				rst_set->reset_tbl[reset_index].name, rst);
 	} else if (rst_info->required_stage == CVP_ON_INIT) {
 		rst = devm_reset_control_get(&res->pdev->dev,
@@ -3936,7 +3936,7 @@ static int __init_reset_clk(struct msm_cvp_platform_resources *res,
 			dprintk(CVP_ERR, "reset get fail %d\n", rc);
 			return rc;
 		}
-		dprintk(CVP_PWR, "reset_clk: name %s get rst %llx\n",
+		dprintk(CVP_PWR, "reset_clk: name %s get rst %p\n",
 				rst_set->reset_tbl[reset_index].name, rst);
 	} else {
 		dprintk(CVP_ERR, "Invalid reset stage\n");

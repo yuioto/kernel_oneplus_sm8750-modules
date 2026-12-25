@@ -428,7 +428,7 @@ static int cvp_fence_proc(struct msm_cvp_inst *inst,
 			current->comm, __func__, rc,
 			pkt->session_id, pkt->client_data.data1);
 
-		dprintk(CVP_ERR, "pkt_type: 0x%x, frame_id: %llu, ktid: %llu\n",
+		dprintk(CVP_ERR, "pkt_type: 0x%x, frame_id: %u, ktid: %llu\n",
 			pkt->packet_type, pkt->client_data.transaction_id, ktid);
 
 		synx_state = SYNX_STATE_SIGNALED_CANCEL;
@@ -1085,10 +1085,8 @@ static int session_state_check_init(struct msm_cvp_inst *inst)
 
 static int cvp_fence_thread_start(struct msm_cvp_inst *inst)
 {
-	u32 tnum = 0;
 	u32 i = 0;
 	int rc = 0;
-	char tname[16];
 	struct task_struct *thread;
 	struct cvp_fence_queue *q;
 	struct cvp_session_queue *sq;
@@ -1107,11 +1105,12 @@ static int cvp_fence_thread_start(struct msm_cvp_inst *inst)
 			goto exit;
 		}
 
-		snprintf(tname, sizeof(tname), "fthread_%d", tnum++);
-		thread = kthread_run(cvp_fence_thread, inst, tname);
-		if (!thread) {
-			dprintk(CVP_ERR, "%s create %s fail", __func__, tname);
-			rc = -ECHILD;
+		thread = kthread_run(cvp_fence_thread, inst, "fthread_%u", i);
+		if (IS_ERR(thread)) {
+			rc = PTR_ERR(thread);
+			cvp_put_inst(inst);
+			dprintk(CVP_ERR, "%s create fthread_%u failed: %d\n",
+				__func__, i, rc);
 			goto exit;
 		}
 	}
@@ -1220,7 +1219,7 @@ int msm_cvp_session_start(struct msm_cvp_inst *inst,
 		goto stop_thread;
 	}
 
-	pr_info_ratelimited(CVP_PID_TAG "session %llx (%#x) started\n",
+	pr_info_ratelimited(CVP_PID_TAG "session %p (%#x) started\n",
 		current->pid, current->tgid, "sess", inst, inst->sess_id);
 	CVPKERNEL_ATRACE_END("msm_cvp_session_start");
 
@@ -1258,7 +1257,7 @@ int msm_cvp_session_flush_stop(struct msm_cvp_inst *inst)
 	spin_lock(&sq->lock);
 
 	if (sq->state == QUEUE_STOP) {
-		dprintk(CVP_WARN, "Session %llx (%#x) already stopped\n",
+		dprintk(CVP_WARN, "Session %p (%#x) already stopped\n",
 			inst, inst->sess_id);
 		spin_unlock(&sq->lock);
 		rc = 0;
@@ -1276,7 +1275,7 @@ int msm_cvp_session_flush_stop(struct msm_cvp_inst *inst)
 	rc = cvp_session_flush_all(inst);
 	if (rc) {
 		dprintk(CVP_ERR,
-			"%s: cannot flush session %llx (%#x) rc %d\n",
+			"%s: cannot flush session %p (%#x) rc %d\n",
 			__func__, inst, inst->sess_id, rc);
 		goto stop_thread;
 	}
@@ -1345,7 +1344,7 @@ int msm_cvp_session_stop(struct msm_cvp_inst *inst,
 
 	spin_lock(&sq->lock);
 	if (sq->state == QUEUE_STOP) {
-		dprintk(CVP_WARN, "Session %llx (%#x) already stopped\n",
+		dprintk(CVP_WARN, "Session %p (%#x) already stopped\n",
 			inst, inst->sess_id);
 		spin_unlock(&sq->lock);
 		rc = 0;
@@ -1806,7 +1805,7 @@ static int cvp_drain_fence_sched_list(struct msm_cvp_inst *inst)
 	wait_time = count * 1000;
 	wait_time *= inst->core->resources.msm_cvp_hw_rsp_timeout;
 
-	dprintk(CVP_SYNX, "%s: wait %d us for %d fence command\n",
+	dprintk(CVP_SYNX, "%s: wait %lu us for %d fence command\n",
 			__func__, wait_time, count);
 
 	count = 0;
@@ -1933,7 +1932,7 @@ int cvp_session_flush_all(struct msm_cvp_inst *inst)
 	if (!s)
 		return -ECONNRESET;
 
-	dprintk(CVP_SESS, "session %llx (%#x)flush all starts\n",
+	dprintk(CVP_SESS, "session %p (%#x)flush all starts\n",
 			inst, inst->sess_id);
 	q = &inst->fence_cmd_queue;
 	ops_tbl = inst->core->dev_ops;
