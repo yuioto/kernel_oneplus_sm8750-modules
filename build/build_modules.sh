@@ -30,6 +30,7 @@ run_kbuild() {
     -j"$JOBS" -C "$KSRC" O="$KOUT"
     M="$src" MO="$out"
     ARCH=arm64 LLVM=1 LLVM_IAS=1
+    BINDGEN="${BINDGEN:-$(command -v bindgen)}"
     CC="$CC_CMD"
   )
   if [[ -n "$extra_syms" ]]; then
