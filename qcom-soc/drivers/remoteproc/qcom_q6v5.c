@@ -242,8 +242,8 @@ int qcom_q6v5_prepare(struct qcom_q6v5 *q6v5)
 	reinit_completion(&q6v5->start_done);
 	reinit_completion(&q6v5->stop_done);
 
-	q6v5->running = true;
-	q6v5->handover_issued = false;
+	WRITE_ONCE(q6v5->handover_issued, false);
+	smp_store_release(&q6v5->running, true);
 
 	enable_irq(q6v5->handover_irq);
 
@@ -259,6 +259,7 @@ EXPORT_SYMBOL_GPL(qcom_q6v5_prepare);
  */
 int qcom_q6v5_unprepare(struct qcom_q6v5 *q6v5)
 {
+	WRITE_ONCE(q6v5->running, false);
 	disable_irq(q6v5->handover_irq);
 	q6v5_load_state_toggle(q6v5, false);
 
@@ -386,7 +387,7 @@ static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 		complete(&q6v5->subsys_booted);
 
 	/* Sometimes the stop triggers a watchdog rather than a stop-ack */
-	if (!q6v5->running) {
+	if (!READ_ONCE(q6v5->running)) {
 		complete(&q6v5->stop_done);
 		return IRQ_HANDLED;
 	}
@@ -404,7 +405,7 @@ static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 	} else
 		dev_err(q6v5->dev, "watchdog without message\n");
 
-	q6v5->running = false;
+	WRITE_ONCE(q6v5->running, false);
 
 	q6v5_notify_ssr(q6v5);
 
@@ -505,7 +506,7 @@ static irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
 	if (q6v5->early_boot && !completion_done(&q6v5->subsys_booted))
 		complete(&q6v5->subsys_booted);
 
-	if (!q6v5->running)
+	if (!READ_ONCE(q6v5->running))
 		return IRQ_HANDLED;
 
 	dev_err(q6v5->dev, "rproc crash at cycle:%llu, recovery state: %s\n",
@@ -521,7 +522,7 @@ static irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
 	} else
 		dev_err(q6v5->dev, "fatal error without message\n");
 
-	q6v5->running = false;
+	WRITE_ONCE(q6v5->running, false);
 
 	q6v5_notify_ssr(q6v5);
 
@@ -629,25 +630,26 @@ static irqreturn_t q6v5_ready_interrupt(int irq, void *data)
  * @q6v5:	reference to qcom_q6v5 context
  * @timeout:	timeout to wait for the event, in jiffies
  *
- * qcom_q6v5_unprepare() should not be called when this function fails.
+ * Pair prepare with exactly one unprepare, including a failed start.
  *
  * Return: 0 on success, -ETIMEDOUT on timeout
  */
 int qcom_q6v5_wait_for_start(struct qcom_q6v5 *q6v5, int timeout)
 {
-	int ret;
+	if (wait_for_completion_timeout(&q6v5->start_done, timeout))
+		return 0;
 
-	ret = wait_for_completion_timeout(&q6v5->start_done, timeout);
-	if (!ret)
-		disable_irq(q6v5->handover_irq);
-
-	return !ret ? -ETIMEDOUT : 0;
+	WRITE_ONCE(q6v5->running, false);
+	return -ETIMEDOUT;
 }
 EXPORT_SYMBOL_GPL(qcom_q6v5_wait_for_start);
 
 static irqreturn_t q6v5_handover_interrupt(int irq, void *data)
 {
 	struct qcom_q6v5 *q6v5 = data;
+
+	if (READ_ONCE(q6v5->handover_issued) || !smp_load_acquire(&q6v5->running))
+		return IRQ_HANDLED;
 
 	if (q6v5->handover)
 		q6v5->handover(q6v5);
@@ -657,7 +659,7 @@ static irqreturn_t q6v5_handover_interrupt(int irq, void *data)
 
 	icc_set_bw(q6v5->path, 0, 0);
 
-	q6v5->handover_issued = true;
+	smp_store_release(&q6v5->handover_issued, true);
 
 	return IRQ_HANDLED;
 }
@@ -680,22 +682,24 @@ static irqreturn_t q6v5_stop_interrupt(int irq, void *data)
  */
 int qcom_q6v5_request_stop(struct qcom_q6v5 *q6v5, struct qcom_sysmon *sysmon)
 {
-	int ret;
+	int ret, clear_ret;
 
-	q6v5->running = false;
+	WRITE_ONCE(q6v5->running, false);
 
 	/* Don't perform SMP2P dance if remote isn't running */
 	if (qcom_sysmon_shutdown_acked(sysmon) || (q6v5->rproc->state != RPROC_RUNNING))
 		return 0;
 
-	qcom_smem_state_update_bits(q6v5->state,
-				    BIT(q6v5->stop_bit), BIT(q6v5->stop_bit));
+	ret = qcom_smem_state_update_bits(q6v5->state, BIT(q6v5->stop_bit),
+					  BIT(q6v5->stop_bit));
+	if (ret)
+		return ret;
 
-	ret = wait_for_completion_timeout(&q6v5->stop_done, 5 * HZ);
+	if (!wait_for_completion_timeout(&q6v5->stop_done, 5 * HZ))
+		ret = -ETIMEDOUT;
 
-	qcom_smem_state_update_bits(q6v5->state, BIT(q6v5->stop_bit), 0);
-
-	return ret == 0 ? -ETIMEDOUT : 0;
+	clear_ret = qcom_smem_state_update_bits(q6v5->state, BIT(q6v5->stop_bit), 0);
+	return ret ?: clear_ret;
 }
 EXPORT_SYMBOL_GPL(qcom_q6v5_request_stop);
 

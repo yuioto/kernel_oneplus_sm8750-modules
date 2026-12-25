@@ -181,7 +181,6 @@ struct qcom_adsp {
 	const char *info_name;
 
 	const struct firmware *firmware;
-	const struct firmware *dtb_firmware;
 
 	struct completion start_done;
 	struct completion stop_done;
@@ -657,6 +656,12 @@ static int adsp_unprepare(struct rproc *rproc)
 
 	if (adsp->dma_phys_below_32b)
 		dev = adsp->dev;
+
+	/* A failed subdevice prepare can skip start after a successful load. */
+	if (adsp->firmware && adsp->dtb_pas_id && adsp->dma_phys_below_32b)
+		qcom_scm_pas_shutdown(adsp->dtb_pas_id);
+	adsp->firmware = NULL;
+
 	/*
 	 * adsp_load() did pass pas_metadata to the SCM driver for storing
 	 * metadata context. It might have been released already if
@@ -688,6 +693,7 @@ static void adsp_add_coredump_segments(struct qcom_adsp *adsp, const struct firm
 static int adsp_load(struct rproc *rproc, const struct firmware *fw)
 {
 	struct qcom_adsp *adsp = rproc->priv;
+	const struct firmware *dtb_firmware = NULL;
 	struct device *dev = NULL;
 	int ret = 0;
 
@@ -696,28 +702,29 @@ static int adsp_load(struct rproc *rproc, const struct firmware *fw)
 	if (adsp->dma_phys_below_32b)
 		dev = adsp->dev;
 
-	/* Store firmware handle to be used in adsp_start() */
-	adsp->firmware = fw;
-
-	if (adsp->lite_pas_id)
+	adsp->firmware = NULL;
+	if (adsp->lite_pas_id) {
 		ret = qcom_scm_pas_shutdown(adsp->lite_pas_id);
+		if (ret)
+			goto exit_load;
+	}
 
 	qcom_q6v5_pas_set_bw(&adsp->q6v5, UINT_MAX, UINT_MAX);
 	if (adsp->dtb_pas_id) {
-		ret = request_firmware(&adsp->dtb_firmware, adsp->dtb_firmware_name, adsp->dev);
+		ret = request_firmware(&dtb_firmware, adsp->dtb_firmware_name, adsp->dev);
 		if (ret) {
 			dev_err(adsp->dev, "request_firmware failed for %s: %d\n",
 				adsp->dtb_firmware_name, ret);
 			goto exit_load;
 		}
 
-		ret = qcom_mdt_pas_init(adsp->dev, adsp->dtb_firmware, adsp->dtb_firmware_name,
+		ret = qcom_mdt_pas_init(adsp->dev, dtb_firmware, adsp->dtb_firmware_name,
 					adsp->dtb_pas_id, adsp->dtb_mem_phys,
 					&adsp->dtb_pas_metadata, adsp->dma_phys_below_32b);
 		if (ret)
 			goto release_dtb_firmware;
 
-		ret = qcom_mdt_load_no_init(adsp->dev, adsp->dtb_firmware, adsp->dtb_firmware_name,
+		ret = qcom_mdt_load_no_init(adsp->dev, dtb_firmware, adsp->dtb_firmware_name,
 					    adsp->dtb_pas_id, adsp->dtb_mem_region,
 					    adsp->dtb_mem_phys, adsp->dtb_mem_size,
 					    &adsp->dtb_mem_reloc);
@@ -725,7 +732,8 @@ static int adsp_load(struct rproc *rproc, const struct firmware *fw)
 			goto release_dtb_metadata;
 	}
 
-	goto exit_load;
+	adsp->firmware = fw;
+	goto release_dtb_firmware;
 
 release_dtb_metadata:
 	if (adsp->dtb_pas_id && adsp->dma_phys_below_32b)
@@ -734,7 +742,7 @@ release_dtb_metadata:
 	if (adsp->dtb_pas_id)
 		qcom_scm_pas_metadata_release(&adsp->dtb_pas_metadata, dev);
 release_dtb_firmware:
-	release_firmware(adsp->dtb_firmware);
+	release_firmware(dtb_firmware);
 
 exit_load:
 	trace_rproc_qcom_event(dev_name(adsp->dev), "adsp_load", "exit");
@@ -868,11 +876,37 @@ static void adsp_unassign_memory_region(struct qcom_adsp *adsp)
 	}
 }
 
+static void adsp_shutdown_dtb(struct qcom_adsp *adsp)
+{
+	int ret;
+
+	if (!adsp->dtb_pas_id)
+		return;
+
+	ret = qcom_scm_pas_shutdown(adsp->dtb_pas_id);
+	if (ret)
+		panic("Panicking, remoteproc %s dtb failed to shutdown.\n", adsp->rproc->name);
+}
+
+static void adsp_shutdown_firmware(struct qcom_adsp *adsp)
+{
+	struct rproc *rproc = adsp->rproc;
+	int ret;
+
+	ret = qcom_scm_pas_shutdown(adsp->pas_id);
+	if (ret && adsp->decrypt_shutdown)
+		ret = adsp_shutdown_poll_decrypt(adsp);
+
+	if (ret)
+		panic("Panicking, remoteproc %s failed to shutdown.\n", rproc->name);
+}
+
 static int adsp_start(struct rproc *rproc)
 {
 	struct qcom_adsp *adsp = rproc->priv;
 	struct device *dev = NULL;
-	bool auth_reset_ret = false;
+	bool dtb_started = false;
+	bool prepared = false;
 	int ret, err;
 
 	trace_rproc_qcom_event(dev_name(adsp->dev), "adsp_start", "enter");
@@ -887,6 +921,7 @@ static int adsp_start(struct rproc *rproc)
 	if (ret)
 		goto exit_start;
 
+	prepared = true;
 	if (!adsp->region_assign_shared ||
 			(adsp->region_assign_shared && !adsp->region_assigned)) {
 		ret = adsp_assign_memory_region(adsp);
@@ -933,7 +968,7 @@ static int adsp_start(struct rproc *rproc)
 			panic("Panicking, auth and reset failed for remoteproc %s dtb ret=%d\n",
 				rproc->name, ret);
 
-		auth_reset_ret = true;
+		dtb_started = true;
 	}
 
 	trace_rproc_qcom_event(dev_name(adsp->dev), "Q6_firmware_loading", "enter");
@@ -959,7 +994,6 @@ static int adsp_start(struct rproc *rproc)
 	if (ret)
 		panic("Panicking, auth and reset failed for remoteproc %s ret=%d\n",
 				rproc->name, ret);
-	trace_rproc_qcom_event(dev_name(adsp->dev), "Q6_auth_reset", "exit");
 
 	if (!qcom_pil_timeouts_disabled()) {
 		ret = qcom_q6v5_wait_for_start(&adsp->q6v5, msecs_to_jiffies(5000));
@@ -967,6 +1001,7 @@ static int adsp_start(struct rproc *rproc)
 			panic("Panicking, remoteproc %s failed to bootup.\n", adsp->rproc->name);
 		else if (ret == -ETIMEDOUT) {
 			dev_err(adsp->dev, "start timed out\n");
+			adsp_shutdown_firmware(adsp);
 			goto release_pas_metadata;
 		}
 	}
@@ -994,6 +1029,11 @@ unlock_pas_metadata:
 release_pas_metadata:
 	qcom_scm_pas_metadata_release(&adsp->pas_metadata, dev);
 disable_regulator:
+	if (dtb_started)
+		adsp_shutdown_dtb(adsp);
+	prepared = false;
+	if (!qcom_q6v5_unprepare(&adsp->q6v5))
+		goto unassign_memory;
 	disable_regulators(adsp);
 disable_px_supply:
 	if (adsp->px_supply)
@@ -1011,15 +1051,15 @@ unassign_memory:
 	adsp->region_assigned = false;
 	adsp_unassign_memory_region(adsp);
 disable_irqs:
-	qcom_q6v5_unprepare(&adsp->q6v5);
+	if (prepared)
+		qcom_q6v5_unprepare(&adsp->q6v5);
 exit_start:
-	if (adsp->dtb_pas_id && adsp->dma_phys_below_32b && !auth_reset_ret)
+	if (adsp->dtb_pas_id && adsp->dma_phys_below_32b && !dtb_started)
 		qcom_scm_pas_shutdown(adsp->dtb_pas_id);
 
 	if (adsp->dtb_pas_id)
 		qcom_scm_pas_metadata_release(&adsp->dtb_pas_metadata, dev);
 
-	release_firmware(adsp->dtb_firmware);
 	qcom_q6v5_pas_set_bw(&adsp->q6v5, 0, 0);
 	/* Remove pointer to the loaded firmware, only valid in adsp_load() & adsp_start() */
 	adsp->firmware = NULL;
@@ -1406,22 +1446,13 @@ static int adsp_stop(struct rproc *rproc)
 	trace_rproc_qcom_event(dev_name(adsp->dev), "adsp_stop", "enter");
 
 	ret = qcom_q6v5_request_stop(&adsp->q6v5, adsp->sysmon);
-	if (ret == -ETIMEDOUT)
-		dev_err(adsp->dev, "timed out on wait\n");
+	if (ret)
+		dev_err(adsp->dev, "stop acknowledgement failed: %d\n", ret);
 
 	qcom_q6v5_pas_set_bw(&adsp->q6v5, UINT_MAX, UINT_MAX);
-	ret = qcom_scm_pas_shutdown(adsp->pas_id);
-	if (ret && adsp->decrypt_shutdown)
-		ret = adsp_shutdown_poll_decrypt(adsp);
-
-	if (ret)
-		panic("Panicking, remoteproc %s failed to shutdown.\n", rproc->name);
-
-	if (adsp->dtb_pas_id) {
-		ret = qcom_scm_pas_shutdown(adsp->dtb_pas_id);
-		if (ret)
-			panic("Panicking, remoteproc %s dtb failed to shutdown.\n", rproc->name);
-	}
+	adsp_shutdown_firmware(adsp);
+	adsp_shutdown_dtb(adsp);
+	ret = 0;
 
 	qcom_q6v5_pas_set_bw(&adsp->q6v5, 0, 0);
 	handover = qcom_q6v5_unprepare(&adsp->q6v5);
@@ -1527,7 +1558,7 @@ static int adsp_attach(struct rproc *rproc)
 			rproc->state = RPROC_CRASHED;
 			panic("Panicking, timed out on ping/pong for %s\n", rproc->name);
 		}
-		adsp->q6v5.running = true;
+		smp_store_release(&adsp->q6v5.running, true);
 
 		if (!adsp->firmware) {
 			ret = request_firmware(&adsp->firmware, rproc->firmware, adsp->dev);
