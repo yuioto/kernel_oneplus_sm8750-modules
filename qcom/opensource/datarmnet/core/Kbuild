@@ -8,6 +8,7 @@ ccflags-y += -include $(QCOM_SOC_ROOT)/qcom_soc_config.h
 ccflags-y += -I$(src)
 ccflags-y += -I$(DATAIPA_ROOT)/drivers/platform/msm/include
 ccflags-y += -I$(DATAIPA_ROOT)/drivers/platform/msm/include/uapi
+ccflags-y += -DCONFIG_IPA3_MODULE=1
 ccflags-y += -I$(RMNET_MEM_ROOT)
 ccflags-y += -DRMNET_TRACE_INCLUDE_PATH=$(src)
 
