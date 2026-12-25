@@ -271,7 +271,7 @@ EXPORT_SYMBOL_GPL(qcom_q6v5_unprepare);
 
 void qcom_q6v5_register_ssr_subdev(struct qcom_q6v5 *q6v5, struct rproc_subdev *ssr_subdev)
 {
-	q6v5->ssr_subdev = ssr_subdev;
+	smp_store_release(&q6v5->ssr_subdev, ssr_subdev);
 }
 EXPORT_SYMBOL_GPL(qcom_q6v5_register_ssr_subdev);
 
@@ -364,6 +364,14 @@ static inline void qcom_q6v5_conditional_recovery(struct qcom_q6v5 *q6v5, const 
 	mutex_unlock(&reasons->lock);
 }
 
+static void q6v5_notify_ssr(struct qcom_q6v5 *q6v5)
+{
+	struct rproc_subdev *subdev = smp_load_acquire(&q6v5->ssr_subdev);
+
+	if (subdev)
+		qcom_notify_early_ssr_clients(subdev);
+}
+
 static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 {
 	struct qcom_q6v5 *q6v5 = data;
@@ -398,8 +406,7 @@ static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 
 	q6v5->running = false;
 
-	if (q6v5->ssr_subdev)
-		qcom_notify_early_ssr_clients(q6v5->ssr_subdev);
+	q6v5_notify_ssr(q6v5);
 
 	if (q6v5->rproc->recovery_disabled) {
 		panic("Panicking, remoteproc %s crashed reason: %s\n", q6v5->rproc->name, msg);
@@ -516,8 +523,7 @@ static irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
 
 	q6v5->running = false;
 
-	if (q6v5->ssr_subdev)
-		qcom_notify_early_ssr_clients(q6v5->ssr_subdev);
+	q6v5_notify_ssr(q6v5);
 
 	if (q6v5->rproc->recovery_disabled) {
 		panic("Panicking, remoteproc %s crashed reason: %s\n", q6v5->rproc->name, msg);
@@ -736,7 +742,7 @@ int ping_subsystem(struct qcom_q6v5 *q6v5)
 
 	/* Set master kernel Ping bit */
 	ret = qcom_smem_state_update_bits(q6v5->ping_state,
-			    0xffffffff,
+			    BIT(q6v5->ping_bit),
 			    BIT(q6v5->ping_bit));
 	if (ret) {
 		dev_err(q6v5->dev, "Failed to update ping bits\n");
@@ -768,36 +774,31 @@ EXPORT_SYMBOL_GPL(ping_subsystem);
 
 int ping_subsystem_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev)
 {
-	int ret = -ENODEV;
+	int irq, ret;
 
-	if (!q6v5) {
-		pr_err("could not get q6v5 data\n");
+	if (!q6v5)
 		return -ENODEV;
-	}
 
-	q6v5->ping_state = devm_qcom_smem_state_get(&pdev->dev,
-							"ping", &q6v5->ping_bit);
-	if (IS_ERR(q6v5->ping_state)) {
-		pr_err("failed to acquire smem state %ld\n", PTR_ERR(q6v5->ping_state));
-		ret = -ENODEV;
-		return ret;
-	}
+	q6v5->ping_state = devm_qcom_smem_state_get(&pdev->dev, "ping", &q6v5->ping_bit);
+	if (IS_ERR(q6v5->ping_state))
+		return dev_err_probe(&pdev->dev, PTR_ERR(q6v5->ping_state),
+				     "failed to acquire ping state\n");
+	if (q6v5->ping_bit >= 32)
+		return -EINVAL;
 
-	q6v5->pong_irq = platform_get_irq_byname(pdev, "pong");
-	if (q6v5->pong_irq < 0) {
-		pr_err("failed to acquire pong irq\n");
-		ret = -ENODEV;
-		return ret;
-	}
-
-	ret = devm_request_threaded_irq(&pdev->dev, q6v5->pong_irq, NULL,
-			q6v5_pong_interrupt, IRQF_TRIGGER_RISING | IRQF_ONESHOT,
-			"q6v5 pong", q6v5);
-	if (ret)
-		pr_err("failed to acquire pong IRQ\n");
+	irq = platform_get_irq_byname(pdev, "pong");
+	if (irq < 0)
+		return irq;
 
 	init_completion(&q6v5->ping_done);
-	return ret;
+	ret = devm_request_threaded_irq(&pdev->dev, irq, NULL, q6v5_pong_interrupt,
+					IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+					"q6v5 pong", q6v5);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "failed to acquire pong IRQ\n");
+
+	q6v5->pong_irq = irq;
+	return 0;
 }
 EXPORT_SYMBOL_GPL(ping_subsystem_init);
 
@@ -806,21 +807,21 @@ static void q6v5_release_reasons(void *data)
 	q6v5_clear_reasons(data);
 }
 
-/**
- * qcom_q6v5_init() - initializer of the q6v5 common struct
- * @q6v5:	handle to be initialized
- * @pdev:	platform_device reference for acquiring resources
- * @rproc:	associated remoteproc instance
- * @crash_reason: SMEM id for crash reason string, or 0 if none
- * @load_state: load state resource string
- * @handover:	function to be called when proxy resources should be released
- *
- * Return: 0 on success, negative errno on failure
- */
-int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
-		   struct rproc *rproc,  int crash_reason, int crash_stack,
-		   unsigned int smem_host_id, const char *load_state, bool early_boot,
-		   void (*handover)(struct qcom_q6v5 *q6v5))
+static void q6v5_release_runtime(void *data)
+{
+	struct qcom_q6v5 *q6v5 = data;
+
+	cancel_work_sync(&q6v5->crash_handler);
+	qmp_put(q6v5->qmp);
+	q6v5->qmp = NULL;
+	wakeup_source_unregister(q6v5->ws);
+	q6v5->ws = NULL;
+}
+
+static int q6v5_init_resources(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
+			       struct rproc *rproc, int crash_reason, int crash_stack,
+			       unsigned int smem_host_id, const char *load_state, bool early_boot,
+			       void (*handover)(struct qcom_q6v5 *q6v5))
 {
 	struct q6v5_ssr_reasons *reasons;
 	int ret;
@@ -834,8 +835,13 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 	q6v5->early_boot = early_boot;
 	q6v5->ssr_subdev = NULL;
 
+	q6v5->pong_irq = -1;
+	q6v5->qmp = NULL;
 	init_completion(&q6v5->start_done);
 	init_completion(&q6v5->stop_done);
+	init_completion(&q6v5->subsys_booted);
+	INIT_WORK(&q6v5->crash_handler, qcom_q6v5_crash_handler_work);
+
 	reasons = devm_kzalloc(q6v5->dev, sizeof(*reasons), GFP_KERNEL);
 	if (!reasons)
 		return -ENOMEM;
@@ -850,6 +856,50 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 	if (!q6v5->ws) {
 		dev_err(&pdev->dev, "failed to allocate wakeup source\n");
 		return -ENOMEM;
+	}
+
+	ret = devm_add_action_or_reset(q6v5->dev, q6v5_release_runtime, q6v5);
+	if (ret)
+		return ret;
+
+	q6v5->state = devm_qcom_smem_state_get(&pdev->dev, "stop", &q6v5->stop_bit);
+	if (IS_ERR(q6v5->state)) {
+		dev_err(&pdev->dev, "failed to acquire stop state\n");
+		return PTR_ERR(q6v5->state);
+	}
+	if (q6v5->stop_bit >= 32)
+		return -EINVAL;
+
+	q6v5->load_state = devm_kstrdup_const(&pdev->dev, load_state, GFP_KERNEL);
+	q6v5->qmp = qmp_get(&pdev->dev);
+	if (IS_ERR(q6v5->qmp)) {
+		if (PTR_ERR(q6v5->qmp) != -ENODEV)
+			return dev_err_probe(&pdev->dev, PTR_ERR(q6v5->qmp),
+					     "failed to acquire load state\n");
+		q6v5->qmp = NULL;
+	} else if (!q6v5->load_state) {
+		if (!load_state)
+			dev_err(&pdev->dev, "load state resource string empty\n");
+
+		return load_state ? -ENOMEM : -EINVAL;
+	}
+
+	q6v5->path = devm_of_icc_get(&pdev->dev, "rproc_ddr");
+	if (IS_ERR(q6v5->path)) {
+		if (PTR_ERR(q6v5->path) != -ENODATA) {
+			return dev_err_probe(&pdev->dev, PTR_ERR(q6v5->path),
+				     "failed to acquire rproc_ddr interconnect path\n");
+		}
+		q6v5->path = NULL;
+	}
+
+	q6v5->crypto_path = devm_of_icc_get(&pdev->dev, "crypto_ddr");
+	if (IS_ERR(q6v5->crypto_path)) {
+		if (PTR_ERR(q6v5->crypto_path) != -ENODATA) {
+			return dev_err_probe(&pdev->dev, PTR_ERR(q6v5->crypto_path),
+				     "failed to acquire crypto_ddr interconnect path\n");
+		}
+		q6v5->crypto_path = NULL;
 	}
 
 	q6v5->wdog_irq = platform_get_irq_byname(pdev, "wdog");
@@ -897,13 +947,12 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 
 	ret = devm_request_threaded_irq(&pdev->dev, q6v5->handover_irq,
 					NULL, q6v5_handover_interrupt,
-					IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+					IRQF_TRIGGER_RISING | IRQF_ONESHOT | IRQF_NO_AUTOEN,
 					"q6v5 handover", q6v5);
 	if (ret) {
 		dev_err(&pdev->dev, "failed to acquire handover IRQ\n");
 		return ret;
 	}
-	disable_irq(q6v5->handover_irq);
 
 	q6v5->stop_irq = platform_get_irq_byname(pdev, "stop-ack");
 	if (q6v5->stop_irq < 0)
@@ -918,45 +967,6 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 		return ret;
 	}
 
-	q6v5->state = devm_qcom_smem_state_get(&pdev->dev, "stop", &q6v5->stop_bit);
-	if (IS_ERR(q6v5->state)) {
-		dev_err(&pdev->dev, "failed to acquire stop state\n");
-		return PTR_ERR(q6v5->state);
-	}
-
-	q6v5->load_state = devm_kstrdup_const(&pdev->dev, load_state, GFP_KERNEL);
-	q6v5->qmp = qmp_get(&pdev->dev);
-	if (IS_ERR(q6v5->qmp)) {
-		if (PTR_ERR(q6v5->qmp) != -ENODEV)
-			return dev_err_probe(&pdev->dev, PTR_ERR(q6v5->qmp),
-					     "failed to acquire load state\n");
-		q6v5->qmp = NULL;
-	} else if (!q6v5->load_state) {
-		if (!load_state)
-			dev_err(&pdev->dev, "load state resource string empty\n");
-
-		qmp_put(q6v5->qmp);
-		return load_state ? -ENOMEM : -EINVAL;
-	}
-
-	q6v5->path = devm_of_icc_get(&pdev->dev, "rproc_ddr");
-	if (IS_ERR(q6v5->path)) {
-		if (PTR_ERR(q6v5->path) != -ENODATA) {
-			return dev_err_probe(&pdev->dev, PTR_ERR(q6v5->path),
-				     "failed to acquire rproc_ddr interconnect path\n");
-		}
-		q6v5->path = NULL;
-	}
-
-	q6v5->crypto_path = devm_of_icc_get(&pdev->dev, "crypto_ddr");
-	if (IS_ERR(q6v5->crypto_path)) {
-		if (PTR_ERR(q6v5->crypto_path) != -ENODATA) {
-			return dev_err_probe(&pdev->dev, PTR_ERR(q6v5->crypto_path),
-				     "failed to acquire crypto_ddr interconnect path\n");
-		}
-		q6v5->crypto_path = NULL;
-	}
-
 #ifdef OPLUS_FEATURE_MODEM_MINIDUMP
 	if (crash_report_workqueue == NULL) {
 		crash_report_workqueue = create_singlethread_workqueue("crash_report_workqueue");
@@ -966,9 +976,38 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 	}
 #endif
 
-	INIT_WORK(&q6v5->crash_handler, qcom_q6v5_crash_handler_work);
-
 	return 0;
+}
+
+/**
+ * qcom_q6v5_init() - initializer of the q6v5 common struct
+ * @q6v5:	handle to be initialized
+ * @pdev:	platform_device reference for acquiring resources
+ * @rproc:	associated remoteproc instance
+ * @crash_reason: SMEM id for crash reason string, or 0 if none
+ * @load_state: load state resource string
+ * @handover:	function to be called when proxy resources should be released
+ *
+ * Return: 0 on success, negative errno on failure
+ */
+int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
+		   struct rproc *rproc,  int crash_reason, int crash_stack,
+		   unsigned int smem_host_id, const char *load_state, bool early_boot,
+		   void (*handover)(struct qcom_q6v5 *q6v5))
+{
+	int ret;
+
+	if (!devres_open_group(&pdev->dev, q6v5, GFP_KERNEL))
+		return -ENOMEM;
+
+	ret = q6v5_init_resources(q6v5, pdev, rproc, crash_reason, crash_stack,
+				   smem_host_id, load_state, early_boot, handover);
+	if (ret)
+		devres_release_group(&pdev->dev, q6v5);
+	else
+		devres_close_group(&pdev->dev, q6v5);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(qcom_q6v5_init);
 
@@ -978,8 +1017,11 @@ EXPORT_SYMBOL_GPL(qcom_q6v5_init);
  */
 void qcom_q6v5_deinit(struct qcom_q6v5 *q6v5)
 {
-	wakeup_source_unregister(q6v5->ws);
-	qmp_put(q6v5->qmp);
+	if (q6v5->pong_irq >= 0) {
+		devm_free_irq(q6v5->dev, q6v5->pong_irq, q6v5);
+		q6v5->pong_irq = -1;
+	}
+	devres_release_group(q6v5->dev, q6v5);
 }
 EXPORT_SYMBOL_GPL(qcom_q6v5_deinit);
 
