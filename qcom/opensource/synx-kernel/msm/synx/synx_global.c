@@ -160,7 +160,6 @@ static int synx_gmem_init(void)
 	/* zero idx not allocated for clients */
 	ipclite_global_test_and_set_bit(0,
 		(ipclite_atomic_uint32_t *)synx_gmem.bitmap);
-	memset(&synx_gmem.table[0], 0, sizeof(struct synx_global_coredata));
 
 	return SYNX_SUCCESS;
 }
@@ -421,32 +420,6 @@ int synx_global_clear_subscribed_core(u32 idx, enum synx_core_id id)
 	synx_gmem_unlock(idx, &flags);
 
 	return SYNX_SUCCESS;
-}
-
-u32 synx_global_get_parents_num(u32 idx)
-{
-	int rc;
-	unsigned long flags;
-	struct synx_global_coredata *synx_g_obj;
-	u32 i, count = 0;
-
-	if (!synx_gmem.table)
-		return 0;
-
-	if (!synx_is_valid_idx(idx))
-		return 0;
-
-	rc = synx_gmem_lock(idx, &flags);
-	if (rc)
-		return rc;
-	synx_g_obj = &synx_gmem.table[idx];
-	for (i = 0; i < SYNX_GLOBAL_MAX_PARENTS; i++) {
-		if (synx_g_obj->parents[i] != 0)
-			count++;
-	}
-	synx_gmem_unlock(idx, &flags);
-
-	return count;
 }
 
 static int synx_global_get_parents_locked(
@@ -929,26 +902,31 @@ int synx_global_test_status_update_coredata(u32 idx,
 
 int synx_global_mem_init(void)
 {
+	struct global_region_info region;
+	size_t offset = (SYNX_GLOBAL_MAX_OBJS / 32 + 2) * sizeof(u32);
 	int rc;
-	int bitmap_size = SYNX_GLOBAL_MAX_OBJS/32;
-	struct global_region_info mem_info;
 
-	rc = get_global_partition_info(&mem_info);
-	if (rc) {
-		dprintk(SYNX_ERR, "error setting up global shared memory\n");
+	rc = get_global_partition_info(&region);
+	if (rc)
 		return rc;
-	}
+	if (!region.virt_base || !IS_ALIGNED((unsigned long)region.virt_base, sizeof(unsigned long)) ||
+	    region.size < offset + SYNX_GLOBAL_MAX_OBJS * sizeof(*synx_gmem.table))
+		return -EINVAL;
 
-	memset(mem_info.virt_base, 0, mem_info.size);
-	dprintk(SYNX_DBG, "global shared memory %pK size %u\n",
-		mem_info.virt_base, mem_info.size);
+	/* IPCLite initializes the region. Other cores may still own entries on reload. */
+	synx_gmem.bitmap = region.virt_base;
+	synx_gmem.locks = synx_gmem.bitmap + SYNX_GLOBAL_MAX_OBJS / 32;
+	synx_gmem.table = (struct synx_global_coredata *)(synx_gmem.locks + 2);
+	rc = synx_gmem_init();
+	if (rc)
+		memset(&synx_gmem, 0, sizeof(synx_gmem));
+	return rc;
+}
 
-	synx_gmem.bitmap = (u32 *)mem_info.virt_base;
-	synx_gmem.locks = synx_gmem.bitmap + bitmap_size;
-	synx_gmem.table =
-		(struct synx_global_coredata *)(synx_gmem.locks + 2);
-	dprintk(SYNX_DBG, "global memory bitmap %pK, table %pK\n",
-		synx_gmem.bitmap, synx_gmem.table);
-
-	return synx_gmem_init();
+void synx_global_mem_exit(void)
+{
+	if (synx_hwlock)
+		hwspin_lock_free(synx_hwlock);
+	synx_hwlock = NULL;
+	memset(&synx_gmem, 0, sizeof(synx_gmem));
 }

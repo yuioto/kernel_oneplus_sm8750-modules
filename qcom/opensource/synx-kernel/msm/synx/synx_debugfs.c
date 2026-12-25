@@ -33,16 +33,6 @@ int synx_debug = SYNX_ERR | SYNX_WARN |
 	SYNX_INFO;
 EXPORT_SYMBOL(synx_debug);
 
-void populate_bound_rows(
-	struct synx_coredata *row, char *cur, char *end)
-{
-	int j;
-
-	for (j = 0; j < row->num_bound_synxs; j++)
-		SYNX_CONSOLE_LOG(cur, end, "\n\tID: %llu",
-		row->bound_synxs[j].external_desc.id);
-}
-
 static ssize_t synx_table_read(struct file *file,
 		char *buf,
 		size_t count,

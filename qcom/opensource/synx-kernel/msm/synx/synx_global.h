@@ -107,6 +107,7 @@ static inline bool synx_is_valid_idx(u32 idx)
  * @return Zero on success, negative error on failure.
  */
 int synx_global_mem_init(void);
+void synx_global_mem_exit(void);
 
 /**
  * synx_global_map_core_id - Map Synx core ID to IPC Lite host

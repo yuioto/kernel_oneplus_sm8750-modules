@@ -15,6 +15,9 @@ extern struct ratelimit_state synx_ratelimit_state;
 
 u32 __fence_state(struct dma_fence *fence, bool locked);
 void synx_util_destroy_coredata(struct kref *kref);
+void synx_external_callback(s32 sync_obj, int status, void *data);
+void synx_fence_release(struct dma_fence *fence);
+void synx_owned_fence_callback(struct dma_fence *fence, struct dma_fence_cb *cb);
 extern void synx_fence_callback(struct dma_fence *fence,
 	struct dma_fence_cb *cb);
 extern int synx_native_signal_fence(struct synx_coredata *synx_obj,

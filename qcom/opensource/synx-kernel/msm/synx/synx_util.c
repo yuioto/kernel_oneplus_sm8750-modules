@@ -4,6 +4,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/random.h>
 #include <linux/vmalloc.h>
@@ -12,7 +13,6 @@
 #include "synx_util.h"
 #include "synx_interop.h"
 #include "synx_private.h"
-extern void synx_external_callback(s32 sync_obj, int status, void *data);
 
 int synx_util_init_coredata(struct synx_coredata *synx_obj,
 	struct synx_create_params *params,
@@ -70,6 +70,12 @@ int synx_util_init_coredata(struct synx_coredata *synx_obj,
 			goto free;
 		}
 
+		/* The last sync_file can outlive its Synx session. */
+		if (!try_module_get(THIS_MODULE)) {
+			kfree(fence);
+			rc = -ENODEV;
+			goto free;
+		}
 		dma_fence_init(fence, ops, NULL, dma_context, 1);
 		synx_obj->fence = fence;
 		synx_util_activate(synx_obj);
@@ -128,6 +134,10 @@ int synx_util_add_callback(struct synx_coredata *synx_obj,
 	if (IS_ERR_OR_NULL(signal_cb))
 		return -SYNX_NOMEM;
 
+	if (!try_module_get(THIS_MODULE)) {
+		kfree(signal_cb);
+		return -ENODEV;
+	}
 	signal_cb->handle = h_synx;
 	signal_cb->flag = SYNX_SIGNAL_FROM_FENCE;
 	signal_cb->synx_obj = synx_obj;
@@ -142,7 +152,7 @@ int synx_util_add_callback(struct synx_coredata *synx_obj,
 	 */
 	mutex_lock(&synx_obj->obj_lock);
 	rc = dma_fence_add_callback(synx_obj->fence,
-			&signal_cb->fence_cb, synx_fence_callback);
+			&signal_cb->fence_cb, synx_owned_fence_callback);
 	if (!rc)
 		synx_obj->signal_cb = signal_cb;
 	mutex_unlock(&synx_obj->obj_lock);
@@ -167,6 +177,7 @@ int synx_util_add_callback(struct synx_coredata *synx_obj,
 		}
 		synx_util_put_object(synx_obj);
 		kfree(signal_cb);
+		module_put(THIS_MODULE);
 		return rc;
 	}
 
@@ -842,6 +853,7 @@ static void synx_util_cleanup_fence(
 			&signal_cb->fence_cb)) {
 			kfree(signal_cb);
 			synx_obj->signal_cb = NULL;
+			module_put(THIS_MODULE);
 			/*
 			 * release reference held by signal cb and
 			 * get reference on global index instead.

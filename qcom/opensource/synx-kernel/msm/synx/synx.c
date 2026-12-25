@@ -27,6 +27,7 @@ struct synx_hwfence_interops hwfence_shared_ops = { NULL };
 struct synx_hwfence_interops synx_shared_ops = { NULL };
 
 struct synx_device *synx_dev;
+static bool synx_online;
 static atomic64_t synx_counter = ATOMIC64_INIT(1);
 
 DEFINE_RATELIMIT_STATE(synx_ratelimit_state, 1 * HZ, DEFAULT_RATELIMIT_BURST);
@@ -59,12 +60,12 @@ void synx_external_callback(s32 sync_obj, int status, void *data)
 }
 EXPORT_SYMBOL(synx_external_callback);
 
-bool synx_fence_enable_signaling(struct dma_fence *fence)
+static bool synx_fence_enable_signaling(struct dma_fence *fence)
 {
 	return true;
 }
 
-const char *synx_fence_driver_name(struct dma_fence *fence)
+static const char *synx_fence_driver_name(struct dma_fence *fence)
 {
 	return "Global Synx driver";
 }
@@ -75,12 +76,18 @@ void synx_fence_release(struct dma_fence *fence)
 }
 EXPORT_SYMBOL(synx_fence_release);
 
+static void synx_owned_fence_release(struct dma_fence *fence)
+{
+	synx_fence_release(fence);
+	module_put(THIS_MODULE);
+}
+
 static struct dma_fence_ops synx_fence_ops = {
 	.wait = dma_fence_default_wait,
 	.enable_signaling = synx_fence_enable_signaling,
 	.get_driver_name = synx_fence_driver_name,
 	.get_timeline_name = synx_fence_driver_name,
-	.release = synx_fence_release,
+	.release = synx_owned_fence_release,
 };
 
 bool synx_is_native_fence(const struct dma_fence *fence)
@@ -334,7 +341,7 @@ fail:
 	return rc;
 }
 
-int synx_native_signal_core(struct synx_coredata *synx_obj,
+static int synx_native_signal_core(struct synx_coredata *synx_obj,
 	u32 status,
 	bool cb_signal,
 	u64 ext_sync_id)
@@ -482,6 +489,7 @@ int synx_native_signal_fence(struct synx_coredata *synx_obj,
 		synx_obj->signal_cb);
 	kfree(synx_obj->signal_cb);
 	synx_obj->signal_cb = NULL;
+	module_put(THIS_MODULE);
 
 	/* releasing reference held by signal cb */
 	synx_util_put_object(synx_obj);
@@ -560,7 +568,7 @@ out:
 	return rc;
 }
 
-u32 synx_get_child_status(struct synx_coredata *synx_obj)
+static u32 synx_get_child_status(struct synx_coredata *synx_obj)
 {
 	u32 h_child = 0, i = 0;
 	u32 status = SYNX_DMA_FENCE_STATE_MAX - 1, child_status = SYNX_STATE_ACTIVE;
@@ -611,7 +619,7 @@ bail:
 	return status;
 }
 
-u32 synx_custom_get_status(struct synx_coredata *synx_obj, u32 status)
+static u32 synx_custom_get_status(struct synx_coredata *synx_obj, u32 status)
 {
 	u32 custom_status = status;
 	u32 parent_global_status =
@@ -745,39 +753,30 @@ fail:
 		h_synx, rc);
 }
 
-/* function would be called from atomic context */
-void synx_fence_callback(struct dma_fence *fence,
-	struct dma_fence_cb *cb)
+static void synx_fence_work(struct work_struct *work)
 {
-	s32 status;
-	struct synx_signal_cb *signal_cb =
-		container_of(cb, struct synx_signal_cb, fence_cb);
+	synx_signal_handler(work);
+	module_put(THIS_MODULE);
+}
 
-	dprintk(SYNX_DBG,
-		"callback from external fence %pK for handle %u\n",
-		fence, signal_cb->handle);
+static void synx_queue_fence_work(struct dma_fence *fence, struct dma_fence_cb *cb,
+				  work_func_t work)
+{
+	struct synx_signal_cb *signal_cb = container_of(cb, struct synx_signal_cb, fence_cb);
 
-	/* other signal_cb members would be set during cb registration */
-	status = dma_fence_get_status_locked(fence);
-
-	/*
-	 * dma_fence_get_status_locked API returns 1 if signaled,
-	 * 0 if ACTIVE,
-	 * and negative error code in case of any failure
-	 */
-	if (status == 1)
-		status = SYNX_STATE_SIGNALED_SUCCESS;
-	else if (status == -SYNX_STATE_SIGNALED_CANCEL)
-		status = SYNX_STATE_SIGNALED_CANCEL;
-	else if (status < 0 && status >= -SYNX_STATE_SIGNALED_MAX)
-		status = SYNX_STATE_SIGNALED_EXTERNAL;
-	else
-		status = (u32)-status;
-
-	signal_cb->status = status;
-
-	INIT_WORK(&signal_cb->cb_dispatch, synx_signal_handler);
+	signal_cb->status = synx_dma_status_to_state(dma_fence_get_status_locked(fence));
+	INIT_WORK(&signal_cb->cb_dispatch, work);
 	queue_work(synx_dev->wq_cb, &signal_cb->cb_dispatch);
+}
+
+void synx_owned_fence_callback(struct dma_fence *fence, struct dma_fence_cb *cb)
+{
+	synx_queue_fence_work(fence, cb, synx_fence_work);
+}
+
+void synx_fence_callback(struct dma_fence *fence, struct dma_fence_cb *cb)
+{
+	synx_queue_fence_work(fence, cb, synx_signal_handler);
 }
 EXPORT_SYMBOL(synx_fence_callback);
 
@@ -916,7 +915,7 @@ static int synx_match_payload(struct synx_kernel_payload *cb_payload,
  * This function checks if the callback still exist in the reg_cbs_list
  * and queues the callback to kernel payload for dispatching it to client.
  */
-void synx_timer_handler(struct work_struct *cb_dispatch)
+static void synx_timer_handler(struct work_struct *cb_dispatch)
 {
 	struct synx_timer_cb_data *synx_timer_cb =
 		container_of(cb_dispatch, struct synx_timer_cb_data, cb_dispatch);
@@ -968,7 +967,7 @@ free:
 
 
 /* Timer Callback function. This will be called when timer expires */
-void synx_timer_cb(struct timer_list *data)
+static void synx_timer_cb(struct timer_list *data)
 {
 	struct synx_cb_data *synx_cb =
 		container_of(data, struct synx_cb_data, synx_timer);
@@ -2814,6 +2813,9 @@ static int synx_open(struct inode *inode, struct file *filep)
 {
 	int rc = 0;
 
+	if (!smp_load_acquire(&synx_online))
+		return -ENODEV;
+
 	dprintk(SYNX_VERB, "Enter pid: %d\n", current->pid);
 	filep->private_data = NULL;
 
@@ -2900,7 +2902,7 @@ int synx_deregister_ops(
 }
 EXPORT_SYMBOL(synx_deregister_ops);
 
-void synx_ipc_handler(struct work_struct *cb_dispatch)
+static void synx_ipc_handler(struct work_struct *cb_dispatch)
 {
 	struct synx_signal_cb *signal_cb =
 		container_of(cb_dispatch, struct synx_signal_cb, cb_dispatch);
@@ -3051,109 +3053,128 @@ static int synx_cdsp_restart_notifier(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
+static void synx_stop_callbacks(void)
+{
+	struct synx_hwfence_interops empty = {}, unused = {};
+
+	ipclite_register_client(NULL, NULL);
+	qcom_unregister_ssr_notifier(synx_dev->cdsp_ssr.handle, &synx_dev->cdsp_ssr.nb);
+	synx_hwfence_init_interops(&empty, &unused);
+}
+
+static void synx_destroy_queues(void)
+{
+	/* Cleanup workers can enqueue final completions and vice versa. */
+	if (synx_dev->wq_cb && synx_dev->wq_cleanup) {
+		drain_workqueue(synx_dev->wq_cb);
+		drain_workqueue(synx_dev->wq_cleanup);
+		drain_workqueue(synx_dev->wq_cb);
+	}
+	if (synx_dev->wq_cleanup)
+		destroy_workqueue(synx_dev->wq_cleanup);
+	if (synx_dev->wq_cb)
+		destroy_workqueue(synx_dev->wq_cb);
+}
+
 static int __init synx_init(void)
 {
+	struct device *device;
 	int rc;
 
-	dprintk(SYNX_INFO, "device initialization start\n");
-
 	synx_dev = kzalloc(sizeof(*synx_dev), GFP_KERNEL);
-	if (IS_ERR_OR_NULL(synx_dev))
+	if (!synx_dev)
 		return -SYNX_NOMEM;
 
-	rc = alloc_chrdev_region(&synx_dev->dev, 0, 1, SYNX_DEVICE_NAME);
-	if (rc < 0) {
-		dprintk(SYNX_ERR, "region allocation failed\n");
-		goto alloc_fail;
+	mutex_init(&synx_dev->vtbl_lock);
+	mutex_init(&synx_dev->error_lock);
+	INIT_LIST_HEAD(&synx_dev->error_list);
+	synx_dev->native = vzalloc(sizeof(*synx_dev->native));
+	rc = synx_local_mem_init();
+	if (rc) {
+		rc = -SYNX_NOMEM;
+		goto free_device;
 	}
-
-	cdev_init(&synx_dev->cdev, &synx_fops);
-	synx_dev->cdev.owner = THIS_MODULE;
-	rc = cdev_add(&synx_dev->cdev, synx_dev->dev, 1);
-	if (rc < 0) {
-		dprintk(SYNX_ERR, "device registation failed\n");
-		goto reg_fail;
-	}
-
-#if (KERNEL_VERSION(6, 4, 0) <= LINUX_VERSION_CODE)
-	synx_dev->class = class_create("SYNX_DEVICE_NAME");
-#else
-	synx_dev->class = class_create(THIS_MODULE, "SYNX_DEVICE_NAME");
-#endif
-
-	if (IS_ERR(synx_dev->class)) {
-		rc = PTR_ERR(synx_dev->class);
-		goto err_class_create;
-	}
-	device_create(synx_dev->class, NULL, synx_dev->dev,
-		NULL, SYNX_DEVICE_NAME);
 
 	synx_dev->wq_cb = alloc_workqueue(SYNX_WQ_CB_NAME,
 		WQ_HIGHPRI | WQ_UNBOUND, SYNX_WQ_CB_THREADS);
 	synx_dev->wq_cleanup = alloc_workqueue(SYNX_WQ_CLEANUP_NAME,
 		WQ_HIGHPRI | WQ_UNBOUND, SYNX_WQ_CLEANUP_THREADS);
 	if (!synx_dev->wq_cb || !synx_dev->wq_cleanup) {
-		dprintk(SYNX_ERR,
-			"high priority work queue creation failed\n");
-		rc = -SYNX_INVALID;
-		goto fail;
+		rc = -SYNX_NOMEM;
+		goto free_queues;
 	}
 
-	synx_dev->native = vzalloc(sizeof(*synx_dev->native));
-	if (IS_ERR_OR_NULL(synx_dev->native))
-		goto fail;
-
-	mutex_init(&synx_dev->vtbl_lock);
-	mutex_init(&synx_dev->error_lock);
-	INIT_LIST_HEAD(&synx_dev->error_list);
-#if IS_ENABLED(CONFIG_DEBUG_FS)
-	synx_dev->debugfs_root = synx_init_debugfs_dir(synx_dev);
+	rc = alloc_chrdev_region(&synx_dev->dev, 0, 1, SYNX_DEVICE_NAME);
+	if (rc)
+		goto free_queues;
+#if (KERNEL_VERSION(6, 4, 0) <= LINUX_VERSION_CODE)
+	synx_dev->class = class_create("SYNX_DEVICE_NAME");
+#else
+	synx_dev->class = class_create(THIS_MODULE, "SYNX_DEVICE_NAME");
 #endif
-	rc = synx_global_mem_init();
-	if (rc) {
-		dprintk(SYNX_ERR, "shared mem init failed, err=%d\n", rc);
-		goto err;
+	if (IS_ERR(synx_dev->class)) {
+		rc = PTR_ERR(synx_dev->class);
+		goto free_region;
 	}
 
-	synx_dev->cdsp_ssr.ssrcnt = 0;
+	rc = synx_global_mem_init();
+	if (rc)
+		goto free_class;
+
 	synx_dev->cdsp_ssr.nb.notifier_call = synx_cdsp_restart_notifier;
 	synx_dev->cdsp_ssr.handle =
 		qcom_register_ssr_notifier("cdsp", &synx_dev->cdsp_ssr.nb);
-	if (synx_dev->cdsp_ssr.handle == NULL) {
-		dprintk(SYNX_ERR, "SSR registration failed\n");
-		goto err;
+	if (IS_ERR_OR_NULL(synx_dev->cdsp_ssr.handle)) {
+		rc = PTR_ERR(synx_dev->cdsp_ssr.handle) ?: -ENODEV;
+		goto free_global;
 	}
-	rc = synx_hwfence_init_ops(&synx_hwfence_ops);
-	if (rc)
-		dprintk(SYNX_DBG, "hwfence is not supported through synx api, err=%d\n", rc);
 
-	synx_shared_ops.share_handle_status = synx_internal_share_handle_status;
-	synx_shared_ops.get_fence = synx_internal_get_dma_fence;
-	synx_shared_ops.notify_recover = NULL;
-	synx_shared_ops.signal_fence = NULL;
-	synx_shared_ops.dma_add_cb_no_enable_sig = NULL;
-	rc  = synx_hwfence_init_interops(&synx_shared_ops, &hwfence_shared_ops);
+	rc = ipclite_register_client(synx_ipc_callback, NULL);
 	if (rc) {
-		dprintk(SYNX_ERR, "Hw fence inter-op mapping failed, err %d\n", rc);
+		qcom_unregister_ssr_notifier(synx_dev->cdsp_ssr.handle, &synx_dev->cdsp_ssr.nb);
+		goto free_global;
+	}
+	if (!synx_hwfence_init_ops(&synx_hwfence_ops)) {
+		synx_shared_ops.share_handle_status = synx_internal_share_handle_status;
+		synx_shared_ops.get_fence = synx_internal_get_dma_fence;
+		rc = synx_hwfence_init_interops(&synx_shared_ops, &hwfence_shared_ops);
+		if (rc)
+			goto stop;
 	}
 
-	ipclite_register_client(synx_ipc_callback, NULL);
-	synx_local_mem_init();
+	cdev_init(&synx_dev->cdev, &synx_fops);
+	synx_dev->cdev.owner = THIS_MODULE;
+	rc = cdev_add(&synx_dev->cdev, synx_dev->dev, 1);
+	if (rc)
+		goto stop;
+	device = device_create(synx_dev->class, NULL, synx_dev->dev, NULL, SYNX_DEVICE_NAME);
+	if (IS_ERR(device)) {
+		rc = PTR_ERR(device);
+		cdev_del(&synx_dev->cdev);
+		goto stop;
+	}
 
-	dprintk(SYNX_INFO, "device initialization success\n");
-
+#if IS_ENABLED(CONFIG_DEBUG_FS)
+	synx_dev->debugfs_root = synx_init_debugfs_dir(synx_dev);
+#endif
+	smp_store_release(&synx_online, true);
 	return 0;
 
-err:
-	vfree(synx_dev->native);
-fail:
-	device_destroy(synx_dev->class, synx_dev->dev);
+stop:
+	synx_stop_callbacks();
+	drain_workqueue(synx_dev->wq_cb);
+free_global:
+	synx_global_mem_exit();
+free_class:
 	class_destroy(synx_dev->class);
-err_class_create:
-	cdev_del(&synx_dev->cdev);
-reg_fail:
+free_region:
 	unregister_chrdev_region(synx_dev->dev, 1);
-alloc_fail:
+free_queues:
+	synx_destroy_queues();
+	vfree(synx_dev->native);
+free_device:
+	mutex_destroy(&synx_dev->vtbl_lock);
+	mutex_destroy(&synx_dev->error_lock);
 	kfree(synx_dev);
 	synx_dev = NULL;
 	return rc;
@@ -3163,18 +3184,18 @@ static void __exit synx_exit(void)
 {
 	struct error_node *err_node, *err_node_tmp;
 
-	flush_workqueue(synx_dev->wq_cb);
-	flush_workqueue(synx_dev->wq_cleanup);
+	smp_store_release(&synx_online, false);
+	cdev_del(&synx_dev->cdev);
 	device_destroy(synx_dev->class, synx_dev->dev);
 	class_destroy(synx_dev->class);
-	cdev_del(&synx_dev->cdev);
 	unregister_chrdev_region(synx_dev->dev, 1);
+#if IS_ENABLED(CONFIG_DEBUG_FS)
 	synx_remove_debugfs_dir(synx_dev);
-	/* release uncleared error nodes */
-	list_for_each_entry_safe(
-			err_node, err_node_tmp,
-			&synx_dev->error_list,
-			node) {
+#endif
+	synx_stop_callbacks();
+	synx_destroy_queues();
+	synx_global_mem_exit();
+	list_for_each_entry_safe(err_node, err_node_tmp, &synx_dev->error_list, node) {
 		list_del(&err_node->node);
 		kfree(err_node);
 	}
@@ -3182,6 +3203,7 @@ static void __exit synx_exit(void)
 	mutex_destroy(&synx_dev->error_lock);
 	vfree(synx_dev->native);
 	kfree(synx_dev);
+	synx_dev = NULL;
 }
 
 module_init(synx_init);
