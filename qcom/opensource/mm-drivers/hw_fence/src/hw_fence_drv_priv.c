@@ -945,27 +945,19 @@ int hw_fence_init_controller_resources(struct msm_hw_fence_client *hw_fence_clie
 	return 0;
 }
 
+static void hw_fence_free_client(struct rcu_head *head)
+{
+	kfree(container_of(head, struct msm_hw_fence_client, free_rcu));
+}
+
 void hw_fence_cleanup_client(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *hw_fence_client)
 {
-	/*
-	 * Deallocate any resource allocated for this client.
-	 *  If fence controller was notified about existence of this client,
-	 *  we will need to notify fence controller that this client is gone
-	 *
-	 * NOTE: Since currently we are doing a 'fixed' memory for the clients queues,
-	 *  we don't need any notification to the Fence Controller, yet..
-	 *  however, if the memory allocation is removed from 'fixed' to a dynamic
-	 *  allocation, then we will need to notify FenceCTL about the client that is
-	 *  going-away here.
-	 */
-	mutex_lock(&drv_data->clients_register_lock);
-	drv_data->clients[hw_fence_client->client_id] = NULL;
+	/* The final kref put acquires the registration lock before reaching zero. */
+	lockdep_assert_held(&drv_data->clients_register_lock);
+	RCU_INIT_POINTER(drv_data->clients[hw_fence_client->client_id], NULL);
 	mutex_unlock(&drv_data->clients_register_lock);
-
-	/* Deallocate client's object */
-	HWFNC_DBG_LUT("freeing client_id:%d\n", hw_fence_client->client_id);
-	kfree(hw_fence_client);
+	call_srcu(&hw_fence_clients_srcu, &hw_fence_client->free_rcu, hw_fence_free_client);
 }
 
 static inline int _calculate_hash(u64 context, u64 seqno, u64 m_size)
@@ -1872,6 +1864,9 @@ int hw_fence_process_fence_array(struct hw_fence_driver_data *drv_data,
 	int i, ret = 0;
 	enum hw_fence_client_data_id data_id;
 
+	if (hw_fence_client->client_id >= 64)
+		return -ERANGE;
+
 	if (client_data) {
 		data_id = hw_fence_get_client_data_id(hw_fence_client->client_id_ext);
 		if (data_id >= HW_FENCE_MAX_CLIENTS_WITH_DATA) {
@@ -1895,7 +1890,7 @@ int hw_fence_process_fence_array(struct hw_fence_driver_data *drv_data,
 
 	/* update this as waiting client of the join-fence */
 	GLOBAL_ATOMIC_STORE(drv_data, &join_fence->lock, 1); /* lock */
-	join_fence->wait_client_mask |= BIT(hw_fence_client->client_id);
+	join_fence->wait_client_mask |= BIT_ULL(hw_fence_client->client_id);
 	GLOBAL_ATOMIC_STORE(drv_data, &join_fence->lock, 0); /* unlock */
 
 	/* Iterate through fences of the array */
@@ -2026,6 +2021,9 @@ int hw_fence_register_wait_client(struct hw_fence_driver_data *drv_data,
 	bool is_signaled = false;
 	int destroy_ret, ret = 0;
 
+	if (hw_fence_client->client_id >= 64)
+		return -ERANGE;
+
 	if (client_data) {
 		data_id = hw_fence_get_client_data_id(hw_fence_client->client_id_ext);
 		if (data_id >= HW_FENCE_MAX_CLIENTS_WITH_DATA) {
@@ -2058,7 +2056,7 @@ int hw_fence_register_wait_client(struct hw_fence_driver_data *drv_data,
 	} else {
 		/* register client in the hw fence */
 		is_signaled = hw_fence->flags & MSM_HW_FENCE_FLAG_SIGNAL;
-		hw_fence->wait_client_mask |= BIT(hw_fence_client->client_id);
+		hw_fence->wait_client_mask |= BIT_ULL(hw_fence_client->client_id);
 		hw_fence->fence_wait_time = hw_fence_get_qtime(drv_data);
 		if (client_data)
 			hw_fence->client_data[data_id] = client_data;
@@ -2094,7 +2092,7 @@ int hw_fence_process_fence(struct hw_fence_driver_data *drv_data,
 {
 	int ret = 0;
 
-	if (!drv_data | !hw_fence_client | !fence) {
+	if (!drv_data || !hw_fence_client || !fence) {
 		HWFNC_ERR("Invalid Input!\n");
 		return -EINVAL;
 	}
@@ -2118,25 +2116,32 @@ static void _signal_all_wait_clients(struct hw_fence_driver_data *drv_data,
 	enum hw_fence_client_id wait_client_id;
 	enum hw_fence_client_data_id data_id;
 	struct msm_hw_fence_client *hw_fence_wait_client;
-	u64 client_data = 0;
+	int idx;
 
-	/* signal with an error all the waiting clients for this fence */
-	for (wait_client_id = 0; wait_client_id <= drv_data->rxq_clients_num; wait_client_id++) {
-		if (wait_client_mask & BIT(wait_client_id)) {
-			hw_fence_wait_client = drv_data->clients[wait_client_id];
+	if (!wait_client_mask)
+		return;
 
-			if (!hw_fence_wait_client)
-				continue;
+	idx = srcu_read_lock(&hw_fence_clients_srcu);
+	for (wait_client_id = 1; wait_client_id <= drv_data->rxq_clients_num &&
+	     wait_client_id < drv_data->clients_num && wait_client_id < 64; wait_client_id++) {
+		u64 client_data = 0;
 
-			data_id = hw_fence_get_client_data_id(hw_fence_wait_client->client_id_ext);
+		if (!(wait_client_mask & BIT_ULL(wait_client_id)))
+			continue;
 
-			if (data_id < HW_FENCE_MAX_CLIENTS_WITH_DATA)
-				client_data = hw_fence->client_data[data_id];
+		hw_fence_wait_client = srcu_dereference(drv_data->clients[wait_client_id],
+							&hw_fence_clients_srcu);
+		if (!hw_fence_wait_client)
+			continue;
 
-			_fence_ctl_signal(drv_data, hw_fence_wait_client, hw_fence,
-				hash, 0, client_data, error, false);
-		}
+		data_id = hw_fence_get_client_data_id(hw_fence_wait_client->client_id_ext);
+		if (data_id < HW_FENCE_MAX_CLIENTS_WITH_DATA)
+			client_data = hw_fence->client_data[data_id];
+
+		_fence_ctl_signal(drv_data, hw_fence_wait_client, hw_fence,
+				  hash, 0, client_data, error, false);
 	}
+	srcu_read_unlock(&hw_fence_clients_srcu, idx);
 }
 
 /*
@@ -2334,11 +2339,12 @@ int hw_fence_utils_cleanup_fence(struct hw_fence_driver_data *drv_data,
 	int error = (reset_flags & MSM_HW_FENCE_RESET_WITHOUT_ERROR) ? 0 : MSM_HW_FENCE_ERROR_RESET;
 
 	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 1); /* lock */
-	if (hw_fence->wait_client_mask & BIT(hw_fence_client->client_id)) {
+	if (hw_fence_client->client_id < 64 &&
+	    (hw_fence->wait_client_mask & BIT_ULL(hw_fence_client->client_id))) {
 		HWFNC_DBG_H("clearing client:%d wait bit for fence: ctx:%llu seqno:%llu\n",
 			hw_fence_client->client_id, hw_fence->ctx_id,
 			hw_fence->seq_id);
-		hw_fence->wait_client_mask &= ~BIT(hw_fence_client->client_id);
+		hw_fence->wait_client_mask &= ~BIT_ULL(hw_fence_client->client_id);
 
 		/* remove reference held by waiting client */
 		if (!(reset_flags & MSM_HW_FENCE_RESET_WITHOUT_DESTROY)) {
@@ -2588,9 +2594,12 @@ static void unlock_in_flight_fence(struct hw_fence_driver_data *drv_data,
 	wait_client_mask = hw_fence->wait_client_mask;
 	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 0);
 
-	for (wait_client_id = 0; wait_client_id <= drv_data->rxq_clients_num; wait_client_id++) {
-		if (wait_client_mask & BIT(wait_client_id)) {
+	for (wait_client_id = 1; wait_client_id <= drv_data->rxq_clients_num &&
+	     wait_client_id < drv_data->clients_num && wait_client_id < 64; wait_client_id++) {
+		if (wait_client_mask & BIT_ULL(wait_client_id)) {
 			lock_idx = (wait_client_id - 1) * HW_FENCE_LOCK_IDX_OFFSET;
+			if (lock_idx >= drv_data->client_lock_tbl_cnt)
+				continue;
 			if (drv_data->client_lock_tbl[lock_idx] == in_flight_lock) {
 				GLOBAL_ATOMIC_STORE(drv_data,
 					&drv_data->client_lock_tbl[lock_idx], 0);

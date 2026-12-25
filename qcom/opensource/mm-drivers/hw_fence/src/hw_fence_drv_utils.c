@@ -337,7 +337,7 @@ static int _process_fence_error_payload(struct hw_fence_driver_data *drv_data,
 {
 	struct msm_hw_fence_client *hw_fence_client;
 	u32 client_id;
-	int ret;
+	int idx, ret;
 
 	if (!drv_data || !payload || payload->type != HW_FENCE_PAYLOAD_TYPE_2) {
 		HWFNC_ERR("invalid drv_data:0x%pK payload:0x%pK type:%d expected type:%d\n",
@@ -357,8 +357,10 @@ static int _process_fence_error_payload(struct hw_fence_driver_data *drv_data,
 	HWFNC_DBG_Q("ctrl rxq rd: h:%llu ctx:%llu seq:%llu f:%llu e:%u client:%u\n", payload->hash,
 		payload->ctxt_id, payload->seqno, payload->flags, payload->error, client_id);
 
-	hw_fence_client = drv_data->clients[client_id];
+	idx = srcu_read_lock(&hw_fence_clients_srcu);
+	hw_fence_client = srcu_dereference(drv_data->clients[client_id], &hw_fence_clients_srcu);
 	if (!hw_fence_client) {
+		srcu_read_unlock(&hw_fence_clients_srcu, idx);
 		HWFNC_ERR("processing fence error cb for unregistered client_id:%u\n",
 			client_id);
 		return -EINVAL;
@@ -366,6 +368,7 @@ static int _process_fence_error_payload(struct hw_fence_driver_data *drv_data,
 
 	ret = hw_fence_utils_fence_error_cb(hw_fence_client, payload->ctxt_id,
 		payload->seqno, payload->hash, payload->flags, payload->error);
+	srcu_read_unlock(&hw_fence_clients_srcu, idx);
 	if (ret)
 		HWFNC_ERR("fence_error_cb failed for client:%u ctx:%llu seq:%llu err:%u\n",
 			client_id, payload->ctxt_id, payload->seqno, payload->error);
@@ -1680,7 +1683,8 @@ enum hw_fence_client_id hw_fence_utils_get_client_id_priv(struct hw_fence_driver
 		MSM_HW_FENCE_MAX_SIGNAL_PER_CLIENT;
 
 	/* invalid client id out of range of supported configurable sub-clients */
-	if (offset >= drv_data->hw_fence_client_types[client_type].clients_num)
+	if (client_type >= HW_FENCE_MAX_CLIENT_TYPE ||
+	    offset >= drv_data->hw_fence_client_types[client_type].clients_num)
 		return HW_FENCE_CLIENT_MAX;
 
 	client_id_priv = HW_FENCE_MAX_STATIC_CLIENTS_INDEX + offset;

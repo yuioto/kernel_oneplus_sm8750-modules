@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/iopoll.h>
 #include <linux/ktime.h>
+#include <linux/seq_file.h>
 
 #include "hw_fence_drv_priv.h"
 #include "hw_fence_drv_debug.h"
@@ -826,10 +827,11 @@ static void _dump_queue(struct hw_fence_driver_data *drv_data, enum hw_fence_drv
 	u32 queue_entries, *rd_idx_ptr, *wr_idx_ptr, *tx_wm_ptr;
 	int i;
 
+	if (queue_type < 0 || queue_type >= hw_fence_client->queues_num ||
+	    queue_type >= HW_FENCE_CLIENT_QUEUES)
+		return;
 	queue = &hw_fence_client->queues[queue_type];
-
-	if ((queue_type > hw_fence_client->queues_num) || !queue || !queue->va_header
-			|| !queue->va_queue) {
+	if (!queue->va_header || !queue->va_queue) {
 		HWFNC_ERR("Cannot dump client:%d q_type:%s q_ptr:0x%pK q_header:0x%pK q_va:0x%pK\n",
 			hw_fence_client->client_id, _get_queue_type(queue_type), queue,
 			queue ? queue->va_header : NULL, queue ? queue->va_queue : NULL);
@@ -870,141 +872,100 @@ void hw_fence_debug_dump_queues(struct hw_fence_driver_data *drv_data, enum hw_f
  * which to dump client queues in the next read of the same debugfs node.
  */
 static ssize_t hw_fence_dbg_dump_queues_wr(struct file *file,
-		const char __user *user_buf, size_t count, loff_t *ppos)
+	const char __user *user_buf, size_t count, loff_t *ppos)
 {
-	struct hw_fence_driver_data *drv_data;
-	int client_id;
+	struct seq_file *m = file->private_data;
+	struct hw_fence_driver_data *drv_data = m->private;
+	unsigned int id;
+	int ret;
 
-	client_id = _get_debugfs_input_client_with_min(file, user_buf, count, ppos, &drv_data, 0);
-	if (client_id < 0)
+	ret = kstrtouint_from_user(user_buf, count, 0, &id);
+	if (ret)
+		return ret;
+	if (id >= drv_data->clients_num)
 		return -EINVAL;
 
-	drv_data->debugfs_data.client_id_rd = client_id;
-
+	WRITE_ONCE(drv_data->debugfs_data.client_id_rd, id);
 	return count;
 }
 
-/**
- * hw_fence_dbg_dump_queues_rd() - debugfs read to dump ctrl or client queues.
- * @file: file handler.
- * @user_buf: user buffer content for debugfs.
- * @user_buf_size: size of the user buffer.
- * @ppos: position offset of the user buffer.
- *
- * This debugfs dumps either hw-fence ctrl queues or the client queues of a given client. The user
- * can provide zero (to print the ctrl queues) or the client_id of interest by writing to this
- * debugfs node (see documentation for the write in 'hw_fence_dbg_dump_queues_wr'). By default,
- * dumps the ctrl queues.
- */
-static ssize_t hw_fence_dbg_dump_queues_rd(struct file *file, char __user *user_buf,
-	size_t user_buf_size, loff_t *ppos)
+static int hw_fence_dbg_show_queue(struct seq_file *m, struct msm_hw_fence_queue *queue,
+				  u32 client_id, u32 type)
 {
-	struct hw_fence_driver_data *drv_data;
-	struct msm_hw_fence_client *hw_fence_client;
-	struct msm_hw_fence_queue *queue;
-	u32 entry_size = sizeof(HFENCE_QPAYLOAD_MSG), max_size = SZ_4K;
-	u32 client_id, queue_entries, queues_num, *rd_idx_ptr, *wr_idx_ptr, *tx_wm_ptr;
-	char *buf = NULL;
-	int len = 0;
-	static u32 index, queue_type;
-	static bool qhdr_dumped;
+	struct hw_fence_driver_data *drv_data = m->private;
+	struct msm_hw_fence_queue_payload *entries = queue->va_queue;
+	u32 *rd, *wr, *wm;
+	u32 i;
 
-	if (!file || !file->private_data) {
-		HWFNC_ERR("unexpected data file:0x%pK private_data:0x%pK\n", file,
-			file ? file->private_data : NULL);
+	if (!entries || !queue->va_header)
 		return -EINVAL;
-	}
-	drv_data = file->private_data;
 
-	client_id = drv_data->debugfs_data.client_id_rd;
-	if (client_id == 0) {
-		queue = &drv_data->ctrl_queues[queue_type];
-		queues_num = HW_FENCE_CTRL_QUEUES;
-	} else {
-		if (!drv_data->clients[client_id]) {
-			HWFNC_ERR("client %d not initialized\n", client_id);
-			return -EINVAL;
-		}
-		hw_fence_client = drv_data->clients[client_id];
-		queue = &hw_fence_client->queues[queue_type];
-		queues_num = hw_fence_client->queues_num;
-	}
-	queue_entries = queue->q_size_bytes / HW_FENCE_CLIENT_QUEUE_PAYLOAD;
+	hw_fence_get_queue_idx_ptrs(drv_data, queue->va_header, &rd, &wr, &wm);
+	mb();
+	seq_printf(m, HFENCE_QHDR_MSG, client_id, _get_queue_type(type), queue->q_size_bytes,
+		   READ_ONCE(*rd), READ_ONCE(*wr), READ_ONCE(*wm),
+		   queue->skip_wr_idx ? "true" : "false", queue->rd_wr_idx_start,
+		   queue->rd_wr_idx_factor);
 
-	if (queue_type >= queues_num) {
-		HWFNC_DBG_H("no more data client_id:%d q_num:%u q_entries:%u\n", client_id,
-			queues_num, queue_entries);
-		queue_type = 0;
-		index = 0;
-		return 0;
-	}
-
-	if (!queue || !queue->va_header || !queue->va_queue) {
-		HWFNC_ERR("client:%d %s q_ptr:0x%pK qhdr_va:0x%pK q_va:0x%pK uninitialized\n",
-			client_id, _get_queue_type(queue_type), queue,
-			queue ? queue->va_header : NULL, queue ? queue->va_queue : NULL);
-		return -EINVAL;
-	}
-
-	if (user_buf_size < entry_size) {
-		HWFNC_ERR("Not enough buff size:%zu to dump entries:%d\n", user_buf_size,
-			entry_size);
-		return -EINVAL;
-	}
-
-	buf = kvzalloc(max_size, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-
-	if (!qhdr_dumped) {
-		mb(); /* make sure data is ready before read */
-		_dump_queue_header(drv_data, HW_FENCE_INFO, queue, client_id, queue_type,
-			&rd_idx_ptr, &wr_idx_ptr, &tx_wm_ptr);
-		len += scnprintf(buf + len, max_size - len, HFENCE_QHDR_MSG, client_id,
-			_get_queue_type(queue_type), queue->q_size_bytes, *rd_idx_ptr, *wr_idx_ptr,
-			*tx_wm_ptr, queue->skip_wr_idx ? "true" : "false", queue->rd_wr_idx_start,
-			queue->rd_wr_idx_factor);
-		qhdr_dumped = true;
-	}
-
-	for (; index < queue_entries && len < (max_size - entry_size); index++) {
-		struct msm_hw_fence_queue_payload *payload;
+	for (i = 0; i < queue->q_size_bytes / sizeof(*entries); i++) {
+		struct msm_hw_fence_queue_payload payload;
 		u64 timestamp;
 
-		payload = _dump_queue_payload(HW_FENCE_INFO, queue, index, queue_type);
+		if (seq_has_overflowed(m))
+			break;
 
-		if (!(payload->hash || payload->ctxt_id || payload->seqno || payload->flags ||
-				payload->client_data || payload->error || payload->timestamp_lo ||
-				payload->timestamp_hi || payload->type))
+		memcpy(&payload, &entries[i], sizeof(payload));
+		timestamp = payload.timestamp_lo | ((u64)payload.timestamp_hi << 32);
+		if (!(payload.hash || payload.ctxt_id || payload.seqno || payload.flags ||
+		      payload.client_data || payload.error || timestamp || payload.type))
 			continue;
 
-		timestamp = (u64)payload->timestamp_lo | ((u64)payload->timestamp_hi << 32);
-		len += scnprintf(buf + len, max_size - len, HFENCE_QPAYLOAD_MSG,
-			_get_queue_type(queue_type), index, payload->hash, payload->ctxt_id,
-			payload->seqno, payload->flags, payload->client_data, payload->error,
-			timestamp, payload->type);
-	}
-	if (index >= queue_entries) {
-		index = 0;
-		queue_type++;
-		qhdr_dumped = false;
+		seq_printf(m, HFENCE_QPAYLOAD_MSG, _get_queue_type(type), i, payload.hash,
+			   payload.ctxt_id, payload.seqno, payload.flags, payload.client_data,
+			   payload.error, timestamp, payload.type);
 	}
 
-	if (len <= 0 || len > user_buf_size) {
-		HWFNC_ERR("len:%d invalid buff size:%zu\n", len, user_buf_size);
-		len = 0;
-		goto exit;
+	return 0;
+}
+
+static int hw_fence_dbg_dump_queues_show(struct seq_file *m, void *unused)
+{
+	struct hw_fence_driver_data *drv_data = m->private;
+	u32 id = READ_ONCE(drv_data->debugfs_data.client_id_rd);
+	struct msm_hw_fence_client *client;
+	struct msm_hw_fence_queue *queues;
+	int count, idx, i, ret = 0;
+
+	if (id >= drv_data->clients_num)
+		return -EINVAL;
+
+	idx = srcu_read_lock(&hw_fence_clients_srcu);
+	if (id) {
+		client = srcu_dereference(drv_data->clients[id], &hw_fence_clients_srcu);
+		if (!client || client->queues_num < 1 || client->queues_num > HW_FENCE_CLIENT_QUEUES) {
+			ret = -EINVAL;
+			goto out;
+		}
+		queues = client->queues;
+		count = client->queues_num;
+	} else {
+		queues = drv_data->ctrl_queues;
+		count = HW_FENCE_CTRL_QUEUES;
 	}
 
-	if (copy_to_user(user_buf, buf, len)) {
-		HWFNC_ERR("failed to copy to user!\n");
-		len = -EFAULT;
-		goto exit;
+	for (i = 0; i < count; i++) {
+		ret = hw_fence_dbg_show_queue(m, &queues[i], id, i);
+		if (ret || seq_has_overflowed(m))
+			break;
 	}
-	*ppos += len;
-exit:
-	kvfree(buf);
-	return len;
+out:
+	srcu_read_unlock(&hw_fence_clients_srcu, idx);
+	return ret;
+}
+
+static int hw_fence_dbg_dump_queues_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, hw_fence_dbg_dump_queues_show, inode->i_private);
 }
 
 /**
@@ -1303,7 +1264,8 @@ int process_validation_client_loopback(struct hw_fence_driver_data *drv_data,
 {
 	struct msm_hw_fence_client *hw_fence_client;
 
-	if (client_id < HW_FENCE_CLIENT_ID_VAL0 || client_id > HW_FENCE_CLIENT_ID_VAL6) {
+	if (client_id < HW_FENCE_CLIENT_ID_VAL0 || client_id > HW_FENCE_CLIENT_ID_VAL6 ||
+	    client_id >= drv_data->clients_num) {
 		HWFNC_ERR("invalid client_id: %d min: %d max: %d\n", client_id,
 				HW_FENCE_CLIENT_ID_VAL0, HW_FENCE_CLIENT_ID_VAL6);
 		return -EINVAL;
@@ -1443,9 +1405,12 @@ static const struct file_operations hw_fence_dump_table_fops = {
 };
 
 static const struct file_operations hw_fence_dump_queues_fops = {
-	.open = simple_open,
+	.owner = THIS_MODULE,
+	.open = hw_fence_dbg_dump_queues_open,
 	.write = hw_fence_dbg_dump_queues_wr,
-	.read = hw_fence_dbg_dump_queues_rd,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
 };
 
 static const struct file_operations hw_fence_dump_events_fops = {

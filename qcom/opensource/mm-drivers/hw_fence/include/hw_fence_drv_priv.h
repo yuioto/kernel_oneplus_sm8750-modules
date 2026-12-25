@@ -15,7 +15,10 @@
 #include <linux/bitmap.h>
 #include <linux/hashtable.h>
 #include <linux/remoteproc.h>
+#include <linux/srcu.h>
 #include "msm_hw_fence.h"
+
+extern struct srcu_struct hw_fence_clients_srcu;
 
 /* max u64 to indicate invalid fence */
 #define HW_FENCE_INVALID_PARENT_FENCE (~0ULL)
@@ -229,6 +232,7 @@ struct msm_hw_fence_client {
 	u64 context_id;
 	atomic_t seqno;
 	struct kref kref;
+	struct rcu_head free_rcu;
 #if IS_ENABLED(CONFIG_DEBUG_FS)
 	wait_queue_head_t wait_queue;
 	atomic_t val_signal;

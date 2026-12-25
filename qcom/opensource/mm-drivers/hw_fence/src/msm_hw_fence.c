@@ -21,6 +21,7 @@
 #include "hw_fence_drv_fence.h"
 
 struct hw_fence_driver_data *hw_fence_drv_data;
+DEFINE_SRCU(hw_fence_clients_srcu);
 #if IS_ENABLED(CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT)
 bool hw_fence_driver_enable = true;
 #else
@@ -65,48 +66,31 @@ void *msm_hw_fence_register(enum hw_fence_client_id client_id_ext,
 	if (ret)
 		return ERR_PTR(ret);
 
-	if (client_id_ext >= HW_FENCE_CLIENT_MAX) {
+	if (client_id_ext < HW_FENCE_CLIENT_ID_CTX0 || client_id_ext >= HW_FENCE_CLIENT_MAX) {
 		HWFNC_ERR("Invalid client_id_ext:%d\n", client_id_ext);
 		return ERR_PTR(-EINVAL);
 	}
 
 	client_id = hw_fence_utils_get_client_id_priv(hw_fence_drv_data, client_id_ext);
-	if (client_id >= HW_FENCE_CLIENT_MAX) {
+	if (client_id >= hw_fence_drv_data->clients_num) {
 		HWFNC_ERR("Invalid params: client_id:%d client_id_ext:%d\n",
 			client_id, client_id_ext);
 		return ERR_PTR(-EINVAL);
 	}
 
-	/* Alloc client handle */
-	hw_fence_client =  kzalloc(sizeof(*hw_fence_client), GFP_KERNEL);
-	if (!hw_fence_client)
-		return ERR_PTR(-ENOMEM);
-	kref_init(&hw_fence_client->kref);
-
-	/* Avoid race condition if multiple-threads request same client at same time */
 	mutex_lock(&hw_fence_drv_data->clients_register_lock);
-	if (hw_fence_drv_data->clients[client_id] &&
-			kref_get_unless_zero(&hw_fence_drv_data->clients[client_id]->kref)) {
-		mutex_unlock(&hw_fence_drv_data->clients_register_lock);
-		HWFNC_DBG_INIT("client with id %d already registered\n", client_id);
-		kfree(hw_fence_client);
-
-		/* Client already exists, return the pointer to the client and populate mem desc */
-		hw_fence_client = hw_fence_drv_data->clients[client_id];
-
-		/* Init client memory descriptor */
-		if (!IS_ERR_OR_NULL(mem_descriptor))
-			memcpy(mem_descriptor, &hw_fence_client->mem_descriptor,
-				sizeof(struct msm_hw_fence_mem_addr));
-		else
-			HWFNC_DBG_L("null mem descriptor, skipping copy\n");
-
-		return hw_fence_client;
+	hw_fence_client = hw_fence_drv_data->clients[client_id];
+	if (hw_fence_client) {
+		kref_get(&hw_fence_client->kref);
+		goto copy_descriptor;
 	}
 
-	/* Mark client as registered */
-	hw_fence_drv_data->clients[client_id] = hw_fence_client;
-	mutex_unlock(&hw_fence_drv_data->clients_register_lock);
+	hw_fence_client = kzalloc(sizeof(*hw_fence_client), GFP_KERNEL);
+	if (!hw_fence_client) {
+		ret = -ENOMEM;
+		goto error;
+	}
+	kref_init(&hw_fence_client->kref);
 
 	hw_fence_client->client_id = client_id;
 	hw_fence_client->client_id_ext = client_id_ext;
@@ -153,7 +137,7 @@ void *msm_hw_fence_register(enum hw_fence_client_id client_id_ext,
 
 	/* Alloc Client HFI Headers and Queues */
 	ret = hw_fence_alloc_client_resources(hw_fence_drv_data,
-		hw_fence_client, mem_descriptor);
+		hw_fence_client, NULL);
 	if (ret)
 		goto error;
 
@@ -195,12 +179,16 @@ void *msm_hw_fence_register(enum hw_fence_client_id client_id_ext,
 		goto error;
 	}
 
-	return (void *)hw_fence_client;
+	rcu_assign_pointer(hw_fence_drv_data->clients[client_id], hw_fence_client);
+copy_descriptor:
+	if (!IS_ERR_OR_NULL(mem_descriptor))
+		*mem_descriptor = hw_fence_client->mem_descriptor;
+	mutex_unlock(&hw_fence_drv_data->clients_register_lock);
+	return hw_fence_client;
+
 error:
-
-	/* Free all the allocated resources */
-	kref_put(&hw_fence_client->kref, msm_hw_fence_client_destroy);
-
+	mutex_unlock(&hw_fence_drv_data->clients_register_lock);
+	kfree(hw_fence_client);
 	HWFNC_ERR("failed with error:%d\n", ret);
 	return ERR_PTR(ret);
 }
@@ -228,13 +216,14 @@ int msm_hw_fence_deregister(void *client_handle)
 	HWFNC_DBG_H("+\n");
 
 	/* Free all the allocated resources */
-	destroyed_client = kref_put(&hw_fence_client->kref, msm_hw_fence_client_destroy);
+	destroyed_client = kref_put_mutex(&hw_fence_client->kref, msm_hw_fence_client_destroy,
+					  &hw_fence_drv_data->clients_register_lock);
 
 	if (destroyed_client)
 		ret = _set_power_vote_if_needed(hw_fence_drv_data, client_id, false);
 	if (ret)
 		HWFNC_ERR("remove soccp power vote failed, fail client:%u deregistration ret:%d\n",
-			hw_fence_client->client_id_ext, ret);
+			client_id, ret);
 
 	HWFNC_DBG_H("-\n");
 
@@ -539,27 +528,31 @@ EXPORT_SYMBOL_GPL(msm_hw_fence_reset_client);
 
 int msm_hw_fence_reset_client_by_id(enum hw_fence_client_id client_id_ext, u32 reset_flags)
 {
+	struct msm_hw_fence_client *client;
 	enum hw_fence_client_id client_id;
-	int ret;
+	int idx, ret;
 
 	ret = hw_fence_check_hw_fence_driver(hw_fence_drv_data);
 	if (ret)
 		return ret;
 
-	if (client_id_ext >= HW_FENCE_CLIENT_MAX) {
+	if (client_id_ext < HW_FENCE_CLIENT_ID_CTX0 || client_id_ext >= HW_FENCE_CLIENT_MAX) {
 		HWFNC_ERR("Invalid client_id_ext:%d\n", client_id_ext);
 		return -EINVAL;
 	}
 
 	client_id = hw_fence_utils_get_client_id_priv(hw_fence_drv_data, client_id_ext);
 
-	if (client_id >= HW_FENCE_CLIENT_MAX) {
+	if (client_id >= hw_fence_drv_data->clients_num) {
 		HWFNC_ERR("Invalid client_id:%d client_id_ext:%d\n", client_id, client_id_ext);
 		return -EINVAL;
 	}
 
-	return msm_hw_fence_reset_client(hw_fence_drv_data->clients[client_id],
-		reset_flags);
+	idx = srcu_read_lock(&hw_fence_clients_srcu);
+	client = srcu_dereference(hw_fence_drv_data->clients[client_id], &hw_fence_clients_srcu);
+	ret = msm_hw_fence_reset_client(client, reset_flags);
+	srcu_read_unlock(&hw_fence_clients_srcu, idx);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(msm_hw_fence_reset_client_by_id);
 
@@ -721,13 +714,21 @@ int msm_hw_fence_dump_debug_data(void *client_handle, u32 dump_flags, u32 dump_c
 	if (dump_flags & MSM_HW_FENCE_DBG_DUMP_QUEUES) {
 		hw_fence_debug_dump_queues(hw_fence_drv_data, HW_FENCE_PRINTK, hw_fence_client);
 
-		if (dump_clients_mask)
-			for (client_id = 0; client_id < HW_FENCE_CLIENT_MAX; client_id++)
-				if ((dump_clients_mask & (1 << client_id)) &&
-						hw_fence_drv_data->clients[client_id])
+		if (dump_clients_mask) {
+			int idx = srcu_read_lock(&hw_fence_clients_srcu);
+
+			for (client_id = 1; client_id < 32 &&
+			     client_id < hw_fence_drv_data->clients_num; client_id++) {
+				if (!(dump_clients_mask & BIT(client_id)))
+					continue;
+				hw_fence_client = srcu_dereference(hw_fence_drv_data->clients[client_id],
+								   &hw_fence_clients_srcu);
+				if (hw_fence_client)
 					hw_fence_debug_dump_queues(hw_fence_drv_data,
-						HW_FENCE_PRINTK,
-						hw_fence_drv_data->clients[client_id]);
+								  HW_FENCE_PRINTK, hw_fence_client);
+			}
+			srcu_read_unlock(&hw_fence_clients_srcu, idx);
+		}
 	}
 
 	if (dump_flags & MSM_HW_FENCE_DBG_DUMP_TABLE)
@@ -958,6 +959,7 @@ static void __exit msm_hw_fence_exit(void)
 	HWFNC_DBG_H("+\n");
 
 	platform_driver_unregister(&msm_hw_fence_driver);
+	srcu_barrier(&hw_fence_clients_srcu);
 
 	HWFNC_DBG_H("-\n");
 }
