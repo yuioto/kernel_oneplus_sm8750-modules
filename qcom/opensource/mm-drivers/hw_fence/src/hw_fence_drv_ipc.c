@@ -494,7 +494,7 @@ static int _hw_fence_ipcc_init_map_with_configurable_clients(struct hw_fence_dri
 	size_t size;
 
 	size = drv_data->clients_num * sizeof(struct hw_fence_client_ipc_map);
-	drv_data->ipc_clients_table = kzalloc(size, GFP_KERNEL);
+	drv_data->ipc_clients_table = devm_kzalloc(drv_data->dev, size, GFP_KERNEL);
 
 	if (!drv_data->ipc_clients_table)
 		return -ENOMEM;

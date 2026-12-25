@@ -247,7 +247,7 @@ int hw_fence_interop_share_handle_status(struct synx_import_indv_params *params,
 	if (ret)
 		return hw_fence_interop_to_synx_status(ret);
 
-	if (!hw_fence_drv_data->fctl_ready) {
+	if (!READ_ONCE(hw_fence_drv_data->fctl_ready)) {
 		HWFNC_ERR("fctl in invalid state, cannot perform operation\n");
 		return -SYNX_EAGAIN;
 	}

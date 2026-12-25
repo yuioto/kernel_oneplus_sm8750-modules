@@ -151,7 +151,7 @@
  * 4. Either constant HW_FENCE_MAX_CLIENT_TYPE_CONFIGURABLE or HW_FENCE_MAX_CLIENT_TYPE_STATIC must
  *    be incremented as appropriate for new client types.
  */
-struct hw_fence_client_type_desc hw_fence_client_types[HW_FENCE_MAX_CLIENT_TYPE] = {
+static const struct hw_fence_client_type_desc hw_fence_client_types[HW_FENCE_MAX_CLIENT_TYPE] = {
 	{"gpu", HW_FENCE_CLIENT_ID_CTX0, HW_FENCE_CLIENT_TYPE_MAX_GPU, HW_FENCE_CLIENT_TYPE_MAX_GPU,
 		HW_FENCE_CLIENT_QUEUES, 0, 0, 0, 0, 0, 0, false, false},
 	{"dpu", HW_FENCE_CLIENT_ID_CTL0, HW_FENCE_CLIENT_TYPE_MAX_DPU, HW_FENCE_CLIENT_TYPE_MAX_DPU,
@@ -391,14 +391,16 @@ static int _process_init_soccp_payload(struct hw_fence_driver_data *drv_data,
 	}
 
 	soccp_props = &drv_data->soccp_props;
-	if (payload->type == HW_FENCE_PAYLOAD_TYPE_4 && !soccp_props->ssr_cnt) {
-		HWFNC_ERR("incorrectly received type:%d when ssr error is not happening\n",
-			payload->type);
+	mutex_lock(&soccp_props->rproc_lock);
+	if (!soccp_props->init_pending ||
+	    (payload->type == HW_FENCE_PAYLOAD_TYPE_4 && !soccp_props->ssr_cnt)) {
+		mutex_unlock(&soccp_props->rproc_lock);
 		return -EINVAL;
 	}
 
-	HWFNC_DBG_INIT("Received ctrlq msg type:%d that soccp is initialized\n", payload->type);
-	drv_data->fctl_ready = true;
+	soccp_props->init_pending = false;
+	WRITE_ONCE(drv_data->fctl_ready, true);
+	mutex_unlock(&soccp_props->rproc_lock);
 	wake_up_all(&soccp_props->ssr_wait_queue);
 
 	return 0;
@@ -519,13 +521,14 @@ int hw_fence_utils_init_virq(struct hw_fence_driver_data *drv_data)
 	const char *compat = "qcom,msm-hw-fence-db";
 	int ret;
 
-	node_compat = of_find_compatible_node(node, NULL, compat);
+	node_compat = of_find_compatible_node(of_node_get(node), NULL, compat);
 	if (!node_compat) {
 		HWFNC_ERR("Failed to find dev node with compat:%s\n", compat);
 		return -EINVAL;
 	}
 
 	ret = of_property_read_u32(node_compat, "gunyah-label", &drv_data->db_label);
+	of_node_put(node_compat);
 	if (ret) {
 		HWFNC_ERR("failed to find label info %d\n", ret);
 		return ret;
@@ -534,7 +537,8 @@ int hw_fence_utils_init_virq(struct hw_fence_driver_data *drv_data)
 	HWFNC_DBG_IRQ("registering doorbell db_label:%d\n", drv_data->db_label);
 	drv_data->rx_dbl = gh_dbl_rx_register(drv_data->db_label, _hw_fence_cb, drv_data);
 	if (IS_ERR_OR_NULL(drv_data->rx_dbl)) {
-		ret = PTR_ERR(drv_data->rx_dbl);
+		ret = drv_data->rx_dbl ? PTR_ERR(drv_data->rx_dbl) : -ENODEV;
+		drv_data->rx_dbl = NULL;
 		HWFNC_ERR("Failed to register doorbell\n");
 		return ret;
 	}
@@ -559,9 +563,11 @@ static int hw_fence_soccp_listener(void *data)
 	struct hw_fence_driver_data *drv_data = (struct hw_fence_driver_data *)data;
 	u32 mask;
 
-	while (drv_data->has_soccp) {
+	while (!kthread_should_stop()) {
 		wait_event(drv_data->soccp_wait_queue,
-			atomic_read(&drv_data->signaled_clients_mask) != 0);
+			kthread_should_stop() || atomic_read(&drv_data->signaled_clients_mask));
+		if (kthread_should_stop())
+			break;
 		mask = atomic_xchg(&drv_data->signaled_clients_mask, 0);
 		if (mask)
 			hw_fence_utils_process_signaled_clients_mask(drv_data, mask);
@@ -572,53 +578,42 @@ static int hw_fence_soccp_listener(void *data)
 
 static int _send_bootup_ctrl_txq_msg(struct hw_fence_driver_data *drv_data, u32 payload_type)
 {
+	struct hw_fence_soccp *props = &drv_data->soccp_props;
 	struct msm_hw_fence_queue *queue;
-	int ret;
+	int ret, put_ret;
 
-	if (drv_data->fctl_ready)
+	lockdep_assert_held(&props->boot_lock);
+	if (READ_ONCE(drv_data->fctl_ready))
 		return 0;
 
 	ret = hw_fence_utils_set_power_vote(drv_data, true);
-	if (ret) {
-		HWFNC_ERR("failed to set power vote to send ctrlq message ret:%d\n", ret);
-		return -EINVAL;
+	if (ret)
+		return ret;
+
+	mutex_lock(&props->rproc_lock);
+	if (!props->is_awake) {
+		ret = -EAGAIN;
+		goto unlock;
 	}
-
-	/* soccp may fail to wake up during hw-fence driver probe */
-	if (!drv_data->soccp_props.is_awake) {
-		HWFNC_DBG_INFO("rproc_set_state call failed to wake up soccp\n");
-		ret = hw_fence_utils_set_power_vote(drv_data, false);
-		if (ret)
-			HWFNC_ERR("failed to remove power vote for ctrlq msg ret:%d\n", ret);
-
-		return -EINVAL;
-	}
-
 	queue = &drv_data->ctrl_queues[HW_FENCE_TX_QUEUE - 1];
 	ret = hw_fence_update_queue_helper(drv_data, 0, queue, payload_type, 0, 0, 0,
 		0, 0, 0, HW_FENCE_TX_QUEUE - 1);
-	if (ret) {
-		HWFNC_ERR("unable to update ctrl txq message\n");
-		return ret;
-	}
+	if (!ret)
+		props->init_pending = true;
+unlock:
+	mutex_unlock(&props->rproc_lock);
+	if (ret)
+		goto unvote;
 
 	hw_fence_ipcc_trigger_signal(drv_data, drv_data->ipcc_client_pid, drv_data->ipcc_fctl_vid,
 		hw_fence_ipcc_get_signal_id(drv_data, 0));
 
-	/* wait for communication back from soccp with timeout */
-	hw_fence_wait_event_timeout(drv_data->soccp_props.ssr_wait_queue, drv_data->fctl_ready,
+	hw_fence_wait_event_timeout(props->ssr_wait_queue, READ_ONCE(drv_data->fctl_ready),
 		HW_FENCE_SOCCP_INIT_TIMEOUT_MS, ret);
-
-	ret = hw_fence_utils_set_power_vote(drv_data, false);
-	if (ret)
-		HWFNC_ERR("failed to remove power vote for ctrlq msg ret:%d\n", ret);
-
-	if (!drv_data->fctl_ready) {
-		HWFNC_ERR("failed to receive ctrlq message for bootup event ret:%d\n", ret);
-		ret = -EINVAL;
-	}
-
-	return ret;
+	ret = READ_ONCE(drv_data->fctl_ready) ? 0 : -ETIMEDOUT;
+unvote:
+	put_ret = hw_fence_utils_set_power_vote(drv_data, false);
+	return ret ?: put_ret;
 }
 
 int hw_fence_utils_init_soccp_irq(struct hw_fence_driver_data *drv_data)
@@ -633,6 +628,10 @@ int hw_fence_utils_init_soccp_irq(struct hw_fence_driver_data *drv_data)
 		return -EINVAL;
 	}
 
+	mutex_init(&drv_data->soccp_props.boot_lock);
+	mutex_init(&drv_data->soccp_props.rproc_lock);
+	refcount_set(&drv_data->soccp_props.usage_cnt, 1);
+	init_waitqueue_head(&drv_data->soccp_props.ssr_wait_queue);
 	init_waitqueue_head(&drv_data->soccp_wait_queue);
 
 	pdev = to_platform_device(drv_data->dev);
@@ -650,7 +649,8 @@ int hw_fence_utils_init_soccp_irq(struct hw_fence_driver_data *drv_data)
 		return ret;
 	}
 
-	thread = kthread_run(hw_fence_soccp_listener, (void *)drv_data,
+	drv_data->soccp_irq = irq;
+	thread = kthread_run(hw_fence_soccp_listener, drv_data,
 		"msm_hw_fence_soccp_listener");
 	if (IS_ERR(thread)) {
 		HWFNC_ERR("failed to create thread to process signals received from soccp\n");
@@ -761,6 +761,7 @@ static int hw_fence_notify_ssr(struct notifier_block *nb, unsigned long action, 
 	u32 payload_type;
 	int ret = 0;
 
+	mutex_lock(&soccp_props->boot_lock);
 	switch (action) {
 	case QCOM_SSR_BEFORE_POWERUP:
 		HWFNC_DBG_SSR("received soccp starting event\n");
@@ -769,11 +770,13 @@ static int hw_fence_notify_ssr(struct notifier_block *nb, unsigned long action, 
 		HWFNC_DBG_SSR("received soccp running event\n");
 		/* rproc must be available after power up notification */
 		ret = _set_soccp_rproc(soccp_props, soccp_props->rproc_ph);
-		if (ret)
+		if (ret) {
 			HWFNC_ERR("failed getting soccp_rproc:0x%pK ph:%d usage_cnt:0x%x ret:%d\n",
 				soccp_props->rproc, soccp_props->rproc_ph,
 				refcount_read(&soccp_props->usage_cnt), ret);
-		/* inform soccp of ctrl queue updates once it is up; this will set a power vote */
+			goto end;
+		}
+		/* Inform the controller once per start. */
 		payload_type = (soccp_props->ssr_cnt) ? HW_FENCE_PAYLOAD_TYPE_4 :
 			HW_FENCE_PAYLOAD_TYPE_3;
 		ret = _send_bootup_ctrl_txq_msg(drv_data, payload_type);
@@ -786,8 +789,11 @@ static int hw_fence_notify_ssr(struct notifier_block *nb, unsigned long action, 
 		HWFNC_DBG_SSR("received soccp %s event ssr_cnt:%d\n", notify_data->crashed ?
 			"crashed" : "stopping", soccp_props->ssr_cnt);
 		/* disallow fence creation, signaling, etc. when soccp is going to stop or crash */
-		drv_data->fctl_ready = false;
+		mutex_lock(&soccp_props->rproc_lock);
+		soccp_props->init_pending = false;
+		WRITE_ONCE(drv_data->fctl_ready, false);
 		soccp_props->ssr_cnt++;
+		mutex_unlock(&soccp_props->rproc_lock);
 		break;
 	case QCOM_SSR_AFTER_SHUTDOWN:
 		HWFNC_DBG_SSR("received soccp offline event\n");
@@ -808,6 +814,7 @@ static int hw_fence_notify_ssr(struct notifier_block *nb, unsigned long action, 
 	}
 
 end:
+	mutex_unlock(&soccp_props->boot_lock);
 	return ret ? NOTIFY_BAD : NOTIFY_OK;
 }
 
@@ -824,32 +831,57 @@ int hw_fence_utils_register_soccp_ssr_notifier(struct hw_fence_driver_data *drv_
 	}
 	soccp_props = &drv_data->soccp_props;
 
-	mutex_init(&soccp_props->rproc_lock);
-	refcount_set(&soccp_props->usage_cnt, 1);
-	init_waitqueue_head(&soccp_props->ssr_wait_queue);
+	mutex_lock(&soccp_props->boot_lock);
 	soccp_props->ssr_nb.priority = 1; /* higher value indicates higher priority */
 	soccp_props->ssr_nb.notifier_call = hw_fence_notify_ssr;
 	notifier = qcom_register_ssr_notifier("soccp", &soccp_props->ssr_nb);
-	if (IS_ERR(notifier)) {
+	if (IS_ERR_OR_NULL(notifier)) {
+		mutex_unlock(&soccp_props->boot_lock);
 		HWFNC_ERR("failed to register soccp ssr notifier\n");
-		return PTR_ERR(notifier);
+		return notifier ? PTR_ERR(notifier) : -ENODEV;
 	}
 	soccp_props->ssr_notifier = notifier;
 	HWFNC_DBG_SSR("registered for soccp ssr notification notifier:0x%pK\n", notifier);
 
-	/* if soccp is already up, do initial bootup here; this first attempt may fail */
+	/* An offline controller is retried by its AFTER_POWERUP notifier. */
 	ret = _set_soccp_rproc(soccp_props, soccp_props->rproc_ph);
-	if (ret) {
-		HWFNC_DBG_INFO("failed getting soccp_rproc:0x%pK ph:%d at probe time ret:%d\n",
-			soccp_props->rproc, soccp_props->rproc_ph, ret);
-		return 0;
-	}
-
-	ret = _send_bootup_ctrl_txq_msg(drv_data, HW_FENCE_PAYLOAD_TYPE_3);
+	if (!ret)
+		ret = _send_bootup_ctrl_txq_msg(drv_data, HW_FENCE_PAYLOAD_TYPE_3);
+	mutex_unlock(&soccp_props->boot_lock);
 	if (ret)
-		HWFNC_DBG_INFO("can't send ctrl tx queue msg to inform soccp of mem map\n");
+		HWFNC_DBG_INFO("initial boot message deferred: %d\n", ret);
 
 	return 0;
+}
+
+void hw_fence_utils_stop_soccp(struct hw_fence_driver_data *drv_data)
+{
+	struct hw_fence_soccp *props = &drv_data->soccp_props;
+
+	if (props->ssr_notifier) {
+		qcom_unregister_ssr_notifier(props->ssr_notifier, &props->ssr_nb);
+		props->ssr_notifier = NULL;
+	}
+	if (drv_data->soccp_irq) {
+		devm_free_irq(drv_data->dev, drv_data->soccp_irq, drv_data);
+		drv_data->soccp_irq = 0;
+	}
+	if (drv_data->soccp_listener_thread) {
+		kthread_stop(drv_data->soccp_listener_thread);
+		drv_data->soccp_listener_thread = NULL;
+	}
+
+	if (props->rproc) {
+		mutex_lock(&props->rproc_lock);
+#if (KERNEL_VERSION(6, 1, 25) <= LINUX_VERSION_CODE)
+		if (props->is_awake && rproc_set_state(props->rproc, false))
+			HWFNC_ERR("failed to drop final soccp vote\n");
+#endif
+		rproc_put(props->rproc);
+		props->rproc = NULL;
+		props->is_awake = false;
+		mutex_unlock(&props->rproc_lock);
+	}
 }
 
 static int hw_fence_gunyah_share_mem(struct hw_fence_driver_data *drv_data,
@@ -972,11 +1004,11 @@ static int hw_fence_rm_cb(struct notifier_block *nb, unsigned long cmd, void *da
 			if (hw_fence_gunyah_share_mem(drv_data, self_vmid, peer_vmid))
 				HWFNC_ERR("failed to share memory\n");
 			else
-				drv_data->fctl_ready = true;
+				WRITE_ONCE(drv_data->fctl_ready, true);
 		} else {
 			if (drv_data->res.start == res.start &&
 					resource_size(&drv_data->res) == resource_size(&res)) {
-				drv_data->fctl_ready = true;
+				WRITE_ONCE(drv_data->fctl_ready, true);
 				HWFNC_DBG_INIT("mem_ready: add:0x%llx size:%llu ret:%d\n",
 					res.start, resource_size(&res), ret);
 			} else {
@@ -1027,13 +1059,14 @@ static int _register_vm_mem_with_hyp(struct hw_fence_driver_data *drv_data,
 		return -EPROBE_DEFER;
 	}
 
+	drv_data->rm_registered = true;
 	return 0;
 }
 
 static int _init_soccp_mem(struct hw_fence_driver_data *drv_data)
 {
 	struct iommu_domain *domain;
-	u32 shbuf_soccp_va;
+	u32 shbuf_soccp_va = 0;
 	int ret;
 
 	if (!drv_data) {
@@ -1049,13 +1082,15 @@ static int _init_soccp_mem(struct hw_fence_driver_data *drv_data)
 			return -EINVAL;
 		}
 		/* use one to one memory mapping if virtual address is not in dt */
+		if (drv_data->res.start > U32_MAX)
+			return -ERANGE;
 		shbuf_soccp_va = drv_data->res.start;
 	}
 
 	domain = iommu_get_domain_for_dev(drv_data->dev);
 	if (IS_ERR_OR_NULL(domain)) {
 		HWFNC_ERR("failed to get iommu domain for device ret:%ld\n", PTR_ERR(domain));
-		return PTR_ERR(domain);
+		return domain ? PTR_ERR(domain) : -ENODEV;
 	}
 
 #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
@@ -1068,10 +1103,12 @@ static int _init_soccp_mem(struct hw_fence_driver_data *drv_data)
 	if (ret)
 		HWFNC_ERR("failed to map for soccp smmu phys_addr:0x%llx va:0x%x sz:%lx ret:%d\n",
 			drv_data->res.start, shbuf_soccp_va, drv_data->size, ret);
-	else
+	else {
+		drv_data->soccp_domain = domain;
+		drv_data->soccp_iova = shbuf_soccp_va;
 		HWFNC_DBG_INIT("mapped for soccp smmu phys_addr:0x%llx va:0x%x sz:%lx ret:%d\n",
 			drv_data->res.start, shbuf_soccp_va, drv_data->size, ret);
-
+	}
 	return ret;
 }
 
@@ -1114,7 +1151,7 @@ static int _alloc_mem_dynamic(struct hw_fence_driver_data *drv_data)
 	}
 
 	events_size = HW_FENCE_MAX_EVENTS * sizeof(struct msm_hw_fence_event);
-	if (drv_data->used_mem_size >= U32_MAX - events_size) {
+	if (drv_data->used_mem_size > (U32_MAX & PAGE_MASK) - events_size) {
 		HWFNC_ERR("invalid used_mem_size:%u events_size:%u\n", drv_data->used_mem_size,
 			events_size);
 		return -EINVAL;
@@ -1144,7 +1181,7 @@ int hw_fence_utils_alloc_mem(struct hw_fence_driver_data *drv_data)
 	const char *compat = "qcom,msm-hw-fence-mem";
 	int ret;
 
-	node_compat = of_find_compatible_node(node, NULL, compat);
+	node_compat = of_find_compatible_node(of_node_get(node), NULL, compat);
 	if (!node_compat && !drv_data->has_soccp) {
 		HWFNC_ERR("Failed to find dev node with compat:%s\n", compat);
 		return -EINVAL;
@@ -1157,25 +1194,23 @@ int hw_fence_utils_alloc_mem(struct hw_fence_driver_data *drv_data)
 
 	if (ret) {
 		HWFNC_ERR("failed to allocate static or dynamic memory ret:%d\n", ret);
-		return ret;
+		goto put_node;
+	}
+
+	drv_data->size = resource_size(&drv_data->res);
+	if (!drv_data->size || drv_data->size < drv_data->used_mem_size) {
+		ret = -ENOMEM;
+		goto put_node;
 	}
 
 	if (drv_data->has_soccp)
-		drv_data->io_mem_base = memremap(drv_data->res.start, resource_size(&drv_data->res),
-			MEMREMAP_WB);
+		drv_data->io_mem_base = memremap(drv_data->res.start, drv_data->size, MEMREMAP_WB);
 	else
 		drv_data->io_mem_base = devm_ioremap_wc(drv_data->dev, drv_data->res.start,
-			resource_size(&drv_data->res));
-
+						       drv_data->size);
 	if (!drv_data->io_mem_base) {
-		HWFNC_ERR("ioremap failed!\n");
-		return -ENXIO;
-	}
-	drv_data->size = resource_size(&drv_data->res);
-	if (drv_data->size < drv_data->used_mem_size) {
-		HWFNC_ERR("0x%lx size of carved-out memory region less than required size:0x%x\n",
-			drv_data->size, drv_data->used_mem_size);
-		return -ENOMEM;
+		ret = -ENXIO;
+		goto put_node;
 	}
 
 	memset_io(drv_data->io_mem_base, 0x0, drv_data->size);
@@ -1194,10 +1229,33 @@ int hw_fence_utils_alloc_mem(struct hw_fence_driver_data *drv_data)
 			drv_data->has_soccp ? "soccp" : "vm", drv_data->io_mem_base,
 			drv_data->res.start, drv_data->size, drv_data->res.name);
 
+put_node:
+	of_node_put(node_compat);
 	return ret;
 }
 
-char *_get_mem_reserve_type(enum hw_fence_mem_reserve type)
+void hw_fence_utils_free_mem(struct hw_fence_driver_data *drv_data)
+{
+	if (drv_data->rx_dbl)
+		gh_dbl_rx_unregister(drv_data->rx_dbl);
+	if (drv_data->rm_registered)
+		gh_rm_unregister_notifier(&drv_data->rm_nb);
+	if (drv_data->soccp_domain) {
+		size_t size = iommu_unmap(drv_data->soccp_domain, drv_data->soccp_iova,
+					  drv_data->size);
+
+		/* Do not return pages that can still be accessed by the controller. */
+		if (WARN_ON_ONCE(size != drv_data->size))
+			drv_data->cpu_addr_cookie = NULL;
+	}
+	if (drv_data->has_soccp && drv_data->io_mem_base)
+		memunmap(drv_data->io_mem_base);
+	if (drv_data->cpu_addr_cookie)
+		dma_free_attrs(drv_data->dev, drv_data->size, drv_data->cpu_addr_cookie,
+			       drv_data->res.start, DMA_ATTR_NO_KERNEL_MAPPING);
+}
+
+static const char *_get_mem_reserve_type(enum hw_fence_mem_reserve type)
 {
 	switch (type) {
 	case HW_FENCE_MEM_RESERVE_CTRL_QUEUE:
@@ -1270,11 +1328,10 @@ int hw_fence_utils_reserve_mem(struct hw_fence_driver_data *drv_data,
 		break;
 	default:
 		HWFNC_ERR("Invalid mem reserve type:%d\n", type);
-		ret = -EINVAL;
-		break;
+		return -EINVAL;
 	}
 
-	if (start_offset + *size > drv_data->size) {
+	if ((u64)start_offset + *size > drv_data->size) {
 		HWFNC_ERR("reservation request exceeds total size:%lu\n",
 			drv_data->size);
 		return -ENOMEM;
@@ -1305,7 +1362,7 @@ static int _parse_client_queue_dt_props_extra(struct hw_fence_driver_data *drv_d
 	snprintf(name, sizeof(name), "qcom,hw-fence-client-type-%s-extra", desc->name);
 
 	/* check if property is present */
-	ret = of_property_read_bool(drv_data->dev->of_node, name);
+	ret = of_property_present(drv_data->dev->of_node, name);
 	if (!ret)
 		return 0;
 
@@ -1343,7 +1400,7 @@ static int _parse_client_queue_dt_props_extra(struct hw_fence_driver_data *drv_d
 			ret = -EINVAL;
 			goto exit;
 		}
-		desc->skip_fctl_ref = 1;
+		desc->skip_fctl_ref = tmp[4];
 	}
 
 	if (desc->start_padding % sizeof(u32) || desc->end_padding % sizeof(u32) ||
@@ -1466,13 +1523,18 @@ static int _parse_client_queue_dt_props(struct hw_fence_driver_data *drv_data)
 {
 	struct hw_fence_client_type_desc *desc;
 	int i, j, ret;
-	u32 start_offset;
+	u64 start_offset;
 	size_t size;
 	int configurable_clients_num = 0;
 
+	drv_data->hw_fence_client_types = devm_kmemdup(drv_data->dev, hw_fence_client_types,
+						      sizeof(hw_fence_client_types), GFP_KERNEL);
+	if (!drv_data->hw_fence_client_types)
+		return -ENOMEM;
+
 	drv_data->rxq_clients_num = HW_FENCE_MIN_RXQ_CLIENTS;
 	for (i = 0; i < HW_FENCE_MAX_CLIENT_TYPE; i++) {
-		desc = &hw_fence_client_types[i];
+		desc = &drv_data->hw_fence_client_types[i];
 		ret = _parse_client_queue_dt_props_indv(drv_data, desc);
 		if (ret) {
 			HWFNC_ERR("failed to initialize %s client queue size properties\n",
@@ -1488,9 +1550,6 @@ static int _parse_client_queue_dt_props(struct hw_fence_driver_data *drv_data)
 			configurable_clients_num += desc->clients_num;
 	}
 
-	/* store client type descriptors for configurable client indexing logic */
-	drv_data->hw_fence_client_types = hw_fence_client_types;
-
 	/* clients and size desc are allocated for all static clients regardless of device-tree */
 	drv_data->clients_num = HW_FENCE_MAX_STATIC_CLIENTS_INDEX + configurable_clients_num;
 
@@ -1501,19 +1560,26 @@ static int _parse_client_queue_dt_props(struct hw_fence_driver_data *drv_data)
 		return -ENOMEM;
 
 	/* initialize client queue size desc for each client */
-	start_offset = PAGE_ALIGN(drv_data->hw_fence_mem_ctrl_queues_size +
+	start_offset = PAGE_ALIGN((u64)drv_data->hw_fence_mem_ctrl_queues_size +
 		HW_FENCE_MEM_LOCKS_SIZE(drv_data->rxq_clients_num) +
 		drv_data->hw_fence_mem_fences_table_size);
+	if (start_offset > U32_MAX)
+		return -EOVERFLOW;
+
 	for (i = 0; i < HW_FENCE_MAX_CLIENT_TYPE; i++) {
-		desc = &hw_fence_client_types[i];
+		desc = &drv_data->hw_fence_client_types[i];
 		for (j = 0; j < desc->clients_num; j++) {
 			enum hw_fence_client_id client_id_ext = desc->init_id + j;
 			enum hw_fence_client_id client_id =
 				hw_fence_utils_get_client_id_priv(drv_data, client_id_ext);
 
+			if (client_id >= drv_data->clients_num)
+				return -EINVAL;
+			if (start_offset + desc->mem_size > U32_MAX)
+				return -EOVERFLOW;
 			drv_data->hw_fence_client_queue_size[client_id] =
 				(struct hw_fence_client_queue_desc){desc, start_offset};
-			HWFNC_DBG_INIT("%s client_id_ext:%u client_id:%u start_offset:%u\n",
+			HWFNC_DBG_INIT("%s client_id_ext:%u client_id:%u start_offset:%llu\n",
 				desc->name, client_id_ext, client_id, start_offset);
 			start_offset += desc->mem_size;
 		}
@@ -1539,7 +1605,7 @@ int hw_fence_utils_parse_dt_props(struct hw_fence_driver_data *drv_data)
 	ret = of_property_read_u32(drv_data->dev->of_node, "qcom,hw-fence-table-entries", &val);
 	if (ret || !val) {
 		HWFNC_ERR("missing hw fences table entry or invalid ret:%d val:%d\n", ret, val);
-		return ret;
+		return ret ?: -EINVAL;
 	}
 	drv_data->hw_fence_table_entries = val;
 
@@ -1554,7 +1620,7 @@ int hw_fence_utils_parse_dt_props(struct hw_fence_driver_data *drv_data)
 	ret = of_property_read_u32(drv_data->dev->of_node, "qcom,hw-fence-queue-entries", &val);
 	if (ret || !val) {
 		HWFNC_ERR("missing queue entries table entry or invalid ret:%d val:%d\n", ret, val);
-		return ret;
+		return ret ?: -EINVAL;
 	}
 	drv_data->hw_fence_queue_entries = val;
 
@@ -1584,7 +1650,7 @@ int hw_fence_utils_parse_dt_props(struct hw_fence_driver_data *drv_data)
 	ret = _parse_client_queue_dt_props(drv_data);
 	if (ret) {
 		HWFNC_ERR("failed to parse client queue properties\n");
-		return -EINVAL;
+		return ret;
 	}
 
 	/* allocate clients */

@@ -502,10 +502,8 @@ int synx_hwfence_enable_resources(enum synx_client_id id, enum synx_resource_typ
 	if (!hw_fence_driver_enable)
 		return -SYNX_INVALID;
 
-	if (IS_ERR_OR_NULL(hw_fence_drv_data) || !hw_fence_drv_data->resources_ready) {
-		HWFNC_ERR("hw fence driver not ready\n");
+	if (hw_fence_check_hw_fence_driver(hw_fence_drv_data))
 		return -SYNX_INVALID;
-	}
 
 	if (!is_hw_fence_client(id) || !(resource == SYNX_RESOURCE_SOCCP)) {
 		HWFNC_ERR("enabling hw-fence resources for invalid client id:%d res:%d enable:%d\n",

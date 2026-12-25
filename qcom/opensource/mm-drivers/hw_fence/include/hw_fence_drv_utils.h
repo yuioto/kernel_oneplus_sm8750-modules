@@ -63,6 +63,7 @@ int hw_fence_utils_init_virq(struct hw_fence_driver_data *drv_data);
  * Returns zero if success, otherwise returns negative error code.
  */
 int hw_fence_utils_init_soccp_irq(struct hw_fence_driver_data *drv_data);
+void hw_fence_utils_stop_soccp(struct hw_fence_driver_data *drv_data);
 
 /**
  * hw_fence_utils_register_soccp_ssr_notifier() - registers rproc ssr notifier for soccp
@@ -90,6 +91,7 @@ void hw_fence_utils_process_signaled_clients_mask(struct hw_fence_driver_data *d
  * Returns zero if success, otherwise returns negative error code.
  */
 int hw_fence_utils_alloc_mem(struct hw_fence_driver_data *hw_fence_drv_data);
+void hw_fence_utils_free_mem(struct hw_fence_driver_data *drv_data);
 
 /**
  * hw_fence_utils_reserve_mem() - Reserves memory from the carved-out memory pool.

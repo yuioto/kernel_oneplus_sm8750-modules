@@ -793,133 +793,67 @@ int msm_hw_fence_driver_doorbell_sim(u64 db_mask)
 }
 EXPORT_SYMBOL_GPL(msm_hw_fence_driver_doorbell_sim);
 
-static int msm_hw_fence_probe_init(struct platform_device *pdev)
+static DEFINE_MUTEX(hw_fence_probe_lock);
+
+static void msm_hw_fence_release(struct hw_fence_driver_data *drv_data)
 {
-	int rc;
-
-	HWFNC_DBG_H("+\n");
-
-	hw_fence_drv_data = kzalloc(sizeof(*hw_fence_drv_data), GFP_KERNEL);
-	if (!hw_fence_drv_data)
-		return -ENOMEM;
-
-	dev_set_drvdata(&pdev->dev, hw_fence_drv_data);
-	hw_fence_drv_data->dev = &pdev->dev;
-
-	if (hw_fence_driver_enable) {
-		/* Initialize HW Fence Driver resources */
-		rc = hw_fence_init(hw_fence_drv_data);
-		if (rc)
-			goto error;
-
-		mutex_init(&hw_fence_drv_data->clients_register_lock);
-
-		/* set ready value so clients can register */
-		hw_fence_drv_data->resources_ready = true;
-	} else {
-		/* check for presence of soccp */
-		hw_fence_drv_data->has_soccp =
-			of_property_read_bool(hw_fence_drv_data->dev->of_node, "soccp_controller");
-
-		/* Allocate hw fence driver mem pool and share it with HYP */
-		rc = hw_fence_utils_alloc_mem(hw_fence_drv_data);
-		if (rc) {
-			HWFNC_ERR_ONCE("failed to alloc base memory\n");
-			goto error;
-		}
-
-		HWFNC_DBG_INFO("hw fence driver not enabled\n");
-	}
-
-	HWFNC_DBG_H("-\n");
-
-	return rc;
-
-error:
-	dev_set_drvdata(&pdev->dev, NULL);
-	kfree(hw_fence_drv_data->ipc_clients_table);
-	kfree(hw_fence_drv_data->hw_fence_client_queue_size);
-	if (hw_fence_drv_data->cpu_addr_cookie)
-		dma_free_attrs(hw_fence_drv_data->dev, hw_fence_drv_data->size,
-			hw_fence_drv_data->cpu_addr_cookie, hw_fence_drv_data->res.start,
-			DMA_ATTR_NO_KERNEL_MAPPING);
-	kfree(hw_fence_drv_data);
-	hw_fence_drv_data = (void *) -EPROBE_DEFER;
-
-	HWFNC_ERR_ONCE("error %d\n", rc);
-
-	return rc;
+	hw_fence_utils_stop_soccp(drv_data);
+	hw_fence_utils_free_mem(drv_data);
+	kfree(drv_data->clients);
+	kfree(drv_data->hlos_key_tbl);
+	kfree(drv_data->hw_fence_client_queue_size);
+	kfree(drv_data);
 }
 
 static int msm_hw_fence_probe(struct platform_device *pdev)
 {
-	int rc = -EINVAL;
+	struct hw_fence_driver_data *drv_data;
+	bool enabled = READ_ONCE(hw_fence_driver_enable);
+	int ret;
 
-	HWFNC_DBG_H("+\n");
+	guard(mutex)(&hw_fence_probe_lock);
+	if (hw_fence_drv_data)
+		return -EBUSY;
 
-	if (!pdev) {
-		HWFNC_ERR("null platform dev\n");
-		return -EINVAL;
+	drv_data = kzalloc(sizeof(*drv_data), GFP_KERNEL);
+	if (!drv_data)
+		return -ENOMEM;
+
+	drv_data->dev = &pdev->dev;
+	mutex_init(&drv_data->clients_register_lock);
+	if (enabled) {
+		ret = hw_fence_init(drv_data);
+	} else {
+		drv_data->has_soccp = of_property_present(pdev->dev.of_node, "soccp_controller");
+		ret = hw_fence_utils_alloc_mem(drv_data);
+	}
+	if (ret) {
+		msm_hw_fence_release(drv_data);
+		return dev_err_probe(&pdev->dev, ret, "controller initialization failed\n");
 	}
 
-	if (of_device_is_compatible(pdev->dev.of_node, "qcom,msm-hw-fence"))
-		rc = msm_hw_fence_probe_init(pdev);
-	if (rc)
-		goto err_exit;
-
-	HWFNC_DBG_H("-\n");
+	platform_set_drvdata(pdev, drv_data);
+	WRITE_ONCE(hw_fence_drv_data, drv_data);
+	if (enabled) {
+		smp_store_release(&drv_data->resources_ready, true);
+		if (hw_fence_debug_debugfs_register(drv_data))
+			dev_dbg(&pdev->dev, "debugfs unavailable\n");
+	}
 
 	return 0;
-
-err_exit:
-	HWFNC_ERR_ONCE("error %d\n", rc);
-	return rc;
 }
 
 static void msm_hw_fence_remove(struct platform_device *pdev)
 {
-	struct hw_fence_soccp *soccp_props;
+	struct hw_fence_driver_data *drv_data = platform_get_drvdata(pdev);
 
-	HWFNC_DBG_H("+\n");
-
-	if (!pdev) {
-		HWFNC_ERR("null platform dev\n");
-		return;
-	}
-
-	hw_fence_drv_data = dev_get_drvdata(&pdev->dev);
-	if (!hw_fence_drv_data) {
-		HWFNC_ERR("null driver data\n");
-		return;
-	}
-	soccp_props = &hw_fence_drv_data->soccp_props;
-	if (soccp_props->ssr_notifier) {
-		if (qcom_unregister_ssr_notifier(soccp_props->ssr_notifier,
-				&soccp_props->ssr_nb))
-			HWFNC_ERR("failed to unregister soccp ssr notifier\n");
-	}
-
-	/* indicate listener thread should stop listening for interrupts from soccp */
-	hw_fence_drv_data->has_soccp = false;
-	if (hw_fence_drv_data->soccp_listener_thread)
-		kthread_stop(hw_fence_drv_data->soccp_listener_thread);
-
-	dev_set_drvdata(&pdev->dev, NULL);
-
-	/* free memory allocations as part of hw_fence_drv_data */
-	kfree(hw_fence_drv_data->ipc_clients_table);
-	kfree(hw_fence_drv_data->hw_fence_client_queue_size);
-	kfree(hw_fence_drv_data->hlos_key_tbl);
-	if (hw_fence_drv_data->cpu_addr_cookie)
-		dma_free_attrs(hw_fence_drv_data->dev, hw_fence_drv_data->size,
-			hw_fence_drv_data->cpu_addr_cookie, hw_fence_drv_data->res.start,
-			DMA_ATTR_NO_KERNEL_MAPPING);
-	kfree(hw_fence_drv_data);
-	hw_fence_drv_data = (void *) -EPROBE_DEFER;
-
-	HWFNC_DBG_H("-\n");
-
-	return;
+	guard(mutex)(&hw_fence_probe_lock);
+	hw_fence_debug_debugfs_unregister(drv_data);
+	smp_store_release(&drv_data->resources_ready, false);
+	WRITE_ONCE(hw_fence_drv_data, NULL);
+	platform_set_drvdata(pdev, NULL);
+	synchronize_srcu(&hw_fence_clients_srcu);
+	msm_hw_fence_release(drv_data);
 }
 
 static const struct of_device_id msm_hw_fence_dt_match[] = {
@@ -932,6 +866,8 @@ static struct platform_driver msm_hw_fence_driver = {
 	.remove = msm_hw_fence_remove,
 	.driver = {
 		.name = "msm-hw-fence",
+		/* Clients retain raw queue addresses until their modules unload. */
+		.suppress_bind_attrs = true,
 		.of_match_table = of_match_ptr(msm_hw_fence_dt_match),
 	},
 };

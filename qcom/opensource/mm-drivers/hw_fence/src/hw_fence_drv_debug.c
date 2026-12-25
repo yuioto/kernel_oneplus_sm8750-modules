@@ -211,11 +211,13 @@ static ssize_t hw_fence_dbg_ipcc_dpu_write(struct file *file, const char __user 
 }
 
 static const struct file_operations hw_fence_dbg_ipcc_dpu_fops = {
+	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = hw_fence_dbg_ipcc_dpu_write,
 };
 
 static const struct file_operations hw_fence_dbg_ipcc_fops = {
+	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = hw_fence_dbg_ipcc_write,
 };
@@ -289,14 +291,14 @@ static ssize_t hw_fence_dbg_register_clients_wr(struct file *file,
 		const char __user *user_buf, size_t count, loff_t *ppos)
 {
 	int client_id;
-	struct client_data *client_info;
+	struct client_data *client_info, *node;
 	struct hw_fence_driver_data *drv_data;
 
 	client_id = _get_debugfs_input_client(file, user_buf, count, ppos, &drv_data);
 	if (client_id < 0)
 		return -EINVAL;
 
-	/* we cannot create same debug client twice */
+	/* A concurrent registration is checked again at publication. */
 	if (_get_client_node(drv_data, client_id)) {
 		HWFNC_ERR("client:%d already registered as debug client\n", client_id);
 		return -EINVAL;
@@ -311,7 +313,7 @@ static ssize_t hw_fence_dbg_register_clients_wr(struct file *file,
 		&client_info->mem_descriptor);
 	if (IS_ERR_OR_NULL(client_info->client_handle)) {
 		HWFNC_ERR("error registering as debug client:%d\n", client_id);
-		client_info->client_handle = NULL;
+		kfree(client_info);
 		return -EFAULT;
 	}
 
@@ -319,6 +321,14 @@ static ssize_t hw_fence_dbg_register_clients_wr(struct file *file,
 	client_info->client_id = client_id;
 
 	mutex_lock(&drv_data->debugfs_data.clients_list_lock);
+	list_for_each_entry(node, &drv_data->debugfs_data.clients_list, list) {
+		if (node->client_id == client_id) {
+			mutex_unlock(&drv_data->debugfs_data.clients_list_lock);
+			msm_hw_fence_deregister(client_info->client_handle);
+			kfree(client_info);
+			return -EEXIST;
+		}
+	}
 	list_add(&client_info->list, &drv_data->debugfs_data.clients_list);
 	mutex_unlock(&drv_data->debugfs_data.clients_list_lock);
 
@@ -1379,26 +1389,31 @@ int hw_fence_debug_wait_val(struct hw_fence_driver_data *drv_data,
 }
 
 static const struct file_operations hw_fence_reset_client_fops = {
+	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = hw_fence_dbg_reset_client_wr,
 };
 
 static const struct file_operations hw_fence_register_clients_fops = {
+	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = hw_fence_dbg_register_clients_wr,
 };
 
 static const struct file_operations hw_fence_tx_and_signal_clients_fops = {
+	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = hw_fence_dbg_tx_and_signal_clients_wr,
 };
 
 static const struct file_operations hw_fence_create_fops = {
+	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = hw_fence_dbg_create_wr,
 };
 
 static const struct file_operations hw_fence_dump_table_fops = {
+	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = hw_fence_dbg_dump_table_wr,
 	.read = hw_fence_dbg_dump_table_rd,
@@ -1414,11 +1429,13 @@ static const struct file_operations hw_fence_dump_queues_fops = {
 };
 
 static const struct file_operations hw_fence_dump_events_fops = {
+	.owner = THIS_MODULE,
 	.open = simple_open,
 	.read = hw_fence_dbg_dump_events_rd,
 };
 
 static const struct file_operations hw_fence_create_join_fence_fops = {
+	.owner = THIS_MODULE,
 	.open = simple_open,
 	.write = hw_fence_dbg_create_join_fence,
 };
@@ -1473,7 +1490,26 @@ int hw_fence_debug_debugfs_register(struct hw_fence_driver_data *drv_data)
 	return 0;
 }
 
+void hw_fence_debug_debugfs_unregister(struct hw_fence_driver_data *drv_data)
+{
+	struct client_data *node, *tmp;
+
+	if (!drv_data->debugfs_data.root)
+		return;
+	debugfs_remove_recursive(drv_data->debugfs_data.root);
+	drv_data->debugfs_data.root = NULL;
+	list_for_each_entry_safe(node, tmp, &drv_data->debugfs_data.clients_list, list) {
+		list_del(&node->list);
+		msm_hw_fence_deregister(node->client_handle);
+		kfree(node);
+	}
+}
+
 #else
+void hw_fence_debug_debugfs_unregister(struct hw_fence_driver_data *drv_data)
+{
+}
+
 int hw_fence_debug_debugfs_register(struct hw_fence_driver_data *drv_data)
 {
 	return 0;

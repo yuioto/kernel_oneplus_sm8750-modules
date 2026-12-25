@@ -348,6 +348,8 @@ struct hw_fence_signal_cb {
  * @rproc_ph: phandle for soccp rproc object used to set power vote
  * @rproc: soccp rproc object used to set power vote
  * @rproc_lock: lock to synchronization modifications to soccp rproc data structure and state
+ * @boot_lock: serializes the initial controller handshake against SSR notifications
+ * @init_pending: the controller has a boot request to acknowledge
  * @is_awake: true if HW Fence Driver has successfully set a power vote on soccp that has not been
  * removed by SSR; false if soccp has not set a power vote, successfully removed its power vote,
  * or soccp has crashed
@@ -361,6 +363,8 @@ struct hw_fence_soccp {
 	phandle rproc_ph;
 	struct rproc *rproc;
 	struct mutex rproc_lock;
+	struct mutex boot_lock;
+	bool init_pending;
 	bool is_awake;
 	refcount_t usage_cnt;
 	struct notifier_block ssr_nb;
@@ -374,6 +378,9 @@ struct hw_fence_soccp {
  *
  * @dev: device driver pointer
  * @resources_ready: value set by driver at end of probe, once all resources are ready
+ * @soccp_domain: set only after the shared buffer has been mapped for SOCCP
+ * @soccp_iova: address of that mapping
+ * @rm_registered: a VM memory notifier is installed
  * @hw_fence_table_entries: total number of hw-fences in the global table
  * @hw_fence_mem_fences_table_size: hw-fences global table total size
  * @hw_fence_queue_entries: total number of entries that can be available in the queue
@@ -428,6 +435,7 @@ struct hw_fence_soccp {
  * @dma_fence_table: table with internal dma-fences for hw-fences
  * @has_soccp: flag to indicate if soccp is present (otherwise vm is used)
  * @soccp_listener_thread: thread that processes interrupts received from soccp
+ * @soccp_irq: IRQ owned by the listener, zero until the request succeeds
  * @soccp_wait_queue: wait queue to notify soccp_listener_thread of new interrupts
  * @signaled_clients_mask: mask to track signals received from soccp by hw-fence driver
  * @soccp_props: soccp-specific properties for ssr and power votes
@@ -436,6 +444,9 @@ struct hw_fence_driver_data {
 
 	struct device *dev;
 	bool resources_ready;
+	struct iommu_domain *soccp_domain;
+	u32 soccp_iova;
+	bool rm_registered;
 
 	/* Table & Queues info */
 	u32 hw_fence_table_entries;
@@ -528,6 +539,7 @@ struct hw_fence_driver_data {
 	/* soccp is present */
 	bool has_soccp;
 	struct task_struct *soccp_listener_thread;
+	int soccp_irq;
 	wait_queue_head_t soccp_wait_queue;
 	atomic_t signaled_clients_mask;
 	struct hw_fence_soccp soccp_props;

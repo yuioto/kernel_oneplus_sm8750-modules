@@ -574,6 +574,7 @@ static long hw_sync_debugfs_ioctl(struct file *file, unsigned int cmd, unsigned 
 }
 
 const struct file_operations hw_sync_debugfs_fops = {
+	.owner          = THIS_MODULE,
 	.open           = hw_sync_debugfs_open,
 	.release        = hw_sync_debugfs_release,
 	.unlocked_ioctl = hw_sync_debugfs_ioctl,

@@ -74,6 +74,7 @@ extern u32 msm_hw_fence_debug_level;
 	__builtin_return_address(0), ##__VA_ARGS__)
 
 int hw_fence_debug_debugfs_register(struct hw_fence_driver_data *drv_data);
+void hw_fence_debug_debugfs_unregister(struct hw_fence_driver_data *drv_data);
 void hw_fence_debug_dump_fence(enum hw_fence_drv_prio prio, struct msm_hw_fence *hw_fence, u64 hash,
 	u32 count);
 

@@ -768,12 +768,7 @@ int hw_fence_init(struct hw_fence_driver_data *drv_data)
 		goto exit;
 	}
 
-	/* Init debugfs */
-	ret = hw_fence_debug_debugfs_register(drv_data);
-	if (ret) {
-		HWFNC_ERR("debugfs init failed\n");
-		goto exit;
-	}
+	hw_fence_dma_fence_init_hash_table(drv_data);
 
 	/* Init irq from fctl */
 	if (drv_data->has_soccp)
@@ -793,8 +788,6 @@ int hw_fence_init(struct hw_fence_driver_data *drv_data)
 			goto exit;
 		}
 	}
-
-	hw_fence_dma_fence_init_hash_table(drv_data);
 
 	mem = drv_data->io_mem_base;
 	HWFNC_DBG_H("memory ptr:0x%pK val:0x%x\n", mem, *mem);
@@ -1548,7 +1541,7 @@ int hw_fence_create(struct hw_fence_driver_data *drv_data,
 	 * Note: This addresses any race conditions where clients may have been in progress
 	 * creating hw-fences when soccp crashes
 	 */
-	if (!drv_data->fctl_ready) {
+	if (!READ_ONCE(drv_data->fctl_ready)) {
 		HWFNC_ERR("unable to create hw-fence while fctl is not in valid state\n");
 		hw_fence_destroy_refcount(drv_data, *hash, HW_FENCE_FCTL_REFCOUNT);
 		hw_fence_destroy_with_hash(drv_data, hw_fence_client, *hash);
@@ -2542,7 +2535,7 @@ error:
 
 int hw_fence_check_hw_fence_driver(struct hw_fence_driver_data *drv_data)
 {
-	if (IS_ERR_OR_NULL(drv_data) || !drv_data->resources_ready) {
+	if (IS_ERR_OR_NULL(drv_data) || !smp_load_acquire(&drv_data->resources_ready)) {
 		HWFNC_ERR("hw fence driver not ready\n");
 		return -EINVAL;
 	}
@@ -2574,7 +2567,7 @@ int hw_fence_check_valid_fctl(struct hw_fence_driver_data *drv_data, void *clien
 	if (ret)
 		return ret;
 
-	if (!drv_data->fctl_ready) {
+	if (!READ_ONCE(drv_data->fctl_ready)) {
 		HWFNC_ERR("fctl in invalid state, cannot perform operation\n");
 		return -EAGAIN;
 	}
