@@ -29,33 +29,10 @@ struct bcm_data {
 	u8 reserved;
 };
 
-struct rpmh_bw_votes {
-	u32 wait_bitmask;
-	u32 num_cmds;
-	u32 *addrs;
-	u32 num_levels;
-	u32 **cmds;
-};
-
 #define ARC_VOTE_SET(pri, sec, vlvl) \
 	(FIELD_PREP(GENMASK(31, 16), vlvl) | \
 	 FIELD_PREP(GENMASK(15, 8), sec) | \
 	 FIELD_PREP(GENMASK(7, 0), pri))
-
-/*
- * List of Bus Control Modules (BCMs) that need to be configured for the GPU
- * to access DDR. For each bus level we will generate a vote each BC
- */
-static struct bcm adreno_ddr_bcms[] = {
-	{ .name = "SH0", .buswidth = 16 },
-	{ .name = "MC0", .buswidth = 4 },
-	{ .name = "ACV", .fixed = true },
-};
-
-/* Same as above, but for the CNOC BCMs */
-static struct bcm adreno_cnoc_bcms[] = {
-	{ .name = "CN0", .buswidth = 4 },
-};
 
 /**
  * adreno_rpmh_arc_cmds - Read RPMh ARC values from command DB
@@ -80,28 +57,6 @@ int adreno_rpmh_setup_volt_dependency_tbl(u32 *votes, struct rpmh_arc_vals *pri_
 		struct rpmh_arc_vals *sec_rail, u16 *vlvl, u32 num_entries);
 
 /**
- * adreno_rpmh_free_bw_votes - Free memory associated with RPMh bandwidth votes
- * @votes: Pointer to the rpmh_bw_votes structure
- */
-void adreno_rpmh_free_bw_votes(struct rpmh_bw_votes *votes);
-
-/**
- * adreno_rpmh_build_bw_votes - Build the votes table from the specified
- * bandwidth levels
- * @bcms: Array of BCM structures representing BCMs
- * @bcm_count: Number of BCMs in the array
- * @levels: Array of performance levels
- * @levels_count: Number of performance levels
- * @perfmode_vote: Performance mode vote
- * @perfmode_lvl: Initial performance level for performance mode vote
- * @gmu_ab: Indicate if GMU supports AB vote
- *
- * Return: Pointer to the rpmh_bw_votes structure on success, or an error pointer failure
- */
-struct rpmh_bw_votes *adreno_rpmh_build_bw_votes(struct bcm *bcms, int bcm_count,
-	u32 *levels, int levels_count, u32 perfmode_vote, u32 perfmode_lvl, bool gmu_ab);
-
-/**
  * adreno_rpmh_to_cx_hlvl - Convert RPMh VLVL to CX HLVL level
  * @cx_rail: Pointer to the RPMh ARC values for the CX rail
  * @vlvl: Voltage level to convert
@@ -111,12 +66,6 @@ struct rpmh_bw_votes *adreno_rpmh_build_bw_votes(struct bcm *bcms, int bcm_count
  */
 int adreno_rpmh_to_cx_hlvl(struct rpmh_arc_vals *cx_rail, u32 vlvl, u32 *hlvl);
 
-/**
- * adreno_rpmh_build_bw_table_cmd - Build bandwidth table command
- * @cmd: Pointer to the hfi_bwtable_cmd structure
- * @ddr: Pointer to the DDR RPMh bandwidth votes
- * @cnoc: Pointer to the CNOC RPMh bandwidth votes
- */
-void adreno_rpmh_build_bw_table_cmd(struct hfi_bwtable_cmd *cmd, struct rpmh_bw_votes *ddr,
-		struct rpmh_bw_votes *cnoc);
+int adreno_rpmh_build_bw_table_cmd(struct adreno_device *adreno_dev,
+		struct hfi_bwtable_cmd *cmd, u32 perfmode_vote, u32 perfmode_lvl);
 #endif

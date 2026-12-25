@@ -203,6 +203,8 @@ static int build_dcvs_table(struct adreno_device *adreno_dev)
 	if (cmd_db_read_addr("gmxc.lvl")) {
 		ret = adreno_rpmh_arc_cmds(&gmxc_arc, "gmxc.lvl");
 		/* Dummy gMxC resource, treat as if no dedicated MxC */
+		if (ret && ret != -ENODATA)
+			return ret;
 		if (ret == -ENODATA)
 			ret = setup_gx_arc_votes(adreno_dev, &gx_arc, &mx_arc, NULL, &cx_arc);
 		else
@@ -223,46 +225,11 @@ static int build_bw_table(struct adreno_device *adreno_dev)
 	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
 	const struct adreno_gen8_core *gen8_core = to_gen8_core(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	struct rpmh_bw_votes *ddr, *cnoc = NULL;
 	u32 perfmode_lvl = kgsl_pwrctrl_get_acv_perfmode_lvl(device,
 			gen8_core->acv_perfmode_ddr_freq);
-	u32 *cnoc_table;
-	u32 count;
-	int ret;
 
-	ddr = adreno_rpmh_build_bw_votes(adreno_ddr_bcms, ARRAY_SIZE(adreno_ddr_bcms),
-		pwr->ddr_table, pwr->ddr_table_count, ACV_GPU_PERFMODE_VOTE, perfmode_lvl,
-		adreno_dev->gmu_ab);
-
-	if (IS_ERR(ddr))
-		return PTR_ERR(ddr);
-
-	cnoc_table = kgsl_bus_get_table(device->pdev, "qcom,bus-table-cnoc",
-		&count);
-
-	if (count > 0)
-		cnoc = adreno_rpmh_build_bw_votes(adreno_cnoc_bcms,
-			ARRAY_SIZE(adreno_cnoc_bcms), cnoc_table, count, 0, 0,
-			adreno_dev->gmu_ab);
-
-	kfree(cnoc_table);
-
-	if (IS_ERR(cnoc)) {
-		adreno_rpmh_free_bw_votes(ddr);
-		return PTR_ERR(cnoc);
-	}
-
-	ret = CMD_MSG_HDR(gmu->hfi.bw_table, H2F_MSG_BW_VOTE_TBL);
-	if (ret)
-		return ret;
-
-	adreno_rpmh_build_bw_table_cmd(&gmu->hfi.bw_table, ddr, cnoc);
-
-	adreno_rpmh_free_bw_votes(ddr);
-	adreno_rpmh_free_bw_votes(cnoc);
-
-	return 0;
+	return adreno_rpmh_build_bw_table_cmd(adreno_dev, &gmu->hfi.bw_table,
+			ACV_GPU_PERFMODE_VOTE, perfmode_lvl);
 }
 
 int gen8_build_rpmh_tables(struct adreno_device *adreno_dev)

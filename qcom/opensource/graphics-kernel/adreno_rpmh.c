@@ -10,6 +10,7 @@
 
 #include "adreno.h"
 #include "adreno_rpmh.h"
+#include "kgsl_device.h"
 
 int adreno_rpmh_arc_cmds(struct rpmh_arc_vals *arc, const char *res_id)
 {
@@ -17,6 +18,12 @@ int adreno_rpmh_arc_cmds(struct rpmh_arc_vals *arc, const char *res_id)
 	bool dummy_res = true;
 
 	arc->val = cmd_db_read_aux_data(res_id, &len);
+	if (IS_ERR(arc->val))
+		return PTR_ERR(arc->val);
+	if (!len)
+		return -ENODATA;
+	if (!arc->val || len % sizeof(*arc->val))
+		return -EINVAL;
 
 	/*
 	 * cmd_db_read_aux_data() gives us a zero-padded table of
@@ -36,6 +43,9 @@ int adreno_rpmh_arc_cmds(struct rpmh_arc_vals *arc, const char *res_id)
 	/* Dummy resource entry in cmd_db with all zeros */
 	if (dummy_res)
 		return -ENODATA;
+
+	if (arc->num > 256)
+		return -EOVERFLOW;
 
 	return 0;
 }
@@ -147,79 +157,36 @@ static void tcs_cmd_data(struct bcm *bcms, int count, u32 ab, u32 ib, u32 *data,
 	}
 }
 
-void adreno_rpmh_free_bw_votes(struct rpmh_bw_votes *votes)
+static int read_bcms(struct bcm *bcms, size_t count, u32 *addrs, u32 *wait_mask)
 {
-	int i;
+	size_t i;
 
-	if (!votes)
-		return;
-
-	for (i = 0; votes->cmds && i < votes->num_levels; i++)
-		kfree(votes->cmds[i]);
-
-	kfree(votes->cmds);
-	kfree(votes->addrs);
-	kfree(votes);
-}
-
-struct rpmh_bw_votes *adreno_rpmh_build_bw_votes(struct bcm *bcms, int bcm_count,
-		u32 *levels, int levels_count, u32 perfmode_vote, u32 perfmode_lvl,
-		bool gmu_ab)
-{
-	struct rpmh_bw_votes *votes;
-	int i;
-
-	votes = kzalloc(sizeof(*votes), GFP_KERNEL);
-	if (!votes)
-		return ERR_PTR(-ENOMEM);
-
-	votes->addrs = kcalloc(bcm_count, sizeof(*votes->cmds), GFP_KERNEL);
-	if (!votes->addrs) {
-		adreno_rpmh_free_bw_votes(votes);
-		return ERR_PTR(-ENOMEM);
-	}
-
-	votes->cmds = kcalloc(levels_count, sizeof(*votes->cmds), GFP_KERNEL);
-	if (!votes->cmds) {
-		adreno_rpmh_free_bw_votes(votes);
-		return ERR_PTR(-ENOMEM);
-	}
-
-	votes->num_cmds = bcm_count;
-	votes->num_levels = levels_count;
-
-	/* Get the cmd-db information for each BCM */
-	for (i = 0; i < bcm_count; i++) {
-		size_t l;
+	for (i = 0; i < count; i++) {
 		const struct bcm_data *data;
+		size_t len;
 
-		data = cmd_db_read_aux_data(bcms[i].name, &l);
+		data = cmd_db_read_aux_data(bcms[i].name, &len);
+		if (IS_ERR(data))
+			return PTR_ERR(data);
+		if (!data || len < sizeof(*data))
+			return -EINVAL;
 
-		votes->addrs[i] = cmd_db_read_addr(bcms[i].name);
+		addrs[i] = cmd_db_read_addr(bcms[i].name);
+		if (!addrs[i])
+			return -ENOENT;
 
 		bcms[i].unit = le32_to_cpu(data->unit);
 		bcms[i].width = le16_to_cpu(data->width);
 		bcms[i].vcd = data->vcd;
+		if (!bcms[i].fixed &&
+		    (!bcms[i].unit || !bcms[i].width || !bcms[i].buswidth))
+			return -EINVAL;
+
+		if (i && bcms[i - 1].vcd != bcms[i].vcd)
+			*wait_mask |= BIT(i - 1);
 	}
-
-	for (i = 0; i < bcm_count; i++) {
-		if (i == (bcm_count - 1) || bcms[i].vcd != bcms[i + 1].vcd)
-			votes->wait_bitmask |= (1 << i);
-	}
-
-	for (i = 0; i < levels_count; i++) {
-		votes->cmds[i] = kcalloc(bcm_count, sizeof(u32), GFP_KERNEL);
-		if (!votes->cmds[i]) {
-			adreno_rpmh_free_bw_votes(votes);
-			return ERR_PTR(-ENOMEM);
-		}
-
-		tcs_cmd_data(bcms, bcm_count, gmu_ab ? levels[i] : 0x0,
-			levels[i], votes->cmds[i],
-			(i >= perfmode_lvl) ? perfmode_vote : 0x0);
-	}
-
-	return votes;
+	*wait_mask |= BIT(count - 1);
+	return 0;
 }
 
 int adreno_rpmh_to_cx_hlvl(struct rpmh_arc_vals *cx_rail, u32 vlvl, u32 *hlvl)
@@ -245,32 +212,66 @@ int adreno_rpmh_to_cx_hlvl(struct rpmh_arc_vals *cx_rail, u32 vlvl, u32 *hlvl)
 	return -EINVAL;
 }
 
-void adreno_rpmh_build_bw_table_cmd(struct hfi_bwtable_cmd *cmd, struct rpmh_bw_votes *ddr,
-		struct rpmh_bw_votes *cnoc)
+int adreno_rpmh_build_bw_table_cmd(struct adreno_device *adreno_dev,
+		struct hfi_bwtable_cmd *cmd, u32 perfmode_vote, u32 perfmode_lvl)
 {
-	u32 i, j;
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	struct device_node *np = device->pdev->dev.of_node;
+	struct bcm ddr[] = {
+		{ .name = "SH0", .buswidth = 16 },
+		{ .name = "MC0", .buswidth = 4 },
+		{ .name = "ACV", .fixed = true },
+	};
+	struct bcm cnoc[] = { { .name = "CN0", .buswidth = 4 } };
+	u32 levels[MAX_CNOC_LEVELS];
+	int count = 0, ret, i;
 
-	cmd->bw_level_num = ddr->num_levels;
-	cmd->ddr_cmds_num = ddr->num_cmds;
-	cmd->ddr_wait_bitmask = ddr->wait_bitmask;
+	BUILD_BUG_ON(ARRAY_SIZE(ddr) > MAX_BW_CMDS);
+	BUILD_BUG_ON(ARRAY_SIZE(cnoc) > MAX_CNOC_CMDS);
 
-	for (i = 0; i < ddr->num_cmds; i++)
-		cmd->ddr_cmd_addrs[i] = ddr->addrs[i];
+	if (pwr->ddr_table_count < 2 || pwr->ddr_table_count > MAX_BW_LEVELS)
+		return -EINVAL;
 
-	for (i = 0; i < ddr->num_levels; i++)
-		for (j = 0; j < ddr->num_cmds; j++)
-			cmd->ddr_cmd_data[i][j] = (u32) ddr->cmds[i][j];
+	if (of_property_present(np, "qcom,bus-table-cnoc")) {
+		count = of_property_count_u32_elems(np, "qcom,bus-table-cnoc");
+		if (count <= 0 || count > MAX_CNOC_LEVELS)
+			return -EINVAL;
 
-	if (!cnoc)
-		return;
+		ret = of_property_read_u32_array(np, "qcom,bus-table-cnoc", levels, count);
+		if (ret)
+			return ret;
+	}
 
-	cmd->cnoc_cmds_num = cnoc->num_cmds;
-		cmd->cnoc_wait_bitmask = cnoc->wait_bitmask;
+	memset(cmd, 0, sizeof(*cmd));
+	ret = CMD_MSG_HDR(*cmd, H2F_MSG_BW_VOTE_TBL);
+	if (ret)
+		return ret;
 
-	for (i = 0; i < cnoc->num_cmds; i++)
-		cmd->cnoc_cmd_addrs[i] = cnoc->addrs[i];
+	ret = read_bcms(ddr, ARRAY_SIZE(ddr), cmd->ddr_cmd_addrs, &cmd->ddr_wait_bitmask);
+	if (ret)
+		return ret;
 
-	for (i = 0; i < cnoc->num_levels; i++)
-		for (j = 0; j < cnoc->num_cmds; j++)
-			cmd->cnoc_cmd_data[i][j] = (u32) cnoc->cmds[i][j];
+	cmd->bw_level_num = pwr->ddr_table_count;
+	cmd->ddr_cmds_num = ARRAY_SIZE(ddr);
+	for (i = 0; i < pwr->ddr_table_count; i++) {
+		u32 ib = pwr->ddr_table[i];
+
+		tcs_cmd_data(ddr, ARRAY_SIZE(ddr), adreno_dev->gmu_ab ? ib : 0, ib,
+				cmd->ddr_cmd_data[i], i >= perfmode_lvl ? perfmode_vote : 0);
+	}
+
+	if (!count)
+		return 0;
+
+	ret = read_bcms(cnoc, ARRAY_SIZE(cnoc), cmd->cnoc_cmd_addrs, &cmd->cnoc_wait_bitmask);
+	if (ret)
+		return ret;
+
+	cmd->cnoc_cmds_num = ARRAY_SIZE(cnoc);
+	for (i = 0; i < count; i++)
+		tcs_cmd_data(cnoc, ARRAY_SIZE(cnoc), adreno_dev->gmu_ab ? levels[i] : 0,
+				levels[i], cmd->cnoc_cmd_data[i], 0);
+
+	return 0;
 }
