@@ -747,6 +747,8 @@ int sde_kms_handle_recovery(struct drm_encoder *encoder);
  * @enable: true if enable request, false otherwise.
  */
 void sde_kms_cpu_vote_for_irq(struct sde_kms *sde_kms, bool enable);
+void sde_kms_irq_affinity_init(struct sde_kms *sde_kms);
+void sde_kms_irq_affinity_fini(struct sde_kms *sde_kms);
 
 /**
  * sde_kms_get_io_resources() - reads associated register range

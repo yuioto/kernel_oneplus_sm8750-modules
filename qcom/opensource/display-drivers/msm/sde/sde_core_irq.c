@@ -417,14 +417,25 @@ void sde_debugfs_core_irq_destroy(struct sde_kms *sde_kms)
 }
 #endif /* CONFIG_DEBUG_FS */
 
-void sde_core_irq_preinstall(struct sde_kms *sde_kms)
+static void sde_core_irq_free_tables(struct sde_kms *sde_kms)
+{
+	kfree(sde_kms->irq_obj.irq_cb_tbl);
+	kfree(sde_kms->irq_obj.enable_counts);
+	kfree(sde_kms->irq_obj.irq_counts);
+	sde_kms->irq_obj.irq_cb_tbl = NULL;
+	sde_kms->irq_obj.enable_counts = NULL;
+	sde_kms->irq_obj.irq_counts = NULL;
+	sde_kms->irq_obj.total_irqs = 0;
+}
+
+int sde_core_irq_preinstall(struct sde_kms *sde_kms)
 {
 	int i;
 	int rc;
 
 	if (!sde_kms || !sde_kms->dev) {
 		SDE_ERROR("invalid sde_kms or dev\n");
-		return;
+		return -EINVAL;
 	}
 
 	if (!sde_in_trusted_vm(sde_kms)) {
@@ -432,7 +443,7 @@ void sde_core_irq_preinstall(struct sde_kms *sde_kms)
 		if (rc < 0) {
 			SDE_ERROR("failed to enable power resource %d\n", rc);
 			SDE_EVT32(rc, SDE_EVTLOG_ERROR);
-			return;
+			return rc;
 		}
 
 		sde_clear_all_irqs(sde_kms);
@@ -451,18 +462,18 @@ void sde_core_irq_preinstall(struct sde_kms *sde_kms)
 			sizeof(atomic_t), GFP_KERNEL);
 	sde_kms->irq_obj.irq_counts = kcalloc(sde_kms->irq_obj.total_irqs,
 			sizeof(atomic_t), GFP_KERNEL);
-	if (!sde_kms->irq_obj.irq_cb_tbl || !sde_kms->irq_obj.enable_counts
-			|| !sde_kms->irq_obj.irq_counts)
-		return;
+	if (!sde_kms->irq_obj.irq_cb_tbl || !sde_kms->irq_obj.enable_counts ||
+	    !sde_kms->irq_obj.irq_counts) {
+		sde_core_irq_free_tables(sde_kms);
+		return -ENOMEM;
+	}
 
 	for (i = 0; i < sde_kms->irq_obj.total_irqs; i++) {
-		if (sde_kms->irq_obj.irq_cb_tbl)
-			INIT_LIST_HEAD(&sde_kms->irq_obj.irq_cb_tbl[i]);
-		if (sde_kms->irq_obj.enable_counts)
-			atomic_set(&sde_kms->irq_obj.enable_counts[i], 0);
-		if (sde_kms->irq_obj.irq_counts)
-			atomic_set(&sde_kms->irq_obj.irq_counts[i], 0);
+		INIT_LIST_HEAD(&sde_kms->irq_obj.irq_cb_tbl[i]);
+		atomic_set(&sde_kms->irq_obj.enable_counts[i], 0);
+		atomic_set(&sde_kms->irq_obj.irq_counts[i], 0);
 	}
+	return 0;
 }
 
 int sde_core_irq_postinstall(struct sde_kms *sde_kms)
@@ -485,7 +496,7 @@ void sde_core_irq_uninstall(struct sde_kms *sde_kms)
 	if (rc < 0) {
 		SDE_ERROR("failed to enable power resource %d\n", rc);
 		SDE_EVT32(rc, SDE_EVTLOG_ERROR);
-		return;
+		goto free_tables;
 	}
 
 	for (i = 0; i < sde_kms->irq_obj.total_irqs; i++)
@@ -497,14 +508,9 @@ void sde_core_irq_uninstall(struct sde_kms *sde_kms)
 	sde_disable_all_irqs(sde_kms);
 	pm_runtime_put_sync(sde_kms->dev->dev);
 
+free_tables:
 	spin_lock_irqsave(&sde_kms->irq_obj.cb_lock, irq_flags);
-	kfree(sde_kms->irq_obj.irq_cb_tbl);
-	kfree(sde_kms->irq_obj.enable_counts);
-	kfree(sde_kms->irq_obj.irq_counts);
-	sde_kms->irq_obj.irq_cb_tbl = NULL;
-	sde_kms->irq_obj.enable_counts = NULL;
-	sde_kms->irq_obj.irq_counts = NULL;
-	sde_kms->irq_obj.total_irqs = 0;
+	sde_core_irq_free_tables(sde_kms);
 	spin_unlock_irqrestore(&sde_kms->irq_obj.cb_lock, irq_flags);
 }
 

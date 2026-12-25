@@ -14,7 +14,7 @@
  * @sde_kms:		SDE handle
  * @return:		none
  */
-void sde_core_irq_preinstall(struct sde_kms *sde_kms);
+int sde_core_irq_preinstall(struct sde_kms *sde_kms);
 
 /**
  * sde_core_irq_postinstall - perform post-installation of core IRQ handler

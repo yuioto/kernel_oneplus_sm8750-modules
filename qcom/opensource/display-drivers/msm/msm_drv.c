@@ -428,26 +428,31 @@ static int msm_irq_postinstall(struct drm_device *dev)
 }
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
-static int msm_irq_install(struct drm_device *dev, unsigned int irq)
+static int msm_irq_install(struct drm_device *dev, int irq)
 {
+	struct msm_drm_private *priv = dev->dev_private;
+	struct msm_kms *kms = priv->kms;
 	int ret;
 
-	if (irq == IRQ_NOTCONNECTED)
+	if (irq < 0)
+		return irq;
+	if (!irq || irq == IRQ_NOTCONNECTED)
 		return -ENOTCONN;
 
+	/* Keep the KMS callback ABI. Negative irq carries a setup error. */
+	kms->irq = 0;
 	msm_irq_preinstall(dev);
+	if (kms->irq < 0)
+		return kms->irq;
 
 	ret = request_irq(irq, msm_irq, 0, dev->driver->name, dev);
-	if (ret)
-		return ret;
-
-	ret = msm_irq_postinstall(dev);
-	if (ret) {
-		free_irq(irq, dev);
-		return ret;
+	if (!ret) {
+		kms->irq = irq;
+		ret = msm_irq_postinstall(dev);
 	}
-
-	return 0;
+	if (ret)
+		kms->funcs->irq_uninstall(kms);
+	return ret;
 }
 
 static void msm_irq_uninstall(struct drm_device *dev)
@@ -455,8 +460,8 @@ static void msm_irq_uninstall(struct drm_device *dev)
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 
-	kms->funcs->irq_uninstall(kms);
-	free_irq(kms->irq, dev);
+	if (kms && kms->irq > 0)
+		kms->funcs->irq_uninstall(kms);
 }
 #else
 static void msm_irq_uninstall(struct drm_device *dev)
@@ -967,7 +972,8 @@ static int msm_drm_component_init(struct device *dev)
 #else
 		ret = drm_irq_install(ddev, platform_get_irq(pdev, 0));
 #endif
-		msm_sde_qtimer_install(dev);
+		if (!ret)
+			msm_sde_qtimer_install(dev);
 		pm_runtime_put_sync(dev);
 		if (ret < 0) {
 			DISP_DEV_ERR(dev, "failed to install IRQ handler\n");

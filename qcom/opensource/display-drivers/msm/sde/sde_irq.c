@@ -24,6 +24,8 @@ void sde_irq_update(struct msm_kms *msm_kms, bool enable)
 		return;
 	}
 
+	if (msm_kms->irq <= 0 || sde_kms->irq_enabled == enable)
+		return;
 	sde_kms->irq_enabled = enable;
 
 	if (enable)
@@ -87,21 +89,18 @@ void sde_irq_preinstall(struct msm_kms *kms)
 	struct sde_kms *sde_kms = to_sde_kms(kms);
 
 	if (!sde_kms->dev || !sde_kms->dev->dev) {
-		pr_err("invalid device handles\n");
+		kms->irq = -EINVAL;
 		return;
 	}
-
-	sde_core_irq_preinstall(sde_kms);
-
-	sde_kms->irq_num = platform_get_irq(
-				to_platform_device(sde_kms->dev->dev),
-				0);
+	sde_kms->irq_num = platform_get_irq(to_platform_device(sde_kms->dev->dev), 0);
 	if (sde_kms->irq_num < 0) {
-		SDE_ERROR("invalid irq number %d\n", sde_kms->irq_num);
+		kms->irq = sde_kms->irq_num;
 		return;
 	}
 
-	/* disable irq until power event enables it */
+	kms->irq = sde_core_irq_preinstall(sde_kms);
+	if (kms->irq < 0)
+		return;
 	if (!sde_kms->irq_enabled)
 		irq_set_status_flags(sde_kms->irq_num, IRQ_NOAUTOEN);
 }
@@ -117,6 +116,8 @@ int sde_irq_postinstall(struct msm_kms *kms)
 	}
 
 	rc = sde_core_irq_postinstall(sde_kms);
+	if (!rc)
+		sde_kms_irq_affinity_init(sde_kms);
 
 	return rc;
 }
@@ -130,6 +131,16 @@ void sde_irq_uninstall(struct msm_kms *kms)
 		return;
 	}
 
+	sde_kms_irq_affinity_fini(sde_kms);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+	if (kms->irq > 0) {
+		int irq = kms->irq;
+
+		kms->irq = -1;
+		free_irq(irq, sde_kms->dev);
+	}
+#endif
+	irq_clear_status_flags(sde_kms->irq_num, IRQ_NOAUTOEN);
+	sde_kms->irq_enabled = false;
 	sde_core_irq_uninstall(sde_kms);
-	sde_core_irq_domain_fini(sde_kms);
 }

@@ -2819,6 +2819,7 @@ static void _sde_kms_hw_destroy(struct sde_kms *sde_kms,
 	if (vm_ops && vm_ops->vm_deinit)
 		vm_ops->vm_deinit(sde_kms, vm_ops);
 
+	sde_core_irq_domain_fini(sde_kms);
 	if (sde_kms->hw_intr)
 		sde_hw_intr_destroy(sde_kms->hw_intr);
 	sde_kms->hw_intr = NULL;
@@ -5079,6 +5080,34 @@ static void sde_kms_irq_affinity_notify(
 
 static void sde_kms_irq_affinity_release(struct kref *ref) {}
 
+void sde_kms_irq_affinity_init(struct sde_kms *sde_kms)
+{
+	int ret;
+
+	sde_kms->affinity_notify.notify = sde_kms_irq_affinity_notify;
+	sde_kms->affinity_notify.release = sde_kms_irq_affinity_release;
+	ret = irq_set_affinity_notifier(sde_kms->irq_num, &sde_kms->affinity_notify);
+	if (ret) {
+		SDE_ERROR("IRQ affinity notifier failed: %d\n", ret);
+		sde_kms->affinity_notify.notify = NULL;
+	}
+}
+
+void sde_kms_irq_affinity_fini(struct sde_kms *sde_kms)
+{
+	struct msm_drm_private *priv = sde_kms->dev->dev_private;
+
+	if (sde_kms->affinity_notify.notify) {
+		irq_set_affinity_notifier(sde_kms->irq_num, NULL);
+		sde_kms->affinity_notify.notify = NULL;
+	}
+
+	mutex_lock(&priv->phandle.phandle_lock);
+	_sde_kms_remove_pm_qos_irq_request(sde_kms, &CPU_MASK_ALL);
+	atomic_set(&sde_kms->irq_vote_count, 0);
+	mutex_unlock(&priv->phandle.phandle_lock);
+}
+
 static void sde_kms_handle_power_event(u32 event_type, void *usr)
 {
 	struct sde_kms *sde_kms = usr;
@@ -5699,7 +5728,7 @@ static int sde_kms_hw_init(struct msm_kms *kms)
 	struct msm_drm_private *priv;
 	struct platform_device *platformdev;
 	struct sde_cesta_perf_cfg perf_cfg = {0, };
-	int irq_num, rc = -EINVAL;
+	int rc = -EINVAL;
 
 	if (!kms) {
 		SDE_ERROR("invalid kms\n");
@@ -5750,12 +5779,6 @@ static int sde_kms_hw_init(struct msm_kms *kms)
 	dev->mode_config.allow_fb_modifiers = true;
 #endif
 
-	sde_kms->affinity_notify.notify = sde_kms_irq_affinity_notify;
-	sde_kms->affinity_notify.release = sde_kms_irq_affinity_release;
-
-	irq_num = platform_get_irq(to_platform_device(sde_kms->dev->dev), 0);
-	SDE_DEBUG("Registering for notification of irq_num: %d\n", irq_num);
-	irq_set_affinity_notifier(irq_num, &sde_kms->affinity_notify);
 
 	perf_cfg.min_bw_kbps = sde_kms->catalog->perf.max_bw_low;
 	perf_cfg.max_bw_kbps = sde_kms->catalog->perf.max_bw_high;
