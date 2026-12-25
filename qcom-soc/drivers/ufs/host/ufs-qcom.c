@@ -449,37 +449,6 @@ out:
 	return -ENOMEM;
 }
 
-static inline void cancel_dwork_unvote_cpufreq(struct ufs_hba *hba)
-{
-	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-	int err, i;
-
-	if (host->cpufreq_dis)
-		return;
-
-	cancel_delayed_work_sync(&host->fwork);
-#if IS_ENABLED(CONFIG_SCHED_WALT)
-	if (host->esi_mask.bits[0] && host->enforce_high_irq_cpus)
-		walt_unset_enforce_high_irq_cpus(&host->esi_mask);
-	sched_set_boost(STORAGE_BOOST_DISABLE);
-#endif
-
-	if (!host->cur_freq_vote)
-		return;
-	atomic_set(&host->num_reqs_threshold, 0);
-
-	for (i = 0; i < host->num_cpus; i++) {
-		err = freq_qos_update_request(&host->cpu_info[i].min_freq_req,
-				       host->cpu_info[i].min_cpu_scale_freq);
-	if (err < 0)
-		dev_err(hba->dev, "fail set cpufreq-fmin_def %d\n", err);
-	else
-		host->cur_freq_vote = false;
-		dev_dbg(hba->dev, "%s: err=%d,cpu=%u\n", __func__, err,
-			host->cpu_info[i].first_cpu);
-	}
-}
-
 static int ufs_qcom_get_pwr_dev_param(struct ufs_qcom_dev_params *qcom_param,
 				      const struct ufs_pa_layer_attr *dev_max,
 				      struct ufs_pa_layer_attr *agreed_pwr)
@@ -1566,7 +1535,6 @@ static int ufs_qcom_init_cpu_minfreq_req(struct ufs_qcom_host *host)
 			goto unwind;
 		}
 
-		info->min_cpu_scale_freq = FREQ_QOS_MIN_DEFAULT_VALUE;
 		info->max_cpu_scale_freq = policy->cpuinfo.max_freq;
 		ret = freq_qos_add_request(&policy->constraints, &info->min_freq_req,
 					   FREQ_QOS_MIN, FREQ_QOS_MIN_DEFAULT_VALUE);
@@ -1743,50 +1711,101 @@ static void ufs_qcom_toggle_pri_affinity(struct ufs_hba *hba, bool on)
 	ufs_qcom_set_affinity_hint(hba, on);
 }
 
+static int ufs_qcom_set_freq_floor(struct ufs_qcom_host *host, bool up)
+{
+	int i, err = 0;
+
+	for (i = 0; i < host->num_cpus; i++) {
+		struct cpu_freq_info *info = &host->cpu_info[i];
+		s32 freq = up ? info->max_cpu_scale_freq : FREQ_QOS_MIN_DEFAULT_VALUE;
+		int ret = freq_qos_update_request(&info->min_freq_req, freq);
+
+		if (ret < 0)
+			err = ret;
+	}
+	return err;
+}
+
+static void ufs_qcom_set_boost(struct ufs_qcom_host *host, bool up)
+{
+	if (up == host->cur_freq_vote)
+		return;
+
+	if (ufs_qcom_set_freq_floor(host, up)) {
+		/* Do not leave one cluster pinned after a partial change. */
+		up = false;
+		if (ufs_qcom_set_freq_floor(host, false))
+			dev_err_ratelimited(host->hba->dev, "Failed to release UFS CPU floor\n");
+	}
+
+	if ((up && host->irq_affinity_support) || (!up && atomic_read(&host->hi_pri_en)))
+		ufs_qcom_toggle_pri_affinity(host->hba, up);
+	host->cur_freq_vote = up;
+}
+
+enum ufs_qcom_monitor_event {
+	UFS_MONITOR_RESUME,
+	UFS_MONITOR_PAUSE,
+	UFS_MONITOR_THERMAL,
+};
+
+static void ufs_qcom_update_monitor(struct ufs_qcom_host *host,
+				    enum ufs_qcom_monitor_event event)
+{
+	struct ufs_qcom_qos_req *qr = host->ufs_qos;
+	bool run;
+
+	if (!qr || host->cpufreq_dis)
+		return;
+
+	mutex_lock(&qr->monitor_lock);
+	if (event != UFS_MONITOR_THERMAL)
+		qr->monitor_wanted = event == UFS_MONITOR_RESUME;
+
+	run = qr->monitor_wanted && !atomic_read(&host->therm_mitigation);
+	if (run && atomic_read(&host->num_reqs_threshold) == -1) {
+		WRITE_ONCE(qr->monitor_epoch, jiffies);
+		enable_delayed_work(&host->fwork);
+		atomic_set_release(&host->num_reqs_threshold, 0);
+	} else if (!run && atomic_read(&host->num_reqs_threshold) != -1) {
+		disable_delayed_work_sync(&host->fwork);
+		atomic_set(&host->num_reqs_threshold, -1);
+		ufs_qcom_set_boost(host, false);
+	}
+	mutex_unlock(&qr->monitor_lock);
+}
+
+static void ufs_qcom_queue_sample(struct ufs_qcom_host *host)
+{
+	struct ufs_qcom_qos_req *qr = host->ufs_qos;
+	unsigned long interval, elapsed;
+
+	if (delayed_work_pending(&host->fwork))
+		return;
+
+	/* Skip empty windows without shifting the next sampling boundary. */
+	interval = msecs_to_jiffies(READ_ONCE(host->boost_monitor_timer));
+	elapsed = jiffies - READ_ONCE(qr->monitor_epoch);
+	queue_delayed_work(qr->workq, &host->fwork, interval - elapsed % interval);
+}
+
 static void ufs_qcom_cpufreq_dwork(struct work_struct *work)
 {
 	struct ufs_qcom_host *host = container_of(to_delayed_work(work),
-							struct ufs_qcom_host,
-							fwork);
-	unsigned long cur_thres = atomic_read(&host->num_reqs_threshold);
-	unsigned int freq_val = -1;
-	int err = -1;
-	int scale_up;
-	int i;
+						 struct ufs_qcom_host, fwork);
+	unsigned int requests = atomic_xchg(&host->num_reqs_threshold, 0);
 
-	atomic_set(&host->num_reqs_threshold, 0);
+	WRITE_ONCE(host->ufs_qos->monitor_epoch, jiffies);
 
-	if (cur_thres > host->max_boost_thres && !host->cur_freq_vote) {
-		scale_up = 1;
-		if (host->irq_affinity_support)
-			ufs_qcom_toggle_pri_affinity(host->hba, true);
-	} else if (cur_thres < host->min_boost_thres && host->cur_freq_vote) {
-		scale_up = 0;
-		if (host->irq_affinity_support)
-			ufs_qcom_toggle_pri_affinity(host->hba, false);
-	} else
-		goto out;
+	if (!requests || atomic_read(&host->therm_mitigation) ||
+	    requests < READ_ONCE(host->min_boost_thres))
+		ufs_qcom_set_boost(host, false);
+	else if (requests > READ_ONCE(host->max_boost_thres))
+		ufs_qcom_set_boost(host, true);
 
-	host->cur_freq_vote = true;
-	for (i = 0; i < host->num_cpus; i++) {
-		if (scale_up)
-			freq_val = host->cpu_info[i].max_cpu_scale_freq;
-		else
-			freq_val = host->cpu_info[i].min_cpu_scale_freq;
-
-		err = freq_qos_update_request(&host->cpu_info[i].min_freq_req, freq_val);
-		if (err < 0) {
-			dev_err(host->hba->dev, "fail set cpufreq-fmin,freq_val=%u,cpu=%u,err=%d\n",
-				freq_val, host->cpu_info[i].first_cpu, err);
-			host->cur_freq_vote = false;
-		} else if (freq_val == host->cpu_info[i].min_cpu_scale_freq)
-			host->cur_freq_vote = false;
-		dev_dbg(host->hba->dev, "cur_freq_vote=%d,freq_val=%u,cth=%lu,cpu=%u\n",
-			host->cur_freq_vote, freq_val, cur_thres, host->cpu_info[i].first_cpu);
-	}
-out:
-	queue_delayed_work(host->ufs_qos->workq, &host->fwork,
-			   msecs_to_jiffies(host->boost_monitor_timer));
+	/* With no active floor the next request starts the next window. */
+	if (host->cur_freq_vote)
+		ufs_qcom_queue_sample(host);
 }
 
 static int add_group_qos(struct qos_cpu_group *qcg, s32 latency)
@@ -1898,7 +1917,8 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 			hba->spm_lvl, hba->uic_link_state,
 			hba->curr_dev_pwr_mode, err);
 
-	cancel_dwork_unvote_cpufreq(hba);
+	if (!err)
+		ufs_qcom_update_monitor(host, UFS_MONITOR_PAUSE);
 	ufs_qcom_ice_suspend(host);
 
 	return err;
@@ -1927,6 +1947,7 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		return err;
 
 	ufs_qcom_genpd_setup(hba, false);
+	ufs_qcom_update_monitor(host, UFS_MONITOR_RESUME);
 
 	ufs_qcom_log_str(host, "$,%d,%d,%d,%d,%d,%d\n",
 			pm_op, hba->rpm_lvl, hba->spm_lvl, hba->uic_link_state,
@@ -2625,7 +2646,7 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 				ufs_qcom_bw_table[MODE_MIN][0][0].cfg_bw);
 
 			err = ufs_qcom_unvote_qos_all(hba);
-			cancel_dwork_unvote_cpufreq(hba);
+			ufs_qcom_update_monitor(host, UFS_MONITOR_PAUSE);
 			idle_start = ktime_get();
 		} else {
 			err = ufs_qcom_phy_power_on(hba);
@@ -2642,11 +2663,7 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 				idle_time[mode] += ktime_to_ms(ktime_sub(ktime_get(),
 									idle_start));
 
-			if (!host->cpufreq_dis && !atomic_read(&host->therm_mitigation) &&
-			    host->ufs_qos) {
-				queue_delayed_work(host->ufs_qos->workq, &host->fwork,
-						   msecs_to_jiffies(host->boost_monitor_timer));
-			}
+			ufs_qcom_update_monitor(host, UFS_MONITOR_RESUME);
 		}
 		if (!err)
 			atomic_set(&host->clks_on, on);
@@ -2828,8 +2845,10 @@ static void ufs_qcom_qos(struct ufs_hba *hba, struct request *rq)
 	if (!qcg)
 		return;
 
-	if (qcg->perf_core && !host->cpufreq_dis)
-		atomic_inc(&host->num_reqs_threshold);
+	/* -1 blocks samples while thermal or clock gating has paused boost. */
+	if (qcg->perf_core && !host->cpufreq_dis &&
+	    !atomic_fetch_add_unless(&host->num_reqs_threshold, 1, -1))
+		ufs_qcom_queue_sample(host);
 
 	if (READ_ONCE(qcg->voted)) {
 		dev_dbg(qcg->host->hba->dev, "%s: qcg: %p | Mask: 0x%lx - Already voted - return\n",
@@ -2862,8 +2881,8 @@ static void ufs_qcom_release_qos(void *data)
 		return;
 
 	if (!host->cpufreq_dis) {
+		ufs_qcom_update_monitor(host, UFS_MONITOR_PAUSE);
 		host->cpufreq_dis = true;
-		cancel_delayed_work_sync(&host->fwork);
 	}
 	if (qr->workq)
 		destroy_workqueue(qr->workq);
@@ -2946,6 +2965,9 @@ static void ufs_qcom_qos_init(struct ufs_hba *hba)
 		if (err) {
 			dev_warn(dev, "UFS CPU frequency boost unavailable: %d\n", err);
 		} else {
+			mutex_init(&qr->monitor_lock);
+			qr->monitor_wanted = true;
+			qr->monitor_epoch = jiffies;
 			INIT_DELAYED_WORK(&host->fwork, ufs_qcom_cpufreq_dwork);
 			host->cpufreq_dis = false;
 		}
@@ -3087,6 +3109,7 @@ static int ufs_qcom_set_cur_therm_state(struct thermal_cooling_device *tcd,
 		dev_warn(tcd->devdata, "UFS host thermal mitigation stops\n");
 
 		atomic_set(&host->therm_mitigation, 0);
+		ufs_qcom_update_monitor(host, UFS_MONITOR_THERMAL);
 
 		/* Set the default auto-hiberate idle timer to 5 ms */
 		ufshcd_auto_hibern8_update(hba, ufs_qcom_us_to_ahit(5000));
@@ -3103,9 +3126,7 @@ static int ufs_qcom_set_cur_therm_state(struct thermal_cooling_device *tcd,
 
 		/* Stop setting hi-pri to requests and set irq affinity to default value */
 		atomic_set(&host->therm_mitigation, 1);
-		cancel_dwork_unvote_cpufreq(hba);
-		if (host->irq_affinity_support)
-			ufs_qcom_toggle_pri_affinity(hba, false);
+		ufs_qcom_update_monitor(host, UFS_MONITOR_THERMAL);
 
 		/* Set the default auto-hiberate idle timer to 1 ms */
 		ufshcd_auto_hibern8_update(hba, ufs_qcom_us_to_ahit(1000));
@@ -3947,7 +3968,8 @@ static int ufs_qcom_clk_scale_notify(struct ufs_hba *hba, bool scale_up,
 			err = ufs_qcom_clk_scale_up_pre_change(hba, target_freq);
 		} else {
 			err = ufs_qcom_clk_scale_down_pre_change(hba);
-			cancel_dwork_unvote_cpufreq(hba);
+			if (!err)
+				ufs_qcom_update_monitor(host, UFS_MONITOR_PAUSE);
 		}
 
 		if (err)
@@ -3955,10 +3977,8 @@ static int ufs_qcom_clk_scale_notify(struct ufs_hba *hba, bool scale_up,
 	} else {
 		if (scale_up) {
 			err = ufs_qcom_clk_scale_up_post_change(hba);
-			if (!host->cpufreq_dis && !atomic_read(&host->therm_mitigation) &&
-			    host->ufs_qos)
-				queue_delayed_work(host->ufs_qos->workq, &host->fwork,
-						   msecs_to_jiffies(host->boost_monitor_timer));
+			if (!err)
+				ufs_qcom_update_monitor(host, UFS_MONITOR_RESUME);
 		} else {
 			err = ufs_qcom_clk_scale_down_post_change(hba, target_freq);
 		}
@@ -5776,10 +5796,10 @@ static ssize_t boost_min_threshold_store(struct device *dev,
 		return -EINVAL;
 	}
 
-	if (val >= host->max_boost_thres)
+	if (val >= READ_ONCE(host->max_boost_thres))
 		return -EINVAL;
 
-	host->min_boost_thres = val;
+	WRITE_ONCE(host->min_boost_thres, val);
 	return count;
 }
 
@@ -5789,7 +5809,7 @@ static ssize_t boost_min_threshold_show(struct device *dev,
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
-	return scnprintf(buf, PAGE_SIZE, "%u\n", host->min_boost_thres);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(host->min_boost_thres));
 }
 
 static DEVICE_ATTR_RW(boost_min_threshold);
@@ -5812,10 +5832,10 @@ static ssize_t boost_max_threshold_store(struct device *dev,
 		return -EINVAL;
 	}
 
-	if (val <= host->min_boost_thres)
+	if (val <= READ_ONCE(host->min_boost_thres) || val > S32_MAX)
 		return -EINVAL;
 
-	host->max_boost_thres = val;
+	WRITE_ONCE(host->max_boost_thres, val);
 	return count;
 }
 
@@ -5825,7 +5845,7 @@ static ssize_t boost_max_threshold_show(struct device *dev,
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
-	return scnprintf(buf, PAGE_SIZE, "%u\n", host->max_boost_thres);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(host->max_boost_thres));
 }
 
 static DEVICE_ATTR_RW(boost_max_threshold);
@@ -5848,7 +5868,9 @@ static ssize_t boost_monitor_timer_ms_store(struct device *dev,
 		return -EINVAL;
 	}
 
-	host->boost_monitor_timer = val;
+	if (!val)
+		return -EINVAL;
+	WRITE_ONCE(host->boost_monitor_timer, val);
 	return count;
 }
 
@@ -5858,7 +5880,7 @@ static ssize_t boost_monitor_timer_ms_show(struct device *dev,
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
-	return scnprintf(buf, PAGE_SIZE, "%u\n", host->boost_monitor_timer);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(host->boost_monitor_timer));
 }
 
 static DEVICE_ATTR_RW(boost_monitor_timer_ms);

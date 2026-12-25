@@ -330,6 +330,9 @@ struct ufs_qcom_qos_req {
 	struct qos_cpu_group *qcg;
 	unsigned int num_groups;
 	struct workqueue_struct *workq;
+	struct mutex monitor_lock;
+	bool monitor_wanted;
+	unsigned long monitor_epoch;
 };
 
 /* Check for QOS_POWER when added to DT */
@@ -464,8 +467,9 @@ struct ufs_qcom_regs {
 
 /**
  * struct cpu_freq_info - keep cpu cluster's info
- * @cpu: the cpu to bump up when requests on perf core exceeds the threshold
- * @min_cpu_scale_freq: the minimal frequency of the cpu
+ * @first_cpu: first logical CPU in the cluster
+ * @last_cpu: last logical CPU in the cluster
+ * @min_freq_req: the CPU policy floor owned by this controller
  * @max_cpu_scale_freq: the maximal frequency of the cpu
  * @default_cluster_mask : the deafault cluster mask
  * @available_cluster_mask: the available cluster mask
@@ -473,7 +477,6 @@ struct ufs_qcom_regs {
 struct cpu_freq_info {
 	u32 first_cpu;
 	u32 last_cpu;
-	unsigned int min_cpu_scale_freq;
 	unsigned int max_cpu_scale_freq;
 	cpumask_t default_cluster_mask;
 	cpumask_t available_cluster_mask;
