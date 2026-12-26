@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,18 @@ import verify_dist
 
 DRIVERS = ("virtio_pci_legacy_dev", "virtio_pci_modern_dev", "virtio_pci", "virtio_blk")
 RESULT = "PKR110_VM_PASS"
+PRINTK = re.compile(r"\[\s*\d+\.\d{6}\]\[\s*[TC]\d+\] [^\r\n]*\r?\n")
+FAILURES = ("PKR110_VM_FAIL", "module verification failed", "Kernel panic", "BUG:", "Oops:",
+            "Problem loading in-kernel X.509 certificate")
+
+
+def guest_lines(console):
+    # printk may split a userspace write on the shared PL011 console.
+    userspace = PRINTK.sub("", console)
+    for failure in FAILURES:
+        if failure in console or failure in userspace:
+            raise ValueError(f"guest console reported {failure}")
+    return userspace.splitlines()
 
 
 def make_ramdisk(args, work):
@@ -52,17 +65,25 @@ def run_guest(dist, ramdisk, image):
                "-blockdev", json.dumps(disk), "-device", "virtio-blk-pci,drive=testdisk,disable-legacy=on"]
     result = subprocess.run(command, timeout=90, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", check=False)
-    lines = result.stdout.splitlines()
     release = (dist / "kernel.release").read_text().strip()
     expected = {RESULT, f"PKR110_VM release={release} arch=aarch64 page=4096",
                 "PKR110_VM Android init libraries resolved",
                 *(f"PKR110_VM binder={name} protocol=8" for name in ("binder", "hwbinder", "vndbinder"))}
-    bad = ("PKR110_VM_FAIL", "module verification failed", "Kernel panic", "BUG:", "Oops:")
-    if result.returncode or expected.difference(lines) or any(marker in result.stdout for marker in bad):
+    try:
+        lines = guest_lines(result.stdout)
+        missing = expected.difference(lines)
+        mounts = {f"PKR110_VM mounted={fs} bytes={image.stat().st_size} read_only=1"
+                  for fs in ("ext4", "erofs")}
+        if result.returncode or missing or not mounts.intersection(lines):
+            raise ValueError(f"status={result.returncode}, missing={sorted(missing)} or bad disk")
+    except ValueError as exc:
         print(result.stdout, file=sys.stderr)
-        raise ValueError(f"isolated boot check failed for {image.name}")
+        raise ValueError(f"isolated boot check failed for {image.name}: {exc}") from exc
+    for line in result.stdout.splitlines():
+        if "deprecated workqueue" in line or "Problem parsing in-kernel X.509" in line:
+            print(line[line.find("["):])
     for line in lines:
-        if line.startswith("PKR110_VM") or "deprecated workqueue" in line:
+        if line.startswith("PKR110_VM"):
             print(line)
     print(f"{image.name}: {sum(' => ' in line for line in lines)} linker entries. No Android services started.")
 

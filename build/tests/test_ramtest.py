@@ -13,6 +13,18 @@ from ramtest import check_image, make_stage0
 
 
 class PlatformTests(unittest.TestCase):
+    def test_multiplexed_console(self):
+        warning = "[    2.083714][    T1] workqueue: use another queue\n"
+        event = "PKR110_VM binder=hwbinder protocol=8"
+        for split in range(len(event) + 1):
+            log = event[:split] + warning + event[split:] + "\n"
+            self.assertEqual(check_image.guest_lines(log), [event])
+        for output in (warning.replace("workqueue", "Kernel panic"),
+                       "PKR110_VM_" + warning + "FAIL init\n",
+                       "[    1.110000][    C0] module verification failed\n"):
+            with self.assertRaises(ValueError):
+                check_image.guest_lines(output)
+
     def test_stage0(self):
         normal = ["qcom-gki-compat.ko", "phy.ko", "dwc3-msm.ko"]
         full = [*normal, "qcom-glink-spss.ko", "nxp-nci.ko", "display.ko"]
