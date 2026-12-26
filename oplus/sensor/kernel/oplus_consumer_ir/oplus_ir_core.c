@@ -3,6 +3,7 @@
  * Copyright (C) 2018-2021 Oplus. All rights reserved.
  */
 #include <linux/kernel.h>
+#include <linux/kref.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/init.h>
@@ -55,14 +56,19 @@ struct hw_core_config_t {
 
 struct ir_core {
 	struct hw_core_config_t core_config;
-	struct platform_device *dev;
 	struct miscdevice misc_dev;
-	enum ir_interface inf; /*SIP,UART,PWM...*/
+	struct kref refs;
+	bool vdd_enabled;
+};
+
+/* The SPI transport can stay bound while the power provider reprobes. */
+static DEFINE_MUTEX(ir_lock);
+static struct {
+	enum ir_interface inf;
 	struct device_ops *ops;
 	void *priv;
 	char *name;
-	struct mutex tx_mutex;
-};
+} transport = { .inf = IR_HW_UNKOWN };
 
 struct ir_convert_data_t {
 	u8* hw_data;
@@ -137,16 +143,13 @@ static int parse_hw_core_config(struct device *dev, struct ir_core* ir_core)
 				}
 			}
 		} else {
-			ir_core->core_config.vdd_3v0 = regulator_get(dev, "vdd");
-			if (!IS_ERR_OR_NULL(ir_core->core_config.vdd_3v0)) {
-				regulator_set_voltage(ir_core->core_config.vdd_3v0,
-					ir_core->core_config.vdd_min_vol, ir_core->core_config.vdd_max_vol);
-					pr_info("oplus_ir_core: %s: ir_core->core_config.vdd_3v0 is not NULL\n", __func__);
-			} else {
-				retval = PTR_ERR(ir_core->core_config.vdd_3v0);
-				retval = retval ? retval : -EINVAL;
-				pr_info("oplus_ir_core: %s: get ir_core->core_config.vdd_3v0 fail %d\n", __func__, retval);
-			}
+			ir_core->core_config.vdd_3v0 = devm_regulator_get(dev, "vdd");
+			if (IS_ERR(ir_core->core_config.vdd_3v0))
+				return PTR_ERR(ir_core->core_config.vdd_3v0);
+
+			return regulator_set_voltage(ir_core->core_config.vdd_3v0,
+					ir_core->core_config.vdd_min_vol,
+					ir_core->core_config.vdd_max_vol);
 		}
 
 		pr_info("oplus_ir_core: %s: vdd-type is %u\n", __func__, ir_core->core_config.vdd_type);
@@ -157,10 +160,12 @@ static int parse_hw_core_config(struct device *dev, struct ir_core* ir_core)
 	return 0;
 }
 
-static void enable_ir_vdd(struct ir_core *ir_core)
+static int enable_ir_vdd(struct ir_core *ir_core)
 {
-	int retval = 0;
 	int ret = 0;
+
+	if (ir_core->vdd_enabled)
+		return 0;
 	if(ir_core->core_config.vdd_type == IR_GPIO_VDD_TYPE) {
 		pr_err("oplus_ir_core: enable ir vdd\n");
 		if (ir_core->core_config.use_ldo_gpio > 0) {
@@ -173,12 +178,10 @@ static void enable_ir_vdd(struct ir_core *ir_core)
 	}
 
 	if (ir_core->core_config.vdd_3v0 != NULL) {
-		regulator_set_voltage(ir_core->core_config.vdd_3v0,
-			ir_core->core_config.vdd_min_vol, ir_core->core_config.vdd_max_vol);
-		retval = regulator_enable(ir_core->core_config.vdd_3v0);
-		if (retval) {
-			pr_err("oplus_ir_core: file_write vdd_3v0 enable fail\n");
-		}
+		ret = regulator_enable(ir_core->core_config.vdd_3v0);
+		if (!ret)
+			ir_core->vdd_enabled = true;
+		return ret;
 	}
 
 #if(defined (OPLUS_FEATURE_CAMERA_COMMON) && defined (CONFIG_OPLUS_PMIC_COMMON)) || (defined (CONFIG_OPLUS_SENSOR_IR_USE_WL2868C))
@@ -189,13 +192,20 @@ static void enable_ir_vdd(struct ir_core *ir_core)
 		pr_info("oplus_ir_core:wl2868c error status!\n");
 	}
 #endif
+	return ret;
 }
 
-static void disable_ir_vdd(struct ir_core *ir_core)
+static int disable_ir_vdd(struct ir_core *ir_core)
 {
 	int ret = 0;
-	if (ir_core->core_config.vdd_3v0 != NULL) {
-		regulator_disable(ir_core->core_config.vdd_3v0);
+
+	if (ir_core->core_config.vdd_3v0) {
+		if (!ir_core->vdd_enabled)
+			return 0;
+		ret = regulator_disable(ir_core->core_config.vdd_3v0);
+		if (!ret)
+			ir_core->vdd_enabled = false;
+		return ret;
 	}
 	if(ir_core->core_config.vdd_type == IR_GPIO_VDD_TYPE) {
 		if (ir_core->core_config.use_ldo_gpio > 0) {
@@ -214,6 +224,7 @@ static void disable_ir_vdd(struct ir_core *ir_core)
 		pr_info("oplus_ir_core: wl2868c ERROR status\n");
 	}
 #endif
+	return ret;
 }
 
 static u32* append_pulse(struct ir_convert_data_t *convert_data, enum ir_interface hw_intf)
@@ -405,198 +416,178 @@ int oplus_ir_to_hw_data(struct ir_to_hw_t *ir_to_hw_config, enum ir_interface hw
 }
 EXPORT_SYMBOL(oplus_ir_to_hw_data);
 
+static void ir_core_release(struct kref *refs)
+{
+	kfree(container_of(refs, struct ir_core, refs));
+}
+
 static int ir_file_open(struct inode *inode, struct file *file)
 {
-	file->private_data = g_ir;
+	struct ir_core *ir = container_of(file->private_data, struct ir_core, misc_dev);
 
+	kref_get(&ir->refs);
+	file->private_data = ir;
 	return 0;
 }
 
 static int ir_file_close(struct inode *inode, struct file *file)
 {
+	struct ir_core *ir = file->private_data;
+
+	kref_put(&ir->refs, ir_core_release);
 	return 0;
+}
+
+static int ir_send_pattern(struct ir_core *ir, struct pattern_params *params)
+{
+	bool power;
+	int ret, off;
+
+	mutex_lock(&ir_lock);
+	if (ir != g_ir || !transport.ops) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	power = transport.inf == IR_HW_SPI || transport.inf == IR_HW_PWM;
+	if (power) {
+		ret = enable_ir_vdd(ir);
+		if (ret)
+			goto out;
+	}
+
+	ret = transport.ops->send(transport.priv, params, transport.inf);
+	if (power) {
+		off = disable_ir_vdd(ir);
+		if (off && ret >= 0)
+			ret = off;
+	}
+out:
+	mutex_unlock(&ir_lock);
+	return ret < 0 ? ret : 0;
 }
 
 static long ir_unlocked_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-	struct ir_core *ir = (struct ir_core *)filp->private_data;
-	int ret = 0;
-	struct pattern_params header = {0};
-	struct pattern_params *params = NULL;
-	int param_size = 0;
+	struct ir_core *ir = filp->private_data;
+	struct pattern_params __user *user = (void __user *)arg;
+	struct pattern_params header, *params;
+	enum ir_interface inf;
+	int ret;
 
-	pr_info("oplus_ir_core: cmd:0x%x\n", cmd);
-
-	switch(cmd) {
+	switch (cmd) {
 	case IR_GET_INF:
-		if (copy_to_user((void __user *)arg, &ir->inf, sizeof(ir->inf))) {
-			pr_err("oplus_ir_core: Failed to copy data to user\n");
-			return -EFAULT;
-		}
-		break;
+		mutex_lock(&ir_lock);
+		inf = ir == g_ir ? transport.inf : IR_HW_UNKOWN;
+		mutex_unlock(&ir_lock);
+		return copy_to_user((void __user *)arg, &inf, sizeof(inf)) ? -EFAULT : 0;
 	case IR_SEND_PATTERN:
-		if (copy_from_user(&header, (void __user *)arg, sizeof(struct pattern_params))) {
-			pr_err("oplus_ir_core: Failed to copy data from user\n");
+		if (copy_from_user(&header, user, sizeof(header)))
 			return -EFAULT;
-		}
-		if (header.size > IR_PARAM_MAX_SIZE) {
-			pr_err("oplus_ir_core: header.size too large!\n");
-			return -ENOMEM;
-		}
-		param_size = sizeof(header) + header.size * sizeof(int);
-		if (param_size > (IR_PARAM_MAX_SIZE * sizeof(int) + sizeof(header))) {
-			pr_err("oplus_ir_core: param_size too large!\n");
-			return -ENOMEM;
-		}
-		params = vzalloc(param_size);
-		if (!params) {
-			pr_err("oplus_ir_core: Failed to allocate memory\n");
-			return -ENOMEM;
-		}
-
-		if (copy_from_user(params, (void __user *)arg, param_size)) {
-			vfree(params);
+		if (header.carrier_freq > MAX_FREQUENCY || header.carrier_freq < MIN_FREQUENCY)
 			return -EFAULT;
-		}
-
-		mutex_lock(&ir->tx_mutex);
-		if ((ir->inf == IR_HW_SPI) || (ir->inf == IR_HW_PWM)) {
-			enable_ir_vdd(ir);
-		}
-
-		if (params->carrier_freq > MAX_FREQUENCY || params->carrier_freq < MIN_FREQUENCY) {
-			vfree(params);
-			pr_err("oplus_ir_core: not support freq!\n");
-			mutex_unlock(&ir->tx_mutex);
-			return -EFAULT;
-		}
-
-		if (params->size > IR_PARAM_MAX_SIZE) {
-			vfree(params);
-			pr_err("oplus_ir_core: params->size too large!\n");
-			mutex_unlock(&ir->tx_mutex);
+		if (!header.size)
+			return -EINVAL;
+		if (header.size > IR_PARAM_MAX_SIZE)
 			return -ENOMEM;
-		}
 
-		ret = ir->ops->send(ir->priv, params, ir->inf);
-		if (ret < 0) {
-			pr_err("oplus_ir_core: Failed to send pattern\n");
-		}
+		params = vzalloc(struct_size(params, pattern, header.size));
+		if (!params)
+			return -ENOMEM;
 
-		if ((ir->inf == IR_HW_SPI) || (ir->inf == IR_HW_PWM)) {
-			disable_ir_vdd(ir);
-		}
-		mutex_unlock(&ir->tx_mutex);
+		params->carrier_freq = header.carrier_freq;
+		params->size = header.size;
+		if (copy_from_user(params->pattern, user->pattern,
+				   header.size * sizeof(*params->pattern)))
+			ret = -EFAULT;
+		else
+			ret = ir_send_pattern(ir, params);
 
 		vfree(params);
-		break;
+		return ret;
 	default:
-		pr_err("oplus_ir_core:unkown cmd\n");
-		break;
+		return 0;
 	}
-
-	return 0;
 }
 
-static struct file_operations misc_fops = {
+static const struct file_operations misc_fops = {
+	.owner = THIS_MODULE,
 	.open = ir_file_open,
 	.release = ir_file_close,
 	.unlocked_ioctl = ir_unlocked_ioctl,
 };
 
-static void ir_assert_ops(struct device_ops *ops)
-{
-	assert(!IS_ERR_OR_NULL(ops->send));
-}
-
 int ir_register_device(struct device_ops *ops, enum ir_interface inf, void *priv, char *name)
 {
-	struct ir_core *ir = g_ir;
+	int ret = 0;
 
-	if (!ir) {
-		return -EPROBE_DEFER;
+	if (!ops || !ops->send)
+		return -EINVAL;
+
+	mutex_lock(&ir_lock);
+	if (!g_ir) {
+		ret = -EPROBE_DEFER;
+	} else if (transport.ops) {
+		ret = -EBUSY;
+	} else {
+		transport.inf = inf;
+		transport.ops = ops;
+		transport.name = name;
+		transport.priv = priv;
 	}
-
-	if (ir->inf != IR_HW_UNKOWN) {
-		pr_err("Already registered, return\n");
-		return -EBUSY;
-	}
-
-	ir_assert_ops(ops);
-
-	ir->inf = inf;
-	ir->ops = ops;
-	ir->name = name;
-	ir->priv = priv;
-
-	pr_info("%s ir registered, inf %d\n", name, inf);
-	return 0;
+	mutex_unlock(&ir_lock);
+	return ret;
 }
 EXPORT_SYMBOL(ir_register_device);
 
 int ir_unregister_device(enum ir_interface inf)
 {
-	struct ir_core *ir = g_ir;
+	int ret = 0;
 
-	if (!ir) {
-		return -EPROBE_DEFER;
+	mutex_lock(&ir_lock);
+	if (!transport.ops || inf != transport.inf) {
+		ret = -ENODEV;
+	} else {
+		pr_info("%s ir unregistered, inf %d\n", transport.name, inf);
+		transport.inf = IR_HW_UNKOWN;
+		transport.ops = NULL;
+		transport.name = NULL;
+		transport.priv = NULL;
 	}
-
-	if (ir->inf == IR_HW_UNKOWN) {
-		pr_err("device not registered yet!\n");
-		return -ENODEV;
-	}
-
-	if (inf == ir->inf) {
-		pr_info("%s ir unregistered, inf %d\n", ir->name, inf);
-		ir->inf = IR_HW_UNKOWN;
-		ir->ops = NULL;
-		ir->name = NULL;
-		ir->priv = NULL;
-	}
-
-	return 0;
+	mutex_unlock(&ir_lock);
+	return ret;
 }
 EXPORT_SYMBOL(ir_unregister_device);
 
 static int ir_core_probe(struct platform_device *pdev)
 {
-	int ret = 0;
-	struct ir_core *ir = NULL;
+	struct ir_core *ir;
+	int ret;
 
-	ir = (struct ir_core *)kzalloc(sizeof(struct ir_core), GFP_KERNEL);
-	if (!ir) {
-		pr_info("Failed to alloc memory \n");
+	ir = kzalloc(sizeof(*ir), GFP_KERNEL);
+	if (!ir)
 		return -ENOMEM;
-	}
 
-	ir->dev = pdev;
-	platform_set_drvdata(pdev, ir);
+	kref_init(&ir->refs);
+	ret = parse_hw_core_config(&pdev->dev, ir);
+	if (ret)
+		goto put;
 
 	ir->misc_dev.fops = &misc_fops;
 	ir->misc_dev.name = OPLUS_CONSUMER_IR_DEVICE_NAME;
 	ir->misc_dev.minor = MISC_DYNAMIC_MINOR;
+	mutex_lock(&ir_lock);
 	ret = misc_register(&ir->misc_dev);
-	if (ret < 0) {
-		kfree(ir);
-		pr_err("Failed to register misc device");
-		return -ENODEV;
+	if (!ret) {
+		platform_set_drvdata(pdev, ir);
+		g_ir = ir;
 	}
-
-	/*set to interface to unkown, means not initailized*/
-	ir->inf = IR_HW_UNKOWN;
-
-	g_ir = ir;
-	mutex_init(&g_ir->tx_mutex);
-	if (parse_hw_core_config(&pdev->dev, g_ir) < 0) {
-		misc_deregister(&ir->misc_dev);
-		kfree(ir);
-		g_ir = NULL;
-		pr_err("Failed to get dts!");
-		return -ENOMEM;
-	}
-
-	return 0;
+	mutex_unlock(&ir_lock);
+	if (!ret)
+		return 0;
+put:
+	kref_put(&ir->refs, ir_core_release);
+	return ret;
 }
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0))
@@ -607,11 +598,13 @@ static int ir_core_remove(struct platform_device *pdev)
 {
 	struct ir_core *ir = platform_get_drvdata(pdev);
 
-	if (ir) {
-		misc_deregister(&ir->misc_dev);
-		kfree(ir);
-		ir = NULL;
-	}
+	misc_deregister(&ir->misc_dev);
+	mutex_lock(&ir_lock);
+	g_ir = NULL;
+	if (ir->vdd_enabled && disable_ir_vdd(ir))
+		dev_err(&pdev->dev, "failed to disable IR supply\n");
+	mutex_unlock(&ir_lock);
+	kref_put(&ir->refs, ir_core_release);
 
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0))
 	return 0;

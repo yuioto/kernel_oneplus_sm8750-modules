@@ -21,7 +21,7 @@
 #include "oplus_ir_core.h"
 #include "oplus_ir_spi.h"
 
-#define SPI_IR_MAX_SIZE                4096*1024 - 1 /*4M max size*/
+#define SPI_IR_MAX_SIZE                (4096 * 1024 - 1) /*4M max size*/
 #define SPI_IR_STACTIC_PAGE_MAX_SIZE   500000 /*5M spi send 800ms data byte*/
 #define KOOKONG_IR_MIN_SIZE            8u
 #define ONESECOND                      1000000
@@ -40,10 +40,8 @@ struct hw_spi_config_t {
 struct oplus_ir_spi_t {
 	u8 *tx_buf;
 	u8 *tx_static_buf;
-	struct page *page;
 	struct page *static_page;
 	struct spi_device *spi;
-	struct spi_transfer spi_tx_xfer;
 	struct hw_spi_config_t hw_config;
 };
 
@@ -91,20 +89,21 @@ static int oplus_ir_spi_write(struct oplus_ir_spi_t *spidev, unsigned int length
 {
 	int retval = 0;
 	struct spi_message msg;
+	struct spi_transfer xfer = {};
 
 	if (!spidev) {
 		return -EINVAL;
 	}
 
 	spi_message_init(&msg);
-	spidev->spi_tx_xfer.len = length;
-	spidev->spi_tx_xfer.tx_buf = spidev->tx_buf;
-	spidev->spi_tx_xfer.speed_hz = spidev->hw_config.spi_frep;
-	spi_message_add_tail(&spidev->spi_tx_xfer, &msg);
+	xfer.len = length;
+	xfer.tx_buf = spidev->tx_buf;
+	xfer.speed_hz = spidev->hw_config.spi_frep;
+	spi_message_add_tail(&xfer, &msg);
 	spidev->spi->mode = spidev->hw_config.spi_mode;
 	retval = spi_sync(spidev->spi, &msg);
 	if (retval == 0)
-		retval = length;
+		retval = msg.actual_length == length ? (int)length : -EIO;
 	else {
 		pr_err("oplus_spi_ir: Failed to complete SPI transfer, error = %d\n", retval);
 	}
@@ -112,15 +111,13 @@ static int oplus_ir_spi_write(struct oplus_ir_spi_t *spidev, unsigned int length
 	return retval;
 }
 
-int ir_spi_file_write(void *priv, struct pattern_params *param, enum ir_interface inf)
+static int ir_spi_file_write(void *priv, struct pattern_params *param, enum ir_interface inf)
 {
-	int retval = 0, i = 0;
-	u32 order = 0;
-	u32	spis_num = 0;
-	u32	spi_total_num = 0;
-	u64	spi_wave_len = 0;
-	u32	spi_frequency = SPIFREQUENCY;
-	u32	total_time = 0;
+	int retval;
+	u32 i, order = 0;
+	u64 spis_num, spi_wave_len, total_time = 0;
+	u32 spi_frequency;
+	struct page *page = NULL;
 	struct ir_to_hw_t ir_to_hw;
 	struct oplus_ir_spi_t *ir_spi = (struct oplus_ir_spi_t*)priv;
 
@@ -128,9 +125,10 @@ int ir_spi_file_write(void *priv, struct pattern_params *param, enum ir_interfac
 		return -EINVAL;
 	}
 
-	for (i = 0; i < param->size; i++) {
+	for (i = 0; i < param->size; i++)
 		total_time += param->pattern[i];
-	}
+	if (total_time > U32_MAX)
+		return -ELNRNG;
 
 	if ((ir_spi->hw_config.spi_frep > SPI_FREQ_MIN) && (ir_spi->hw_config.spi_frep < SPI_FREQ_MAX)) {
 		spi_frequency = ir_spi->hw_config.spi_frep;
@@ -140,26 +138,20 @@ int ir_spi_file_write(void *priv, struct pattern_params *param, enum ir_interfac
 	}
 	spi_wave_len = ONESECOND_X100000 / (u64) spi_frequency;
 
-	spi_total_num = (u32) (((u64)total_time * IR_CALCUL_WAVE_GAIN) / spi_wave_len);
-
-	spis_num = spi_total_num / BITS_PER_BYTE + BITS_PER_BYTE;
-
-	pr_info("oplus_ir_spi: transmit for %u uS at %d Hz, spis_num is %u", total_time, param->carrier_freq, spis_num);
-
-	if (spis_num > SPI_IR_MAX_SIZE) {
-		pr_err("oplus_ir_spi: spis_num is too large!\n");
+	spis_num = total_time * IR_CALCUL_WAVE_GAIN / (spi_wave_len * BITS_PER_BYTE);
+	spis_num += KOOKONG_IR_MIN_SIZE;
+	if (spis_num > SPI_IR_MAX_SIZE)
 		return -ELNRNG;
-	} else if (spis_num < SPI_IR_STACTIC_PAGE_MAX_SIZE) {
-		memset(ir_spi->tx_static_buf, 0, SPI_IR_STACTIC_PAGE_MAX_SIZE);
+
+	if (spis_num < SPI_IR_STACTIC_PAGE_MAX_SIZE) {
+		memset(ir_spi->tx_static_buf, 0, spis_num);
 		ir_spi->tx_buf = ir_spi->tx_static_buf;
 	} else {
 		order = get_order(spis_num);
-		ir_spi->page = alloc_pages(GFP_KERNEL, order);
-		if (!ir_spi->page) {
-			pr_err("oplus_ir_spi: Failed to alloc_pages!\n");
+		page = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
+		if (!page)
 			return -ENOMEM;
-		}
-		ir_spi->tx_buf = (u8*)page_address(ir_spi->page);
+		ir_spi->tx_buf = page_address(page);
 	}
 
 	ir_to_hw.duty_cycle = ir_spi->hw_config.duty_cycle;
@@ -172,15 +164,15 @@ int ir_spi_file_write(void *priv, struct pattern_params *param, enum ir_interfac
 	retval = oplus_ir_to_hw_data(&ir_to_hw, IR_HW_SPI);
 	if (retval < 0) {
 		pr_info("oplus_ir_to_hw_data error! = %d\n", retval);
-		goto extit;
+		goto out;
 	}
 
 	retval = oplus_ir_spi_write(ir_spi, spis_num);
 
-extit:
-	if ((spis_num <= SPI_IR_MAX_SIZE) && (spis_num >= SPI_IR_STACTIC_PAGE_MAX_SIZE)) {
-		__free_pages(ir_spi->page, order);
-	}
+out:
+	ir_spi->tx_buf = NULL;
+	if (page)
+		__free_pages(page, order);
 	return retval;
 }
 
@@ -190,44 +182,37 @@ static struct device_ops spi_ops = {
 
 static int oplus_ir_spi_probe(struct spi_device *spi)
 {
-	int ret = 0;
-	u32 order = 0;
+	struct oplus_ir_spi_t *ir;
+	u32 order = get_order(SPI_IR_STACTIC_PAGE_MAX_SIZE);
+	int ret;
 
-	struct oplus_ir_spi_t *oplus_ir_spi_data = NULL;
-
-	pr_info("oplus_ir_spi: spi_probe call\n");
-
-	oplus_ir_spi_data = kzalloc(sizeof(*oplus_ir_spi_data), GFP_KERNEL);
-	if (!oplus_ir_spi_data) {
-		pr_err("oplus_ir_spi: oplus_ir_spi_data is NULL!\n");
+	ir = kzalloc(sizeof(*ir), GFP_KERNEL);
+	if (!ir)
 		return -ENOMEM;
+
+	ir->spi = spi;
+	ret = parse_hw_spi_config(&spi->dev, ir);
+	if (ret)
+		goto free_ir;
+
+	ir->static_page = alloc_pages(GFP_KERNEL, order);
+	if (!ir->static_page) {
+		ret = -ENOMEM;
+		goto free_ir;
 	}
+	ir->tx_static_buf = page_address(ir->static_page);
 
-	oplus_ir_spi_data->spi = spi;
+	ret = ir_register_device(&spi_ops, IR_HW_SPI, ir, "SPI");
+	if (ret)
+		goto free_pages;
 
-	ret = ir_register_device(&spi_ops, IR_HW_SPI, oplus_ir_spi_data, "SPI");
-	if (ret < 0) {
-		kfree(oplus_ir_spi_data);
-		oplus_ir_spi_data = NULL;
-		pr_err("oplus_ir_spi: Failed to regiser ir device\n");
-		goto end;
-	}
-	parse_hw_spi_config(&spi->dev, oplus_ir_spi_data);
+	spi_set_drvdata(spi, ir);
+	return 0;
 
-	spi_set_drvdata(spi, oplus_ir_spi_data);
-
-	order = get_order(SPI_IR_STACTIC_PAGE_MAX_SIZE);
-	oplus_ir_spi_data->static_page = alloc_pages(GFP_KERNEL, order);
-	if (!oplus_ir_spi_data->static_page) {
-		ir_unregister_device(IR_HW_SPI);
-		kfree(oplus_ir_spi_data);
-		oplus_ir_spi_data = NULL;
-		pr_err("oplus_ir_spi: Failed to alloc_pages!\n");
-		return -ENOMEM;
-	}
-	oplus_ir_spi_data->tx_static_buf = (u8*)page_address(oplus_ir_spi_data->static_page);
-
-end:
+free_pages:
+	__free_pages(ir->static_page, order);
+free_ir:
+	kfree(ir);
 	return ret;
 }
 
@@ -237,20 +222,11 @@ static void oplus_ir_spi_remove(struct spi_device *spi)
 static int oplus_ir_spi_remove(struct spi_device *spi)
 #endif /* KERNEL_VERSION(6, 1, 0) */
 {
-	struct oplus_ir_spi_t *oplus_ir_data = spi_get_drvdata(spi);
+	struct oplus_ir_spi_t *ir = spi_get_drvdata(spi);
 
-	if (oplus_ir_data) {
-		if (oplus_ir_data->static_page) {
-			u32 order = 0;
-			order = get_order(SPI_IR_STACTIC_PAGE_MAX_SIZE);
-			__free_pages(oplus_ir_data->static_page, order);
-			oplus_ir_data->static_page = NULL;
-		}
-
-		ir_unregister_device(IR_HW_SPI);
-		kfree(oplus_ir_data);
-		oplus_ir_data = NULL;
-	}
+	ir_unregister_device(IR_HW_SPI);
+	__free_pages(ir->static_page, get_order(SPI_IR_STACTIC_PAGE_MAX_SIZE));
+	kfree(ir);
 
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0))
 	return 0;
