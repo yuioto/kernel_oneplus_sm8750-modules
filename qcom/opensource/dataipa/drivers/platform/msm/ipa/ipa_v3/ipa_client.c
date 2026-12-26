@@ -1605,32 +1605,39 @@ EXPORT_SYMBOL(ipa3_xdci_disconnect);
 
 int ipa3_release_gsi_channel(u32 clnt_hdl)
 {
+	/* All nonzero states suppress callbacks until teardown completes. */
+	enum { DISCONNECTING = 1, FREEING_GSI, EVENT_PENDING };
 	struct ipa3_ep_context *ep;
-	int result = -EFAULT;
 	enum gsi_status gsi_res;
+	int state;
 
-	IPADBG("entry\n");
-	if (clnt_hdl >= ipa3_ctx->ipa_num_pipes ||
-		ipa3_ctx->ep[clnt_hdl].valid == 0) {
-		IPAERR("Bad parameter.\n");
+	if (clnt_hdl >= ipa3_ctx->ipa_num_pipes)
+		return -EINVAL;
+	ep = &ipa3_ctx->ep[clnt_hdl];
+	spin_lock(&ipa3_ctx->disconnect_lock);
+	if (!ep->valid) {
+		spin_unlock(&ipa3_ctx->disconnect_lock);
 		return -EINVAL;
 	}
-
-	ep = &ipa3_ctx->ep[clnt_hdl];
+	state = atomic_read(&ep->disconnect_in_progress);
+	if (state == FREEING_GSI) {
+		spin_unlock(&ipa3_ctx->disconnect_lock);
+		return -EBUSY;
+	}
+	atomic_set(&ep->disconnect_in_progress, FREEING_GSI);
+	spin_unlock(&ipa3_ctx->disconnect_lock);
 
 	if (!ep->keep_ipa_awake)
 		IPA_ACTIVE_CLIENTS_INC_EP(ipa3_get_client_mapping(clnt_hdl));
 
-	/* Set the disconnect in progress flag to avoid calling cb.*/
-	spin_lock(&ipa3_ctx->disconnect_lock);
-	atomic_set(&ep->disconnect_in_progress, 1);
-	spin_unlock(&ipa3_ctx->disconnect_lock);
-
-
-	gsi_res = gsi_dealloc_channel(ep->gsi_chan_hdl);
-	if (gsi_res != GSI_STATUS_SUCCESS) {
-		IPAERR("Error deallocating channel: %d\n", gsi_res);
-		goto dealloc_chan_fail;
+	if (state != EVENT_PENDING) {
+		state = DISCONNECTING;
+		gsi_res = gsi_dealloc_channel(ep->gsi_chan_hdl);
+		if (gsi_res != GSI_STATUS_SUCCESS) {
+			IPAERR("Error deallocating channel: %d\n", gsi_res);
+			goto dealloc_chan_fail;
+		}
+		state = EVENT_PENDING;
 	}
 
 	gsi_res = gsi_dealloc_evt_ring(ep->gsi_evt_ring_hdl);
@@ -1655,7 +1662,10 @@ int ipa3_release_gsi_channel(u32 clnt_hdl)
 dealloc_chan_fail:
 	if (!ep->keep_ipa_awake)
 		IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
-	return result;
+	spin_lock(&ipa3_ctx->disconnect_lock);
+	atomic_set(&ep->disconnect_in_progress, state);
+	spin_unlock(&ipa3_ctx->disconnect_lock);
+	return -EFAULT;
 }
 EXPORT_SYMBOL(ipa3_release_gsi_channel);
 
