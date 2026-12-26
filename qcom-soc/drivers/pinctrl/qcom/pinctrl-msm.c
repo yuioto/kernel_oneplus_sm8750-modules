@@ -90,9 +90,12 @@ struct msm_pinctrl {
 	void __iomem *regs[MAX_NR_TILES];
 	u32 phys_base[MAX_NR_TILES];
 
+#ifdef CONFIG_HIBERNATION
+	struct notifier_block pm_nb;
+	struct syscore syscore;
 	struct msm_gpio_regs *gpio_regs;
 	struct msm_tile *msm_tile_regs;
-	bool hibernation;
+#endif
 };
 
 static struct msm_pinctrl *msm_pinctrl_data;
@@ -150,7 +153,6 @@ struct msm_gpio_regs {
 	u32 ctl_reg;
 	u32 io_reg;
 	u32 intr_cfg_reg;
-	u32 intr_status_reg;
 };
 
 struct msm_tile {
@@ -1730,7 +1732,7 @@ static int msm_gpio_init(struct msm_pinctrl *pctrl)
 	girq->handler = handle_bad_irq;
 	girq->parents[0] = pctrl->irq;
 
-	ret = gpiochip_add_data(&pctrl->chip, pctrl);
+	ret = devm_gpiochip_add_data(pctrl->dev, &pctrl->chip, pctrl);
 	if (ret) {
 		dev_err(pctrl->dev, "Failed register gpiochip\n");
 		return ret;
@@ -1751,7 +1753,6 @@ static int msm_gpio_init(struct msm_pinctrl *pctrl)
 			dev_name(pctrl->dev), 0, 0, chip->ngpio);
 		if (ret) {
 			dev_err(pctrl->dev, "Failed to add pin range\n");
-			gpiochip_remove(&pctrl->chip);
 			return ret;
 		}
 	}
@@ -1825,136 +1826,106 @@ static void msm_pinctrl_setup_pm_reset(struct msm_pinctrl *pctrl)
 }
 
 #ifdef CONFIG_HIBERNATION
-static int pinctrl_hibernation_notifier(struct notifier_block *nb,
-								unsigned long event, void *dummy)
+static void msm_pinctrl_free_snapshot(struct msm_pinctrl *pctrl)
 {
-	struct msm_pinctrl *pctrl = msm_pinctrl_data;
+	kfree(pctrl->gpio_regs);
+	kfree(pctrl->msm_tile_regs);
+	pctrl->gpio_regs = NULL;
+	pctrl->msm_tile_regs = NULL;
+}
+
+static int pinctrl_hibernation_notifier(struct notifier_block *nb,
+					unsigned long event, void *dummy)
+{
+	struct msm_pinctrl *pctrl = container_of(nb, struct msm_pinctrl, pm_nb);
 	const struct msm_pinctrl_soc_data *soc = pctrl->soc;
 
-	if (event == PM_HIBERNATION_PREPARE) {
-		pctrl->gpio_regs = kcalloc(soc->ngroups,
-			sizeof(*pctrl->gpio_regs), GFP_KERNEL);
-		if (pctrl->gpio_regs == NULL)
-			return -ENOMEM;
-		if (soc->ntiles) {
-			pctrl->msm_tile_regs = kcalloc(soc->ntiles,
-				sizeof(*pctrl->msm_tile_regs), GFP_KERNEL);
-			if (pctrl->msm_tile_regs == NULL) {
-				kfree(pctrl->gpio_regs);
-				return -ENOMEM;
-			}
-		}
-		pctrl->hibernation = true;
-	} else if (event == PM_POST_HIBERNATION) {
-		kfree(pctrl->gpio_regs);
-		kfree(pctrl->msm_tile_regs);
-		pctrl->gpio_regs = NULL;
-		pctrl->msm_tile_regs = NULL;
-		pctrl->hibernation = false;
+	if (event == PM_POST_HIBERNATION) {
+		msm_pinctrl_free_snapshot(pctrl);
+		return NOTIFY_OK;
 	}
+	if (event != PM_HIBERNATION_PREPARE || pctrl->gpio_regs)
+		return NOTIFY_DONE;
+
+	pctrl->gpio_regs = kcalloc(soc->ngroups, sizeof(*pctrl->gpio_regs), GFP_KERNEL);
+	if (!pctrl->gpio_regs)
+		return notifier_from_errno(-ENOMEM);
+
+	if (soc->ntiles && soc->dir_conn_addr) {
+		pctrl->msm_tile_regs = kcalloc(soc->ntiles, sizeof(*pctrl->msm_tile_regs),
+					       GFP_KERNEL);
+		if (!pctrl->msm_tile_regs) {
+			msm_pinctrl_free_snapshot(pctrl);
+			return notifier_from_errno(-ENOMEM);
+		}
+	}
+
 	return NOTIFY_OK;
 }
 
-static struct notifier_block pinctrl_notif_block = {
-	.notifier_call = pinctrl_hibernation_notifier,
-};
-
 static int msm_pinctrl_hibernation_suspend(void *data)
 {
-	const struct msm_pingroup *pgroup;
-	struct msm_pinctrl *pctrl = msm_pinctrl_data;
+	struct msm_pinctrl *pctrl = data;
 	const struct msm_pinctrl_soc_data *soc = pctrl->soc;
-	void __iomem *tile_addr = NULL;
-	u32 i, j;
+	unsigned int i, j;
 
-	if (likely(!pctrl->hibernation))
+	if (likely(!pctrl->gpio_regs))
 		return 0;
 
-	/* Save direction conn registers for hmss */
-	for (i = 0; i < soc->ntiles; i++) {
-		if (soc->tiles)
-			tile_addr = pctrl->regs[i] + soc->dir_conn_addr[i];
+	for (i = 0; pctrl->msm_tile_regs && i < soc->ntiles; i++) {
+		struct msm_tile *tile = &pctrl->msm_tile_regs[i];
+		void __iomem *base = pctrl->regs[soc->tiles ? i : 0] + soc->dir_conn_addr[i];
 
-		else
-			tile_addr = pctrl->regs[0] + soc->dir_conn_addr[i];
-
-		pr_err("The tile addr generated is 0x%llx\n", (u64)tile_addr);
-		for (j = 0; j < 8; j++)
-			pctrl->msm_tile_regs[i].dir_con_regs[j] =
-				readl_relaxed(tile_addr + j*4);
+		for (j = 0; j < ARRAY_SIZE(tile->dir_con_regs); j++)
+			tile->dir_con_regs[j] = readl_relaxed(base + j * sizeof(u32));
 	}
 
-	/* All normal gpios will have common registers, first save them */
-	for (i = 0; i < soc->ngpios; i++) {
-		pgroup = &soc->groups[i];
-		pctrl->gpio_regs[i].ctl_reg =
-				msm_readl_ctl(pctrl, pgroup);
-		pctrl->gpio_regs[i].io_reg =
-				msm_readl_io(pctrl, pgroup);
-		if (pgroup->intr_cfg_reg)
-			pctrl->gpio_regs[i].intr_cfg_reg =
-				msm_readl_intr_cfg(pctrl, pgroup);
+	for (i = 0; i < soc->ngroups; i++) {
+		const struct msm_pingroup *g = &soc->groups[i];
+		struct msm_gpio_regs *regs = &pctrl->gpio_regs[i];
 
-		if (pgroup->intr_status_reg)
-			pctrl->gpio_regs[i].intr_status_reg =
-				msm_readl_intr_status(pctrl, pgroup);
-	}
-
-	for ( ; i < soc->ngroups; i++) {
-		pgroup = &soc->groups[i];
-		if (pgroup->ctl_reg)
-			pctrl->gpio_regs[i].ctl_reg =
-					msm_readl_ctl(pctrl, pgroup);
-		if (pgroup->io_reg)
-			pctrl->gpio_regs[i].io_reg =
-					msm_readl_io(pctrl, pgroup);
+		if (i < soc->ngpios && !gpiochip_line_is_valid(&pctrl->chip, i))
+			continue;
+		if (i < soc->ngpios || g->ctl_reg)
+			regs->ctl_reg = msm_readl_ctl(pctrl, g);
+		if (g->io_reg)
+			regs->io_reg = msm_readl_io(pctrl, g);
+		if (g->intr_cfg_reg)
+			regs->intr_cfg_reg = msm_readl_intr_cfg(pctrl, g);
 	}
 	return 0;
 }
 
 static void msm_pinctrl_hibernation_resume(void *data)
 {
-	u32 i, j;
-	const struct msm_pingroup *pgroup;
-	struct msm_pinctrl *pctrl = msm_pinctrl_data;
+	struct msm_pinctrl *pctrl = data;
 	const struct msm_pinctrl_soc_data *soc = pctrl->soc;
-	void __iomem *tile_addr = NULL;
+	unsigned int i, j;
 
-	if (likely(!pctrl->hibernation) || !pctrl->gpio_regs || !pctrl->msm_tile_regs)
+	if (likely(!pctrl->gpio_regs))
 		return;
 
-	for (i = 0; i < soc->ntiles; i++) {
-		if (soc->tiles)
-			tile_addr = pctrl->regs[i] + soc->dir_conn_addr[i];
-		else
-			tile_addr = pctrl->regs[0] + soc->dir_conn_addr[i];
-		pr_err("The tile addr generated is 0x%llx\n", (u64)tile_addr);
-		for (j = 0; j < 8; j++)
-			writel_relaxed(pctrl->msm_tile_regs[i].dir_con_regs[j],
-					tile_addr + j*4);
+	for (i = 0; pctrl->msm_tile_regs && i < soc->ntiles; i++) {
+		struct msm_tile *tile = &pctrl->msm_tile_regs[i];
+		void __iomem *base = pctrl->regs[soc->tiles ? i : 0] + soc->dir_conn_addr[i];
+
+		for (j = 0; j < ARRAY_SIZE(tile->dir_con_regs); j++)
+			writel_relaxed(tile->dir_con_regs[j], base + j * sizeof(u32));
 	}
 
-    /* Restore normal gpios */
-	for (i = 0; i < soc->ngpios; i++) {
-		pgroup = &soc->groups[i];
-		msm_writel_ctl(pctrl->gpio_regs[i].ctl_reg, pctrl, pgroup);
-		msm_writel_io(pctrl->gpio_regs[i].io_reg, pctrl, pgroup);
-		if (pgroup->intr_cfg_reg)
-			msm_writel_intr_cfg(pctrl->gpio_regs[i].intr_cfg_reg,
-				pctrl, pgroup);
-		if (pgroup->intr_status_reg)
-			msm_writel_intr_status(pctrl->gpio_regs[i].intr_status_reg,
-					pctrl, pgroup);
-	}
+	/* Restore the output latch before enabling it. IRQ status is an ack register. */
+	for (i = 0; i < soc->ngroups; i++) {
+		const struct msm_pingroup *g = &soc->groups[i];
+		const struct msm_gpio_regs *regs = &pctrl->gpio_regs[i];
 
-	for ( ; i < soc->ngroups; i++) {
-		pgroup = &soc->groups[i];
-		if (pgroup->ctl_reg)
-			msm_writel_ctl(pctrl->gpio_regs[i].ctl_reg,
-					pctrl, pgroup);
-		if (pgroup->io_reg)
-			msm_writel_io(pctrl->gpio_regs[i].io_reg,
-					pctrl, pgroup);
+		if (i < soc->ngpios && !gpiochip_line_is_valid(&pctrl->chip, i))
+			continue;
+		if (g->io_reg)
+			msm_writel_io(regs->io_reg, pctrl, g);
+		if (i < soc->ngpios || g->ctl_reg)
+			msm_writel_ctl(regs->ctl_reg, pctrl, g);
+		if (g->intr_cfg_reg)
+			msm_writel_intr_cfg(regs->intr_cfg_reg, pctrl, g);
 	}
 }
 
@@ -1963,9 +1934,29 @@ static const struct syscore_ops msm_pinctrl_pm_ops = {
 	.resume = msm_pinctrl_hibernation_resume,
 };
 
-static struct syscore msm_pinctrl_syscore = {
-	.ops = &msm_pinctrl_pm_ops,
-};
+static void msm_pinctrl_pm_remove(void *data)
+{
+	struct msm_pinctrl *pctrl = data;
+
+	unregister_syscore(&pctrl->syscore);
+	unregister_pm_notifier(&pctrl->pm_nb);
+	msm_pinctrl_free_snapshot(pctrl);
+}
+
+static int msm_pinctrl_pm_init(struct msm_pinctrl *pctrl)
+{
+	int ret;
+
+	pctrl->pm_nb.notifier_call = pinctrl_hibernation_notifier;
+	ret = register_pm_notifier(&pctrl->pm_nb);
+	if (ret)
+		return ret;
+	pctrl->syscore.ops = &msm_pinctrl_pm_ops;
+	pctrl->syscore.data = pctrl;
+	register_syscore(&pctrl->syscore);
+
+	return devm_add_action_or_reset(pctrl->dev, msm_pinctrl_pm_remove, pctrl);
+}
 #endif
 
 static __maybe_unused int msm_pinctrl_suspend(struct device *dev)
@@ -2195,7 +2186,6 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 	if (!pctrl)
 		return -ENOMEM;
 
-	pctrl->hibernation = false;
 	pctrl->dev = &pdev->dev;
 	pctrl->soc = soc_data;
 	pctrl->chip = msm_gpio_template;
@@ -2204,6 +2194,9 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 					"qcom,ipq8064-pinctrl");
 
 	raw_spin_lock_init(&pctrl->lock);
+
+	if (soc_data->ntiles > MAX_NR_TILES)
+		return -EINVAL;
 
 	if (soc_data->tiles) {
 		for (i = 0; i < soc_data->ntiles; i++) {
@@ -2266,8 +2259,7 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 	platform_set_drvdata(pdev, pctrl);
 
 #ifdef CONFIG_HIBERNATION
-	register_syscore(&msm_pinctrl_syscore);
-	ret = register_pm_notifier(&pinctrl_notif_block);
+	ret = msm_pinctrl_pm_init(pctrl);
 	if (ret)
 		return ret;
 #endif
@@ -2281,8 +2273,6 @@ EXPORT_SYMBOL(msm_pinctrl_probe);
 void msm_pinctrl_remove(struct platform_device *pdev)
 {
 	struct msm_pinctrl *pctrl = platform_get_drvdata(pdev);
-
-	gpiochip_remove(&pctrl->chip);
 
 	unregister_restart_handler(&pctrl->restart_nb);
 }
