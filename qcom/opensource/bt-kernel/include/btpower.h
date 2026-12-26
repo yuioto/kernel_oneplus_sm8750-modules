@@ -684,8 +684,6 @@ struct platform_pwr_data {
 	enum ssr_states sub_state;
 	enum ssr_states wrkq_signal_state;
 	struct workqueue_struct *workq;
-	struct device_node *bt_of_node;
-	struct device_node *uwb_of_node;
 	struct work_struct bt_wq;
 	struct work_struct uwb_wq;
 	wait_queue_head_t rsp_wait_q[BTPWR_MAX_REQ];

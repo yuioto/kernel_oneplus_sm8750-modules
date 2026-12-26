@@ -1485,8 +1485,8 @@ static int dt_parse_vreg_info(struct device *dev, struct device_node *child,
 		np = dev->of_node;
 
 	snprintf(prop_name, sizeof(prop_name), "%s-supply", vreg_name);
-	if (of_parse_phandle(np, prop_name, 0)) {
-		vreg->reg = regulator_get(dev, vreg_name);
+	if (of_property_present(np, prop_name)) {
+		vreg->reg = devm_regulator_get(dev, vreg_name);
 		if (IS_ERR(vreg->reg)) {
 			ret = PTR_ERR(vreg->reg);
 			vreg->reg = NULL;
@@ -1530,64 +1530,30 @@ static int dt_parse_vreg_info(struct device *dev, struct device_node *child,
 	return ret;
 }
 
-static int bt_dt_parse_clk_info(struct device *dev,
-		struct bt_power_clk_data **clk_data)
+static int bt_dt_parse_clk_info(struct device *dev, struct bt_power_clk_data **clk_data)
 {
-	int ret = -EINVAL;
-	struct bt_power_clk_data *clk = NULL;
 	struct device_node *np = dev->of_node;
-
-	pr_debug("%s\n", __func__);
+	struct bt_power_clk_data *clk;
+	int ret;
 
 	*clk_data = NULL;
-	if (of_parse_phandle(np, "clocks", 0)) {
-		clk = devm_kzalloc(dev, sizeof(*clk), GFP_KERNEL);
-		if (!clk) {
-			ret = -ENOMEM;
-			goto err;
-		}
+	if (!of_property_present(np, "clocks"))
+		return 0;
 
-		/* Allocated 20 bytes size buffer for clock name string */
-		clk->name = devm_kzalloc(dev, 20, GFP_KERNEL);
+	clk = devm_kzalloc(dev, sizeof(*clk), GFP_KERNEL);
+	if (!clk)
+		return -ENOMEM;
 
-		/* Parse clock name from node */
-		ret = of_property_read_string_index(np, "clock-names", 0,
-				&(clk->name));
-		if (ret < 0) {
-			pr_err("%s: reading \"clock-names\" failed\n",
-				__func__);
-			return ret;
-		}
+	ret = of_property_read_string_index(np, "clock-names", 0, &clk->name);
+	if (ret)
+		return ret;
 
-		clk->clk = devm_clk_get(dev, clk->name);
-		if (IS_ERR(clk->clk)) {
-			ret = PTR_ERR(clk->clk);
-			pr_err("%s: failed to get %s, ret (%d)\n",
-				__func__, clk->name, ret);
-			clk->clk = NULL;
-			return ret;
-		}
+	clk->clk = devm_clk_get(dev, clk->name);
+	if (IS_ERR(clk->clk))
+		return PTR_ERR(clk->clk);
 
-		*clk_data = clk;
-	} else {
-		pr_err("%s: clocks is not provided in device tree\n", __func__);
-	}
-
-err:
-	return ret;
-}
-
-static void bt_power_vreg_put(void)
-{
-	int i = 0;
-	struct vreg_data *bt_vregs = NULL;
-	int bt_num_vregs = pwr_data->bt_num_vregs;
-
-	for (; i < bt_num_vregs; i++) {
-		bt_vregs = &pwr_data->bt_vregs[i];
-		if (bt_vregs->reg)
-			regulator_put(bt_vregs->reg);
-	}
+	*clk_data = clk;
+	return 0;
 }
 
 static int get_gpio_dt_pinfo(struct platform_device *pdev)
@@ -1601,22 +1567,30 @@ static int get_gpio_dt_pinfo(struct platform_device *pdev)
 #endif
 	child = pdev->dev.of_node;
 
-	pinctrl1 =  devm_pinctrl_get(&pdev->dev);
+	pinctrl1 = devm_pinctrl_get(&pdev->dev);
+	if (PTR_ERR_OR_ZERO(pinctrl1) == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 	pwr_data->bt_gpio_sys_rst =
 		of_get_named_gpio(child,
 					"qcom,bt-reset-gpio", 0);
+	if (pwr_data->bt_gpio_sys_rst == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 	if (pwr_data->bt_gpio_sys_rst < 0)
 		pr_warn("bt-reset-gpio not provided in devicetree\n");
 
 	pwr_data->wl_gpio_sys_rst =
 		of_get_named_gpio(child,
 					"qcom,wl-reset-gpio", 0);
+	if (pwr_data->wl_gpio_sys_rst == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 	if (pwr_data->wl_gpio_sys_rst < 0)
 		pr_err("%s: wl-reset-gpio not provided in device tree\n",
 			__func__);
 	else {
 		struct gpio_desc *desc = devm_gpiod_get_optional(&pdev->dev,
 			"qcom,wl-reset", GPIOD_ASIS | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
+		if (PTR_ERR_OR_ZERO(desc) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
 		if (!IS_ERR(desc))
 			pwr_data->wl_sys_rst_gpiod = desc;
 	}
@@ -1624,6 +1598,8 @@ static int get_gpio_dt_pinfo(struct platform_device *pdev)
 	pwr_data->bt_gpio_resetb =
 		of_get_named_gpio(child,
 					"qcom,wl-resetb-gpio", 0);
+	if (pwr_data->bt_gpio_resetb == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 	if (pwr_data->bt_gpio_resetb < 0)
 		pr_err("%s: bt_gpio_resetb not provided in device tree\n",
 			__func__);
@@ -1631,11 +1607,15 @@ static int get_gpio_dt_pinfo(struct platform_device *pdev)
 	pwr_data->bt_gpio_sw_ctrl  =
 		of_get_named_gpio(child,
 					"qcom,bt-sw-ctrl-gpio",  0);
+	if (pwr_data->bt_gpio_sw_ctrl == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 	if (pwr_data->bt_gpio_sw_ctrl < 0)
 		pr_warn("bt-sw-ctrl-gpio not provided in devicetree\n");
 	else {
 		struct gpio_desc *desc = devm_gpiod_get_optional(&pdev->dev,
 			"qcom,bt-sw-ctrl", GPIOD_ASIS | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
+		if (PTR_ERR_OR_ZERO(desc) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
 		if (!IS_ERR(desc))
 			pwr_data->bt_sw_ctrl_gpiod = desc;
 	}
@@ -1643,6 +1623,8 @@ static int get_gpio_dt_pinfo(struct platform_device *pdev)
 	pwr_data->bt_gpio_fmd_clk_ctrl  =
 		of_get_named_gpio(child,
 					"qcom,bt-fmd-clk-gpio",  0);
+	if (pwr_data->bt_gpio_fmd_clk_ctrl == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 	if (pwr_data->bt_gpio_fmd_clk_ctrl < 0)
 		pr_warn("bt-fmd-clk-gpio not provided in devicetree\n");
 
@@ -1677,12 +1659,16 @@ static int get_gpio_dt_pinfo(struct platform_device *pdev)
 #endif
 	pwr_data->bt_gpio_debug  = of_get_named_gpio(child,
 							"qcom,bt-debug-gpio", 0);
+	if (pwr_data->bt_gpio_debug == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 	if (pwr_data->bt_gpio_debug < 0)
 		pr_warn("bt-debug-gpio not provided in devicetree\n");
 
 	pwr_data->xo_gpio_clk =
 		of_get_named_gpio(child,
 					"qcom,xo-clk-gpio", 0);
+	if (pwr_data->xo_gpio_clk == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 	if (pwr_data->xo_gpio_clk < 0)
 		pr_warn("xo-clk-gpio not provided in devicetree\n");
 
@@ -1690,6 +1676,8 @@ static int get_gpio_dt_pinfo(struct platform_device *pdev)
 	pwr_data->bt_gpio_dev_wake =
 		of_get_named_gpio(child,
 				  "qcom,btwake_gpio", 0);
+	if (pwr_data->bt_gpio_dev_wake == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 	if (pwr_data->bt_gpio_dev_wake < 0)
 		pr_warn("%s: btwake-gpio not provided in device tree\n",
 			__func__);
@@ -1697,108 +1685,96 @@ static int get_gpio_dt_pinfo(struct platform_device *pdev)
 	pwr_data->bt_gpio_host_wake =
 		of_get_named_gpio(child,
 				  "qcom,bthostwake_gpio", 0);
+	if (pwr_data->bt_gpio_host_wake == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 	if (pwr_data->bt_gpio_host_wake < 0)
 		pr_warn("%s: bthostwake_gpio not provided in device tree\n",
 			__func__);
 #endif
-	return true;
+	return 0;
+}
+
+static int bt_parse_supplies(struct device *dev, struct device_node *np,
+			     struct vreg_data **vregs, const struct vreg_data *defaults,
+			     int count)
+{
+	int i, ret;
+
+	if (!count)
+		return 0;
+
+	*vregs = devm_kmemdup_array(dev, defaults, count, sizeof(**vregs), GFP_KERNEL);
+	if (!*vregs)
+		return -ENOMEM;
+
+	for (i = 0; i < count; i++) {
+		ret = dt_parse_vreg_info(dev, np, &(*vregs)[i]);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 static int get_power_dt_pinfo(struct platform_device *pdev)
 {
-	int rc, i;
-	const struct pwr_data *data;
+	struct device *dev = &pdev->dev;
+	const struct pwr_data *data = of_device_get_match_data(dev);
+	struct device_node *bt = NULL, *uwb = NULL, *child;
+	int ret;
 
-	data = of_device_get_match_data(&pdev->dev);
-	if (!data) {
-		pr_err("%s: failed to get dev node\n", __func__);
+	if (!data)
 		return -EINVAL;
+
+	if (pwr_data->is_ganges_dt) {
+		for_each_available_child_of_node(dev->of_node, child) {
+			if (!bt && of_node_name_eq(child, "bt_ganges"))
+				bt = of_node_get(child);
+			if (!uwb && of_node_name_eq(child, "uwb_ganges"))
+				uwb = of_node_get(child);
+		}
 	}
 
-	memcpy(&pwr_data->compatible, &data->compatible, MAX_PROP_SIZE);
-	pwr_data->bt_vregs = data->bt_vregs;
+	memcpy(pwr_data->compatible, data->compatible, sizeof(pwr_data->compatible));
 	pwr_data->bt_num_vregs = data->bt_num_vregs;
+	ret = bt_parse_supplies(dev, bt, &pwr_data->bt_vregs, data->bt_vregs,
+				data->bt_num_vregs);
+	if (ret || !pwr_data->is_ganges_dt)
+		goto out;
 
-	if (pwr_data->is_ganges_dt) {
-		pwr_data->uwb_vregs = data->uwb_vregs;
-		pwr_data->platform_vregs = data->platform_vregs;
-		pwr_data->uwb_num_vregs = data->uwb_num_vregs;
-		pwr_data->platform_num_vregs = data->platform_num_vregs;
-	}
+	pwr_data->platform_num_vregs = data->platform_num_vregs;
+	ret = bt_parse_supplies(dev, NULL, &pwr_data->platform_vregs, data->platform_vregs,
+				data->platform_num_vregs);
+	if (ret)
+		goto out;
 
-	for (i = 0; i < pwr_data->bt_num_vregs; i++) {
-		rc = dt_parse_vreg_info(&(pdev->dev), pwr_data->bt_of_node,
-			&pwr_data->bt_vregs[i]);
-		/* No point to go further if failed to get regulator handler */
-		if (rc)
-			return rc;
-	}
+	/* Peach keeps the WLAN-only supply at the end of its table. */
+	if (data->platform_num_vregs &&
+	    is_wlan_mx_buck(&pwr_data->platform_vregs[data->platform_num_vregs - 1]))
+		pwr_data->wlan_vregs = &pwr_data->platform_vregs[--pwr_data->platform_num_vregs];
 
-	if (pwr_data->is_ganges_dt) {
-		for (i = 0; i < pwr_data->platform_num_vregs; i++) {
-			if (is_wlan_mx_buck(&pwr_data->platform_vregs[i])) {
-				pwr_data->wlan_vregs = &pwr_data->platform_vregs[i];
-				pwr_data->platform_num_vregs--;
-				pr_err("%s: Found wlan regulator for FMD Operations '%s'\n",
-					__func__, (pwr_data->wlan_vregs)->name);
-			}
-			rc = dt_parse_vreg_info(&(pdev->dev), NULL,
-				&pwr_data->platform_vregs[i]);
-			/* No point to go further if failed to get regulator handler */
-			if (rc)
-				return rc;
-		}
-
-		for (i = 0; i < pwr_data->uwb_num_vregs; i++) {
-			rc = dt_parse_vreg_info(&(pdev->dev), pwr_data->uwb_of_node,
-				&pwr_data->uwb_vregs[i]);
-			/* No point to go further if failed to get regulator handler */
-			if (rc)
-				return rc;
-		}
-
-		pr_info("%s: platform_name = %s: bt_num_vregs =%d uwb_num_vregs =%d platform_num_vregs=%d\n",
-			__func__, pwr_data->compatible, pwr_data->bt_num_vregs,
-			pwr_data->uwb_num_vregs, pwr_data->platform_num_vregs);
-
-	} else {
-
-		pr_info("%s: platform_name = %s: bt_num_vregs =%d\n", __func__,
-			pwr_data->compatible, pwr_data->bt_num_vregs);
-
-	}
-	return rc;
+	pwr_data->uwb_num_vregs = data->uwb_num_vregs;
+	ret = bt_parse_supplies(dev, uwb, &pwr_data->uwb_vregs, data->uwb_vregs,
+				data->uwb_num_vregs);
+out:
+	of_node_put(uwb);
+	of_node_put(bt);
+	return ret;
 }
 
 static int bt_power_populate_dt_pinfo(struct platform_device *pdev)
 {
-	struct device_node *of_node;
-	int rc;
+	int ret;
 
-	if (!pwr_data)
-		return -ENOMEM;
-
-	if (pwr_data->is_ganges_dt) {
-		for_each_available_child_of_node(pdev->dev.of_node, of_node) {
-			if (!strcmp(of_node->name, "bt_ganges")) {
-				pwr_data->bt_of_node = of_node;
-				pr_info("%s: %s device node found\n", __func__,
-					pwr_data->bt_of_node->name);
-			} else if (!strcmp(of_node->name, "uwb_ganges")) {
-				pwr_data->uwb_of_node = of_node;
-				pr_info("%s: %s device node found\n", __func__,
-					pwr_data->uwb_of_node->name);
-			}
-		}
-	}
-
-	rc = get_power_dt_pinfo(pdev);
-
-	if (rc < 0)
-		return rc;
-
-	get_gpio_dt_pinfo(pdev);
-	bt_dt_parse_clk_info(&pdev->dev, &pwr_data->bt_chip_clk);
+	ret = get_power_dt_pinfo(pdev);
+	if (ret)
+		return ret;
+	ret = get_gpio_dt_pinfo(pdev);
+	if (ret)
+		return ret;
+	ret = bt_dt_parse_clk_info(&pdev->dev, &pwr_data->bt_chip_clk);
+	if (ret)
+		return ret;
 	pwr_data->power_setup = power_regulators;
 	return 0;
 }
@@ -2001,7 +1977,6 @@ static void bt_power_remove(struct platform_device *pdev)
 	dev_dbg(&pdev->dev, "%s\n", __func__);
 	probe_finished = false;
 	btpower_rfkill_remove(pdev);
-	bt_power_vreg_put();
 	if (pwr_data->is_ganges_dt)
 		destroy_workqueue(pwr_data->workq);
 	kfree(pwr_data);
