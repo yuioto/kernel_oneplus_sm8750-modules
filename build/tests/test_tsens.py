@@ -23,6 +23,7 @@ REGISTERS = r"""
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <limits.h>
 #include <string.h>
 typedef uint32_t u32;
 #define BIT(n) (1U << (n))
@@ -50,6 +51,8 @@ struct tsens_sensor {
     struct tsens_irq_data irq_d;
 };
 struct tsens_priv {
+    struct device *dev;
+    int ul_lock, ul_irq_cnt;
     struct tsens_features *feat;
     struct regmap_field *rf[MAX_REGFIELDS];
     struct tsens_sensor sensor[16];
@@ -289,6 +292,57 @@ int main(void) {
 """
 
 
+WINDOW = r"""
+#define clamp_val(v,lo,hi) ((v)<(lo) ? (lo) : (v)>(hi) ? (hi) : (v))
+#define spin_lock_irqsave(l,f) do { assert(!*(l)); (f)=0; *(l)=1; } while (0)
+#define spin_unlock_irqrestore(l,f) do { assert(*(l)==1 && !(f)); *(l)=0; } while (0)
+#define thermal_zone_device_priv(tz) ((tz)->sensor)
+struct thermal_zone_device { struct tsens_sensor *sensor; };
+static int writes[MAX_REGFIELDS];
+static int regmap_field_write(struct regmap_field *f, u32 value) {
+    assert(f && f->id>=0 && f->id<MAX_REGFIELDS);
+    writes[f->id]++;
+    values[f->id]=value;
+    return 0;
+}
+static u32 degc_to_code(int x, const struct tsens_sensor *s) { return x; }
+"""
+
+WINDOW_MAIN = r"""
+int main(void) {
+    setup();
+    int bounds[]={-INT_MAX,-40001,-40000,-39900,-100,0,100,90000,95000,
+                  108000,110000,115000,135000,203900,204000,204001,INT_MAX};
+    v2.trip_min_temp=-40000;
+    v2.trip_max_temp=204000;
+    for (int i=0;i<16;i++) {
+        struct thermal_zone_device tz={.sensor=&ctrl.sensor[i]};
+        for (int a=0;a<ARRAY_SIZE(bounds);a++) {
+            for (int b=a+1;b<ARRAY_SIZE(bounds);b++) {
+                memset(writes,0,sizeof(writes));
+                int low=bounds[a],high=bounds[b];
+                assert(!tsens_set_trips(&tz,low,high) && !ctrl.ul_lock);
+                int l=clamp_val(low,-40000,204000);
+                int h=clamp_val(high,-40000,204000);
+                assert((int)values[LOW_THRESH_0+i]==l/100);
+                assert((int)values[UP_THRESH_0+i]==h/100);
+                assert(values[LOW_INT_MASK_0+i]==(l!=low));
+                assert(values[UP_INT_MASK_0+i]==(h!=high));
+                assert(writes[LOW_INT_CLEAR_0+i]==2*(l!=low));
+                assert(writes[UP_INT_CLEAR_0+i]==2*(h!=high));
+                for (int j=0;j<16;j++) {
+                    assert(writes[LOW_INT_MASK_0+j]==(i==j));
+                    assert(writes[UP_INT_MASK_0+j]==(i==j));
+                    assert(!writes[CRIT_INT_MASK_0+j] && !writes[CRIT_THRESH_0+j]);
+                }
+            }
+        }
+    }
+    return 0;
+}
+"""
+
+
 class TsensTests(unittest.TestCase):
     def exercise(self, *parts):
         with tempfile.TemporaryDirectory() as folder:
@@ -298,6 +352,12 @@ class TsensTests(unittest.TestCase):
                             "-x", "c", "-", "-o", binary],
                            input="\n".join(parts), text=True, timeout=30, check=True)
             subprocess.run([binary], cwd=folder, timeout=10, check=True)
+
+    def test_window(self):
+        self.exercise(REGISTERS, WINDOW, functions(
+            CODE, "tsens_version", "code_to_degc", "tsens_hw_to_mC", "tsens_mC_to_hw",
+            "tsens_set_interrupt_v1", "tsens_set_interrupt_v2", "tsens_set_interrupt",
+            "tsens_read_irq_state", "tsens_set_trips"), WINDOW_MAIN)
 
     def test_probe(self):
         self.exercise(PROBE, functions(CODE, "tsens_disable", "tsens_probe_common"), PROBE_MAIN)
