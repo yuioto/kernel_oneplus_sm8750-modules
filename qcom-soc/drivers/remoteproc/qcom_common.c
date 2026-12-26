@@ -138,7 +138,7 @@ static struct kobj_attribute shutdown_requested_attr = __ATTR(shutdown_in_progre
 static ssize_t qcom_collect_both_coredumps_show(struct kobject *kobj, struct kobj_attribute *attr,
 						char *buf)
 {
-	return scnprintf(buf, 3, "%u\n", qcom_collect_both_coredumps);
+	return sysfs_emit(buf, "%u\n", READ_ONCE(qcom_collect_both_coredumps));
 }
 
 static ssize_t qcom_collect_both_coredumps_store(struct kobject *kobj, struct kobj_attribute *attr,
@@ -151,7 +151,7 @@ static ssize_t qcom_collect_both_coredumps_store(struct kobject *kobj, struct ko
 	if (ret)
 		return ret;
 
-	qcom_collect_both_coredumps = val;
+	WRITE_ONCE(qcom_collect_both_coredumps, val);
 	pr_info("qcom rproc: Collect both coredumps: %s\n", val ? "true" : "false");
 	return count;
 }
@@ -164,8 +164,6 @@ static void qcom_minidump_cleanup(struct rproc *rproc)
 {
 	struct rproc_dump_segment *entry, *tmp;
 
-	dev_err(&rproc->dev, "qcom_minidump_cleanup: for %s\n", rproc->name);
-
 	list_for_each_entry_safe(entry, tmp, &rproc->dump_segments, node) {
 		list_del(&entry->node);
 		kfree(entry->priv);
@@ -176,66 +174,61 @@ static void qcom_minidump_cleanup(struct rproc *rproc)
 static int qcom_add_minidump_segments(struct rproc *rproc, struct minidump_subsystem *subsystem,
 				      rproc_dumpfn_t dumpfn)
 {
+	u32 count = le32_to_cpu(subsystem->region_count);
+	u64 base = le64_to_cpu(subsystem->regions_baseptr);
 	struct minidump_region __iomem *ptr;
-	struct minidump_region region;
-	int seg_cnt, i;
-	dma_addr_t da;
-	size_t size;
-	char *name;
-/*	char *name, *dbg_buf_name = "md_dbg_buf";
-	int len = strlen(dbg_buf_name);
-			*/
+	size_t table_size, total = 0;
+	u32 i;
+	int ret = 0;
 
-	dev_err(&rproc->dev, "qcom_add_minidump_segments: for %s, subsystem->region_count is %d\n", rproc->name,le32_to_cpu(subsystem->region_count));
-
-	if (WARN_ON(!list_empty(&rproc->dump_segments))) {
-		dev_err(&rproc->dev, "dump segment list already populated\n");
+	if (!list_empty(&rproc->dump_segments))
 		return -EUCLEAN;
-	}
 
-	seg_cnt = le32_to_cpu(subsystem->region_count);
-	ptr = ioremap((unsigned long)le64_to_cpu(subsystem->regions_baseptr),
-		      seg_cnt * sizeof(struct minidump_region));
+	/* Section zero and the string table take two ELF section indices. */
+	if (!dumpfn || !base || !count || count >= SHN_LORESERVE - 2)
+		return -EINVAL;
+	table_size = count * sizeof(*ptr);
+	if (base > U64_MAX - table_size)
+		return -EOVERFLOW;
 
-	dev_err(&rproc->dev, "dump_segments list inf 0x%lx\n", (unsigned long)ptr);
-
+	ptr = ioremap(base, table_size);
 	if (!ptr)
 		return -EFAULT;
 
-	for (i = 0; i < seg_cnt; i++) {
+	for (i = 0; i < count; i++) {
+		struct minidump_region region;
+		u64 da, size;
+		char *name;
+
 		memcpy_fromio(&region, ptr + i, sizeof(region));
+		if (le32_to_cpu(region.valid) != MINIDUMP_REGION_VALID)
+			continue;
 
-		dev_err(&rproc->dev, "dump_segments list seg_cnt(%d)_(%d)\n", seg_cnt, i);
-		dev_err(&rproc->dev, "                                  region.name=%s, region.address(0x%llx), region.size(%d)\n", name, le64_to_cpu(region.address), le32_to_cpu(region.size));
-		dev_err(&rproc->dev, "                                  region.valid=0x%x(MINIDUMP_REGION_VALID=0x%x)\n", region.valid, MINIDUMP_REGION_VALID);
+		da = le64_to_cpu(region.address);
+		size = le64_to_cpu(region.size);
+		if (!size || size > SIZE_MAX || da > U64_MAX - size ||
+		    check_add_overflow(total, (size_t)size, &total) ||
+		    (rproc->elf_class == ELFCLASS32 &&
+		     (da + size - 1 > U32_MAX ||
+		      total > U32_MAX - sizeof(Elf32_Ehdr) - count * sizeof(Elf32_Phdr)))) {
+			ret = -EINVAL;
+			break;
+		}
 
-		if (le32_to_cpu(region.valid) == MINIDUMP_REGION_VALID) {
-			name = kstrndup(region.name, MAX_REGION_NAME_LENGTH - 1, GFP_KERNEL);
-			if (!name) {
-				iounmap(ptr);
-				return -ENOMEM;
-			}
-			da = le64_to_cpu(region.address);
-			size = le32_to_cpu(region.size);
-/*
-			if (le32_to_cpu(subsystem->encryption_status) != MINIDUMP_SS_ENCR_DONE) {
-
-				dev_err(&rproc->dev, "qcom_add_minidump_segments: for %s, (le32_to_cpu(subsystem->encryption_status) != MINIDUMP_SS_ENCR_DONE) break, seg_cnt(%d)_(%d)\n", rproc->name, seg_cnt, i);
-
-				if (!i && len < MAX_REGION_NAME_LENGTH &&
-				    !strcmp(name, dbg_buf_name))
-					rproc_coredump_add_custom_segment(rproc, da, size, dumpfn,
-									  name);
-				break;
-			}
-			*/
-			dev_err(&rproc->dev, "qcom_add_minidump_segments: for %s, do rproc_coredump_add_custom_segment(%s), seg_cnt(%d)_(%d)\n", rproc->name, name, seg_cnt, i);
-			rproc_coredump_add_custom_segment(rproc, da, size, dumpfn, name);
+		name = kstrndup(region.name, sizeof(region.name), GFP_KERNEL);
+		if (!name) {
+			ret = -ENOMEM;
+			break;
+		}
+		ret = rproc_coredump_add_custom_segment(rproc, da, size, dumpfn, name);
+		if (ret) {
+			kfree(name);
+			break;
 		}
 	}
 
 	iounmap(ptr);
-	return 0;
+	return ret;
 }
 
 static void qcom_rproc_minidump(struct rproc *rproc, struct device *md_dev)
@@ -251,24 +244,15 @@ static void qcom_rproc_minidump(struct rproc *rproc, struct device *md_dev)
 	u8 class = rproc->elf_class;
 	int shnum;
 	unsigned int dump_conf = rproc->dump_conf;
-	char *str_tbl = "STR_TBL";
+	const char *str_tbl = "STR_TBL";
 
 	if (list_empty(&rproc->dump_segments) ||
 	    dump_conf == RPROC_COREDUMP_DISABLED)
 		return;
 
-	if (class == ELFCLASSNONE) {
-		dev_err(&rproc->dev, "Elf class is not set\n");
+	if (class != ELFCLASS64)
 		return;
-	}
 
-	dev_err(&rproc->dev, "qcom_rproc_minidump  %d, We allocate two extra section headers. The first one is null\n", list_empty(&rproc->dump_segments));
-
-	/*
-	 * We allocate two extra section headers. The first one is null.
-	 * Second section header is for the string table. Also space is
-	 * allocated for string table.
-	 */
 	data_size = elf_size_of_hdr(class) + 2 * elf_size_of_shdr(class);
 	shnum = 2;
 
@@ -276,20 +260,20 @@ static void qcom_rproc_minidump(struct rproc *rproc, struct device *md_dev)
 	strtbl_size += strlen(str_tbl) + 2;
 
 	list_for_each_entry(segment, &rproc->dump_segments, node) {
-		data_size += elf_size_of_shdr(class);
-		strtbl_size += strlen(segment->priv) + 1;
-		data_size += segment->size;
+		if (check_add_overflow(data_size, elf_size_of_shdr(class), &data_size) ||
+		    check_add_overflow(data_size, segment->size, &data_size) ||
+		    check_add_overflow(strtbl_size, strlen(segment->priv) + 1, &strtbl_size))
+			return;
 		shnum++;
 	}
 
-	data_size += strtbl_size;
-
-	data = vmalloc(data_size);
+	if (check_add_overflow(data_size, strtbl_size, &data_size))
+		return;
+	data = __vmalloc(data_size, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN | __GFP_ZERO);
 	if (!data)
 		return;
 
 	ehdr = data;
-	memset(ehdr, 0, elf_size_of_hdr(class));
 	/* e_ident field is common for both elf32 and elf64 */
 	elf_hdr_init_ident(ehdr, class);
 	elf_hdr_set_e_type(class, ehdr, ET_CORE);
@@ -307,16 +291,13 @@ static void qcom_rproc_minidump(struct rproc *rproc, struct device *md_dev)
 	 * Set the section header as null (SHN_UNDEF) and move to the next one.
 	 */
 	shdr = data + elf_hdr_get_e_shoff(class, ehdr);
-	memset(shdr, 0, elf_size_of_shdr(class));
 	shdr += elf_size_of_shdr(class);
 
 	/* Initialize the string table. */
 	offset = elf_hdr_get_e_shoff(class, ehdr) +
 		 elf_size_of_shdr(class) * elf_hdr_get_e_shnum(class, ehdr);
-	memset(data + offset, 0, strtbl_size);
 
 	/* Fill in the string table section header. */
-	memset(shdr, 0, elf_size_of_shdr(class));
 	elf_shdr_set_sh_type(class, shdr, SHT_STRTAB);
 	elf_shdr_set_sh_offset(class, shdr, offset);
 	elf_shdr_set_sh_size(class, shdr, strtbl_size);
@@ -327,7 +308,6 @@ static void qcom_rproc_minidump(struct rproc *rproc, struct device *md_dev)
 	shdr += elf_size_of_shdr(class);
 
 	list_for_each_entry(segment, &rproc->dump_segments, node) {
-		memset(shdr, 0, elf_size_of_shdr(class));
 		elf_shdr_set_sh_type(class, shdr, SHT_PROGBITS);
 		elf_shdr_set_sh_offset(class, shdr, offset);
 		elf_shdr_set_sh_addr(class, shdr, segment->da);
@@ -337,118 +317,62 @@ static void qcom_rproc_minidump(struct rproc *rproc, struct device *md_dev)
 		elf_shdr_set_sh_name(class, shdr,
 				     elf_strtbl_add(segment->priv, ehdr, class, &strtbl_index));
 
-		/* No need to copy segments for inline dumps */
 		segment->dump(rproc, segment, data + offset, 0, segment->size);
 		offset += elf_shdr_get_sh_size(class, shdr);
 		shdr += elf_size_of_shdr(class);
 	}
 
-	dev_err(&rproc->dev, "qcom_rproc_minidump,dev_coredumpv.\n");
-
-	dev_coredumpv(md_dev, data, data_size, GFP_KERNEL);
+	dev_coredumpv(md_dev ?: &rproc->dev, data, data_size, GFP_KERNEL);
 }
 
 void qcom_minidump(struct rproc *rproc, struct device *md_dev, unsigned int minidump_id,
 		   rproc_dumpfn_t dumpfn, bool both_dumps)
 {
-	int ret;
-	struct minidump_subsystem *subsystem;
+	struct minidump_subsystem ss;
 	struct minidump_global_toc *toc;
+	size_t len, required;
+	int ret;
 
-	/* Get Global minidump ToC*/
-	toc = qcom_smem_get(QCOM_SMEM_HOST_ANY, SBL_MINIDUMP_SMEM_ID, NULL);
+	if (rproc->dump_conf == RPROC_COREDUMP_DISABLED ||
+	    (rproc->elf_class != ELFCLASS32 && rproc->elf_class != ELFCLASS64) ||
+	    minidump_id >= MAX_NUM_OF_SS)
+		return;
 
-	/* check if global table pointer exists and init is set */
-	if (IS_ERR(toc) || !toc->status) {
-		dev_err(&rproc->dev, "Minidump TOC not found in SMEM\n");
+#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
+	if (xchg(&SKIP_GENERATE_RAMDUMP, false))
+		return;
+#endif
+
+	toc = qcom_smem_get(QCOM_SMEM_HOST_ANY, SBL_MINIDUMP_SMEM_ID, &len);
+	required = offsetof(struct minidump_global_toc, subsystems) +
+		   (minidump_id + 1) * sizeof(ss);
+	if (IS_ERR_OR_NULL(toc) || len < required || !toc->status)
+		return;
+
+	memcpy(&ss, &toc->subsystems[minidump_id], sizeof(ss));
+	if (le32_to_cpu(ss.status) != 1 || le32_to_cpu(ss.enabled) != MINIDUMP_SS_ENABLED) {
+		rproc_coredump(rproc);
 		return;
 	}
 
-	#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
-	 //Add for customized subsystem ramdump to skip generate dump cause by SAU
-	 if (SKIP_GENERATE_RAMDUMP) {
-		dev_err(&rproc->dev, "Skip ramdump cuase by ap normal trigger.\n");
-	 	SKIP_GENERATE_RAMDUMP = false;
-	 	goto clean_minidump;;
-	 }
-	#endif
-
-	/* Get subsystem table of contents using the minidump id */
-	subsystem = &toc->subsystems[minidump_id];
-
-	#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
-	dev_err(&rproc->dev, "qcom_minidump: minidump_global_toc->status is 0x%x\n",
-		(unsigned int)le32_to_cpu(toc->status));
-	dev_err(&rproc->dev, "qcom_minidump: minidump_global_toc->md_revision is 0x%x\n",
-		(unsigned int)le32_to_cpu(toc->md_revision));
-	dev_err(&rproc->dev, "qcom_minidump: minidump_global_toc->enabled is 0x%x\n",
-		(unsigned int)le32_to_cpu(toc->enabled));
-
-	dev_err(&rproc->dev, "qcom_minidump: modem minidump_subsystem->status is 0x%x\n",
-		(unsigned int)le32_to_cpu(subsystem->status));
-	dev_err(&rproc->dev, "qcom_minidump: modem minidump_subsystem->enabled is 0x%x\n",
-		(unsigned int)le32_to_cpu(subsystem->enabled));
-	dev_err(&rproc->dev, "qcom_minidump: modem minidump_subsystem->encryption_status is 0x%x\n",
-		(unsigned int)le32_to_cpu(subsystem->encryption_status));
-	dev_err(&rproc->dev, "qcom_minidump: modem minidump_subsystem->encryption_required is 0x%x\n",
-		(unsigned int)le32_to_cpu(subsystem->encryption_required));
-	dev_err(&rproc->dev, "qcom_minidump: modem minidump_subsystem->region_count is 0x%x\n",
-		(unsigned int)le32_to_cpu(subsystem->region_count));
-	dev_err(&rproc->dev, "qcom_minidump: modem minidump_subsystem->regions_baseptr is 0x%x\n",
-		(unsigned int)subsystem->regions_baseptr);
-	#endif
-
-	/**
-	 * Collect minidump if SS ToC is valid and segment table
-	 * is initialized in memory and encryption status is set.
-	 */
-	if (subsystem->regions_baseptr == 0 ||
-	    le32_to_cpu(subsystem->status) != 1 ||
-	    le32_to_cpu(subsystem->enabled) != MINIDUMP_SS_ENABLED) {
-
-		#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
-			dev_err(&rproc->dev, "qcom_minidump: modem minidump_subsystem->status is 0x%x\n",
-				(unsigned int)le32_to_cpu(subsystem->status));
-			dev_err(&rproc->dev, "qcom_minidump: modem minidump_subsystem->enabled is 0x%x\n",
-				(unsigned int)le32_to_cpu(subsystem->enabled));
-			dev_err(&rproc->dev, "qcom_minidump: modem minidump_subsystem->regions_baseptr is 0x%x\n",
-				(unsigned int)subsystem->regions_baseptr);
-			dev_err(&rproc->dev, "Continuing with full SSR dump\n");
-		#endif
-
-		return rproc_coredump(rproc);
+	if (!ss.regions_baseptr || le32_to_cpu(ss.encryption_status) != MINIDUMP_SS_ENCR_DONE) {
+		dev_warn(&rproc->dev, "Minidump not ready, skipping collection\n");
+		return;
 	}
 
 	if (both_dumps && IS_ENABLED(CONFIG_QCOM_RPROC_BOTH_DUMPS) &&
-	    qcom_collect_both_coredumps)
+	    READ_ONCE(qcom_collect_both_coredumps))
 		rproc_coredump(rproc);
 
-	if (le32_to_cpu(subsystem->encryption_status) != MINIDUMP_SS_ENCR_DONE)
-		dev_err(&rproc->dev, "encryption_status != MINIDUMP_SS_ENCR_DONE\n");
-
-	dev_err(&rproc->dev, "qcom_minidump: rproc->elf_class is 0x%x, elf_machine is 0x%x\n", (unsigned int)rproc->elf_class, (unsigned int)rproc->elf_machine);
-	dev_err(&rproc->dev, "qcom_minidump: rproc->dump_conf is 0x%x\n", (unsigned int)rproc->dump_conf);
-
-	/**
-	 * Clear out the dump segments populated by parse_fw before
-	 * re-populating them with minidump segments.
-	 */
 	rproc_coredump_cleanup(rproc);
-
-	ret = qcom_add_minidump_segments(rproc, subsystem, dumpfn);
-	if (ret) {
-		dev_err(&rproc->dev, "Failed with error: %d while adding minidump entries\n", ret);
-		goto clean_minidump;
-	}
-
-	dev_err(&rproc->dev, "dump_segments empty %d\n", list_empty(&rproc->dump_segments));
-
-	if (rproc->elf_class == ELFCLASS64)
+	ret = qcom_add_minidump_segments(rproc, &ss, dumpfn);
+	if (ret)
+		dev_err(&rproc->dev, "Failed to add minidump regions: %d\n", ret);
+	else if (rproc->elf_class == ELFCLASS64)
 		qcom_rproc_minidump(rproc, md_dev);
 	else
 		rproc_coredump(rproc);
 
-clean_minidump:
 	qcom_minidump_cleanup(rproc);
 }
 EXPORT_SYMBOL_GPL(qcom_minidump);
