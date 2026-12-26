@@ -1133,11 +1133,11 @@ static ssize_t sc8517_store_register(struct device *dev,
 
 static DEVICE_ATTR(registers, 0660, sc8517_show_registers, sc8517_store_register);
 
-static void sc8517_create_device_node(struct device *dev)
-{
-	device_create_file(dev, &dev_attr_registers);
-}
-
+static struct attribute *sc8517_attrs[] = {
+	&dev_attr_registers.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(sc8517);
 
 static struct of_device_id sc8517_charger_match_table[] = {
 	{
@@ -1214,6 +1214,8 @@ static int sc8517_irq_gpio_init(struct oplus_voocphy_manager *chip)
 	struct device_node *node = chip->dev->of_node;
 
 	chip->irq_gpio = of_get_named_gpio(node, "oplus,irq_gpio", 0);
+	if (chip->irq_gpio == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 	if (!gpio_is_valid(chip->irq_gpio)) {
 		chip->irq_gpio = of_get_named_gpio(node, "oplus_spec,irq_gpio", 0);
 		if (!gpio_is_valid(chip->irq_gpio)) {
@@ -1221,7 +1223,7 @@ static int sc8517_irq_gpio_init(struct oplus_voocphy_manager *chip)
 			return chip->irq_gpio;
 		}
 	}
-	rc = gpio_request(chip->irq_gpio, "irq_gpio");
+	rc = devm_gpio_request_one(chip->dev, chip->irq_gpio, GPIOF_IN, "irq_gpio");
 	if (rc) {
 		chg_err("unable to request gpio[%d]\n", chip->irq_gpio);
 		return rc;
@@ -1229,81 +1231,76 @@ static int sc8517_irq_gpio_init(struct oplus_voocphy_manager *chip)
 	chg_info("irq_gpio = %d\n", chip->irq_gpio);
 
 	chip->irq = gpio_to_irq(chip->irq_gpio);
+	if (chip->irq <= 0)
+		return chip->irq ?: -EINVAL;
 	chip->pinctrl = devm_pinctrl_get(chip->dev);
 	if (IS_ERR_OR_NULL(chip->pinctrl)) {
 		chg_err("get pinctrl fail\n");
-		return -EINVAL;
+		return PTR_ERR_OR_ZERO(chip->pinctrl) ?: -EINVAL;
 	}
 
 	chip->charging_inter_active =
 	    pinctrl_lookup_state(chip->pinctrl, "charging_inter_active");
 	if (IS_ERR_OR_NULL(chip->charging_inter_active)) {
 		chg_err("failed to get the pinctrl state(%d)\n", __LINE__);
-		return -EINVAL;
+		return PTR_ERR_OR_ZERO(chip->charging_inter_active) ?: -EINVAL;
 	}
 
 	chip->charging_inter_sleep =
 	    pinctrl_lookup_state(chip->pinctrl, "charging_inter_sleep");
 	if (IS_ERR_OR_NULL(chip->charging_inter_sleep)) {
 		chg_err("Failed to get the pinctrl state(%d)\n", __LINE__);
-		return -EINVAL;
+		return PTR_ERR_OR_ZERO(chip->charging_inter_sleep) ?: -EINVAL;
 	}
 
-	gpio_direction_input(chip->irq_gpio);
-	pinctrl_select_state(chip->pinctrl, chip->charging_inter_active); /* no_PULL */
-	rc = gpio_get_value(chip->irq_gpio);
-	chg_info("irq_gpio = %d, irq_gpio_stat = %d\n", chip->irq_gpio, rc);
+	return pinctrl_select_state(chip->pinctrl, chip->charging_inter_active);
+}
 
-	return 0;
+static void sc8517_disable_irq_wake(void *data)
+{
+	struct oplus_voocphy_manager *voocphy = data;
+
+	disable_irq_wake(voocphy->irq);
 }
 
 static int sc8517_irq_register(struct sc8517_device *chip)
 {
 	struct oplus_voocphy_manager *voocphy = chip->voocphy;
 	struct irq_desc *desc;
-	struct cpumask current_mask;
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
-	cpumask_var_t cpu_highcap_mask;
-#endif
+	struct cpumask highcap, mask;
 	int ret;
 
 	ret = sc8517_irq_gpio_init(voocphy);
-	if (ret < 0) {
-		chg_err("failed to irq gpio init(%d)\n", ret);
+	if (ret < 0)
 		return ret;
-	}
 
-	if (voocphy->irq) {
-		ret = request_threaded_irq(voocphy->irq, NULL,
-					   sc8517_interrupt_handler,
-					   IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
-					   "voocphy_irq", voocphy);
-		if (ret < 0) {
-			chg_err("request irq for irq=%d failed, ret =%d\n",
-				voocphy->irq, ret);
+	ret = devm_request_threaded_irq(chip->dev, voocphy->irq, NULL, sc8517_interrupt_handler,
+					IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "voocphy_irq", voocphy);
+	if (ret)
+		return ret;
+
+	ret = enable_irq_wake(voocphy->irq);
+	if (!ret) {
+		ret = devm_add_action_or_reset(chip->dev, sc8517_disable_irq_wake, voocphy);
+		if (ret)
 			return ret;
-		}
-		enable_irq_wake(voocphy->irq);
-		chg_debug("request irq ok\n");
+	} else {
+		chg_err("cannot enable wake for irq %d, rc=%d\n", voocphy->irq, ret);
 	}
 
+	/* Retain the default affinity if the high-capacity CPUs are offline. */
 	desc = irq_to_desc(voocphy->irq);
-	if (desc == NULL) {
-		free_irq(voocphy->irq, voocphy);
-		chg_err("desc null\n");
-		return ret;
-	}
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
-	update_highcap_mask(cpu_highcap_mask);
-	cpumask_and(&current_mask, cpu_online_mask, cpu_highcap_mask);
-#else
-	cpumask_setall(&current_mask);
-	cpumask_and(&current_mask, cpu_online_mask, &current_mask);
-#endif
-	ret = set_cpus_allowed_ptr(desc->action->thread, &current_mask);
+	if (!desc || !desc->action || !desc->action->thread)
+		return 0;
+	cpumask_clear(&highcap);
+	update_highcap_mask(&highcap);
+	cpumask_and(&mask, cpu_online_mask, &highcap);
+	if (!cpumask_empty(&mask))
+		set_cpus_allowed_ptr(desc->action->thread, &mask);
 
 	return 0;
 }
+
 static int sc8517_cp_init(struct oplus_chg_ic_dev *ic_dev)
 {
 	if (ic_dev == NULL) {
@@ -1664,10 +1661,10 @@ static int sc8517_ic_register(struct sc8517_device *chip)
 	int ic_index;
 	struct device_node *child;
 	struct oplus_chg_ic_dev *ic_dev = NULL;
-	struct oplus_chg_ic_cfg ic_cfg;
+	struct oplus_chg_ic_cfg ic_cfg = {};
 	int rc;
 
-	for_each_child_of_node(chip->dev->of_node, child) {
+	for_each_available_child_of_node(chip->dev->of_node, child) {
 		rc = of_property_read_u32(child, "oplus,ic_type", &ic_type);
 		if (rc < 0)
 			continue;
@@ -1694,9 +1691,9 @@ static int sc8517_ic_register(struct sc8517_device *chip)
 		}
 		ic_dev = devm_oplus_chg_ic_register(chip->dev, &ic_cfg);
 		if (!ic_dev) {
-			rc = -ENODEV;
 			chg_err("register %s error\n", child->name);
-			continue;
+			of_node_put(child);
+			return -ENODEV;
 		}
 		chg_info("register %s\n", child->name);
 
@@ -1761,8 +1758,8 @@ static int sc8517_charger_probe(struct i2c_client *client,
 
 	chg_info("start\n");
 	if (!sc8517_check_device_is_exist(client)) {
-		chg_err("sc8517 device is not exsit, not probe it!");
-		return 0;
+		chg_err("SC8517 did not respond\n");
+		return -ENODEV;
 	}
 
 	chip = devm_kzalloc(&client->dev, sizeof(struct sc8517_device), GFP_KERNEL);
@@ -1774,8 +1771,7 @@ static int sc8517_charger_probe(struct i2c_client *client,
 	voocphy = devm_kzalloc(&client->dev, sizeof(struct oplus_voocphy_manager), GFP_KERNEL);
 	if (voocphy == NULL) {
 		chg_err("alloc voocphy buf error\n");
-		ret = -ENOMEM;
-		goto chg_err;
+		return -ENOMEM;
 	}
 
 	chip->client = client;
@@ -1788,28 +1784,28 @@ static int sc8517_charger_probe(struct i2c_client *client,
 	mutex_init(&chip->chip_lock);
 	i2c_set_clientdata(client, voocphy);
 
-	sc8517_create_device_node(&(client->dev));
 	voocphy->ops = &oplus_sc8517_ops;
 	sc8517_dump_registers(voocphy);
 	sc8517_parse_dt(voocphy);
 	ret = oplus_register_voocphy(voocphy);
 	if (ret < 0) {
 		chg_err("failed to register voocphy, ret = %d", ret);
-		goto reg_voocphy_err;
+		return ret;
 	}
 	ret = sc8517_irq_register(chip);
 	if (ret < 0) {
 		chg_err("irq register error, rc=%d\n", ret);
-		goto reg_irq_err;
+		return ret;
 	}
 
 	ret = sc8517_ic_register(chip);
 	if (ret < 0) {
 		chg_err("cp ic register error\n");
-		goto cp_reg_err;
+		return ret;
 	}
 
-	sc8517_cp_init(chip->cp_ic);
+	if (chip->cp_ic)
+		sc8517_cp_init(chip->cp_ic);
 
 	sc8517_dump_registers(voocphy);
 	register_voocphy_devinfo();
@@ -1817,17 +1813,6 @@ static int sc8517_charger_probe(struct i2c_client *client,
 	chg_info("sc8517(%s) probe successfully\n", chip->dev->of_node->name);
 
 	return 0;
-
-	chg_err("sc8517(%s) probe failed\n", chip->dev->of_node->name);
-cp_reg_err:
-	free_irq(voocphy->irq, voocphy);
-reg_irq_err:
-	gpio_free(voocphy->irq_gpio);
-reg_voocphy_err:
-	devm_kfree(&client->dev, voocphy);
-chg_err:
-	devm_kfree(&client->dev, chip);
-	return ret;
 }
 
 static void sc8517_charger_shutdown(struct i2c_client *client)
@@ -1858,6 +1843,7 @@ static struct i2c_driver sc8517_charger_driver = {
 		.name	= "sc8517-charger",
 		.owner	= THIS_MODULE,
 		.of_match_table = sc8517_charger_match_table,
+		.dev_groups = sc8517_groups,
 	},
 	.id_table	= sc8517_charger_id,
 
@@ -1884,16 +1870,7 @@ subsys_initcall(sc8517_subsys_init);
 #else
 static int sc8517_subsys_init(void)
 {
-	int ret = 0;
-	chg_debug(" init start\n");
-
-	if (i2c_add_driver(&sc8517_charger_driver) != 0) {
-		chg_err(" failed to register sc8517 i2c driver.\n");
-	} else {
-		chg_debug(" Success to register sc8517 i2c driver.\n");
-	}
-
-	return ret;
+	return i2c_add_driver(&sc8517_charger_driver);
 }
 
 static void sc8517_subsys_exit(void)
