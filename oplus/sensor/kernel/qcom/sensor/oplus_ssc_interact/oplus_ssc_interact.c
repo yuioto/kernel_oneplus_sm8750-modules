@@ -674,8 +674,10 @@ static void ssc_register_backlight(struct ssc_interactive *ssc, struct device_no
 			continue;
 		panel = of_drm_find_panel(node);
 		of_node_put(node);
-		if (!IS_ERR_OR_NULL(panel))
+		if (!IS_ERR_OR_NULL(panel)) {
+			drm_panel_put(active);
 			active = panel;
+		}
 	}
 	if (!active)
 		return;
@@ -685,8 +687,10 @@ static void ssc_register_backlight(struct ssc_interactive *ssc, struct device_no
 		secondary ? PANEL_EVENT_NOTIFIER_CLIENT_SECONDARY_BACKLIGHT :
 			    PANEL_EVENT_NOTIFIER_CLIENT_PRIMARY_BACKLIGHT,
 		active, lcdinfo_callback, NULL);
-	if (IS_ERR_OR_NULL(cookie))
+	if (IS_ERR_OR_NULL(cookie)) {
+		drm_panel_put(active);
 		return;
+	}
 
 	if (secondary) {
 		ssc->active_panel_second = active;
@@ -904,6 +908,8 @@ static void __exit ssc_interactive_exit(void)
 			panel_event_notifier_unregister(ssc_cxt->notifier_cookie_second);
 		if (ssc_cxt->notifier_cookie)
 			panel_event_notifier_unregister(ssc_cxt->notifier_cookie);
+		drm_panel_put(ssc_cxt->active_panel_second);
+		drm_panel_put(ssc_cxt->active_panel);
 #else
 		unregister_lcdinfo_notifier(&ssc_cxt->nb);
 #endif

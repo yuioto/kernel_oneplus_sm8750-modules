@@ -168,6 +168,17 @@ int opticalfp_irq_handler_uff(struct fp_underscreen_info *tp_info);
 
 #if (IS_ENABLED(CONFIG_DRM_PANEL_NOTIFY) || IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER))
 static int fp_check_panel_dt(struct fp_dev *fp_dev);
+
+static void fp_panel_event_notifier_unregister(struct fp_dev *fp_dev)
+{
+    if (!IS_ERR_OR_NULL(fp_dev->notifier_cookie))
+        panel_event_notifier_unregister(fp_dev->notifier_cookie);
+    fp_dev->notifier_cookie = NULL;
+    fp_dev->is_panel_registered = false;
+    drm_panel_put(fp_dev->active_panel);
+    fp_dev->active_panel = NULL;
+}
+
 static void fp_panel_notifier_callback(enum panel_event_notifier_tag tag, struct panel_event_notification *notification, void *client_data);
 #endif
 
@@ -216,9 +227,10 @@ static int fp_panel_event_notifier_register(struct fp_dev *fp_dev)
             fp_dev->active_panel, &fp_panel_notifier_callback,
             fp_dev);
 
-        if (IS_ERR(cookie)) {
+        if (IS_ERR_OR_NULL(cookie)) {
             pr_err("%s panel_event_notifier_register err = %ld!\n", __func__, PTR_ERR(cookie));
-            status = -1;
+            fp_panel_event_notifier_unregister(fp_dev);
+            return -1;
         }
         fp_dev->notifier_cookie = cookie;
         pr_err("%s notifier_cookie = %p!\n", __func__, cookie);
@@ -857,22 +869,27 @@ static int fp_check_panel_dt(struct fp_dev *fp_dev)
     count = of_count_phandle_with_args(ref_node, panel_prop_nodes, NULL);
     if (count <= 0) {
         pr_err("%s, NOT config %s!\n", __func__, panel_prop_nodes);
+        of_node_put(ref_node);
         return 0;
     }
 
     for (index = 0; index < count; index++) {
-        node  = of_parse_phandle(ref_node, panel_prop_nodes, index);
+        node = of_parse_phandle(ref_node, panel_prop_nodes, index);
+        if (!node)
+            continue;
         panel = of_drm_find_panel(node);
         of_node_put(node);
-        if (!IS_ERR(panel)) {
+        if (!IS_ERR_OR_NULL(panel)) {
+            of_node_put(ref_node);
             pr_err("%s, active_panel = %p\n", __func__, panel);
             fp_dev->active_panel = panel;
             return 0;
         }
     }
 
+    of_node_put(ref_node);
     pr_err("%s, NO active panel!\n", __func__);
-    return PTR_ERR(panel);
+    return panel ? PTR_ERR(panel) : -ENODEV;
 }
 #endif /*CONFIG_DRM_PANEL_NOTIFY*/
 
@@ -1173,6 +1190,9 @@ static int fp_remove(oplus_fp_device *pdev) {
 #endif
     struct fp_dev *fp_dev = &fp_dev_data;
     g_fp_probe_statue = FINGERPRINT_PROBE_FAIL;
+    mutex_lock(&device_list_lock);
+    list_del(&fp_dev->device_entry);
+    mutex_unlock(&device_list_lock);
     wake_lock_destroy(&fp_wakelock);
     wake_lock_destroy(&fp_cmd_wakelock);
 
@@ -1181,19 +1201,14 @@ static int fp_remove(oplus_fp_device *pdev) {
     touchpanel_event_unregister_notifier(&fp_dev->tp_notifier);
 #endif
 #if (IS_ENABLED(CONFIG_DRM_PANEL_NOTIFY) || IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER))
-    if (NULL !=fp_dev->notifier_cookie && !IS_ERR(fp_dev->notifier_cookie)) {
-        panel_event_notifier_unregister(fp_dev->notifier_cookie);
-        fp_dev->is_panel_registered = false;
-    }
+    fp_panel_event_notifier_unregister(fp_dev);
 #endif
     if (fp_dev->input) {
         input_unregister_device(fp_dev->input);
     }
     input_free_device(fp_dev->input);
 
-    /* prevent new opens */
     mutex_lock(&device_list_lock);
-    list_del(&fp_dev->device_entry);
     device_destroy(fp_class, fp_dev->devt);
     clear_bit(MINOR(fp_dev->devt), minors);
     mutex_unlock(&device_list_lock);

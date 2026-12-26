@@ -78,7 +78,7 @@ struct syna_tcm {
 };
 static int syna_tcm_engineer_test_ops, syna_tcm_test_ops, syna_debug_proc_ops, aging_test_proc_ops;
 enum error {
-    OK, DEFER, INSTANCE, TEST, CORE, NO_CORE, HEALTH, DTS, DATA, PREPARE, WAKE, PROC,
+    OK, DEFER, PANEL_ACTION, INSTANCE, TEST, CORE, NO_CORE, HEALTH, DTS, DATA, PREPARE, WAKE, PROC,
     CONNECT, RESUME, HELPER, CALLBACK, NOTIFY, NO_COOKIE, CONTROLS, PUBLISH, END
 };
 static enum error fail;
@@ -86,7 +86,18 @@ static int ftm, instances, core, monitor, prepared, wake, proc, connected, queue
 static int notifier, cdev, stopped, irqs, helper_cb;
 static struct drm_panel test_panel;
 static struct syna_tcm_test *tests;
-#define syna_dev_get_panel(np) (fail == DEFER ? NULL : &test_panel)
+static int panel_refs;
+static void (*panel_release)(void *);
+#define syna_dev_get_panel(np) (fail == DEFER ? NULL : (++panel_refs, &test_panel))
+static void drm_panel_put(void *p) {
+    assert(p == &test_panel && !notifier && !--panel_refs);
+}
+static int devm_add_action_or_reset(struct device *dev, void (*fn)(void *), void *p) {
+    assert(!panel_release && p == &test_panel);
+    if (fail == PANEL_ACTION) { fn(p); return -ENOMEM; }
+    panel_release = fn;
+    return 0;
+}
 #define devm_kzalloc(dev,n,flags) (tests = fail == TEST ? NULL : calloc(1,n))
 #define is_ftm_boot_mode(t) ftm
 #define init_chip_dts(p,t) (fail == DTS ? -EINVAL : 0)
@@ -223,6 +234,11 @@ int main(void) {
             }
             syna_dev_shutdown(&dev);
             syna_dev_remove(&dev);
+            if (panel_release) {
+                panel_release(&test_panel);
+                panel_release = NULL;
+            }
+            assert(!panel_refs);
             assert(!instances && !dev.drv && !wake && !monitor && !core && !prepared);
             assert(!notifier && !cdev && !queues && !proc && !connected && !irqs);
             if (tests) {
@@ -321,12 +337,12 @@ int main(void) {
 
 class HbpParent(unittest.TestCase):
     def test_probe_cleanup(self):
-        handles = functions(SOURCE, "syna_register_panel_notifier", "syna_unregister_panel_notifier",
+        handles = functions(SOURCE, "syna_put_panel", "syna_register_panel_notifier", "syna_unregister_panel_notifier",
                             "syna_dev_teardown", "syna_dev_probe")
         begin = SOURCE.rindex("#if ", 0, SOURCE.index("static void syna_dev_remove("))
         remove = SOURCE[begin:SOURCE.index("\n}", begin) + 2]
         code = "\n".join([PROBE, handles, remove, functions(SOURCE, "syna_dev_shutdown"), PROBE_TEST])
-        for args, total in (([], 31), (["-DENABLE_HELPER"], 33)):
+        for args, total in (([], 33), (["-DENABLE_HELPER"], 35)):
             with self.subTest(args=args):
                 self.assertEqual(check(code, "-pthread", "-Wno-unused-parameter", *args),
                                  f"HBP platform paths={total}")

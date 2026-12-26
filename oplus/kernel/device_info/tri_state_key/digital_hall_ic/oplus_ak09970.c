@@ -1063,6 +1063,14 @@ static struct dhall_operations  ak09970_ops = {
 };
 
 #if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY) || IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
+static void ak09970_release_panels(void *data)
+{
+	struct extcon_dev_data *hall_dev = data;
+
+	drm_panel_put(hall_dev->active_panel_sec);
+	drm_panel_put(hall_dev->active_panel);
+}
+
 static int register_panel_notifier(struct extcon_dev_data *hall_dev, struct oplus_dhall_chip *chip, int panel_id)
 {
 	int retry = 0;
@@ -1157,6 +1165,9 @@ static int ak09970_i2c_probe(struct i2c_client *client, const struct i2c_device_
 		TRI_KEY_LOG("need register secondry panel notifier\n");
 		register_panel_notifier(hall_dev, chip, SECONDARY_PANEL);
 	}
+	err = devm_add_action_or_reset(&client->dev, ak09970_release_panels, hall_dev);
+	if (err)
+		return err;
 #endif
 	if (cmpxchg(&g_chip, NULL, chip))
 		return -EBUSY;

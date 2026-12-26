@@ -4479,6 +4479,17 @@ static void dsi_panel_setup_vm_ops(struct dsi_panel *panel, bool trusted_vm_env)
 	}
 }
 
+static const struct drm_panel_funcs dsi_drm_panel_funcs = { };
+
+static void dsi_panel_unregister(void *data)
+{
+	struct dsi_panel *panel = data;
+
+	drm_panel_remove(&panel->drm_panel);
+	dsi_panel_esd_config_deinit(&panel->esd_config);
+	kfree(panel->avr_caps.avr_step_fps_list);
+}
+
 struct dsi_panel *dsi_panel_get(struct device *parent,
 				struct device_node *of_node,
 				struct device_node *parser_node,
@@ -4493,9 +4504,10 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	char *new_panel_name = NULL, *panel_type;
 	bool is_panel_xr;
 
-	panel = kzalloc(sizeof(*panel), GFP_KERNEL);
-	if (!panel)
-		return ERR_PTR(-ENOMEM);
+	panel = devm_drm_panel_alloc(parent, struct dsi_panel, drm_panel,
+				     &dsi_drm_panel_funcs, DRM_MODE_CONNECTOR_DSI);
+	if (IS_ERR(panel))
+		return panel;
 
 	dsi_panel_setup_vm_ops(panel, trusted_vm_env);
 
@@ -4680,35 +4692,24 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	}
 
 	panel->power_mode = SDE_MODE_DPMS_OFF;
-	INIT_LIST_HEAD(&panel->drm_panel.list);
-	INIT_LIST_HEAD(&panel->drm_panel.followers);
-	mutex_init(&panel->drm_panel.follower_lock);
-	kref_init(&panel->drm_panel.refcount);
 	panel->drm_panel.dev = &panel->mipi_device.dev;
-	panel->drm_panel.funcs = NULL;
-	panel->drm_panel.connector_type = DRM_MODE_CONNECTOR_DSI;
 	panel->mipi_device.dev.of_node = of_node;
+	mutex_init(&panel->panel_lock);
 
 	drm_panel_add(&panel->drm_panel);
-
-	mutex_init(&panel->panel_lock);
+	rc = devm_add_action_or_reset(parent, dsi_panel_unregister, panel);
+	if (rc)
+		goto error;
 
 	return panel;
 error:
 	kfree(new_panel_name);
-	kfree(panel);
 	return ERR_PTR(rc);
 }
 
 void dsi_panel_put(struct dsi_panel *panel)
 {
-	drm_panel_remove(&panel->drm_panel);
-
-	/* free resources allocated for ESD check */
-	dsi_panel_esd_config_deinit(&panel->esd_config);
-
-	kfree(panel->avr_caps.avr_step_fps_list);
-	kfree(panel);
+	devm_release_action(panel->parent, dsi_panel_unregister, panel);
 }
 
 int dsi_panel_drv_init(struct dsi_panel *panel,

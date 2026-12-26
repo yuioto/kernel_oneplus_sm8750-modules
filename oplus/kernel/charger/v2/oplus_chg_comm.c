@@ -11077,138 +11077,110 @@ static int fb_notifier_callback(struct notifier_block *nb,
 
 #endif /* CONFIG_DRM_PANEL_NOTIFY */
 
+#if IS_ENABLED(CONFIG_DRM_PANEL_NOTIFY) || IS_ENABLED(CONFIG_OPLUS_CHG_DRM_PANEL_NOTIFY)
+static struct drm_panel *oplus_comm_find_panel(struct device_node *np, const char *prop)
+{
+	struct device_node *node;
+	struct drm_panel *panel;
+	int count, i, rc = -ENODEV;
+
+	count = of_count_phandle_with_args(np, prop, NULL);
+	if (count <= 0)
+		return NULL;
+	for (i = 0; i < count; i++) {
+		node = of_parse_phandle(np, prop, i);
+		if (!node)
+			continue;
+		panel = of_drm_find_panel(node);
+		of_node_put(node);
+		if (!IS_ERR_OR_NULL(panel))
+			return panel;
+		if (PTR_ERR(panel) == -EPROBE_DEFER)
+			rc = -EPROBE_DEFER;
+	}
+	return ERR_PTR(rc);
+}
+
+static void oplus_comm_unregister_panels(struct oplus_chg_comm *chip)
+{
+	if (chip->notifier_cookie_sec)
+		panel_event_notifier_unregister(chip->notifier_cookie_sec);
+	if (chip->notifier_cookie)
+		panel_event_notifier_unregister(chip->notifier_cookie);
+	chip->notifier_cookie_sec = NULL;
+	chip->notifier_cookie = NULL;
+	drm_panel_put(chip->active_panel_sec);
+	drm_panel_put(chip->active_panel);
+	chip->active_panel_sec = NULL;
+	chip->active_panel = NULL;
+}
+#endif
+
 static int oplus_comm_register_lcd_notify(struct oplus_chg_comm *chip)
 {
 	int rc = 0;
 
 #if IS_ENABLED(CONFIG_DRM_PANEL_NOTIFY) || IS_ENABLED(CONFIG_OPLUS_CHG_DRM_PANEL_NOTIFY)
-	int i;
-	int count;
-	struct device_node *node = NULL;
-	struct drm_panel *panel = NULL;
-	struct device_node *np = oplus_get_node_by_type(chip->dev->of_node);
-	void *cookie = NULL;
+	struct device_node *np;
+	struct drm_panel *primary, *secondary = NULL;
+	void *cookie;
 
 #if IS_ENABLED(CONFIG_DRM_PANEL_NOTIFY)
-	count = of_count_phandle_with_args(np, "oplus,display_panel", NULL);
-	if (count <= 0) {
-		chg_err("oplus,display_panel not found\n");
-		return 0;
-	}
-
-	for (i = 0; i < count; i++) {
-		node = of_parse_phandle(np, "oplus,display_panel", i);
-		panel = of_drm_find_panel(node);
-		of_node_put(node);
-		if (!IS_ERR(panel)) {
-			chip->active_panel = panel;
-			rc = 0;
-			chg_info("find active panel\n");
-			break;
-		} else {
-			rc = PTR_ERR(panel);
-		}
-	}
+	np = oplus_get_node_by_type(chip->dev->of_node);
+	primary = oplus_comm_find_panel(np, "oplus,display_panel");
+	if (np != chip->dev->of_node)
+		of_node_put(np);
 #else
 	np = of_find_node_by_name(NULL, "oplus,dsi-display-dev");
-	if (!np) {
-		chg_info("device tree info. missing\n");
+	if (!np)
 		return 0;
-	}
 
-	count = of_count_phandle_with_args(np, "oplus,dsi-panel-primary", NULL);
-	if (count <= 0) {
-		chg_info("primary panel no found\n");
-		return 0;
+	primary = oplus_comm_find_panel(np, "oplus,dsi-panel-primary");
+	if (!IS_ERR_OR_NULL(primary) && chip->config.dual_panel_support)
+		secondary = oplus_comm_find_panel(np, "oplus,dsi-panel-secondary");
+	of_node_put(np);
+#endif
+	if (IS_ERR_OR_NULL(primary))
+		return PTR_ERR_OR_ZERO(primary);
+#if !IS_ENABLED(CONFIG_DRM_PANEL_NOTIFY)
+	if (chip->config.dual_panel_support && IS_ERR_OR_NULL(secondary)) {
+		drm_panel_put(primary);
+		return PTR_ERR_OR_ZERO(secondary);
 	}
+#endif
 
-	for (i = 0; i < count; i++) {
-		node = of_parse_phandle(np, "oplus,dsi-panel-primary", i);
-		panel = of_drm_find_panel(node);
-		of_node_put(node);
-		if (!IS_ERR(panel)) {
-			chip->active_panel = panel;
-			rc = 0;
-			chg_info("find active_panel rc\n");
-			break;
-		} else {
-			rc = PTR_ERR(panel);
-		}
-	}
-	if (chip->config.dual_panel_support) {
-		count = of_count_phandle_with_args(np, "oplus,dsi-panel-secondary", NULL);
-		if (count <= 0) {
-			chg_info("secondary panel no found\n");
-			return 0;
-		}
-
-		for (i = 0; i < count; i++) {
-			node = of_parse_phandle(np, "oplus,dsi-panel-secondary", i);
-			panel = of_drm_find_panel(node);
-			of_node_put(node);
-			if (!IS_ERR(panel)) {
-				chip->active_panel_sec = panel;
-				rc = 0;
-				chg_info("find active_panel_sec rc\n");
-				break;
-			} else {
-				rc = PTR_ERR(panel);
-			}
-		}
-	}
-#endif/* CONFIG_DRM_PANEL_NOTIFY */
-
-	if (chip->active_panel) {
-		cookie = panel_event_notifier_register(
-			PANEL_EVENT_NOTIFICATION_PRIMARY,
+	chip->active_panel = primary;
+	chip->active_panel_sec = secondary;
+	cookie = panel_event_notifier_register(
+		PANEL_EVENT_NOTIFICATION_PRIMARY,
 #ifndef CONFIG_DISABLE_OPLUS_FUNCTION
-			PANEL_EVENT_NOTIFIER_CLIENT_PRIMARY_CHG,
+		PANEL_EVENT_NOTIFIER_CLIENT_PRIMARY_CHG,
+#else
+		PANEL_EVENT_NOTIFIER_CLIENT_BATTERY_CHARGER,
+#endif
+		primary, &oplus_comm_panel_notifier_callback, chip);
+	if (IS_ERR_OR_NULL(cookie))
+		goto unregister;
+	chip->notifier_cookie = cookie;
+
+	if (secondary) {
+		cookie = panel_event_notifier_register(
+			PANEL_EVENT_NOTIFICATION_SECONDARY,
+#ifndef CONFIG_DISABLE_OPLUS_FUNCTION
+			PANEL_EVENT_NOTIFIER_CLIENT_SECONDARY_CHG,
 #else
 			PANEL_EVENT_NOTIFIER_CLIENT_BATTERY_CHARGER,
 #endif
-			chip->active_panel, &oplus_comm_panel_notifier_callback,
-			chip);
-		if (!cookie) {
-			chg_err("Unable to register chg_panel_notifier\n");
-			return -EINVAL;
-		} else {
-			chg_info("success register chg_panel_notifier\n");
-			chip->notifier_cookie = cookie;
-		}
-	} else {
-		chg_info("can't find active panel, rc=%d\n", rc);
-		if (rc == -EPROBE_DEFER)
-			return rc;
-		else
-			return -ENODEV;
+			secondary, &oplus_comm_panel_notifier_callback, chip);
+		if (IS_ERR_OR_NULL(cookie))
+			goto unregister;
+		chip->notifier_cookie_sec = cookie;
 	}
-	if (chip->config.dual_panel_support) {
-		if (chip->active_panel_sec) {
-			cookie = panel_event_notifier_register(
-				PANEL_EVENT_NOTIFICATION_SECONDARY,
-#ifndef CONFIG_DISABLE_OPLUS_FUNCTION
-				PANEL_EVENT_NOTIFIER_CLIENT_SECONDARY_CHG,
-#else
-				PANEL_EVENT_NOTIFIER_CLIENT_BATTERY_CHARGER,
-#endif
-				chip->active_panel_sec, &oplus_comm_panel_notifier_callback,
-				chip);
-			if (!cookie) {
-				chg_err("Unable to register sec chg_panel_notifier\n");
-				return -EINVAL;
-			} else {
-				chg_info("success register sec chg_panel_notifier\n");
-				chip->notifier_cookie_sec = cookie;
-			}
-		} else {
-			chg_info("can't find sec active panel, rc=%d\n", rc);
-			if (rc == -EPROBE_DEFER)
-				return rc;
-			else
-				return -ENODEV;
-		}
-	}
+	return 0;
 
+unregister:
+	rc = cookie ? PTR_ERR(cookie) : -EINVAL;
+	oplus_comm_unregister_panels(chip);
 #else /* CONFIG_DRM_PANEL_NOTIFY */
 
 #if IS_ENABLED(CONFIG_DRM_MSM) || IS_ENABLED(CONFIG_DRM_OPLUS_NOTIFY)
@@ -11568,6 +11540,7 @@ static int oplus_comm_driver_remove(struct platform_device *pdev)
 {
 	struct oplus_chg_comm *comm_dev = platform_get_drvdata(pdev);
 
+	cancel_delayed_work_sync(&comm_dev->lcd_notify_reg_work);
 #if IS_ENABLED(CONFIG_OPLUS_DYNAMIC_CONFIG_CHARGER)
 	oplus_comm_unreg_debug_config(comm_dev);
 #endif
@@ -11593,12 +11566,7 @@ static int oplus_comm_driver_remove(struct platform_device *pdev)
 
 	if (comm_dev->lcd_notify_reg) {
 #if IS_ENABLED(CONFIG_DRM_PANEL_NOTIFY) || IS_ENABLED(CONFIG_OPLUS_CHG_DRM_PANEL_NOTIFY)
-		if (comm_dev->active_panel && comm_dev->notifier_cookie)
-			panel_event_notifier_unregister(
-				comm_dev->notifier_cookie);
-		if (comm_dev->active_panel_sec && comm_dev->notifier_cookie_sec)
-			panel_event_notifier_unregister(
-				comm_dev->notifier_cookie_sec);
+		oplus_comm_unregister_panels(comm_dev);
 #else /* CONFIG_DRM_PANEL_NOTIFY */
 #if IS_ENABLED(CONFIG_DRM_MSM) || IS_ENABLED(CONFIG_DRM_OPLUS_NOTIFY)
 		msm_drm_unregister_client(&comm_dev->chg_fb_notify);

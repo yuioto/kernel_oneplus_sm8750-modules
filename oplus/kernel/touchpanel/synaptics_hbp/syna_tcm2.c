@@ -2948,6 +2948,11 @@ err_detect_dev:
 }
 
 #if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY) || IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
+static void syna_put_panel(void *data)
+{
+	drm_panel_put(data);
+}
+
 static struct drm_panel *syna_dev_get_panel(struct device_node *of_node)
 {
 	const char *property = "oplus,dsi-panel-primary";
@@ -3546,6 +3551,9 @@ static int syna_dev_probe(struct platform_device *pdev)
 	panel = syna_dev_get_panel(parent->of_node);
 	if (!panel)
 		return -EPROBE_DEFER;
+	retval = devm_add_action_or_reset(&pdev->dev, syna_put_panel, panel);
+	if (retval)
+		return retval;
 #endif
 
 	tcm = syna_pal_mem_alloc(1, sizeof(struct syna_tcm));

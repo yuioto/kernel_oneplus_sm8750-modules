@@ -2108,6 +2108,8 @@ struct drm_panel *trikey_dev_get_panel(struct device_node *of_node, int panel_id
 	if (!np) {
 		TRI_KEY_LOG("[oplus,dsi-display-dev] is missing, try to find [panel] node \n");
 		np = of_node_get(of_node);
+		if (!np)
+			return NULL;
 		TRI_KEY_LOG("np full name = %s \n", np->full_name);
 		strscpy(disp_node, "panel", sizeof(disp_node));
 	} else {
@@ -2130,10 +2132,12 @@ struct drm_panel *trikey_dev_get_panel(struct device_node *of_node, int panel_id
 
 	for (i = 0; i < count; i++) {
 		node = of_parse_phandle(np, disp_node, i);
+		if (!node)
+			continue;
 		panel = of_drm_find_panel(node);
 		TRI_KEY_LOG("panel[%d] IS_ERR =%d \n", i, IS_ERR(panel));
 		of_node_put(node);
-		if (!IS_ERR(panel)) {
+		if (!IS_ERR_OR_NULL(panel)) {
 			of_node_put(np);
 			TRI_KEY_LOG("Find available panel\n");
 			return panel;

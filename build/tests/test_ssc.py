@@ -55,6 +55,7 @@ struct ssc_interactive {
     int fifo, fifo_lock, rw_lock, wq;
 };
 static struct ssc_interactive *g_ssc_cxt;
+static int panel_refs[2];
 static int ready[2], calls[2], failures[2], scheduled, registered[2], rounds;
 static bool fold, needs = true;
 static struct device_node *take(struct device_node *n) { n->refs++; return n; }
@@ -74,7 +75,10 @@ static struct device_node *of_parse_phandle(struct device_node *n, const char *p
 static struct drm_panel *of_drm_find_panel(struct device_node *node) {
     int i = (int)(node - devices) - 1;
     assert(i == 0 || i == 1);
-    return ready[i] <= rounds ? &panels[i] : (void *)(intptr_t)-EAGAIN;
+    return ready[i] <= rounds ? (++panel_refs[i], &panels[i]) : (void *)(intptr_t)-EAGAIN;
+}
+static void drm_panel_put(struct drm_panel *p) {
+    if (p) assert(--panel_refs[p->id] >= 0);
 }
 static void lcdinfo_callback(void) {}
 static void *panel_event_notifier_register(int tag, int id, struct drm_panel *panel,
@@ -161,6 +165,7 @@ static void tick(void) {
 """
 TEST = r"""
 static void clean(void) {
+    assert(!panel_refs[0] && !panel_refs[1]);
     assert(!g_ssc_cxt && !active_devs && !fifos && !registered[0] && !registered[1]);
     for (unsigned i = 0; i < ARRAY_SIZE(devices); ++i) assert(!devices[i].refs);
 }

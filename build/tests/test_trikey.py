@@ -209,7 +209,7 @@ enum fault {
     OK, FUNCTIONALITY, ALLOC1, ALLOC2, REGULATOR, PINCTRL, PANEL, CHIP_ACTION, SELECT_STATE,
     VDD, VCC, RESET, RESET_FPGA, GPIO_DEFER, GPIO_BUSY, MAP, MAP_ZERO, WS, CORE_ACTION, DTS,
     INPUT, REGISTER_INPUT, INPUT_ACTION, DATA, POSITION, MODE, REQUEST_IRQ, IRQ_ACTION, PROC,
-    PROC_ACTION, CHILD, WQ, COOKIE_NULL, COOKIE_ERR, FAULT_COUNT, WAKE_RETRY, WAKE_FAIL,
+    PROC_ACTION, CHILD, WQ, COOKIE_NULL, COOKIE_ERR, PANEL_ACTION, FAULT_COUNT, WAKE_RETRY, WAKE_FAIL,
     GPIO_FALLBACK, PANEL_FALLBACK, DISABLE_VCC
 };
 static enum fault fail;
@@ -274,6 +274,7 @@ struct file;
 #define TRI_KEY_DEBUG(...) ((void)0)
 static struct proc_dir_entry dir;
 static struct drm_panel lcd;
+static int panel_refs;
 static struct { void (*fn)(void *); void *p; } stack[16];
 static int top;
 static void push(void (*fn)(void *), void *p) {
@@ -286,7 +287,7 @@ static void unwind(void) {
         stack[top].fn(stack[top].p);
     }
     assert(!g_chip && !g_the_chip && !g_hall_dev && !tri_key_mutex && !allocations && !input);
-    assert(!irq && !wake && !vdd && !vcc && !ws && !wq && !cookie && !queued && !proc && !refs && !awake);
+    assert(!irq && !wake && !vdd && !vcc && !ws && !wq && !cookie && !queued && !proc && !refs && !panel_refs && !awake);
     action_no = wake_tries = 0;
 }
 static void release_alloc(void *p) { --allocations; free(p); }
@@ -295,8 +296,8 @@ static void *devm_kzalloc(void *dev, size_t size, int flags) {
     void *p = calloc(1, size); ++allocations; push(release_alloc, p); return p;
 }
 static int devm_add_action_or_reset(struct device *d, void (*fn)(void *), void *p) {
-    static const enum fault phases[] = { CHIP_ACTION, CORE_ACTION, INPUT_ACTION, IRQ_ACTION, PROC_ACTION };
-    assert(action_no < 5);
+    static const enum fault phases[] = { PANEL_ACTION, CHIP_ACTION, CORE_ACTION, INPUT_ACTION, IRQ_ACTION, PROC_ACTION };
+    assert(action_no < (int)ARRAY_SIZE(phases));
     if (fail == phases[action_no++]) { fn(p); return -ENOMEM; }
     push(fn, p); return 0;
 }
@@ -362,7 +363,10 @@ static int enable_irq_wake(int n) {
 #define strscpy(d,s,n) ((void)snprintf((d),(n),"%s",(s)))
 #define of_count_phandle_with_args(...) 1
 #define of_parse_phandle(...) (++refs, &panel_node)
-#define of_drm_find_panel(n) (fail == PANEL ? ERR_PTR(-EPROBE_DEFER) : &lcd)
+#define of_drm_find_panel(n) (fail == PANEL ? ERR_PTR(-EPROBE_DEFER) : (++panel_refs, &lcd))
+static void drm_panel_put(struct drm_panel *p) {
+    if (p) { assert(!cookie && !wq && p == &lcd && panel_refs > 0); --panel_refs; }
+}
 #define init_parse_dts(d,c) ((c)->health_monitor_support = (c)->threeaxis_hall_support = \
                             !!(c)->threeaxis_dhall_ops, fail == DTS ? -EINVAL : 0)
 #define tri_healthinfo_init(...) ((void)0)
@@ -423,7 +427,7 @@ def lifecycle_source():
                          "trikey_remove_proc", "init_trikey_proc", "trikey_release_threeaxis",
                          "threeaxis_position_state", "trikey_register_threeaxis", "oplus_register_hall", "oplus_hall_irq_handler",
                          "oplus_hall_clear_irq", "oplus_hall_enable_irq", "proc_hall_enable_irq_write")
-    driver = functions(callbacks, "register_panel_notifier", "ak09970_i2c_probe", "ak09970_i2c_remove",
+    driver = functions(callbacks, "ak09970_release_panels", "register_panel_notifier", "ak09970_i2c_probe", "ak09970_i2c_remove",
                        "ak09970_i2c_suspend", "ak09970_i2c_resume", "ak09970_init")
     return LIFECYCLE + providers + platform + driver + r"""
 static void set_irq(const char *value) {
@@ -452,7 +456,7 @@ int main(void) {
         0, -EOPNOTSUPP, -ENOMEM, -ENOMEM, -EPROBE_DEFER, -EPROBE_DEFER, -EPROBE_DEFER,
         -ENOMEM, -EIO, -EIO, -EIO, -EIO, -EPROBE_DEFER, -EPROBE_DEFER, -EBUSY,
         -EPROBE_DEFER, -EINVAL, -ENOMEM, -ENOMEM, -EINVAL, -ENOMEM, -ENOSPC, -ENOMEM,
-        -EIO, -EIO, -EIO, -EBUSY, -ENOMEM, -ENOMEM, -ENOMEM, -ENOMEM, -ENOMEM, -ENODEV, -EEXIST
+        -EIO, -EIO, -EIO, -EBUSY, -ENOMEM, -ENOMEM, -ENOMEM, -ENOMEM, -ENOMEM, -ENODEV, -EEXIST, -ENOMEM
     };
     assert(ARRAY_SIZE(expected) == FAULT_COUNT && ak09970_init() == -EIO);
     for (int step = 1; step < FAULT_COUNT; ++step) {
@@ -466,7 +470,7 @@ int main(void) {
     for (int run = 0; run < 64; ++run) {
         fail = run < 5 ? WAKE_RETRY + run : OK;
         assert(ak09970_i2c_probe(&c) == 0);
-        assert(g_chip && g_the_chip == c.data && ws == 1 && irq == 1 && cookie == 1);
+        assert(g_chip && g_the_chip == c.data && ws == 1 && irq == 1 && cookie == 1 && panel_refs == 1);
         assert(gpio_fallback == (fail == GPIO_FALLBACK));
         gpio_fallback = 0;
         assert(!g_the_chip->register_work && queued && g_the_chip->bus_ready);
