@@ -18,6 +18,7 @@
 #include <linux/rpmsg/qcom_smd.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/mdt_loader.h>
+#include <soc/qcom/mdt_parser.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/devcoredump.h>
 #include <trace/hooks/remoteproc.h>
@@ -501,25 +502,18 @@ EXPORT_SYMBOL_GPL(qcom_remove_glink_subdev);
 int qcom_register_dump_segments(struct rproc *rproc,
 				const struct firmware *fw)
 {
-	const struct elf32_phdr *phdrs;
-	const struct elf32_phdr *phdr;
-	const struct elf32_hdr *ehdr;
+	struct qcom_mdt_layout layout;
+	unsigned int i;
 	int ret;
-	int i;
 
-	ehdr = (struct elf32_hdr *)fw->data;
-	phdrs = (struct elf32_phdr *)(ehdr + 1);
+	ret = qcom_mdt_parse(fw, &layout);
+	if (ret)
+		return ret;
 
-	for (i = 0; i < ehdr->e_phnum; i++) {
-		phdr = &phdrs[i];
+	for (i = 0; i < layout.count; i++) {
+		const struct elf32_phdr *phdr = &layout.phdrs[i];
 
-		if (phdr->p_type != PT_LOAD)
-			continue;
-
-		if ((phdr->p_flags & QCOM_MDT_TYPE_MASK) == QCOM_MDT_TYPE_HASH)
-			continue;
-
-		if (!phdr->p_memsz)
+		if (!qcom_mdt_loadable(phdr))
 			continue;
 
 		ret = rproc_coredump_add_segment(rproc, phdr->p_paddr,

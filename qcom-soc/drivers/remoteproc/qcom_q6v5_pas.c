@@ -29,6 +29,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/remoteproc.h>
 #include <linux/soc/qcom/mdt_loader.h>
+#include <soc/qcom/mdt_parser.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
 #include <linux/soc/qcom/qcom_aoss.h>
@@ -692,6 +693,7 @@ static int adsp_load(struct rproc *rproc, const struct firmware *fw)
 {
 	struct qcom_adsp *adsp = rproc->priv;
 	const struct firmware *dtb_firmware = NULL;
+	struct qcom_mdt_layout layout;
 	struct device *dev = NULL;
 	int ret = 0;
 
@@ -701,6 +703,12 @@ static int adsp_load(struct rproc *rproc, const struct firmware *fw)
 		dev = adsp->dev;
 
 	adsp->firmware = NULL;
+	if (qcom_mdt_parse(fw, &layout) ||
+	    !qcom_mdt_fits(&layout, adsp->mem_phys, adsp->mem_size)) {
+		ret = -EINVAL;
+		goto exit_load;
+	}
+
 	if (adsp->lite_pas_id) {
 		ret = qcom_scm_pas_shutdown(adsp->lite_pas_id);
 		if (ret)
@@ -714,6 +722,12 @@ static int adsp_load(struct rproc *rproc, const struct firmware *fw)
 			dev_err(adsp->dev, "request_firmware failed for %s: %d\n",
 				adsp->dtb_firmware_name, ret);
 			goto exit_load;
+		}
+
+		if (qcom_mdt_parse(dtb_firmware, &layout) ||
+		    !qcom_mdt_fits(&layout, adsp->dtb_mem_phys, adsp->dtb_mem_size)) {
+			ret = -EINVAL;
+			goto release_dtb_firmware;
 		}
 
 		ret = qcom_mdt_pas_init(adsp->dev, dtb_firmware, adsp->dtb_firmware_name,

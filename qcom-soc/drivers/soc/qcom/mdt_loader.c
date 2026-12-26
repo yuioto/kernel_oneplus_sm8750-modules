@@ -14,24 +14,12 @@
 #include <linux/firmware.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/overflow.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/mdt_loader.h>
-
-static bool mdt_phdr_valid(const struct elf32_phdr *phdr)
-{
-	if (phdr->p_type != PT_LOAD)
-		return false;
-
-	if ((phdr->p_flags & QCOM_MDT_TYPE_MASK) == QCOM_MDT_TYPE_HASH)
-		return false;
-
-	if (!phdr->p_memsz)
-		return false;
-
-	return true;
-}
+#include <soc/qcom/mdt_parser.h>
 
 static ssize_t mdt_load_split_segment(void *ptr, const struct elf32_phdr *phdrs,
 				      unsigned int segment, const char *fw_name,
@@ -39,16 +27,20 @@ static ssize_t mdt_load_split_segment(void *ptr, const struct elf32_phdr *phdrs,
 {
 	const struct elf32_phdr *phdr = &phdrs[segment];
 	const struct firmware *seg_fw;
+	char *seg_name __free(kfree) = NULL;
+	size_t len;
 	ssize_t ret;
 
-	if (strlen(fw_name) < 4)
+	if (!fw_name)
+		return -EINVAL;
+	len = strlen(fw_name);
+	if (len < 4 || len > INT_MAX)
 		return -EINVAL;
 
-	char *seg_name __free(kfree) = kstrdup(fw_name, GFP_KERNEL);
+	seg_name = kasprintf(GFP_KERNEL, "%.*sb%02u", (int)len - 3, fw_name, segment);
 	if (!seg_name)
 		return -ENOMEM;
 
-	sprintf(seg_name + strlen(fw_name) - 3, "b%02d", segment);
 	ret = request_firmware_into_buf(&seg_fw, seg_name, dev,
 					ptr, phdr->p_filesz);
 	if (ret) {
@@ -76,30 +68,14 @@ static ssize_t mdt_load_split_segment(void *ptr, const struct elf32_phdr *phdrs,
  */
 ssize_t qcom_mdt_get_size(const struct firmware *fw)
 {
-	const struct elf32_phdr *phdrs;
-	const struct elf32_phdr *phdr;
-	const struct elf32_hdr *ehdr;
-	phys_addr_t min_addr = PHYS_ADDR_MAX;
-	phys_addr_t max_addr = 0;
-	int i;
+	struct qcom_mdt_layout layout;
+	int ret;
 
-	ehdr = (struct elf32_hdr *)fw->data;
-	phdrs = (struct elf32_phdr *)(ehdr + 1);
+	ret = qcom_mdt_parse(fw, &layout);
+	if (ret)
+		return ret;
 
-	for (i = 0; i < ehdr->e_phnum; i++) {
-		phdr = &phdrs[i];
-
-		if (!mdt_phdr_valid(phdr))
-			continue;
-
-		if (phdr->p_paddr < min_addr)
-			min_addr = phdr->p_paddr;
-
-		if (phdr->p_paddr + phdr->p_memsz > max_addr)
-			max_addr = ALIGN(phdr->p_paddr + phdr->p_memsz, SZ_4K);
-	}
-
-	return min_addr < max_addr ? max_addr - min_addr : -EINVAL;
+	return ALIGN(layout.end, SZ_4K) - layout.start;
 }
 EXPORT_SYMBOL_GPL(qcom_mdt_get_size);
 
@@ -128,26 +104,20 @@ void *qcom_mdt_read_metadata(const struct firmware *fw, size_t *data_len,
 	const struct elf32_phdr *phdrs;
 	const struct elf32_hdr *ehdr;
 	unsigned int hash_segment = 0;
-	size_t hash_offset;
+	size_t hash_offset, total;
 	size_t hash_size;
 	size_t ehdr_size;
 	unsigned int i;
 	ssize_t ret;
 	void *data;
 
-	ehdr = (struct elf32_hdr *)fw->data;
-	phdrs = (struct elf32_phdr *)(ehdr + 1);
-
-	if (ehdr->e_phnum < 2 || ehdr->e_phnum > PN_XNUM)
+	ehdr = qcom_mdt_header(fw);
+	if (!ehdr || !data_len || ehdr->e_phnum < 2)
 		return ERR_PTR(-EINVAL);
 
+	phdrs = (const struct elf32_phdr *)(ehdr + 1);
 	if (phdrs[0].p_type == PT_LOAD)
 		return ERR_PTR(-EINVAL);
-
-	if (((size_t)(phdrs + ehdr->e_phnum)) > ((size_t)ehdr + fw->size)) {
-		dev_err(dev, "Invalid phdrs access: %s\n", fw_name);
-		return ERR_PTR(-EINVAL);
-	}
 
 	for (i = 1; i < ehdr->e_phnum; i++) {
 		if ((phdrs[i].p_flags & QCOM_MDT_TYPE_MASK) == QCOM_MDT_TYPE_HASH) {
@@ -164,18 +134,23 @@ void *qcom_mdt_read_metadata(const struct firmware *fw, size_t *data_len,
 	ehdr_size = phdrs[0].p_filesz;
 	hash_size = phdrs[hash_segment].p_filesz;
 
-	data = kmalloc(ehdr_size + hash_size, GFP_KERNEL);
+	if (ehdr_size < sizeof(*ehdr) + ehdr->e_phnum * sizeof(*phdrs) ||
+	    ehdr_size > fw->size || !hash_size ||
+	    check_add_overflow(ehdr_size, hash_size, &total) || total > KMALLOC_MAX_SIZE)
+		return ERR_PTR(-EINVAL);
+
+	data = kmalloc(total, GFP_KERNEL);
 	if (!data)
 		return ERR_PTR(-ENOMEM);
 
 	/* Copy ELF header */
 	memcpy(data, fw->data, ehdr_size);
 
-	if (ehdr_size + hash_size == fw->size) {
+	if (total == fw->size) {
 		/* Firmware is split and hash is packed following the ELF header */
 		hash_offset = phdrs[0].p_filesz;
 		memcpy(data + ehdr_size, fw->data + hash_offset, hash_size);
-	} else if (phdrs[hash_segment].p_offset + hash_size <= fw->size) {
+	} else if (hash_size <= fw->size && phdrs[hash_segment].p_offset <= fw->size - hash_size) {
 		/* Hash is in its own segment, but within the loaded file */
 		hash_offset = phdrs[hash_segment].p_offset;
 		memcpy(data + ehdr_size, fw->data + hash_offset, hash_size);
@@ -188,7 +163,7 @@ void *qcom_mdt_read_metadata(const struct firmware *fw, size_t *data_len,
 		}
 	}
 
-	*data_len = ehdr_size + hash_size;
+	*data_len = total;
 
 	return data;
 }
@@ -210,35 +185,14 @@ int qcom_mdt_pas_init(struct device *dev, const struct firmware *fw,
 		      const char *fw_name, int pas_id, phys_addr_t mem_phys,
 		      struct qcom_scm_pas_metadata *ctx, bool dma_phys_below_32b)
 {
-	const struct elf32_phdr *phdrs;
-	const struct elf32_phdr *phdr;
-	const struct elf32_hdr *ehdr;
-	phys_addr_t min_addr = PHYS_ADDR_MAX;
-	phys_addr_t max_addr = 0;
-	bool relocate = false;
+	struct qcom_mdt_layout layout;
 	size_t metadata_len;
 	void *metadata;
 	int ret;
-	int i;
 
-	ehdr = (struct elf32_hdr *)fw->data;
-	phdrs = (struct elf32_phdr *)(ehdr + 1);
-
-	for (i = 0; i < ehdr->e_phnum; i++) {
-		phdr = &phdrs[i];
-
-		if (!mdt_phdr_valid(phdr))
-			continue;
-
-		if (phdr->p_flags & QCOM_MDT_RELOCATABLE)
-			relocate = true;
-
-		if (phdr->p_paddr < min_addr)
-			min_addr = phdr->p_paddr;
-
-		if (phdr->p_paddr + phdr->p_memsz > max_addr)
-			max_addr = ALIGN(phdr->p_paddr + phdr->p_memsz, SZ_4K);
-	}
+	ret = qcom_mdt_parse(fw, &layout);
+	if (ret)
+		return ret;
 
 	metadata = qcom_mdt_read_metadata(fw, &metadata_len, fw_name, dev);
 	if (IS_ERR(metadata)) {
@@ -256,8 +210,9 @@ int qcom_mdt_pas_init(struct device *dev, const struct firmware *fw,
 		goto out;
 	}
 
-	if (relocate) {
-		ret = qcom_scm_pas_mem_setup(pas_id, mem_phys, max_addr - min_addr);
+	if (layout.relocatable) {
+		ret = qcom_scm_pas_mem_setup(pas_id, mem_phys,
+					      ALIGN(layout.end, SZ_4K) - layout.start);
 		if (ret) {
 			/* Unable to set up relocation */
 			dev_err(dev, "error %d setting up firmware %s\n", ret, fw_name);
@@ -274,28 +229,15 @@ out:
 }
 EXPORT_SYMBOL_GPL(qcom_mdt_pas_init);
 
-static bool qcom_mdt_bins_are_split(const struct firmware *fw, const char *fw_name)
+static bool qcom_mdt_bins_are_split(const struct firmware *fw,
+				    const struct qcom_mdt_layout *layout)
 {
-	const struct elf32_phdr *phdrs;
-	const struct elf32_hdr *ehdr;
-	uint64_t seg_start, seg_end;
-	int i;
+	unsigned int i;
 
-	ehdr = (struct elf32_hdr *)fw->data;
-	phdrs = (struct elf32_phdr *)(ehdr + 1);
+	for (i = 0; i < layout->count; i++) {
+		const struct elf32_phdr *phdr = &layout->phdrs[i];
 
-	for (i = 0; i < ehdr->e_phnum; i++) {
-		/*
-		 * The size of the MDT file is not padded to include any
-		 * zero-sized segments at the end. Ignore these, as they should
-		 * not affect the decision about image being split or not.
-		 */
-		if (!phdrs[i].p_filesz)
-			continue;
-
-		seg_start = phdrs[i].p_offset;
-		seg_end = phdrs[i].p_offset + phdrs[i].p_filesz;
-		if (seg_start > fw->size || seg_end > fw->size)
+		if (phdr->p_filesz && (u64)phdr->p_offset + phdr->p_filesz > fw->size)
 			return true;
 	}
 
@@ -307,90 +249,46 @@ static int __qcom_mdt_load(struct device *dev, const struct firmware *fw,
 			   phys_addr_t mem_phys, size_t mem_size,
 			   phys_addr_t *reloc_base, bool pas_init)
 {
-	const struct elf32_phdr *phdrs;
-	const struct elf32_phdr *phdr;
-	const struct elf32_hdr *ehdr;
+	struct qcom_mdt_layout layout;
 	phys_addr_t mem_reloc;
-	phys_addr_t min_addr = PHYS_ADDR_MAX;
-	ssize_t offset;
-	bool relocate = false;
+	unsigned int i;
 	bool is_split;
-	void *ptr;
-	int ret = 0;
-	int i;
+	int ret;
 
-	if (!fw || !mem_region || !mem_phys || !mem_size)
+	if (!mem_region || !mem_phys || !mem_size)
 		return -EINVAL;
 
-	is_split = qcom_mdt_bins_are_split(fw, fw_name);
-	ehdr = (struct elf32_hdr *)fw->data;
-	phdrs = (struct elf32_phdr *)(ehdr + 1);
+	ret = qcom_mdt_parse(fw, &layout);
+	if (ret)
+		return ret;
+	if (!qcom_mdt_fits(&layout, mem_phys, mem_size))
+		return -EINVAL;
 
-	for (i = 0; i < ehdr->e_phnum; i++) {
-		phdr = &phdrs[i];
+	is_split = qcom_mdt_bins_are_split(fw, &layout);
+	if (is_split && (!fw_name || strlen(fw_name) < 4))
+		return -EINVAL;
 
-		if (!mdt_phdr_valid(phdr))
-			continue;
-
-		if (phdr->p_flags & QCOM_MDT_RELOCATABLE)
-			relocate = true;
-
-		if (phdr->p_paddr < min_addr)
-			min_addr = phdr->p_paddr;
+	if (pas_init) {
+		ret = qcom_mdt_pas_init(dev, fw, fw_name, pas_id, mem_phys, NULL, false);
+		if (ret)
+			return ret;
 	}
 
-	if (relocate) {
-		/*
-		 * The image is relocatable, so offset each segment based on
-		 * the lowest segment address.
-		 */
-		mem_reloc = min_addr;
-	} else {
-		/*
-		 * Image is not relocatable, so offset each segment based on
-		 * the allocated physical chunk of memory.
-		 */
-		mem_reloc = mem_phys;
-	}
+	mem_reloc = layout.relocatable ? layout.start : mem_phys;
+	for (i = 0; i < layout.count; i++) {
+		const struct elf32_phdr *phdr = &layout.phdrs[i];
+		void *ptr;
 
-	for (i = 0; i < ehdr->e_phnum; i++) {
-		phdr = &phdrs[i];
-
-		if (!mdt_phdr_valid(phdr))
+		if (!qcom_mdt_loadable(phdr))
 			continue;
 
-		offset = phdr->p_paddr - mem_reloc;
-		if (offset < 0 || offset + phdr->p_memsz > mem_size) {
-			dev_err(dev, "segment outside memory range\n");
-			ret = -EINVAL;
-			break;
-		}
-
-		if (phdr->p_filesz > phdr->p_memsz) {
-			dev_err(dev,
-				"refusing to load segment %d with p_filesz > p_memsz\n",
-				i);
-			ret = -EINVAL;
-			break;
-		}
-
-		ptr = mem_region + offset;
-
+		ptr = mem_region + (phdr->p_paddr - mem_reloc);
 		if (phdr->p_filesz && !is_split) {
-			/* Firmware is large enough to be non-split */
-			if (phdr->p_offset + phdr->p_filesz > fw->size) {
-				dev_err(dev, "file %s segment %d would be truncated\n",
-					fw_name, i);
-				ret = -EINVAL;
-				break;
-			}
-
 			memcpy(ptr, fw->data + phdr->p_offset, phdr->p_filesz);
 		} else if (phdr->p_filesz) {
-			/* Firmware not large enough, load split-out segments */
-			ret = mdt_load_split_segment(ptr, phdrs, i, fw_name, dev);
+			ret = mdt_load_split_segment(ptr, layout.phdrs, i, fw_name, dev);
 			if (ret)
-				break;
+				return ret;
 		}
 
 		if (phdr->p_memsz > phdr->p_filesz)
@@ -400,7 +298,7 @@ static int __qcom_mdt_load(struct device *dev, const struct firmware *fw,
 	if (reloc_base)
 		*reloc_base = mem_reloc;
 
-	return ret;
+	return 0;
 }
 
 /**
@@ -421,12 +319,6 @@ int qcom_mdt_load(struct device *dev, const struct firmware *fw,
 		  phys_addr_t mem_phys, size_t mem_size,
 		  phys_addr_t *reloc_base)
 {
-	int ret;
-
-	ret = qcom_mdt_pas_init(dev, fw, firmware, pas_id, mem_phys, NULL, false);
-	if (ret)
-		return ret;
-
 	return __qcom_mdt_load(dev, fw, firmware, pas_id, mem_region, mem_phys,
 			       mem_size, reloc_base, true);
 }
