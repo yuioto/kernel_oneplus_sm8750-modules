@@ -8,6 +8,7 @@
 
 #include <linux/module.h>
 #include <linux/interrupt.h>
+#include <linux/idr.h>
 #include <linux/workqueue.h>
 #include <linux/kernel.h>
 #include <linux/regmap.h>
@@ -220,9 +221,11 @@ struct bcl_device {
 	struct bcl_peripheral_data	param[BCL_TYPE_MAX];
 	const struct bcl_desc		*desc;
 	struct notifier_block		nb;
+	int				id;
 #ifdef OPLUS_FEATURE_CHG_BASIC
 	bool				support_track;
-	int				id;
+	bool				psy_registered;
+	struct proc_dir_entry		*proc_dir;
 	bool				support_dynamic_vbat;
 	struct dynamic_vbat_data	*dynamic_vbat_config;
 	int				dynamic_vbat_config_count;
@@ -232,13 +235,11 @@ struct bcl_device {
 #endif
 };
 
-static struct bcl_device *bcl_devices[MAX_PERPH_COUNT];
-static int bcl_device_ct;
+static DEFINE_IDA(bcl_ids);
 #ifdef OPLUS_FEATURE_CHG_BASIC
 static int BCL_LEVEL0_COUNT;
 static int BCL_LEVEL1_COUNT;
 static int BCL_LEVEL2_COUNT;
-struct proc_dir_entry *oplus_bcl_stat;
 
 struct timeval {
 	long tv_sec;
@@ -285,16 +286,6 @@ static void do_gettimeofday(struct timeval *tv)
 }
 #endif
 static BLOCKING_NOTIFIER_HEAD(bcl_pmic5_notifier);
-
-void bcl_pmic5_notifier_register(struct notifier_block *n)
-{
-	blocking_notifier_chain_register(&bcl_pmic5_notifier, n);
-}
-
-void bcl_pmic5_notifier_unregister(struct notifier_block *n)
-{
-	blocking_notifier_chain_unregister(&bcl_pmic5_notifier, n);
-}
 
 static int bcl_read_multi_register(struct bcl_device *bcl_perph, int16_t reg_offset,
 				unsigned int *data, size_t len)
@@ -356,7 +347,7 @@ static int bcl_write_register(struct bcl_device *bcl_perph,
 	base = bcl_perph->fg_bcl_addr;
 	ret = regmap_write(bcl_perph->regmap, (base + reg_offset), *write_buf);
 	if (ret < 0) {
-		pr_err("Error reading register:0x%04x val:0x%02x err:%d\n",
+		pr_err("Error writing register:0x%04x val:0x%02x err:%d\n",
 				base + reg_offset, data, ret);
 		return ret;
 	}
@@ -981,7 +972,7 @@ static int bcl_get_ibat_ext_range_factor(struct platform_device *pdev,
 	nvmem_cell_put(cell);
 	if (IS_ERR_OR_NULL(buf)) {
 		dev_err(&pdev->dev, "failed to read nvmem cell %s\n", name);
-		return PTR_ERR(buf);
+		return buf ? PTR_ERR(buf) : -EIO;
 	}
 
 	if (len <= 0 || len > sizeof(uint32_t)) {
@@ -1208,7 +1199,7 @@ static int bcl_get_ibat_config(struct platform_device *pdev,
 	nvmem_cell_put(cell);
 	if (IS_ERR_OR_NULL(buf)) {
 		dev_err(&pdev->dev, "failed to read nvmem cell %s\n", name);
-		return PTR_ERR(buf);
+		return buf ? PTR_ERR(buf) : -EIO;
 	}
 
 	if (len <= 0 || len > sizeof(uint32_t)) {
@@ -1348,24 +1339,28 @@ static int bcl_version_init_and_check(struct bcl_device *bcl_perph)
 	return 0;
 }
 
-static void bcl_configure_bcl_peripheral(struct bcl_device *bcl_perph)
+static void bcl_release_device(void *arg)
 {
-	bcl_write_register(bcl_perph, BCL_MONITOR_EN, BIT(7));
+	struct bcl_device *bcl_perph = arg;
+
+	if (bcl_perph->ipc_log)
+		ipc_log_context_destroy(bcl_perph->ipc_log);
+	ida_free(&bcl_ids, bcl_perph->id);
 }
 
 static void bcl_remove(struct platform_device *pdev)
 {
-	int i = 0;
-	struct bcl_device *bcl_perph =
-		(struct bcl_device *)dev_get_drvdata(&pdev->dev);
+	struct bcl_device *bcl_perph = platform_get_drvdata(pdev);
 
-	for (; i < BCL_TYPE_MAX; i++) {
-		if (!bcl_perph->param[i].tz_dev)
-			continue;
+#ifdef OPLUS_FEATURE_CHG_BASIC
+	if (bcl_perph->psy_registered) {
+		power_supply_unreg_notifier(&bcl_perph->psy_nb);
+		cancel_work_sync(&bcl_perph->vbat_check_work);
 	}
-
+	proc_remove(bcl_perph->proc_dir);
+#endif
 	if (!bcl_perph->desc->vbat_zone_enabled)
-		bcl_pmic5_notifier_unregister(&bcl_perph->nb);
+		blocking_notifier_chain_unregister(&bcl_pmic5_notifier, &bcl_perph->nb);
 }
 
 #ifdef OPLUS_FEATURE_CHG_BASIC
@@ -1515,53 +1510,44 @@ static void pmh0101_bcl_vbat_check(struct work_struct *work)
 
 static int bcl_probe(struct platform_device *pdev)
 {
-	struct bcl_device *bcl_perph = NULL;
+	struct device *dev = &pdev->dev;
+	struct bcl_device *bcl_perph;
 	char bcl_name[40];
-	int err = 0;
-#ifdef OPLUS_FEATURE_CHG_BASIC
-	struct proc_dir_entry *proc_node;
-#endif
+	int err;
 
-	if (bcl_device_ct >= MAX_PERPH_COUNT) {
-		dev_err(&pdev->dev, "Max bcl peripheral supported already.\n");
-		return -EINVAL;
-	}
-	bcl_devices[bcl_device_ct] = devm_kzalloc(&pdev->dev,
-					sizeof(*bcl_devices[0]), GFP_KERNEL);
-	if (!bcl_devices[bcl_device_ct])
+	bcl_perph = devm_kzalloc(dev, sizeof(*bcl_perph), GFP_KERNEL);
+	if (!bcl_perph)
 		return -ENOMEM;
-	bcl_perph = bcl_devices[bcl_device_ct];
-	bcl_perph->dev = &pdev->dev;
-
-#ifdef OPLUS_FEATURE_CHG_BASIC
-	bcl_perph->id = bcl_device_ct;
-#endif
-
-	bcl_perph->desc = of_device_get_match_data(&pdev->dev);
+	bcl_perph->dev = dev;
+	bcl_perph->desc = of_device_get_match_data(dev);
 	if (!bcl_perph->desc)
 		return -EINVAL;
+	bcl_perph->regmap = dev_get_regmap(dev->parent, NULL);
+	if (!bcl_perph->regmap)
+		return dev_err_probe(dev, -ENODEV, "Missing parent regmap\n");
 
-	bcl_perph->regmap = dev_get_regmap(pdev->dev.parent, NULL);
-	if (!bcl_perph->regmap) {
-		dev_err(&pdev->dev, "Couldn't get parent's regmap\n");
-		return -EINVAL;
-	}
+	bcl_perph->id = ida_alloc_max(&bcl_ids, MAX_PERPH_COUNT - 1, GFP_KERNEL);
+	if (bcl_perph->id < 0)
+		return bcl_perph->id;
+	err = devm_add_action_or_reset(dev, bcl_release_device, bcl_perph);
+	if (err)
+		return err;
 
 #ifdef OPLUS_FEATURE_CHG_BASIC
-	bcl_perph->pmic_type = get_pmic_subtype(bcl_perph); /* get pmic type depends on regmap */
+	bcl_perph->pmic_type = get_pmic_subtype(bcl_perph);
 #endif
-
-	bcl_device_ct++;
 	err = bcl_get_devicetree_data(pdev, bcl_perph);
-	if (err) {
-		bcl_device_ct--;
+	if (err)
 		return err;
-	}
 	err = bcl_version_init_and_check(bcl_perph);
-	if (err) {
-		bcl_device_ct--;
+	if (err)
 		return err;
-	}
+
+	snprintf(bcl_name, sizeof(bcl_name), "bcl_0x%04x_%d",
+		 bcl_perph->fg_bcl_addr, bcl_perph->id);
+	bcl_perph->ipc_log = ipc_log_context_create(IPC_LOGPAGES, bcl_name, 0);
+	if (!bcl_perph->ipc_log)
+		dev_warn(dev, "Unable to create IPC log for %s\n", bcl_name);
 
 	switch (bcl_perph->bcl_monitor_type) {
 	case BCL_MON_DEFAULT:
@@ -1575,41 +1561,30 @@ static int bcl_probe(struct platform_device *pdev)
 		bcl_probe_ibat(pdev, bcl_perph);
 		break;
 	default:
-		bcl_device_ct--;
 		return -EINVAL;
 	}
 
 	err = bcl_probe_lvls(pdev, bcl_perph);
-	if (err) {
-		bcl_device_ct--;
-		return dev_err_probe(&pdev->dev, err, "Failed to register BCL levels\n");
-	}
-	bcl_configure_bcl_peripheral(bcl_perph);
+	if (err)
+		return dev_err_probe(dev, err, "Failed to register BCL levels\n");
+	err = bcl_write_register(bcl_perph, BCL_MONITOR_EN, BIT(7));
+	if (err)
+		return dev_err_probe(dev, err, "Failed to enable BCL monitoring\n");
 
 	if (!bcl_perph->desc->vbat_zone_enabled) {
 		bcl_perph->nb.notifier_call = bcl_config_vph_cb;
-		bcl_pmic5_notifier_register(&bcl_perph->nb);
+		err = blocking_notifier_chain_register(&bcl_pmic5_notifier, &bcl_perph->nb);
+		if (err)
+			return err;
 	}
 
-	dev_set_drvdata(&pdev->dev, bcl_perph);
-
-	snprintf(bcl_name, sizeof(bcl_name), "bcl_0x%04x_%d",
-					bcl_perph->fg_bcl_addr,
-					bcl_device_ct - 1);
-
-	bcl_perph->ipc_log = ipc_log_context_create(IPC_LOGPAGES,
-							bcl_name, 0);
-	if (!bcl_perph->ipc_log)
-		pr_err("%s: unable to create IPC Logging for %s\n",
-					__func__, bcl_name);
-
+	platform_set_drvdata(pdev, bcl_perph);
 #ifdef OPLUS_FEATURE_CHG_BASIC
-	oplus_bcl_stat = proc_mkdir("bcl_stat", NULL);
-	if (oplus_bcl_stat)
-		proc_node = proc_create("bcl_count", 0664, oplus_bcl_stat, &proc_bcl_count);
-	else
-		dev_err(&pdev->dev, "Couldn't creat oplus bcl_stat\n");
-
+	if (bcl_perph->desc->vbat_zone_enabled) {
+		bcl_perph->proc_dir = proc_mkdir("bcl_stat", NULL);
+		if (bcl_perph->proc_dir)
+			proc_create("bcl_count", 0664, bcl_perph->proc_dir, &proc_bcl_count);
+	}
 	if (bcl_perph->support_dynamic_vbat) {
 		if (bcl_perph->pmic_type == PMIC_SUBTYPE_PMH0101) {
 			dev_err(&pdev->dev, "bcl_probe bcl_perph->pmic_type %d init work !\n", bcl_perph->pmic_type);
@@ -1623,6 +1598,8 @@ static int bcl_probe(struct platform_device *pdev)
 		err = power_supply_reg_notifier(&bcl_perph->psy_nb);
 		if (err < 0)
 			dev_err(&pdev->dev, "psy notifier register error ret:%d\n", err);
+		else
+			bcl_perph->psy_registered = true;
 	}
 #endif
 
