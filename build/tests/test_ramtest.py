@@ -157,6 +157,7 @@ class PlatformTests(unittest.TestCase):
             image.write_bytes(bytes(1024))
             lines = ["PKR110_VM release=7.3.example arch=aarch64 page=4096",
                      "PKR110_VM mounted=erofs bytes=1024 read_only=1",
+                     "PKR110_VM cgroups=hybrid shares=20480 uclamp=1 memcg_depth=3 psi=1",
                      "PKR110_VM zram=lz4 bytes=4294967296 verified_pages=32",
                      "PKR110_VM Android init libraries resolved",
                      "PKR110_VM Android shell uid=65534", "PKR110_VM_PASS"]

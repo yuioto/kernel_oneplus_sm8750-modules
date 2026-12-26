@@ -92,6 +92,74 @@ static void check_virt(void)
 	close(fd);
 }
 
+static void expect_value(const char *path, const char *expected)
+{
+	char value[80];
+	FILE *fp = fopen(path, "r");
+
+	if (!fp || fscanf(fp, "%79s", value) != 1)
+		fail(path);
+	fclose(fp);
+	if (strcmp(value, expected)) {
+		fprintf(stderr, "%s: got %s, expected %s\n", path, value, expected);
+		errno = EINVAL;
+		fail(path);
+	}
+}
+
+static void check_cgroups(void)
+{
+	const unsigned long flags = MS_NOSUID | MS_NODEV | MS_NOEXEC;
+
+	/* Mirror libprocessgroup's hybrid mounts in the empty virt guest. */
+	if (mkdir("/dev/cpuctl", 0755) || mkdir("/dev/cpuset", 0755) ||
+	    mkdir("/dev/blkio", 0755))
+		fail("cgroup mount points");
+	mount_fs("none", "/dev/blkio", "cgroup", flags, "blkio");
+	mount_fs("none", "/dev/cpuctl", "cgroup", flags, "cpu");
+	mount_fs("none", "/dev/cpuset", "cgroup", flags, "cpuset,noprefix,cpuset_v2_mode");
+	mount_fs("none", "/sys/fs/cgroup", "cgroup2", flags, "memory_recursiveprot");
+	if (mkdir("/dev/cpuctl/top-app", 0755) || mkdir("/dev/cpuset/background", 0755))
+		fail("task groups");
+	write_setting("/dev/cpuctl/top-app/cpu.shares", "20480");
+	expect_value("/dev/cpuctl/top-app/cpu.shares", "20480");
+	write_setting("/dev/cpuctl/top-app/cpu.uclamp.min", "1");
+	expect_value("/dev/cpuctl/top-app/cpu.uclamp.min", "1.00");
+	write_setting("/dev/cpuctl/top-app/cpu.uclamp.latency_sensitive", "1");
+	expect_value("/dev/cpuctl/top-app/cpu.uclamp.latency_sensitive", "1");
+	write_setting("/dev/cpuset/background/cpus", "0");
+	write_setting("/dev/cpuset/background/mems", "0");
+	expect_value("/dev/cpuset/background/cpus", "0");
+	/* GKI disables per-cgroup pressure. Android lmkd uses the global files. */
+	expect_value("/proc/pressure/memory", "some");
+	expect_value("/proc/pressure/io", "some");
+	expect_value("/proc/pressure/cpu", "some");
+
+	if (chdir("/sys/fs/cgroup"))
+		fail("cgroup2");
+	write_setting("cgroup.subtree_control", "+memory");
+	if (mkdir("apps", 0755) || mkdir("apps/uid_10000", 0755) ||
+	    mkdir("apps/uid_10000/pid_100", 0755))
+		fail("app memory groups");
+	/* Root-only activation cannot expose memory controls at the PID. */
+	if (!access("apps/uid_10000/pid_100/memory.current", F_OK) || errno != ENOENT)
+		fail("unexpected memory controller before activation");
+	write_setting("apps/cgroup.subtree_control", "+memory");
+	write_setting("apps/uid_10000/cgroup.subtree_control", "+memory");
+	if (chdir("apps/uid_10000/pid_100"))
+		fail("app process group");
+	expect_value("memory.current", "0");
+	expect_value("memory.events", "low");
+	expect_value("memory.max", "max");
+	expect_value("memory.swap.max", "max");
+	expect_value("cgroup.freeze", "0");
+	write_setting("memory.low", "4096");
+	expect_value("memory.low", "4096");
+	if (chdir("/"))
+		fail("return to initramfs");
+	puts("PKR110_VM cgroups=hybrid shares=20480 uclamp=1 memcg_depth=3 psi=1");
+}
+
 static void check_zram(void)
 {
 	static const unsigned long flags = MS_REMOUNT | MS_NOSUID | MS_NODEV | MS_NOEXEC;
@@ -396,6 +464,7 @@ int main(void)
 	mount_fs("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, "");
 	mount_fs("sysfs", "/sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NOEXEC | MS_NODEV, "");
 	check_virt();
+	check_cgroups();
 	mount_fs("binder", "/dev/binderfs", "binder", MS_NOSUID | MS_NOEXEC, "");
 	check_binder();
 	load_driver("/virtio_pci_legacy_dev.ko");

@@ -67,6 +67,7 @@ def run_guest(dist, ramdisk, image):
     release = (dist / "kernel.release").read_text().strip()
     expected = {RESULT, f"PKR110_VM release={release} arch=aarch64 page=4096",
                 "PKR110_VM Android init libraries resolved", "PKR110_VM Android shell uid=65534",
+                "PKR110_VM cgroups=hybrid shares=20480 uclamp=1 memcg_depth=3 psi=1",
                 "PKR110_VM zram=lz4 bytes=4294967296 verified_pages=32",
                 *(f"PKR110_VM binder={name} protocol=8" for name in BINDERS),
                 *(f"PKR110_VM ipc={name} rounds=32" for name in BINDERS)}
