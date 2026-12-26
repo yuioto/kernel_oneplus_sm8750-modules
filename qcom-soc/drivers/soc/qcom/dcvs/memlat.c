@@ -2136,10 +2136,10 @@ static int memlat_mon_probe(struct platform_device *pdev)
 
 	if (mon->is_compute)
 		ret = kobject_init_and_add(&mon->kobj, &compute_mon_ktype,
-					memlat_grp->dcvs_kobj, dev_name(dev));
+					memlat_grp->dcvs_kobj, "%s", dev_name(dev));
 	else
 		ret = kobject_init_and_add(&mon->kobj, &memlat_mon_ktype,
-					memlat_grp->dcvs_kobj, dev_name(dev));
+					memlat_grp->dcvs_kobj, "%s", dev_name(dev));
 	if (ret < 0) {
 		dev_err(dev, "failed to init memlat mon kobj: %d\n", ret);
 		kobject_put(&mon->kobj);

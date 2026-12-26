@@ -2261,7 +2261,7 @@ static int qcom_bwmon_driver_probe(struct platform_device *pdev)
 		goto err_sysfs;
 	}
 	ret = kobject_init_and_add(&node->kobj, &bwmon_ktype, dcvs_kobj,
-					dev_name(dev));
+					"%s", dev_name(dev));
 	if (ret < 0) {
 		dev_err(dev, "failed to init bwmon kobj: %d\n", ret);
 		kobject_put(&node->kobj);

@@ -744,7 +744,7 @@ static int qcom_dcvs_hw_probe(struct platform_device *pdev)
 	}
 
 	ret = kobject_init_and_add(&hw->kobj, &dcvs_hw_ktype,
-			&dcvs_data->kobj, dcvs_hw_names[hw_type]);
+			&dcvs_data->kobj, "%s", dcvs_hw_names[hw_type]);
 	if (ret < 0) {
 		dev_err(dev, "failed to init dcvs hw kobj: %d\n", ret);
 		kobject_put(&hw->kobj);

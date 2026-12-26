@@ -915,7 +915,7 @@ int qcom_wdt_register(struct platform_device *pdev,
 	platform_set_drvdata(pdev, wdog_dd);
 	cpumask_clear(&wdog_dd->alive_mask);
 	wdog_dd->watchdog_task = kthread_create(qcom_wdt_kthread, wdog_dd,
-						wdog_dd_name);
+						"%s", wdog_dd_name);
 	if (IS_ERR(wdog_dd->watchdog_task)) {
 		ret = PTR_ERR(wdog_dd->watchdog_task);
 		goto err;
