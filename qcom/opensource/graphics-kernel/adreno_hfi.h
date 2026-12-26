@@ -1379,7 +1379,7 @@ static inline u32 hfi_get_gmu_va_alignment(u32 align)
 {
 	u32 va_align = FIELD_GET(GENMASK(7, 0), align);
 
-	return (va_align > ilog2(SZ_4K)) ? (1 << va_align) : SZ_4K;
+	return (va_align > ilog2(SZ_4K)) ? (1U << va_align) : SZ_4K;
 }
 
 /**
@@ -1395,7 +1395,7 @@ static inline u32 hfi_get_gmu_sz_alignment(u32 align)
 {
 	u32 sz_align = FIELD_GET(GENMASK(15, 8), align);
 
-	return (sz_align > ilog2(SZ_4K)) ? (1 << sz_align) : SZ_4K;
+	return (sz_align > ilog2(SZ_4K)) ? (1U << sz_align) : SZ_4K;
 }
 
 /**

@@ -28,7 +28,7 @@
 #include "kgsl_trace.h"
 #include "kgsl_util.h"
 
-static struct gmu_vma_entry gen7_gmu_vma[] = {
+static const struct gmu_vma_entry gen7_gmu_vma[] = {
 	[GMU_ITCM] = {
 			.start = 0x00000000,
 			.size = SZ_16K,
@@ -1043,181 +1043,16 @@ void gen7_gmu_register_config(struct adreno_device *adreno_dev)
 			FIELD_PREP(GENMASK(15, 8), 0x13));
 }
 
-static struct gmu_vma_node *find_va(struct gmu_vma_entry *vma, u32 addr, u32 size)
-{
-	struct rb_node *node = vma->vma_root.rb_node;
-
-	while (node != NULL) {
-		struct gmu_vma_node *data = rb_entry(node, struct gmu_vma_node, node);
-
-		if (addr + size <= data->va)
-			node = node->rb_left;
-		else if (addr >= data->va + data->size)
-			node = node->rb_right;
-		else
-			return data;
-	}
-	return NULL;
-}
-
-/* Return true if VMA supports dynamic allocations */
-static bool vma_is_dynamic(int vma_id)
-{
-	/* Dynamic allocations are done in the GMU_NONCACHED_KERNEL space */
-	return vma_id == GMU_NONCACHED_KERNEL;
-}
-
-static int insert_va(struct gmu_vma_entry *vma, u32 addr, u32 size)
-{
-	struct rb_node **node, *parent = NULL;
-	struct gmu_vma_node *new = kzalloc(sizeof(*new), GFP_NOWAIT);
-
-	if (new == NULL)
-		return -ENOMEM;
-
-	new->va = addr;
-	new->size = size;
-
-	node = &vma->vma_root.rb_node;
-	while (*node != NULL) {
-		struct gmu_vma_node *this;
-
-		parent = *node;
-		this = rb_entry(parent, struct gmu_vma_node, node);
-
-		if (addr + size <= this->va)
-			node = &parent->rb_left;
-		else if (addr >= this->va + this->size)
-			node = &parent->rb_right;
-		else {
-			kfree(new);
-			return -EEXIST;
-		}
-	}
-
-	/* Add new node and rebalance tree */
-	rb_link_node(&new->node, parent, node);
-	rb_insert_color(&new->node, &vma->vma_root);
-
-	return 0;
-}
-
-static u32 find_unmapped_va(struct gmu_vma_entry *vma, u32 size, u32 va_align)
-{
-	struct rb_node *node = rb_first(&vma->vma_root);
-	u32 cur = vma->start;
-	bool found = false;
-
-	cur = ALIGN(cur, va_align);
-
-	while (node) {
-		struct gmu_vma_node *data = rb_entry(node, struct gmu_vma_node, node);
-
-		if (cur + size <= data->va) {
-			found = true;
-			break;
-		}
-
-		cur = ALIGN(data->va + data->size, va_align);
-		node = rb_next(node);
-	}
-
-	/* Do we have space after the last node? */
-	if (!found && (cur + size <= vma->start + vma->size))
-		found = true;
-	return found ? cur : 0;
-}
-
-static int _map_gmu_dynamic(struct gen7_gmu_device *gmu,
-	struct kgsl_memdesc *md,
-	u32 addr, u32 vma_id, int attrs, u32 align)
+static int _map_gmu(struct gen7_gmu_device *gmu, struct kgsl_memdesc *md,
+		u32 addr, u32 vma_id, int attrs, u32 align)
 {
 	struct kgsl_device *device = KGSL_DEVICE(gen7_gmu_to_adreno(gmu));
-	struct device *gmu_pdev_dev = GMU_PDEV_DEV(device);
-	struct gmu_vma_entry *vma = &gmu->vma[vma_id];
-	struct gmu_vma_node *vma_node = NULL;
-	int ret;
-	u32 size = ALIGN(md->size, hfi_get_gmu_sz_alignment(align));
 
-	spin_lock(&vma->lock);
-	if (!addr) {
-		/*
-		 * We will end up with a hole (GMU VA range not backed by physical mapping) if
-		 * the aligned size is greater than the size of the physical mapping
-		 */
-		addr = find_unmapped_va(vma, size, hfi_get_gmu_va_alignment(align));
-		if (addr == 0) {
-			spin_unlock(&vma->lock);
-			dev_err(gmu_pdev_dev,
-				"Insufficient VA space size: %x\n", size);
-			return -ENOMEM;
-		}
-	}
+	if (vma_id >= gmu->num_vmas)
+		return -EINVAL;
 
-	ret = insert_va(vma, addr, size);
-	spin_unlock(&vma->lock);
-	if (ret < 0) {
-		dev_err(gmu_pdev_dev,
-			"Could not insert va: %x size %x\n", addr, size);
-		return ret;
-	}
-
-	ret = gmu_core_map_memdesc(device->gmu_core.domain, md, addr, attrs);
-	if (!ret) {
-		md->gmuaddr = addr;
-		return 0;
-	}
-
-	/* Failed to map to GMU */
-	dev_err(gmu_pdev_dev,
-		"Unable to map GMU kernel block: addr:0x%08x size:0x%llx :%d\n",
-		addr, md->size, ret);
-
-	spin_lock(&vma->lock);
-	vma_node = find_va(vma, md->gmuaddr, size);
-	if (vma_node)
-		rb_erase(&vma_node->node, &vma->vma_root);
-	spin_unlock(&vma->lock);
-	kfree(vma_node);
-
-	return ret;
-}
-
-static int _map_gmu_static(struct gen7_gmu_device *gmu,
-	struct kgsl_memdesc *md,
-	u32 addr, u32 vma_id, int attrs, u32 align)
-{
-	struct kgsl_device *device = KGSL_DEVICE(gen7_gmu_to_adreno(gmu));
-	struct gmu_vma_entry *vma = &gmu->vma[vma_id];
-	int ret;
-	u32 size = ALIGN(md->size, hfi_get_gmu_sz_alignment(align));
-
-	if (!addr)
-		addr = ALIGN(vma->next_va, hfi_get_gmu_va_alignment(align));
-
-	ret = gmu_core_map_memdesc(device->gmu_core.domain, md, addr, attrs);
-	if (ret) {
-		dev_err(GMU_PDEV_DEV(device),
-			"Unable to map GMU kernel block: addr:0x%08x size:0x%llx :%d\n",
-			addr, md->size, ret);
-		return ret;
-	}
-	md->gmuaddr = addr;
-	/*
-	 * We will end up with a hole (GMU VA range not backed by physical mapping) if the aligned
-	 * size is greater than the size of the physical mapping
-	 */
-	vma->next_va = md->gmuaddr + size;
-	return 0;
-}
-
-static int _map_gmu(struct gen7_gmu_device *gmu,
-	struct kgsl_memdesc *md,
-	u32 addr, u32 vma_id, int attrs, u32 align)
-{
-	return vma_is_dynamic(vma_id) ?
-			_map_gmu_dynamic(gmu, md, addr, vma_id, attrs, align) :
-			_map_gmu_static(gmu, md, addr, vma_id, attrs, align);
+	return gmu_core_map_range(device, &gmu->vma[vma_id], md, addr, attrs, align,
+				  vma_id == GMU_NONCACHED_KERNEL);
 }
 
 int gen7_gmu_import_buffer(struct gen7_gmu_device *gmu, u32 vma_id,
@@ -1310,30 +1145,16 @@ int gen7_alloc_gmu_kernel_block(struct gen7_gmu_device *gmu,
 
 void gen7_free_gmu_block(struct gen7_gmu_device *gmu, struct kgsl_memdesc *md)
 {
-	int vma_id = find_vma_block(gmu, md->gmuaddr, md->size);
-	struct gmu_vma_entry *vma;
-	struct gmu_vma_node *vma_node;
 	struct kgsl_device *device = KGSL_DEVICE(gen7_gmu_to_adreno(gmu));
+	int id = find_vma_block(gmu, md->gmuaddr, md->size);
 
-	if ((vma_id < 0) || !vma_is_dynamic(vma_id))
+	if (id != GMU_NONCACHED_KERNEL)
 		return;
 
-	vma = &gmu->vma[vma_id];
+	/* Only fully unmapped ranges may be reused. */
+	if (iommu_unmap(device->gmu_core.domain, md->gmuaddr, md->size) == md->size)
+		gmu_core_release_va(&gmu->vma[id], md->gmuaddr);
 
-	/*
-	 * Do not remove the vma node if we failed to unmap the entire buffer. This is because the
-	 * iommu driver considers remapping an already mapped iova as fatal.
-	 */
-	if (md->size != iommu_unmap(device->gmu_core.domain, md->gmuaddr, md->size))
-		goto free;
-
-	spin_lock(&vma->lock);
-	vma_node = find_va(vma, md->gmuaddr, md->size);
-	if (vma_node)
-		rb_erase(&vma_node->node, &vma->vma_root);
-	spin_unlock(&vma->lock);
-	kfree(vma_node);
-free:
 	kgsl_sharedmem_free(md);
 }
 
@@ -2345,6 +2166,8 @@ static void gen7_free_gmu_globals(struct gen7_gmu_device *gmu)
 		device->gmu_core.domain = NULL;
 	}
 
+	gmu_core_free_vmas(gmu->vma, gmu->num_vmas);
+	gmu->num_vmas = 0;
 	gmu->global_entries = 0;
 }
 
@@ -2595,11 +2418,15 @@ int gen7_gmu_probe(struct kgsl_device *device,
 	if (ret)
 		goto error;
 
-	gmu->vma = gen7_gmu_vma;
+	gmu->vma = devm_kmemdup(dev, gen7_gmu_vma, sizeof(gen7_gmu_vma), GFP_KERNEL);
+	if (!gmu->vma) {
+		ret = -ENOMEM;
+		goto error;
+	}
 	gmu->num_vmas = ARRAY_SIZE(gen7_gmu_vma);
 
 	for (i = 0; i < gmu->num_vmas; i++) {
-		struct gmu_vma_entry *vma = &gen7_gmu_vma[i];
+		struct gmu_vma_entry *vma = &gmu->vma[i];
 
 		vma->vma_root = RB_ROOT;
 		spin_lock_init(&vma->lock);

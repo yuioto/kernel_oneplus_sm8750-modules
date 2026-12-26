@@ -10,6 +10,7 @@
 #include <linux/iopoll.h>
 
 #include "adreno.h"
+#include "adreno_hfi.h"
 #include "adreno_trace.h"
 #include "kgsl_device.h"
 #include "kgsl_gmu_core.h"
@@ -192,7 +193,12 @@ int gmu_core_map_memdesc(struct iommu_domain *domain, struct kgsl_memdesc *memde
 {
 	ssize_t mapped;
 
+	if (!memdesc->size)
+		return -EINVAL;
+
 	if (!memdesc->pages) {
+		if (!memdesc->sgt || !memdesc->sgt->sgl || !memdesc->sgt->nents)
+			return -EINVAL;
 		mapped = kgsl_mmu_map_sg(domain, gmuaddr, memdesc->sgt->sgl,
 			memdesc->sgt->nents, attrs);
 	} else {
@@ -209,10 +215,152 @@ int gmu_core_map_memdesc(struct iommu_domain *domain, struct kgsl_memdesc *memde
 		sg_free_table(&sgt);
 	}
 
+	if (mapped < 0)
+		return mapped;
 	if (!mapped)
-		mapped = -ENOMEM;
+		return -ENOMEM;
+	if (mapped != memdesc->size) {
+		iommu_unmap(domain, gmuaddr, mapped);
+		return -EIO;
+	}
+	return 0;
+}
 
-	return (mapped < 0) ? mapped : 0;
+static int gmu_insert_va(struct gmu_vma_entry *vma, struct gmu_vma_node *new)
+{
+	struct rb_node **link = &vma->vma_root.rb_node, *parent = NULL;
+
+	while (*link) {
+		struct gmu_vma_node *cur = rb_entry(*link, struct gmu_vma_node, node);
+
+		parent = *link;
+		if ((u64)new->va + new->size <= cur->va)
+			link = &parent->rb_left;
+		else if (new->va >= (u64)cur->va + cur->size)
+			link = &parent->rb_right;
+		else
+			return -EEXIST;
+	}
+	rb_link_node(&new->node, parent, link);
+	rb_insert_color(&new->node, &vma->vma_root);
+	return 0;
+}
+
+static u64 gmu_find_gap(struct gmu_vma_entry *vma, u32 size, u32 align)
+{
+	struct rb_node *node;
+	u64 addr = ALIGN((u64)vma->start, align);
+
+	for (node = rb_first(&vma->vma_root); node; node = rb_next(node)) {
+		struct gmu_vma_node *cur = rb_entry(node, struct gmu_vma_node, node);
+
+		if (addr + size <= cur->va)
+			break;
+		if (addr < (u64)cur->va + cur->size)
+			addr = ALIGN((u64)cur->va + cur->size, align);
+	}
+	return addr;
+}
+
+int gmu_core_map_range(struct kgsl_device *device, struct gmu_vma_entry *vma,
+		struct kgsl_memdesc *md, u32 addr, int attrs, u32 align, bool dynamic)
+{
+	struct gmu_vma_node *node = NULL;
+	u64 end = (u64)vma->start + vma->size;
+	u64 start = addr, size;
+	u32 va_align;
+	int ret;
+
+	if (!md->size || md->size > vma->size || (align & 0xff) >= 32 ||
+	    ((align >> 8) & 0xff) >= 32)
+		return -EINVAL;
+
+	va_align = hfi_get_gmu_va_alignment(align);
+	size = ALIGN((u64)md->size, hfi_get_gmu_sz_alignment(align));
+	if (size > vma->size || !IS_ALIGNED(addr, va_align))
+		return -EINVAL;
+
+	if (dynamic) {
+		node = kzalloc(sizeof(*node), GFP_KERNEL);
+		if (!node)
+			return -ENOMEM;
+		spin_lock(&vma->lock);
+		if (!start)
+			start = gmu_find_gap(vma, size, va_align);
+	} else if (!start) {
+		/* Static mappings are serialized by the firmware loader. */
+		start = ALIGN((u64)vma->next_va, va_align);
+	}
+
+	if (start < vma->start || start + size > end) {
+		ret = -ENOMEM;
+		goto failed;
+	}
+	if (node) {
+		node->va = start;
+		node->size = size;
+		ret = gmu_insert_va(vma, node);
+		if (ret)
+			goto failed;
+		spin_unlock(&vma->lock);
+	}
+
+	ret = gmu_core_map_memdesc(device->gmu_core.domain, md, start, attrs);
+	if (ret) {
+		if (node) {
+			spin_lock(&vma->lock);
+			rb_erase(&node->node, &vma->vma_root);
+		}
+		goto failed;
+	}
+
+	md->gmuaddr = start;
+	if (!dynamic)
+		vma->next_va = max_t(u64, vma->next_va, start + size);
+	return 0;
+
+failed:
+	if (node) {
+		spin_unlock(&vma->lock);
+		kfree(node);
+	}
+	return ret;
+}
+
+void gmu_core_release_va(struct gmu_vma_entry *vma, u32 addr)
+{
+	struct rb_node *node;
+
+	spin_lock(&vma->lock);
+	node = vma->vma_root.rb_node;
+	while (node) {
+		struct gmu_vma_node *cur = rb_entry(node, struct gmu_vma_node, node);
+
+		if (addr < cur->va)
+			node = node->rb_left;
+		else if (addr > cur->va)
+			node = node->rb_right;
+		else {
+			rb_erase(node, &vma->vma_root);
+			spin_unlock(&vma->lock);
+			kfree(cur);
+			return;
+		}
+	}
+	spin_unlock(&vma->lock);
+}
+
+void gmu_core_free_vmas(struct gmu_vma_entry *vmas, u32 count)
+{
+	u32 i;
+
+	for (i = 0; i < count; i++) {
+		struct gmu_vma_node *cur, *tmp;
+
+		rbtree_postorder_for_each_entry_safe(cur, tmp, &vmas[i].vma_root, node)
+			kfree(cur);
+		vmas[i].vma_root = RB_ROOT;
+	}
 }
 
 static int gmu_core_iommu_fault_handler(struct iommu_domain *domain,

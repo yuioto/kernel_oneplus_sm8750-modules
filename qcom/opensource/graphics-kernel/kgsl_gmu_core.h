@@ -539,6 +539,11 @@ struct gmu_mem_type_desc {
 int gmu_core_map_memdesc(struct iommu_domain *domain, struct kgsl_memdesc *memdesc,
 		u64 gmuaddr, int attrs);
 
+int gmu_core_map_range(struct kgsl_device *device, struct gmu_vma_entry *vma,
+		struct kgsl_memdesc *md, u32 addr, int attrs, u32 align, bool dynamic);
+void gmu_core_release_va(struct gmu_vma_entry *vma, u32 addr);
+void gmu_core_free_vmas(struct gmu_vma_entry *vmas, u32 count);
+
 /**
  * gmu_core_iommu_init - Set up GMU IOMMU and shared memory with GMU
  * @device: Pointer to KGSL device
