@@ -230,25 +230,25 @@ static int glink_spss_advertise_cfg(struct device *dev,
 		return -EINVAL;
 	}
 
-	if (of_address_to_resource(np, addr_idx, &addr_r))
-		return -ENOMEM;
-	spss_addr = ioremap(addr_r.start, resource_size(&addr_r));
-	if (IS_ERR_OR_NULL(spss_addr)) {
-		dev_err(dev, "failed to map spss addr resource\n");
-		return -ENOMEM;
-	}
+	if (of_address_to_resource(np, addr_idx, &addr_r) ||
+	    of_address_to_resource(np, size_idx, &size_r) ||
+	    resource_size(&addr_r) < sizeof(*spss_addr) ||
+	    resource_size(&size_r) < sizeof(*spss_size) ||
+	    !IS_ALIGNED(addr_r.start, sizeof(*spss_addr)) ||
+	    !IS_ALIGNED(size_r.start, sizeof(*spss_size)))
+		return -EINVAL;
 
-	if (of_address_to_resource(np, size_idx, &size_r)) {
+	spss_addr = ioremap(addr_r.start, sizeof(*spss_addr));
+	if (!spss_addr)
+		return -ENOMEM;
+
+	spss_size = ioremap(size_r.start, sizeof(*spss_size));
+	if (!spss_size) {
 		iounmap(spss_addr);
 		return -ENOMEM;
 	}
-	spss_size = ioremap(size_r.start, resource_size(&size_r));
-	if (IS_ERR_OR_NULL(spss_size)) {
-		iounmap(spss_addr);
-		dev_err(dev, "failed to map spss size resource\n");
-		return -ENOMEM;
-	}
 
+	wmb();
 	writeq_relaxed(addr, spss_addr);
 	writel_relaxed(size, spss_size);
 	iounmap(spss_addr);
@@ -282,8 +282,10 @@ struct qcom_glink_spss *qcom_glink_spss_register(struct device *parent,
 	dev->parent = parent;
 	dev->of_node = node;
 	dev->release = qcom_glink_spss_release;
-	dev_set_name(dev, "%s:%pOFn", dev_name(parent->parent), node);
-	ret = device_register(dev);
+	device_initialize(dev);
+	ret = dev_set_name(dev, "%s:%pOFn", dev_name(parent->parent), node);
+	if (!ret)
+		ret = device_add(dev);
 	if (ret) {
 		pr_err("failed to register glink edge\n");
 		put_device(dev);
@@ -331,6 +333,10 @@ struct qcom_glink_spss *qcom_glink_spss_register(struct device *parent,
 
 	scnprintf(spss->irqname, 32, "glink-native-%u", remote_pid);
 	spss->irq = of_irq_get(spss->dev.of_node, 0);
+	if (spss->irq <= 0) {
+		ret = spss->irq ?: -EINVAL;
+		goto err_put_dev;
+	}
 	ret = devm_request_irq(&spss->dev, spss->irq, qcom_glink_spss_intr,
 			       IRQF_NO_SUSPEND | IRQF_NO_AUTOEN,
 			       spss->irqname, spss);
@@ -394,8 +400,10 @@ struct qcom_glink_spss *qcom_glink_spss_register(struct device *parent,
 	enable_irq(spss->irq);
 
 	ret = qcom_glink_native_start(glink);
-	if (ret)
-		goto err_free_mbox;
+	if (ret) {
+		qcom_glink_spss_unregister(spss);
+		return ERR_PTR(ret);
+	}
 
 	return spss;
 
@@ -403,7 +411,7 @@ err_free_mbox:
 	mbox_free_channel(spss->mbox_chan);
 
 err_put_dev:
-	put_device(dev);
+	device_unregister(dev);
 
 	return ERR_PTR(ret);
 }

@@ -280,8 +280,10 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 	dev->parent = parent;
 	dev->of_node = node;
 	dev->release = qcom_glink_smem_release;
-	dev_set_name(dev, "%s:%pOFn", dev_name(parent->parent), node);
-	ret = device_register(dev);
+	device_initialize(dev);
+	ret = dev_set_name(dev, "%s:%pOFn", dev_name(parent->parent), node);
+	if (!ret)
+		ret = device_add(dev);
 	if (ret) {
 		pr_err("failed to register glink edge\n");
 		put_device(dev);
@@ -347,6 +349,10 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 
 	scnprintf(smem->irqname, 32, "glink-native-%u", remote_pid);
 	smem->irq = of_irq_get(smem->dev.of_node, 0);
+	if (smem->irq <= 0) {
+		ret = smem->irq ?: -EINVAL;
+		goto err_put_dev;
+	}
 	ret = devm_request_irq(&smem->dev, smem->irq, qcom_glink_smem_intr,
 			       IRQF_NO_SUSPEND | IRQF_NO_AUTOEN,
 			       smem->irqname, smem);

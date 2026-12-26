@@ -147,10 +147,14 @@ static void read_sp2cl_debug_registers(struct qcom_spss *spss)
 static int glink_spss_subdev_start(struct rproc_subdev *subdev)
 {
 	struct qcom_rproc_glink_spss *glink = to_glink_subdev(subdev);
+	struct qcom_glink_spss *edge;
 
-	glink->edge = qcom_glink_spss_register(glink->dev, glink->node);
+	edge = qcom_glink_spss_register(glink->dev, glink->node);
+	if (IS_ERR_OR_NULL(edge))
+		return edge ? PTR_ERR(edge) : -ENODEV;
 
-	return PTR_ERR_OR_ZERO(glink->edge);
+	glink->edge = edge;
+	return 0;
 }
 
 static void glink_spss_subdev_stop(struct rproc_subdev *subdev, bool crashed)
@@ -211,6 +215,8 @@ static void qcom_remove_glink_spss_subdev(struct rproc *rproc,
 		return;
 
 	rproc_remove_subdev(rproc, &glink->subdev);
+	if (glink->edge)
+		glink_spss_subdev_stop(&glink->subdev, false);
 	kfree_const(glink->ssr_name);
 	glink->ssr_name = NULL;
 	of_node_put(glink->node);
