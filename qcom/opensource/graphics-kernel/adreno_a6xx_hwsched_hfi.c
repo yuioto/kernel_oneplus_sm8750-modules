@@ -424,19 +424,8 @@ static void a6xx_hwsched_process_msgq(struct adreno_device *adreno_dev)
 static void process_log_block(struct adreno_device *adreno_dev, void *data)
 {
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
-	struct hfi_log_block *cmd = data;
-	u32 *log_event = gmu->gmu_log->hostptr;
-	u32 start, end;
 
-	start = cmd->start_index;
-	end = cmd->stop_index;
-
-	log_event += start * 4;
-	while (start != end) {
-		trace_gmu_event(log_event);
-		log_event += 4;
-		start++;
-	}
+	adreno_hwsched_log_block(gmu->gmu_log, data);
 }
 
 static void a6xx_hwsched_process_dbgq(struct adreno_device *adreno_dev, bool limited)

@@ -219,7 +219,8 @@ static void log_syncobj(struct gen8_gmu_device *gmu, struct adreno_context *draw
 		struct hfi_submit_syncobj *cmd, u32 syncobj_read_idx)
 {
 	struct kgsl_device *device = KGSL_DEVICE(gen8_gmu_to_adreno(gmu));
-	struct gmu_context_queue_header *hdr = drawctxt->gmu_context_queue.hostptr;
+	u32 capacity = (drawctxt->gmu_context_queue.size -
+			sizeof(struct gmu_context_queue_header)) / sizeof(u32);
 	struct hfi_syncobj syncobj;
 	char str[128];
 	u32 i = 0;
@@ -231,7 +232,7 @@ static void log_syncobj(struct gen8_gmu_device *gmu, struct adreno_context *draw
 
 		_get_syncobj_string(str, sizeof(str), &syncobj, i);
 		dev_err(GMU_PDEV_DEV(device), "%s\n", str);
-		syncobj_read_idx = (syncobj_read_idx + (sizeof(syncobj) >> 2)) % hdr->queue_size;
+		syncobj_read_idx = (syncobj_read_idx + (sizeof(syncobj) >> 2)) % capacity;
 	}
 }
 
@@ -241,9 +242,8 @@ static void find_timeout_syncobj(struct adreno_device *adreno_dev, u32 ctxt_id, 
 	struct kgsl_context *context = NULL;
 	struct adreno_context *drawctxt;
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	struct gmu_context_queue_header *hdr;
 	struct hfi_submit_syncobj cmd;
-	u32 *queue, i;
+	u32 offset;
 	int ret;
 
 	/* We want to get the context even if it is detached */
@@ -257,29 +257,13 @@ static void find_timeout_syncobj(struct adreno_device *adreno_dev, u32 ctxt_id, 
 
 	drawctxt = ADRENO_CONTEXT(context);
 
-	hdr = drawctxt->gmu_context_queue.hostptr;
-	queue = (u32 *)(drawctxt->gmu_context_queue.hostptr + sizeof(*hdr));
-
-	for (i = hdr->read_index; i != hdr->write_index;) {
-		if (MSG_HDR_GET_ID(queue[i]) != H2F_MSG_ISSUE_SYNCOBJ) {
-			i = (i + MSG_HDR_GET_SIZE(queue[i])) % hdr->queue_size;
-			continue;
-		}
-
-		if (adreno_gmu_context_queue_read(drawctxt, (u32 *) &cmd, i, sizeof(cmd) >> 2))
-			break;
-
-		if (cmd.timestamp == ts) {
-			log_syncobj(gmu, drawctxt, &cmd,
-				(i + (sizeof(cmd) >> 2)) % hdr->queue_size);
-			break;
-		}
-		i = (i + MSG_HDR_GET_SIZE(queue[i])) % hdr->queue_size;
-	}
-
-	if (i == hdr->write_index)
-		dev_err(GMU_PDEV_DEV(device), "Couldn't find unsignaled syncobj ctx:%d ts:%d\n",
-			ctxt_id, ts);
+	ret = adreno_gmu_find_syncobj(drawctxt, ts, sizeof(struct hfi_syncobj) / sizeof(u32),
+				      &cmd, &offset);
+	if (!ret)
+		log_syncobj(gmu, drawctxt, &cmd, offset);
+	else
+		dev_err(GMU_PDEV_DEV(device), "Unable to locate syncobj ctx:%u ts:%u: %d\n",
+			ctxt_id, ts, ret);
 
 	kgsl_context_put(context);
 }
@@ -1099,19 +1083,8 @@ void gen8_hwsched_process_msgq(struct adreno_device *adreno_dev)
 static void process_log_block(struct adreno_device *adreno_dev, void *data)
 {
 	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
-	struct hfi_log_block *cmd = data;
-	u32 *log_event = gmu->gmu_log->hostptr;
-	u32 start, end;
 
-	start = cmd->start_index;
-	end = cmd->stop_index;
-
-	log_event += start * 4;
-	while (start != end) {
-		trace_gmu_event(log_event);
-		log_event += 4;
-		start++;
-	}
+	adreno_hwsched_log_block(gmu->gmu_log, data);
 }
 
 static void gen8_hwsched_process_dbgq(struct adreno_device *adreno_dev, bool limited)
@@ -2083,7 +2056,7 @@ int gen8_hwsched_boot_gpu(struct adreno_device *adreno_dev)
 		return gen8_hwsched_coldboot_gpu(adreno_dev);
 }
 
-int gen8_hwsched_warmboot_init_gmu(struct adreno_device *adreno_dev)
+static int gen8_hwsched_warmboot_init_gmu(struct adreno_device *adreno_dev)
 {
 	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
 	struct pending_cmd ack = {0};

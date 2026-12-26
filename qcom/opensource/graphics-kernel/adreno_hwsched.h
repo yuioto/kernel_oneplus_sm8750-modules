@@ -266,6 +266,10 @@ int adreno_hwsched_poll_msg_queue_write_index(struct kgsl_memdesc *hfi_mem);
 void adreno_hwsched_remove_hw_fence_entry(struct adreno_device *adreno_dev,
 	struct adreno_hw_fence_entry *entry);
 
+int adreno_gmu_find_syncobj(struct adreno_context *drawctxt, u32 ts, u32 obj_words,
+		struct hfi_submit_syncobj *cmd, u32 *offset);
+void adreno_hwsched_log_block(struct kgsl_memdesc *md, const struct hfi_log_block *cmd);
+
 /**
  * adreno_gmu_context_queue_read - Read data from context queue
  * @drawctxt: Pointer to the adreno draw context

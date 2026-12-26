@@ -2218,25 +2218,99 @@ void adreno_hwsched_unregister_contexts(struct adreno_device *adreno_dev)
 	hwsched->global_ctxt_gmu_registered = false;
 }
 
+static u32 context_queue_size(struct kgsl_memdesc *md)
+{
+	struct gmu_context_queue_header *hdr = md->hostptr;
+	u32 size;
+
+	if (!hdr || md->size <= sizeof(*hdr))
+		return 0;
+	size = READ_ONCE(hdr->queue_size);
+	if (!IS_ALIGNED(size, SZ_4) || size != (md->size - sizeof(*hdr)) / sizeof(u32))
+		return 0;
+
+	return size;
+}
+
 int adreno_gmu_context_queue_read(struct adreno_context *drawctxt, u32 *output,
 	u32 read_idx, u32 size_dwords)
 {
-	struct gmu_context_queue_header *hdr = drawctxt->gmu_context_queue.hostptr;
-	u32 *queue = drawctxt->gmu_context_queue.hostptr + sizeof(*hdr);
-	u32 i;
+	struct kgsl_memdesc *md = &drawctxt->gmu_context_queue;
+	u32 size = context_queue_size(md);
+	u32 *queue, i;
 
-	if ((size_dwords > hdr->queue_size) || (read_idx >= hdr->queue_size))
+	if (size_dwords > size || read_idx >= size)
 		return -EINVAL;
 
-	/* Clear the output data before populating */
-	memset(output, 0, size_dwords << 2);
-
-	for (i = 0; i < size_dwords; i++) {
-		output[i] = queue[read_idx];
-		read_idx = (read_idx + 1) % hdr->queue_size;
-	}
+	queue = md->hostptr + sizeof(struct gmu_context_queue_header);
+	for (i = 0; i < size_dwords; i++)
+		output[i] = queue[(read_idx + i) % size];
 
 	return 0;
+}
+
+int adreno_gmu_find_syncobj(struct adreno_context *drawctxt, u32 ts, u32 obj_words,
+		struct hfi_submit_syncobj *cmd, u32 *offset)
+{
+	struct kgsl_memdesc *md = &drawctxt->gmu_context_queue;
+	struct gmu_context_queue_header *hdr = md->hostptr;
+	u32 capacity = context_queue_size(md);
+	u32 head = sizeof(*cmd) / sizeof(u32);
+	u32 read, write, remaining, *queue;
+
+	if (!capacity || !obj_words)
+		return -EINVAL;
+
+	read = hdr->read_index;
+	write = hdr->write_index;
+	if (read >= capacity || write >= capacity || !IS_ALIGNED(read | write, SZ_4))
+		return -EINVAL;
+	remaining = write >= read ? write - read : capacity - read + write;
+	queue = md->hostptr + sizeof(*hdr);
+	rmb();
+
+	while (remaining) {
+		u32 packet = READ_ONCE(queue[read]);
+		u32 words = MSG_HDR_GET_SIZE(packet);
+		u32 step = ALIGN(words, SZ_4);
+
+		if (!words || step > remaining)
+			return -EBADMSG;
+
+		if (MSG_HDR_GET_ID(packet) == H2F_MSG_ISSUE_SYNCOBJ) {
+			if (words < head || adreno_gmu_context_queue_read(drawctxt,
+					(u32 *)cmd, read, head) ||
+			    cmd->num_syncobj > (words - head) / obj_words)
+				return -EBADMSG;
+			if (cmd->timestamp == ts) {
+				*offset = (read + head) % capacity;
+				return 0;
+			}
+		}
+
+		read = (read + step) % capacity;
+		remaining -= step;
+	}
+
+	return -ENOENT;
+}
+
+void adreno_hwsched_log_block(struct kgsl_memdesc *md, const struct hfi_log_block *cmd)
+{
+	u32 i, count, start = cmd->start_index, end = cmd->stop_index;
+	u32 *events, capacity;
+
+	if (!trace_gmu_event_enabled() || !md || !md->hostptr)
+		return;
+
+	capacity = md->size / (4 * sizeof(u32));
+	if (start >= capacity || end > capacity)
+		return;
+
+	events = md->hostptr;
+	count = end >= start ? end - start : capacity - start + end;
+	for (i = 0; i < count; i++)
+		trace_gmu_event(&events[((start + i) % capacity) * 4]);
 }
 
 static int hwsched_idle(struct adreno_device *adreno_dev)
@@ -2863,32 +2937,37 @@ int adreno_gmu_context_queue_write(struct adreno_device *adreno_dev,
 {
 	struct gmu_context_queue_header *hdr = gmu_context_queue->hostptr;
 	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
-	u32 *queue = gmu_context_queue->hostptr + sizeof(*hdr);
-	u32 i, empty_space, write_idx = hdr->write_index, read_idx = hdr->read_index;
+	u32 capacity = context_queue_size(gmu_context_queue);
+	u32 i, empty_space, write_idx, read_idx, *queue;
 	u32 size_dwords = size_bytes >> 2;
 	u32 align_size = ALIGN(size_dwords, SZ_4);
 	u32 id = MSG_HDR_GET_ID(*msg);
 	struct kgsl_drawobj_cmd *cmdobj = NULL;
 
-	empty_space = (write_idx >= read_idx) ?
-			(hdr->queue_size - (write_idx - read_idx))
-			: (read_idx - write_idx);
+	if (!capacity || !size_dwords || size_bytes > HFI_MAX_MSG_SIZE ||
+	    !IS_ALIGNED(size_bytes, sizeof(u32)))
+		return -EINVAL;
 
+	write_idx = hdr->write_index;
+	read_idx = hdr->read_index;
+	if (read_idx >= capacity || write_idx >= capacity || !IS_ALIGNED(read_idx | write_idx, SZ_4))
+		return -EINVAL;
+
+	empty_space = write_idx >= read_idx ?
+			capacity - (write_idx - read_idx) : read_idx - write_idx;
 	if (empty_space <= align_size)
 		return -ENOSPC;
 
-	if (!IS_ALIGNED(size_bytes, sizeof(u32)))
-		return -EINVAL;
-
+	queue = gmu_context_queue->hostptr + sizeof(*hdr);
 	for (i = 0; i < size_dwords; i++) {
 		queue[write_idx] = msg[i];
-		write_idx = (write_idx + 1) % hdr->queue_size;
+		write_idx = (write_idx + 1) % capacity;
 	}
 
 	/* Cookify any non used data at the end of the write buffer */
 	for (; i < align_size; i++) {
 		queue[write_idx] = 0xfafafafa;
-		write_idx = (write_idx + 1) % hdr->queue_size;
+		write_idx = (write_idx + 1) % capacity;
 	}
 
 	/* Ensure packet is written out before proceeding */
