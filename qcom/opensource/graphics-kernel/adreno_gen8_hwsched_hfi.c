@@ -994,31 +994,47 @@ static int process_hw_fence_deferred_ctxt(struct adreno_device *adreno_dev,
 	return ret;
 }
 
-static void _disable_hw_fence_throttle(struct adreno_device *adreno_dev, bool clear_abort_bit)
+static bool clear_hw_fence_throttle_locked(struct gen8_hwsched_hfi *hfi, bool clear_abort)
 {
-	struct gen8_hwsched_hfi *hfi = to_gen8_hwsched_hfi(adreno_dev);
-	bool max;
-
-	spin_lock(&hfi->hw_fence.lock);
+	bool max = test_bit(GEN8_HWSCHED_HW_FENCE_MAX_BIT, &hfi->hw_fence.flags);
 
 	hfi->hw_fence.defer_drawctxt = NULL;
 	hfi->hw_fence.defer_ts = 0;
-	max = test_bit(GEN8_HWSCHED_HW_FENCE_MAX_BIT, &hfi->hw_fence.flags);
-	if (max) {
-		clear_bit(GEN8_HWSCHED_HW_FENCE_SLEEP_BIT, &hfi->hw_fence.flags);
-		clear_bit(GEN8_HWSCHED_HW_FENCE_MAX_BIT, &hfi->hw_fence.flags);
-	}
-
-	if (clear_abort_bit)
+	clear_bit(GEN8_HWSCHED_HW_FENCE_SLEEP_BIT, &hfi->hw_fence.flags);
+	clear_bit(GEN8_HWSCHED_HW_FENCE_MAX_BIT, &hfi->hw_fence.flags);
+	if (clear_abort)
 		clear_bit(GEN8_HWSCHED_HW_FENCE_ABORT_BIT, &hfi->hw_fence.flags);
+
+	return max;
+}
+
+static void resume_hw_fence_dispatcher(struct adreno_device *adreno_dev)
+{
+	struct gen8_hwsched_hfi *hfi = to_gen8_hwsched_hfi(adreno_dev);
+
+	adreno_put_gpu_halt(adreno_dev);
+	adreno_scheduler_queue(adreno_dev);
+	wake_up_all(&hfi->hw_fence.unack_wq);
+}
+
+static void _disable_hw_fence_throttle(struct adreno_device *adreno_dev, bool clear_abort)
+{
+	struct gen8_hwsched_hfi *hfi = to_gen8_hwsched_hfi(adreno_dev);
+	struct adreno_context *drawctxt;
+	bool max;
+
+	spin_lock(&hfi->hw_fence.lock);
+	timer_delete(&hfi->hw_fence_timer);
+	drawctxt = hfi->hw_fence.defer_drawctxt;
+	max = clear_hw_fence_throttle_locked(hfi, clear_abort);
 	spin_unlock(&hfi->hw_fence.lock);
 
-	/* Wake up dispatcher and any sleeping threads that want to create hardware fences */
-	if (max) {
-		adreno_put_gpu_halt(adreno_dev);
-		adreno_scheduler_queue(adreno_dev);
-		wake_up_all(&hfi->hw_fence.unack_wq);
+	if (drawctxt) {
+		kgsl_context_put(&drawctxt->base);
+		adreno_active_count_put(adreno_dev);
 	}
+	if (max)
+		resume_hw_fence_dispatcher(adreno_dev);
 }
 
 static void gen8_defer_hw_fence_work(struct kthread_work *work)
@@ -1042,6 +1058,9 @@ static void gen8_defer_hw_fence_work(struct kthread_work *work)
 
 	spin_lock(&hfi->hw_fence.lock);
 	drawctxt = hfi->hw_fence.defer_drawctxt;
+	if (hfi->hw_fence.unack_count > MIN_HW_FENCE_UNACK_COUNT ||
+	    test_bit(GEN8_HWSCHED_HW_FENCE_ABORT_BIT, &hfi->hw_fence.flags))
+		drawctxt = NULL;
 	ts = hfi->hw_fence.defer_ts;
 	spin_unlock(&hfi->hw_fence.lock);
 
@@ -1055,13 +1074,6 @@ static void gen8_defer_hw_fence_work(struct kthread_work *work)
 		goto unlock;
 	}
 
-	/*
-	 * Put back the context reference which was incremented when hw_fence.defer_drawctxt was set
-	 */
-	kgsl_context_put(&drawctxt->base);
-
-	adreno_active_count_put(adreno_dev);
-
 	_disable_hw_fence_throttle(adreno_dev, false);
 
 unlock:
@@ -1073,7 +1085,7 @@ static void process_hw_fence_ack(struct adreno_device *adreno_dev, u32 received_
 {
 	struct gen8_hwsched_hfi *hfi = to_gen8_hwsched_hfi(adreno_dev);
 	struct hfi_fence_acks *acks = &hfi->hw_fence.acks;
-	struct adreno_context *drawctxt;
+	bool deferred;
 	u32 seq = MSG_HDR_GET_SEQNUM(received_hdr);
 
 	spin_lock(&hfi->hw_fence.lock);
@@ -1090,28 +1102,23 @@ static void process_hw_fence_ack(struct adreno_device *adreno_dev, u32 received_
 	hfi->hw_fence.unack_count--;
 
 	if (!test_bit(GEN8_HWSCHED_HW_FENCE_MAX_BIT, &hfi->hw_fence.flags) ||
-		(hfi->hw_fence.unack_count != MIN_HW_FENCE_UNACK_COUNT)) {
+	    test_bit(GEN8_HWSCHED_HW_FENCE_ABORT_BIT, &hfi->hw_fence.flags) ||
+	    hfi->hw_fence.unack_count != MIN_HW_FENCE_UNACK_COUNT) {
 		spin_unlock(&hfi->hw_fence.lock);
 		return;
 	}
 
-	drawctxt = hfi->hw_fence.defer_drawctxt;
-
+	/* Hand off a deferred context or reopen submissions under the same lock. */
+	timer_delete(&hfi->hw_fence_timer);
+	deferred = !!hfi->hw_fence.defer_drawctxt;
+	if (!deferred)
+		clear_hw_fence_throttle_locked(hfi, false);
 	spin_unlock(&hfi->hw_fence.lock);
 
-	timer_delete_sync(&hfi->hw_fence_timer);
-
-	/*
-	 * We need to handle the deferred context in another thread so that we can unblock the f2h
-	 * daemon here as it will need to process the acks for the hardware fences belonging to the
-	 * deferred context
-	 */
-	if (drawctxt) {
+	if (deferred)
 		kthread_queue_work(adreno_dev->scheduler_worker, &hfi->defer_hw_fence_work);
-		return;
-	}
-
-	_disable_hw_fence_throttle(adreno_dev, false);
+	else
+		resume_hw_fence_dispatcher(adreno_dev);
 }
 
 void gen8_hwsched_process_msgq(struct adreno_device *adreno_dev)
@@ -2512,9 +2519,12 @@ static void gen8_hwsched_hw_fence_timeout(struct work_struct *work)
 
 	fault = test_bit(GEN8_HWSCHED_HW_FENCE_SLEEP_BIT, &hfi->hw_fence.flags) &&
 		test_bit(GEN8_HWSCHED_HW_FENCE_MAX_BIT, &hfi->hw_fence.flags) &&
-		(unack_count > MIN_HW_FENCE_UNACK_COUNT);
+		(unack_count > MIN_HW_FENCE_UNACK_COUNT) &&
+		!timer_pending(&hfi->hw_fence_timer);
 
-	drawctxt = hfi->hw_fence.defer_drawctxt;
+	if (fault && hfi->hw_fence.defer_drawctxt &&
+	    _kgsl_context_get(&hfi->hw_fence.defer_drawctxt->base))
+		drawctxt = hfi->hw_fence.defer_drawctxt;
 	ts = hfi->hw_fence.defer_ts;
 
 	spin_unlock(&hfi->hw_fence.lock);
@@ -2530,6 +2540,7 @@ static void gen8_hwsched_hw_fence_timeout(struct work_struct *work)
 		dev_err(gmu_pdev_dev,
 			"Hardware fence got deferred for ctx:%d ts:%d pid:%d proc:%s\n",
 			drawctxt->base.id, ts, pid_nr(proc_priv->pid), proc_priv->comm);
+		kgsl_context_put(&drawctxt->base);
 	}
 	gen8_hwsched_fault(adreno_dev, ADRENO_GMU_FAULT);
 }
@@ -3296,16 +3307,24 @@ static void setup_hw_fence_deferred_ctxt(struct adreno_device *adreno_dev,
 {
 	struct gen8_hwsched_hfi *hfi = to_gen8_hwsched_hfi(adreno_dev);
 
-	if (!_kgsl_context_get(&drawctxt->base))
+	if (hfi->hw_fence.defer_drawctxt) {
+		if (hfi->hw_fence.defer_drawctxt == drawctxt &&
+		    timestamp_cmp(ts, hfi->hw_fence.defer_ts) > 0)
+			hfi->hw_fence.defer_ts = ts;
+		return;
+	}
+
+	/* Submission already owns power. Never run a boot sequence under the fence locks. */
+	if (WARN_ON_ONCE(!atomic_read(&KGSL_DEVICE(adreno_dev)->active_cnt)) ||
+	    !_kgsl_context_get(&drawctxt->base))
 		return;
 
+	if (gen8_hwsched_active_count_get(adreno_dev)) {
+		kgsl_context_put(&drawctxt->base);
+		return;
+	}
 	hfi->hw_fence.defer_drawctxt = drawctxt;
 	hfi->hw_fence.defer_ts = ts;
-	/*
-	 * Increment the active count so that device doesn't get powered off until this fence has
-	 * been sent to GMU
-	 */
-	gen8_hwsched_active_count_get(adreno_dev);
 }
 
 /**
@@ -3729,7 +3748,7 @@ int gen8_hwsched_disable_hw_fence_throttle(struct adreno_device *adreno_dev)
 	int ret = 0;
 
 	if (!test_bit(ADRENO_HWSCHED_HW_FENCE, &adreno_dev->hwsched.flags))
-		return 0;
+		goto done;
 
 	spin_lock(&hfi->hw_fence.lock);
 
@@ -3743,8 +3762,6 @@ int gen8_hwsched_disable_hw_fence_throttle(struct adreno_device *adreno_dev)
 
 	ret = process_hw_fence_deferred_ctxt(adreno_dev, drawctxt, ts);
 
-	kgsl_context_put(&drawctxt->base);
-	adreno_active_count_put(adreno_dev);
 
 done:
 	_disable_hw_fence_throttle(adreno_dev, true);
