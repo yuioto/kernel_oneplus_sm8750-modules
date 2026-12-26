@@ -1481,6 +1481,12 @@ static struct hfi_mem_alloc_entry *get_mem_alloc_entry(
 	}
 
 	entry = &hfi->mem_alloc_table[hfi->mem_alloc_entries];
+	ret = hfi_prepare_mem_slot(entry, ARRAY_SIZE(hfi->mem_alloc_table) -
+				   hfi->mem_alloc_entries, desc);
+	if (ret)
+		return ERR_PTR(ret);
+	if (entry->md)
+		goto import;
 
 	memcpy(&entry->desc, desc, sizeof(*desc));
 
@@ -1552,16 +1558,16 @@ static struct hfi_mem_alloc_entry *get_mem_alloc_entry(
 	if (!(desc->flags & HFI_MEMFLAG_GMU_ACC))
 		goto done;
 
-	 /*
-	  * If gmu mapping fails, then we have to live with
-	  * leaking the gpu global buffer allocated above.
-	  */
+	/*
+	 * Global buffers live until device teardown. Retry their GMU import
+	 * before publishing the slot. Borrowed descriptors can be replaced.
+	 */
+import:
 	ret = gmu_import_buffer(adreno_dev, entry);
 	if (ret) {
-		dev_err(gmu_pdev_dev,
-			"gpuaddr: 0x%llx size: %lld bytes lost\n",
-			entry->md->gpuaddr, entry->md->size);
-		memset(entry, 0, sizeof(*entry));
+		if (desc->mem_kind == HFI_MEMKIND_HW_FENCE ||
+		    desc->mem_kind == HFI_MEMKIND_MEMSTORE)
+			memset(entry, 0, sizeof(*entry));
 		return ERR_PTR(ret);
 	}
 
@@ -1758,7 +1764,8 @@ static void reset_hfi_mem_records(struct adreno_device *adreno_dev)
 
 		if (desc->flags & HFI_MEMFLAG_HOST_INIT) {
 			md = hw_hfi->mem_alloc_table[i].md;
-			memset(md->hostptr, 0x0, md->size);
+			if (md->hostptr)
+				memset(md->hostptr, 0, md->size);
 		}
 	}
 }

@@ -710,6 +710,39 @@ struct hfi_mem_alloc_entry {
 	struct kgsl_memdesc *md;
 };
 
+/* Unpublished slots can retain global buffers across failed GMU imports. */
+static inline int hfi_prepare_mem_slot(struct hfi_mem_alloc_entry *slot, u32 count,
+		const struct hfi_mem_alloc_desc *desc)
+{
+	struct hfi_mem_alloc_entry *next = NULL;
+	u32 i;
+
+	for (i = 0; i < count; i++) {
+		if (!slot[i].md) {
+			if (!next)
+				next = &slot[i];
+			continue;
+		}
+
+		if (slot[i].desc.mem_kind != desc->mem_kind ||
+		    slot[i].desc.gmu_mem_handle != desc->gmu_mem_handle)
+			continue;
+
+		if (slot[i].desc.flags != desc->flags || slot[i].desc.align != desc->align ||
+		    slot[i].desc.size < desc->size)
+			return -EINVAL;
+
+		next = &slot[i];
+		break;
+	}
+	if (!next)
+		return -ENOMEM;
+	if (next != slot)
+		swap(*slot, *next);
+
+	return 0;
+}
+
 /* F2H */
 struct hfi_mem_alloc_cmd_legacy {
 	u32 hdr;
