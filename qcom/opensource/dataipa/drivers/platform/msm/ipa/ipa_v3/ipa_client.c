@@ -405,14 +405,11 @@ int ipa3_smmu_map_peer_buff(u64 iova, u32 size, bool map, struct sg_table *sgt,
 	enum ipa_smmu_cb_type cb_type)
 {
 	struct iommu_domain *smmu_domain;
-	int res, ret = 0;
-	phys_addr_t phys;
-	unsigned long va;
+	unsigned long start = rounddown(iova, PAGE_SIZE);
+	unsigned long va = start;
 	struct scatterlist *sg;
-	int count = 0;
+	int i, ret = 0;
 	size_t len;
-	int i;
-	struct page *page;
 
 	if (!VALID_IPA_SMMU_CB_TYPE(cb_type)) {
 		IPAERR("invalid cb_type\n");
@@ -430,75 +427,57 @@ int ipa3_smmu_map_peer_buff(u64 iova, u32 size, bool map, struct sg_table *sgt,
 		return -EINVAL;
 	}
 
-	/*
-	 * USB GSI driver would update sgt irrespective of USB S1
-	 * is enable or bypass.
-	 * If USB S1 is enabled using IOMMU, iova != pa.
-	 * If USB S1 is bypass, iova == pa.
-	 */
-	if (map) {
-		if (sgt != NULL) {
-			va = rounddown(iova, PAGE_SIZE);
-			for_each_sg(sgt->sgl, sg, sgt->nents, i) {
-				page = sg_page(sg);
-				phys = page_to_phys(page);
-				len = PAGE_ALIGN(sg->offset + sg->length);
-				res = ipa3_iommu_map(smmu_domain, va, phys,
-					len, IOMMU_READ | IOMMU_WRITE);
-				if (res) {
-					IPAERR("Fail to map pa=%pa, va 0x%lX\n",
-						&phys, va);
-					return -EINVAL;
-				}
-				va += len;
-				count++;
-			}
-		} else {
-			res = ipa3_iommu_map(smmu_domain,
-				rounddown(iova, PAGE_SIZE),
-				rounddown(iova, PAGE_SIZE),
-				roundup(size + iova -
-					rounddown(iova, PAGE_SIZE),
-				PAGE_SIZE),
-				IOMMU_READ | IOMMU_WRITE);
-			if (res) {
-				IPAERR("Fail to map 0x%llx\n", iova);
-				return -EINVAL;
-			}
-		}
-	} else {
-		if (sgt != NULL) {
-			va = rounddown(iova, PAGE_SIZE);
-			for_each_sg(sgt->sgl, sg, sgt->nents, i)
-			{
-				page = sg_page(sg);
-				phys = page_to_phys(page);
-				len = PAGE_ALIGN(sg->offset + sg->length);
-				res = iommu_unmap(smmu_domain, va, len);
-				if (res != len) {
-					IPAERR(
-						"Fail to unmap pa=%pa, va 0x%lX, res %d\n"
-						, &phys, va, res);
-					ret = -EINVAL;
-				}
-				va += len;
-				count++;
-			}
-		} else {
-			res = iommu_unmap(smmu_domain,
-				rounddown(iova, PAGE_SIZE),
-				roundup(
-				size + iova - rounddown(iova, PAGE_SIZE),
-					PAGE_SIZE));
-			if (res != roundup(
-			size + iova - rounddown(iova, PAGE_SIZE),
-				PAGE_SIZE)) {
-				IPAERR("Fail to unmap 0x%llx\n", iova);
-				return -EINVAL;
-			}
-		}
+	if (start != rounddown(iova, PAGE_SIZE))
+		return -EOVERFLOW;
+
+	if (!sgt) {
+		if (!size)
+			return -EINVAL;
+		len = PAGE_ALIGN((size_t)size + offset_in_page(iova));
+		if (len < size || len > ULONG_MAX - start)
+			return -EOVERFLOW;
+		if (map)
+			return ipa3_iommu_map(smmu_domain, start, start, len,
+					      IOMMU_READ | IOMMU_WRITE);
+		return iommu_unmap(smmu_domain, start, len) == len ? 0 : -EINVAL;
 	}
-	IPADBG("Peer buff %s 0x%llx\n", map ? "map" : "unmap", iova);
+
+	if (!sgt->sgl || !sgt->nents)
+		return -EINVAL;
+
+	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
+		if (!sg || !sg->length) {
+			ret = -EINVAL;
+			goto rollback;
+		}
+		len = PAGE_ALIGN((size_t)sg->offset + sg->length);
+		if (len < sg->length || len > ULONG_MAX - va) {
+			ret = -EOVERFLOW;
+			goto rollback;
+		}
+		if (map) {
+			struct page *page = sg_page(sg);
+
+			if (!page) {
+				ret = -EINVAL;
+				goto rollback;
+			}
+			ret = ipa3_iommu_map(smmu_domain, va, page_to_phys(page), len,
+					     IOMMU_READ | IOMMU_WRITE);
+			if (ret)
+				goto rollback;
+		} else if (iommu_unmap(smmu_domain, va, len) != len) {
+			IPAERR("Failed to unmap peer buffer at %#lx\n", va);
+			ret = -EINVAL;
+		}
+		va += len;
+	}
+	return ret;
+
+rollback:
+	/* Only the contiguous IOVA prefix belongs to this failed mapping. */
+	if (map && va != start && iommu_unmap(smmu_domain, start, va - start) != va - start)
+		IPAERR("Incomplete peer buffer rollback at %#lx\n", start);
 	return ret;
 }
 EXPORT_SYMBOL(ipa3_smmu_map_peer_buff);
