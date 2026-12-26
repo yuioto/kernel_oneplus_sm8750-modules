@@ -644,12 +644,12 @@ qdf_freq_t ll_lt_sap_get_valid_freq(struct wlan_objmgr_psoc *psoc,
 				    uint8_t vdev_id, qdf_freq_t curr_freq,
 				    enum ll_sap_csa_source csa_src)
 {
-	struct wlan_ll_lt_sap_freq_list freq_list;
+	struct wlan_ll_lt_sap_freq_list freq_list = { .prev_freq = curr_freq };
+	QDF_STATUS status;
 
-	qdf_mem_zero(&freq_list, sizeof(freq_list));
-
-	freq_list.prev_freq = curr_freq;
-	ll_lt_sap_get_freq_list(psoc, &freq_list, vdev_id, csa_src);
+	status = ll_lt_sap_get_freq_list(psoc, &freq_list, vdev_id, csa_src);
+	if (QDF_IS_STATUS_ERROR(status))
+		return 0;
 
 	if (freq_list.standalone_mac.freq_5GHz_low)
 		return freq_list.standalone_mac.freq_5GHz_low;
