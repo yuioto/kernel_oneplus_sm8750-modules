@@ -20,6 +20,7 @@
 #include "sde_hw_ctl.h"
 #include "sde_formats.h"
 #include "sde_encoder_phys.h"
+#include "sde_encoder_dce.h"
 #include "sde_power_handle.h"
 #include "sde_hw_dsc.h"
 #include "sde_hw_vdc.h"
@@ -832,87 +833,18 @@ static void _dce_vdc_disable(struct sde_encoder_virt *sde_enc)
 	 */
 }
 
-bool _dce_dsc_is_dirty(struct sde_encoder_virt *sde_enc)
-{
-	int i;
-
-	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
-		/**
-		 * This dirty_dsc_hw field is set during DSC disable to
-		 * indicate which DSC blocks need to be flushed
-		 */
-		if (sde_enc->dirty_dsc_ids[i])
-			return true;
-	}
-
-	return false;
-}
-
-bool _dce_vdc_is_dirty(struct sde_encoder_virt *sde_enc)
-{
-	int i;
-
-	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
-		/**
-		 * This dirty_vdc_hw field is set during VDC disable to
-		 * indicate which VDC blocks need to be flushed
-		 */
-		if (sde_enc->dirty_vdc_ids[i])
-			return true;
-	}
-
-	return false;
-}
-
-static void _dce_helper_flush_dsc(struct sde_encoder_virt *sde_enc)
-{
-	int i;
-	struct sde_hw_ctl *hw_ctl = NULL;
-	enum sde_dsc dsc_idx;
-
-	if (sde_enc->cur_master)
-		hw_ctl = sde_enc->cur_master->hw_ctl;
-
-	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
-		dsc_idx = sde_enc->dirty_dsc_ids[i];
-		if (dsc_idx && hw_ctl && hw_ctl->ops.update_bitmask)
-			hw_ctl->ops.update_bitmask(hw_ctl, SDE_HW_FLUSH_DSC,
-					dsc_idx, 1);
-
-		sde_enc->dirty_dsc_ids[i] = DSC_NONE;
-	}
-}
-
-void _dce_helper_flush_vdc(struct sde_encoder_virt *sde_enc)
-{
-	int i;
-	struct sde_hw_ctl *hw_ctl = NULL;
-	enum sde_vdc vdc_idx;
-
-	if (sde_enc->cur_master)
-		hw_ctl = sde_enc->cur_master->hw_ctl;
-
-	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
-		vdc_idx = sde_enc->dirty_vdc_ids[i];
-		if (vdc_idx && hw_ctl && hw_ctl->ops.update_bitmask)
-			hw_ctl->ops.update_bitmask(hw_ctl, SDE_HW_FLUSH_VDC,
-					vdc_idx, 1);
-
-		sde_enc->dirty_vdc_ids[i] = VDC_NONE;
-	}
-}
-
 void sde_encoder_dce_set_bpp(struct msm_mode_info mode_info,
 		struct drm_crtc *crtc)
 {
-	struct sde_crtc *sde_crtc = to_sde_crtc(crtc);
+	struct sde_crtc *sde_crtc;
 	enum msm_display_compression_type comp_type;
 	int src_bpp, target_bpp;
 
-	if (!sde_crtc) {
-		SDE_DEBUG("invalid sde_crtc\n");
+	if (!crtc) {
+		SDE_DEBUG("invalid crtc\n");
 		return;
 	}
+	sde_crtc = to_sde_crtc(crtc);
 
 	comp_type = mode_info.comp_info.comp_type;
 	/**
@@ -960,17 +892,37 @@ void sde_encoder_dce_disable(struct sde_encoder_virt *sde_enc)
 
 int sde_encoder_dce_flush(struct sde_encoder_virt *sde_enc)
 {
-	int rc = 0;
+	struct sde_hw_ctl *ctl;
+	int i, rc, ret = 0;
 
 	if (!sde_enc)
 		return -EINVAL;
 
-	if (_dce_dsc_is_dirty(sde_enc))
-		_dce_helper_flush_dsc(sde_enc);
-	else if (_dce_vdc_is_dirty(sde_enc))
-		_dce_helper_flush_vdc(sde_enc);
+	/* Keep pending disables until a master can stage their flush bits. */
+	ctl = sde_enc->cur_master ? sde_enc->cur_master->hw_ctl : NULL;
+	if (!ctl || !ctl->ops.update_bitmask)
+		return 0;
 
-	return rc;
+	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
+		if (sde_enc->dirty_dsc_ids[i]) {
+			rc = ctl->ops.update_bitmask(ctl, SDE_HW_FLUSH_DSC,
+					sde_enc->dirty_dsc_ids[i], true);
+			if (!rc)
+				sde_enc->dirty_dsc_ids[i] = DSC_NONE;
+			else if (!ret)
+				ret = rc;
+		}
+		if (sde_enc->dirty_vdc_ids[i]) {
+			rc = ctl->ops.update_bitmask(ctl, SDE_HW_FLUSH_VDC,
+					sde_enc->dirty_vdc_ids[i], true);
+			if (!rc)
+				sde_enc->dirty_vdc_ids[i] = VDC_NONE;
+			else if (!ret)
+				ret = rc;
+		}
+	}
+
+	return ret;
 }
 
 int sde_encoder_dce_setup(struct sde_encoder_virt *sde_enc,

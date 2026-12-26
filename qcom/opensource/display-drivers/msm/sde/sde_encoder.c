@@ -6966,7 +6966,9 @@ static int _sde_encoder_prepare_for_kickoff_processing(struct drm_encoder *drm_e
 		}
 	}
 
-	sde_encoder_dce_flush(sde_enc);
+	rc = sde_encoder_dce_flush(sde_enc);
+	if (!ret)
+		ret = rc;
 
 	if (sde_enc->cur_master && !sde_enc->cur_master->cont_splash_enabled)
 		sde_configure_qdss(sde_enc, sde_enc->cur_master->hw_qdss,
