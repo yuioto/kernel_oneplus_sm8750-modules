@@ -2351,6 +2351,20 @@ exit:
 	return retval;
 }
 
+static void syna_cdev_power_state(struct syna_tcm *tcm,
+		struct tcm_power_state_info *info, bool doze)
+{
+	*info = (struct tcm_power_state_info) {
+		.power_state = READ_ONCE(tcm->pwr_state),
+		.driver_req_mode = DRIVER_REQ_MODE_NONE,
+		.lpwg_enabled = READ_ONCE(tcm->lpwg_enabled),
+	};
+	if (!doze && (info->power_state == LOW_PWR || info->power_state == PWR_OFF))
+		info->driver_req_mode = DRIVER_REQ_MODE_SUSPEND;
+	if (tcm->tcm_dev && tcm->tcm_dev->hw_if)
+		info->irq_enabled = READ_ONCE(tcm->tcm_dev->hw_if->bdata_attn.irq_enabled);
+}
+
 /**
  * syna_cdev_ioctl_get_power_status()
  *
@@ -2369,38 +2383,15 @@ static int syna_cdev_ioctl_get_power_status(struct syna_tcm *tcm,
 		const unsigned char *ubuf_ptr, unsigned int buf_size,
 		unsigned int *data_size)
 {
-	int retval = 0;
 	struct tcm_power_state_info info;
-	unsigned int data_length = sizeof(info);
 
-	if (buf_size < data_length) {
-		LOGE("Invalid size, buf_size: %u\n", buf_size);
-		retval = -EINVAL;
-		goto exit;
-	}
-
-	info.power_state     = tcm->pwr_state;
-	info.driver_req_mode = ((tcm->pwr_state == LOW_PWR) || (tcm->pwr_state == PWR_OFF)) ?
-							DRIVER_REQ_MODE_SUSPEND : DRIVER_REQ_MODE_NONE;
-
-	info.lpwg_enabled    = tcm->lpwg_enabled;
-	if((tcm->tcm_dev != NULL) && (tcm->tcm_dev->hw_if != NULL)) {
-		info.irq_enabled = tcm->tcm_dev->hw_if->bdata_attn.irq_enabled;
-	} else {
-		info.irq_enabled = 0;
-	}
-
-	retval = copy_to_user((void *)ubuf_ptr, (void *)&info, data_length);
-	if (retval) {
-		LOGE("Fail to copy data to user space, size:%d\n",
-			retval);
-		retval = -EBADE;
-	}
-
-	*data_size = data_length;
-
-exit:
-	return retval;
+	if (buf_size < sizeof(info))
+		return -EINVAL;
+	syna_cdev_power_state(tcm, &info, false);
+	if (copy_to_user((void __user *)ubuf_ptr, &info, sizeof(info)))
+		return -EBADE;
+	*data_size = sizeof(info);
+	return 0;
 }
 
 /**
@@ -2421,40 +2412,31 @@ static int syna_cdev_ioctl_get_driver_status(struct syna_tcm *tcm,
 		const unsigned char *ubuf_ptr, unsigned int buf_size,
 		unsigned int *data_size)
 {
-	int retval = 0;
-	int level = 0;
-	struct syna_hw_rst_data *rst = &tcm->tcm_dev->hw_if->bdata_rst;
-	struct tcm_driver_state_info info;
-	unsigned int data_length = sizeof(info);
+	struct tcm_driver_state_info info = {};
+	struct syna_hw_interface *hw_if;
+	struct syna_hw_rst_data *rst;
+	int level;
 
-	if (buf_size < data_length) {
-		LOGE("Invalid size, buf_size: %u\n", buf_size);
-		retval = -EINVAL;
-		goto exit;
+	if (buf_size < sizeof(info))
+		return -EINVAL;
+	if (!tcm->tcm_dev || !tcm->tcm_dev->hw_if)
+		return -ENODEV;
+
+	hw_if = tcm->tcm_dev->hw_if;
+	rst = &hw_if->bdata_rst;
+	if (gpio_is_valid(rst->reset_gpio)) {
+		level = gpio_get_value_cansleep(rst->reset_gpio);
+		if (level < 0)
+			return level;
+		info.hw_resetting = rst->reset_on_state == level;
 	}
-
-	info.power_state     = tcm->pwr_state;
-	level = gpio_get_value(rst->reset_gpio);
-	info.hw_resetting    = (rst->reset_on_state == level) ? 1 : 0;
-
-	info.lpwg_enabled    = tcm->lpwg_enabled;
-	if(tcm->tcm_dev->hw_if != NULL) {
-		info.irq_enabled = tcm->tcm_dev->hw_if->bdata_attn.irq_enabled;
-	} else {
-		info.irq_enabled = 0;
-	}
-
-	retval = copy_to_user((void *)ubuf_ptr, (void *)&info, data_length);
-	if (retval) {
-		LOGE("Fail to copy data to user space, size:%d\n",
-			retval);
-		retval = -EBADE;
-	}
-
-	*data_size = data_length;
-
-exit:
-	return retval;
+	info.power_state = READ_ONCE(tcm->pwr_state);
+	info.lpwg_enabled = READ_ONCE(tcm->lpwg_enabled);
+	info.irq_enabled = READ_ONCE(hw_if->bdata_attn.irq_enabled);
+	if (copy_to_user((void __user *)ubuf_ptr, &info, sizeof(info)))
+		return -EBADE;
+	*data_size = sizeof(info);
+	return 0;
 }
 
 /**
@@ -3051,17 +3033,9 @@ void syna_cdev_update_report_queue(struct syna_tcm *tcm,
 static void syna_cdev_queue_power_state(struct syna_tcm *tcm,
 		bool doze, bool wakeup)
 {
-	struct tcm_power_state_info info = {
-		.power_state = READ_ONCE(tcm->pwr_state),
-		.driver_req_mode = DRIVER_REQ_MODE_NONE,
-		.lpwg_enabled = READ_ONCE(tcm->lpwg_enabled),
-	};
+	struct tcm_power_state_info info;
 
-	if (!doze && (info.power_state == LOW_PWR || info.power_state == PWR_OFF))
-		info.driver_req_mode = DRIVER_REQ_MODE_SUSPEND;
-	if (tcm->tcm_dev && tcm->tcm_dev->hw_if)
-		info.irq_enabled = READ_ONCE(tcm->tcm_dev->hw_if->bdata_attn.irq_enabled);
-
+	syna_cdev_power_state(tcm, &info, doze);
 	syna_cdev_insert_fifo(tcm, REPORT_POWER_STATE_INFO, &info, sizeof(info),
 			      0, wakeup);
 }

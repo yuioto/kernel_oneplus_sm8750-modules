@@ -68,7 +68,17 @@ static void list_splice_init(struct list_head *src, struct list_head *dest) {
 }
 #endif
 
-struct syna_hw_interface { struct { bool irq_enabled; } bdata_attn; };
+struct syna_hw_rst_data { int reset_gpio, reset_on_state; };
+struct syna_hw_interface {
+    struct { bool irq_enabled; } bdata_attn;
+    struct syna_hw_rst_data bdata_rst;
+};
+#if !LEGACY
+#define __user
+#define gpio_is_valid(n) ((n) >= 0)
+static int reset_level, reads;
+static int gpio_get_value_cansleep(int pin) { assert(pin == 161); ++reads; return reset_level; }
+#endif
 struct tcm_dev { struct syna_hw_interface *hw_if; };
 struct syna_tcm {
     struct list_head frame_fifo_queue;
@@ -215,6 +225,14 @@ static void wire(void) {
                     mode != 2 && (t.pwr_state == PWR_OFF || t.pwr_state == LOW_PWR),0,
                     t.lpwg_enabled,0, present == 2 && hw.bdata_attn.irq_enabled };
                 assert(!memcmp(data, expected, sizeof(expected)));
+#if !LEGACY
+                if (mode != 2) {
+                    unsigned size = 0;
+                    memset(data,0x55,16);
+                    assert(!syna_cdev_ioctl_get_power_status(&t,data,16,&size) && size == 16);
+                    assert(!memcmp(data,expected+3,16));
+                }
+#endif
             }
     assert(!live && !high_water && !dropped && !syna_cdev_stopping && !jiffies);
     printf("touch=1024 power=144 alloc=%u copies=%u\n", (unsigned)allocations, (unsigned)copies);
@@ -222,6 +240,40 @@ static void wire(void) {
     clean();
 }
 #if !LEGACY
+static void status(void) {
+    unsigned size = 0;
+    t.pwr_state = PWR_OFF;
+    t.lpwg_enabled = 1;
+    t.tcm_dev = NULL;
+    assert(syna_cdev_ioctl_get_power_status(&t,data,15,&size) == -EINVAL);
+    assert(syna_cdev_ioctl_get_driver_status(&t,data,8,&size) == -ENODEV);
+    t.tcm_dev = &dev;
+    dev.hw_if = NULL;
+    assert(syna_cdev_ioctl_get_driver_status(&t,data,8,&size) == -ENODEV);
+    dev.hw_if = &hw;
+    hw.bdata_attn.irq_enabled = true;
+    hw.bdata_rst.reset_gpio = -1;
+    assert(syna_cdev_ioctl_get_driver_status(&t,data,7,&size) == -EINVAL && !size);
+    assert(!syna_cdev_ioctl_get_driver_status(&t,data,8,&size) && size == 8 && !reads && !data[2]);
+    hw.bdata_rst.reset_gpio = 161;
+    for (int active=0; active<=1; ++active) {
+        for (reset_level=0; reset_level<=1; ++reset_level) {
+            hw.bdata_rst.reset_on_state = active;
+            unsigned char expected[8] = {PWR_OFF, 0, reset_level == active, 0, 1, 0, 1, 0};
+            assert(!syna_cdev_ioctl_get_driver_status(&t,data,8,&size) && size == 8);
+            assert(!memcmp(data,expected,size));
+        }
+    }
+    assert(reads == 4);
+    size = 0;
+    reset_level = -EIO;
+    assert(syna_cdev_ioctl_get_driver_status(&t,data,8,&size) == -EIO && !size);
+    reset_level = 0;
+    fail_out = true;
+    assert(syna_cdev_ioctl_get_power_status(&t,data,16,&size) == -EBADE && !size);
+    assert(syna_cdev_ioctl_get_driver_status(&t,data,8,&size) == -EBADE && !size);
+    fail_out = false;
+}
 static void failures(void) {
     struct tcm_buffer event = {0};
     unsigned before = allocations, wakes = t.wait_frame, size;
@@ -356,7 +408,7 @@ static void race(void) {
 int main(void) {
     wire();
 #if !LEGACY
-    failures(); capacity(); waiting(); race();
+    status(); failures(); capacity(); waiting(); race();
 #endif
 }
 """
@@ -379,7 +431,9 @@ def frames_source(source, legacy=False):
                            "syna_cdev_ioctl_check_frame", "syna_cdev_ioctl_get_frame",
                            "syna_cdev_update_report_queue"))
     if not legacy:
-        parts.append(functions(source, "syna_cdev_queue_power_state"))
+        parts.append(declaration(CORE, "struct tcm_driver_state_info"))
+        parts.append(functions(source, "syna_cdev_power_state", "syna_cdev_ioctl_get_power_status",
+                               "syna_cdev_ioctl_get_driver_status", "syna_cdev_queue_power_state"))
     parts.append(functions(source, "syna_cdev_update_power_state_report_queue",
                            "syna_cdev_update_doze_state_report_queue"))
     return "\n".join(parts + [TESTS])
@@ -391,5 +445,6 @@ class HbpFrameTests(unittest.TestCase):
         if baseline := os.environ.get("HUMMER_HBP_SYSFS_BASELINE"):
             self.assertEqual(check(frames_source(Path(baseline).read_text(), True), *flags),
                              "touch=1024 power=144 alloc=4524 copies=3096")
+        flags = (*flags[:-1], "-ftrivial-auto-var-init=pattern")
         self.assertEqual(check(frames_source(SYSFS.read_text()), *flags),
                          "touch=1024 power=144 alloc=1168 copies=912")
