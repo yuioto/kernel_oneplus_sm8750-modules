@@ -237,6 +237,8 @@ struct gsi_data_port {
 	u32 out_aggr_size;
 
 	bool ipa_ready;
+	bool data_path_enabled;
+	bool pm_held;
 	bool net_ready_trigger;
 	struct gsi_ntb_info ntb_info;
 

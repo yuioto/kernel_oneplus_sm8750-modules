@@ -681,124 +681,160 @@ end_xfer_ep_in:
 	return ret;
 }
 
-static void ipa_data_path_enable(struct gsi_data_port *d_port)
+static int gsi_block_doorbell(struct gsi_data_port *port, bool block)
 {
-	struct f_gsi *gsi = d_port_to_gsi(d_port);
-	bool block_db = false;
-
-	log_event_dbg("IN: db_reg_phs_addr_lsb = %x",
-			gsi->d_port.in_request.db_reg_phs_addr_lsb);
-	usb_gsi_ep_op(gsi->d_port.in_ep,
-			&gsi->d_port.in_request,
-			GSI_EP_OP_STORE_DBL_INFO);
-
-	if (gsi->d_port.out_ep) {
-		log_event_dbg("OUT: db_reg_phs_addr_lsb = %x",
-				gsi->d_port.out_request.db_reg_phs_addr_lsb);
-		usb_gsi_ep_op(gsi->d_port.out_ep,
-				&gsi->d_port.out_request,
-				GSI_EP_OP_STORE_DBL_INFO);
-
-		usb_gsi_ep_op(gsi->d_port.out_ep, &gsi->d_port.out_request,
-				GSI_EP_OP_ENABLE_GSI);
-	}
-
-	/* Unblock doorbell to GSI */
-	usb_gsi_ep_op(d_port->in_ep, (void *)&block_db,
-				GSI_EP_OP_SET_CLR_BLOCK_DBL);
-
-	usb_gsi_ep_op(gsi->d_port.in_ep, &gsi->d_port.in_request,
-						GSI_EP_OP_RING_DB);
-
-	if (gsi->d_port.out_ep)
-		usb_gsi_ep_op(gsi->d_port.out_ep, &gsi->d_port.out_request,
-						GSI_EP_OP_RING_DB);
+	return usb_gsi_ep_op(port->in_ep, &block, GSI_EP_OP_SET_CLR_BLOCK_DBL);
 }
 
-static void ipa_data_path_disable(struct gsi_data_port *d_port)
+static int ipa_data_path_enable(struct gsi_data_port *port)
 {
-	struct f_gsi *gsi = d_port_to_gsi(d_port);
-	bool block_db = true;
+	int ret;
 
-	log_event_dbg("%s: Disable eps", __func__);
-
-	if (gsi->d_port.in_ep)
-		usb_gsi_ep_op(gsi->d_port.in_ep,
-				&gsi->d_port.in_request, GSI_EP_OP_DISABLE);
-
-	if (gsi->d_port.out_ep)
-		usb_gsi_ep_op(gsi->d_port.out_ep,
-				&gsi->d_port.out_request, GSI_EP_OP_DISABLE);
-
-	if (gsi->d_port.in_ep)
-		usb_gsi_ep_op(d_port->in_ep, (void *)&block_db,
-				GSI_EP_OP_SET_CLR_BLOCK_DBL);
-}
-
-static int ipa_suspend_work_handler(struct gsi_data_port *d_port)
-{
-	int ret = 0;
-	bool block_db, f_suspend;
-	struct f_gsi *gsi = d_port_to_gsi(d_port);
-	struct usb_function *f = &gsi->function;
-
-	f_suspend = gsi->func_wakeup_allowed;
-	log_event_dbg("%s: f_suspend:%d", __func__, f_suspend);
-
-	if (!usb_gsi_ep_op(gsi->d_port.in_ep, (void *) &f_suspend,
-				GSI_EP_OP_CHECK_FOR_SUSPEND)) {
-		ret = -EFAULT;
-		block_db = false;
-		usb_gsi_ep_op(d_port->in_ep, (void *)&block_db,
-			GSI_EP_OP_SET_CLR_BLOCK_DBL);
-		goto done;
+	ret = usb_gsi_ep_op(port->in_ep, &port->in_request, GSI_EP_OP_STORE_DBL_INFO);
+	if (ret)
+		return ret;
+	if (port->out_ep) {
+		ret = usb_gsi_ep_op(port->out_ep, &port->out_request, GSI_EP_OP_STORE_DBL_INFO);
+		if (ret)
+			return ret;
+		ret = usb_gsi_ep_op(port->out_ep, &port->out_request, GSI_EP_OP_ENABLE_GSI);
+		if (ret)
+			return ret;
 	}
 
-	log_event_dbg("%s: Calling xdci_suspend", __func__);
-	ret = d_port->ipa_ops->xdci_suspend(gsi->d_port.out_channel_handle,
-				gsi->d_port.in_channel_handle, gsi->prot_id,
-				usb_gsi_remote_wakeup_allowed(f));
-	if (!ret) {
-		d_port->sm_state = STATE_SUSPENDED;
-		log_event_dbg("%s: STATE SUSPENDED", __func__);
-		goto done;
-	}
-
-	if (ret == -EFAULT) {
-		block_db = false;
-		usb_gsi_ep_op(d_port->in_ep, (void *)&block_db,
-					GSI_EP_OP_SET_CLR_BLOCK_DBL);
-		gsi_wakeup_host(gsi);
-	} else if (ret == -EINPROGRESS) {
-		d_port->sm_state = STATE_SUSPEND_IN_PROGRESS;
-	} else {
-		log_event_err("%s: Error %d for %d", __func__, ret,
-							gsi->prot_id);
-	}
-done:
-	log_event_dbg("%s: xdci_suspend ret %d", __func__, ret);
+	ret = gsi_block_doorbell(port, false);
+	if (ret)
+		return ret;
+	ret = usb_gsi_ep_op(port->in_ep, &port->in_request, GSI_EP_OP_RING_DB);
+	if (!ret && port->out_ep)
+		ret = usb_gsi_ep_op(port->out_ep, &port->out_request, GSI_EP_OP_RING_DB);
+	if (ret)
+		gsi_block_doorbell(port, true);
 	return ret;
 }
 
-static void ipa_resume_work_handler(struct gsi_data_port *d_port)
+static void ipa_data_path_disable(struct gsi_data_port *port)
 {
-	bool block_db;
-	struct f_gsi *gsi = d_port_to_gsi(d_port);
+	if (port->in_ep) {
+		gsi_block_doorbell(port, true);
+		usb_gsi_ep_op(port->in_ep, &port->in_request, GSI_EP_OP_DISABLE);
+	}
+	if (port->out_ep)
+		usb_gsi_ep_op(port->out_ep, &port->out_request, GSI_EP_OP_DISABLE);
+}
+
+static int gsi_pm_get(struct gsi_data_port *port)
+{
 	int ret;
 
-	log_event_dbg("%s: Calling xdci_resume", __func__);
+	if (port->pm_held)
+		return 0;
+	ret = usb_gadget_autopm_get(port->gadget);
+	if (!ret)
+		port->pm_held = true;
+	return ret;
+}
 
-	ret = d_port->ipa_ops->xdci_resume(gsi->d_port.out_channel_handle,
-					gsi->d_port.in_channel_handle,
-					gsi->prot_id);
+static void gsi_pm_put(struct gsi_data_port *port)
+{
+	if (port->pm_held) {
+		port->pm_held = false;
+		usb_gadget_autopm_put_async(port->gadget);
+	}
+}
+
+static int gsi_stop_port(struct gsi_data_port *port, bool keep_eps)
+{
+	struct f_gsi *gsi = d_port_to_gsi(port);
+	int ret;
+
+	ret = gsi_pm_get(port);
+	if (ret) {
+		port->sm_state = STATE_DISCONNECTED;
+		return ret;
+	}
+
+	if (keep_eps)
+		gsi_block_doorbell(port, true);
+	else
+		ipa_data_path_disable(port);
+	ret = ipa_disconnect_channel(port);
 	if (ret)
-		log_event_dbg("%s: xdci_resume ret %d", __func__, ret);
+		log_event_err("%s: deferring channel cleanup: %d", __func__, ret);
+	port->ipa_ready = false;
+	port->data_path_enabled = false;
+	port->sm_state = keep_eps ? STATE_HOST_NRDY : STATE_INITIALIZED;
+	gsi_pm_put(port);
+	return ret;
+}
 
-	log_event_dbg("%s: xdci_resume done", __func__);
+static int gsi_start_data(struct gsi_data_port *port)
+{
+	struct f_gsi *gsi = d_port_to_gsi(port);
+	int ret;
 
-	block_db = false;
-	usb_gsi_ep_op(d_port->in_ep, (void *)&block_db,
-			GSI_EP_OP_SET_CLR_BLOCK_DBL);
+	if (!port->ipa_ready) {
+		port->sm_state = STATE_WAIT_FOR_IPA_RDY;
+		return 0;
+	}
+
+	if (port->data_path_enabled)
+		ret = gsi_block_doorbell(port, false);
+	else
+		ret = ipa_data_path_enable(port);
+	if (ret) {
+		gsi_stop_port(port, gsi->prot_id == IPA_USB_RNDIS);
+		return ret;
+	}
+	port->data_path_enabled = true;
+	port->sm_state = STATE_CONNECTED;
+	return 0;
+}
+
+static int ipa_suspend_work_handler(struct gsi_data_port *port)
+{
+	struct f_gsi *gsi = d_port_to_gsi(port);
+	int ret;
+
+	ret = usb_gsi_ep_op(port->in_ep, NULL, GSI_EP_OP_CHECK_FOR_SUSPEND);
+	if (ret > 0)
+		ret = port->ipa_ops->xdci_suspend(port->out_channel_handle,
+						  port->in_channel_handle, gsi->prot_id,
+						  usb_gsi_remote_wakeup_allowed(&gsi->function));
+	else if (!ret)
+		ret = -EBUSY;
+
+	if (!ret) {
+		port->sm_state = STATE_SUSPENDED;
+		gsi_pm_put(port);
+	} else if (ret == -EINPROGRESS) {
+		/* Keep the current vote until suspend completes or is cancelled. */
+		port->sm_state = STATE_SUSPEND_IN_PROGRESS;
+	} else {
+		if (port->ipa_ready)
+			gsi_start_data(port);
+		if (ret == -EFAULT)
+			gsi_wakeup_host(gsi);
+	}
+	return ret;
+}
+
+static int ipa_resume_work_handler(struct gsi_data_port *port)
+{
+	struct f_gsi *gsi = d_port_to_gsi(port);
+	int ret;
+
+	ret = gsi_pm_get(port);
+	if (ret)
+		return ret;
+	ret = port->ipa_ops->xdci_resume(port->out_channel_handle,
+					port->in_channel_handle, gsi->prot_id);
+	if (ret) {
+		if (port->sm_state == STATE_SUSPENDED)
+			gsi_pm_put(port);
+		return ret;
+	}
+	return gsi_start_data(port);
 }
 
 static int gsi_config_ep(struct f_gsi *gsi, struct usb_ep *ep,
@@ -840,299 +876,133 @@ static int gsi_ep_enable(struct f_gsi *gsi)
 	return ret;
 }
 
-static void ipa_work_handler(struct work_struct *w)
+static int gsi_set_alt_work(struct gsi_data_port *port)
 {
-	struct gsi_data_port *d_port = container_of(w, struct gsi_data_port,
-						  usb_ipa_w.work);
-	u8 event;
-	int ret = 0;
-	struct usb_gadget *gadget = d_port->gadget;
-	struct device *dev;
-	struct device *gad_dev;
-	struct f_gsi *gsi = d_port_to_gsi(d_port);
-	bool block_db;
+	struct f_gsi *gsi = d_port_to_gsi(port);
+	int ret;
 
-	event = read_event(d_port);
-
-	log_event_dbg("%s: event = %x sm_state %x", __func__,
-			event, d_port->sm_state);
-
-	if (gadget) {
-		dev = &gadget->dev;
-		if (!dev || !dev->parent) {
-			log_event_err("%s(): dev or dev->parent is NULL.\n",
-					__func__);
-			return;
-		}
-		gad_dev = dev->parent;
-	} else {
-		log_event_err("%s(): gadget is NULL.\n", __func__);
-		return;
+	if (!atomic_read(&gsi->connected))
+		return -ENOTCONN;
+	if (port->sm_state == STATE_DISCONNECTED) {
+		ret = gsi_stop_port(port, false);
+		if (ret)
+			goto complete;
+	}
+	ret = gsi_pm_get(port);
+	if (!ret)
+		ret = ipa_disconnect_channel(port);
+	if (!ret)
+		ret = gsi_ep_enable(gsi);
+complete:
+	if (atomic_read(&gsi->connected))
+		usb_composite_setup_continue(port->cdev);
+	if (ret) {
+		gsi_pm_put(port);
+		return ret;
 	}
 
-	switch (d_port->sm_state) {
-	case STATE_UNINITIALIZED:
-		break;
+	if (gsi->prot_id == IPA_USB_RNDIS) {
+		port->sm_state = STATE_HOST_NRDY;
+		gsi_pm_put(port);
+		return 0;
+	}
+	ret = ipa_connect_channels(port);
+	if (ret) {
+		ipa_data_path_disable(port);
+		gsi_pm_put(port);
+		return ret;
+	}
+	port->sm_state = STATE_WAIT_FOR_IPA_RDY;
+	return 0;
+}
+
+static int gsi_host_ready_work(struct gsi_data_port *port)
+{
+	int ret;
+
+	ret = gsi_pm_get(port);
+	if (!ret)
+		ret = ipa_disconnect_channel(port);
+	if (!ret)
+		ret = ipa_connect_channels(port);
+	if (ret) {
+		gsi_pm_put(port);
+		return ret;
+	}
+	port->ipa_ready = true;
+	return gsi_start_data(port);
+}
+
+static void ipa_work_handler(struct work_struct *w)
+{
+	struct gsi_data_port *port = container_of(w, struct gsi_data_port, usb_ipa_w.work);
+	struct f_gsi *gsi = d_port_to_gsi(port);
+	u8 event = read_event(port);
+	int ret = 0;
+
+	if (!port->gadget || !port->gadget->dev.parent)
+		return;
+	log_event_dbg("%s: event %u in state %u", __func__, event, port->sm_state);
+
+	if (event == EVT_DISCONNECTED) {
+		if (port->sm_state != STATE_UNINITIALIZED &&
+		    (port->sm_state != STATE_INITIALIZED || port->in_channel_handle >= 0))
+			ret = gsi_stop_port(port, false);
+		goto done;
+	}
+	if (event == EVT_IPA_READY && port->in_channel_handle >= 0 &&
+	    (port->sm_state == STATE_WAIT_FOR_IPA_RDY ||
+	     port->sm_state == STATE_SUSPEND_IN_PROGRESS || port->sm_state == STATE_SUSPENDED))
+		port->ipa_ready = true;
+
+	switch (port->sm_state) {
 	case STATE_INITIALIZED:
-		if (event == EVT_SET_ALT) {
-			if (!atomic_read(&gsi->connected)) {
-				log_event_err("USB cable not connected\n");
-				break;
-			}
-
-			usb_gadget_autopm_get(d_port->gadget);
-			log_event_dbg("%s: get = %d", __func__,
-				atomic_read(&gad_dev->power.usage_count));
-
-			/* Configure EPs for GSI */
-			ret = ipa_disconnect_channel(d_port);
-			if (!ret)
-				ret = gsi_ep_enable(gsi);
-			if (ret) {
-				log_event_err("%s:ep enable err %d", __func__,
-					ret);
-				usb_composite_setup_continue(gsi->d_port.cdev);
-				usb_gadget_autopm_put_async(d_port->gadget);
-				break;
-			}
-
-			usb_composite_setup_continue(gsi->d_port.cdev);
-
-			/*
-			 * Skip rest for RNDIS and wait for EVT_HOST_READY
-			 * which is invoked when the host sends the
-			 * GEN_CURRENT_PACKET_FILTER message.
-			 */
-			if (gsi->prot_id == IPA_USB_RNDIS) {
-				d_port->sm_state = STATE_HOST_NRDY;
-				usb_gadget_autopm_put_async(d_port->gadget);
-				break;
-			}
-
-			ret = ipa_connect_channels(d_port);
-			if (ret) {
-				log_event_err("%s: ipa_connect_channels failed\n",
-								__func__);
-				ipa_data_path_disable(d_port);
-				usb_gadget_autopm_put_async(d_port->gadget);
-				d_port->sm_state = STATE_INITIALIZED;
-				break;
-			}
-
-			d_port->sm_state = STATE_WAIT_FOR_IPA_RDY;
-			log_event_dbg("%s: ST_INIT_EVT_SET_ALT",
-					__func__);
-		}
-		break;
-	case STATE_WAIT_FOR_IPA_RDY:
-		if (event == EVT_IPA_READY) {
-			if (peek_event(d_port) == EVT_SUSPEND) {
-				log_event_dbg("%s: ST_WAIT_IPARDY_EVT_SUSPEND",
-					 __func__);
-				break;
-			}
-			ipa_data_path_enable(d_port);
-			d_port->sm_state = STATE_CONNECTED;
-			log_event_dbg("%s: ST_WAIT_IPARDY_EVT_IPARDY %d",
-					__func__, __LINE__);
-		} else if (event == EVT_SUSPEND) {
-			if (peek_event(d_port) == EVT_DISCONNECTED) {
-				read_event(d_port);
-				ipa_data_path_disable(d_port);
-				ipa_disconnect_channel(d_port);
-				d_port->sm_state = STATE_INITIALIZED;
-				usb_gadget_autopm_put_async(d_port->gadget);
-				log_event_dbg("%s: ST_WAIT_IPARDY_EVT_SUS_DIS",
-						__func__);
-				log_event_dbg("%s: put_async1 = %d", __func__,
-						atomic_read(
-						&gad_dev->power.usage_count));
-				break;
-			}
-			ret = ipa_suspend_work_handler(d_port);
-			if (!ret) {
-				usb_gadget_autopm_put_async(d_port->gadget);
-				log_event_dbg("%s: ST_WAIT_IPARDY_EVT_SUS",
-						__func__);
-				log_event_dbg("%s: put_async2 = %d", __func__,
-						atomic_read(
-						&gad_dev->power.usage_count));
-			}
-		} else if (event == EVT_DISCONNECTED) {
-			ipa_data_path_disable(d_port);
-			ipa_disconnect_channel(d_port);
-			d_port->sm_state = STATE_INITIALIZED;
-			usb_gadget_autopm_put_async(d_port->gadget);
-			log_event_dbg("%s: ST_WAIT_IPARDY_EVT_DIS",
-						__func__);
-			log_event_dbg("%s: put_async3 = %d",
-					__func__, atomic_read(
-						&gad_dev->power.usage_count));
-		}
-		break;
-	case STATE_CONNECTED:
-		if (event == EVT_DISCONNECTED || event == EVT_HOST_NRDY) {
-			if (event == EVT_HOST_NRDY && peek_event(d_port) == EVT_HOST_READY) {
-				read_event(d_port);
-				log_event_dbg("%s: NO_OP NRDY_RDY", __func__);
-				break;
-			}
-
-			if (event == EVT_HOST_NRDY) {
-				log_event_dbg("%s: ST_CON_HOST_NRDY\n",
-								__func__);
-				block_db = true;
-				/* stop USB ringing doorbell to GSI(OUT_EP) */
-				usb_gsi_ep_op(d_port->in_ep, (void *)&block_db,
-						GSI_EP_OP_SET_CLR_BLOCK_DBL);
-				gsi_rndis_ipa_reset_trigger(d_port);
-				usb_gsi_ep_op(d_port->in_ep, NULL,
-						GSI_EP_OP_ENDXFER);
-				if (d_port->out_ep)
-					usb_gsi_ep_op(d_port->out_ep, NULL,
-						      GSI_EP_OP_ENDXFER);
-				/*
-				 * don't disable endpoints for RNDIS flow
-				 * control enable
-				 */
-				ipa_disconnect_channel(d_port);
-				d_port->sm_state = STATE_HOST_NRDY;
-				log_event_dbg("%s: ST_CON_EVT_HNRDY", __func__);
-			} else {
-				ipa_data_path_disable(d_port);
-				ipa_disconnect_channel(d_port);
-				d_port->sm_state = STATE_INITIALIZED;
-				log_event_dbg("%s: ST_CON_EVT_DIS", __func__);
-			}
-			usb_gadget_autopm_put_async(d_port->gadget);
-			log_event_dbg("%s: put_async4 = %d",
-					__func__, atomic_read(
-						&gad_dev->power.usage_count));
-		} else if (event == EVT_SUSPEND) {
-			if (peek_event(d_port) == EVT_DISCONNECTED) {
-				read_event(d_port);
-				ipa_data_path_disable(d_port);
-				ipa_disconnect_channel(d_port);
-				d_port->sm_state = STATE_INITIALIZED;
-				usb_gadget_autopm_put_async(d_port->gadget);
-				log_event_dbg("%s: ST_CON_EVT_SUS_DIS",
-						__func__);
-				log_event_dbg("%s: put_async5 = %d",
-						__func__, atomic_read(
-						&gad_dev->power.usage_count));
-				break;
-			}
-			ret = ipa_suspend_work_handler(d_port);
-			if (!ret) {
-				usb_gadget_autopm_put_async(d_port->gadget);
-				log_event_dbg("%s: ST_CON_EVT_SUS",
-						__func__);
-				log_event_dbg("%s: put_async6 = %d",
-						__func__, atomic_read(
-						&gad_dev->power.usage_count));
-			}
-		}
+	case STATE_DISCONNECTED:
+		if (event == EVT_SET_ALT)
+			ret = gsi_set_alt_work(port);
 		break;
 	case STATE_HOST_NRDY:
-		if (event == EVT_DISCONNECTED) {
-			usb_gadget_autopm_get(d_port->gadget);
-			ipa_data_path_disable(d_port);
-			d_port->sm_state = STATE_INITIALIZED;
-			usb_gadget_autopm_put_async(d_port->gadget);
-			log_event_dbg("%s: ST_HOST_NRDY_EVT_DIS", __func__);
-			log_event_dbg("%s: put_async = %d",
-					__func__, atomic_read(
-						&gad_dev->power.usage_count));
-		} else if (event == EVT_HOST_READY) {
-			/*
-			 * When in a composition such as RNDIS + ADB,
-			 * RNDIS host sends a GEN_CURRENT_PACKET_FILTER msg
-			 * to enable/disable flow control eg. during RNDIS
-			 * adaptor disable/enable from device manager.
-			 * In the case of the msg to disable flow control,
-			 * connect IPA channels and enable data path.
-			 * EVT_HOST_READY is posted to the state machine
-			 * in the handler for this msg.
-			 */
-			usb_gadget_autopm_get(d_port->gadget);
-			log_event_dbg("%s: get = %d", __func__,
-				atomic_read(&gad_dev->power.usage_count));
-
-			ret = ipa_disconnect_channel(d_port);
-			if (!ret)
-				ret = ipa_connect_channels(d_port);
-			if (ret) {
-				log_event_err("%s: ipa_connect_channels failed\n",
-								__func__);
-				usb_gadget_autopm_put_async(d_port->gadget);
+		if (event == EVT_HOST_READY)
+			ret = gsi_host_ready_work(port);
+		break;
+	case STATE_WAIT_FOR_IPA_RDY:
+	case STATE_CONNECTED:
+		if (event == EVT_SUSPEND) {
+			if (peek_event(port) == EVT_DISCONNECTED) {
+				read_event(port);
+				ret = gsi_stop_port(port, false);
+			} else {
+				ret = ipa_suspend_work_handler(port);
+			}
+		} else if (event == EVT_IPA_READY && port->sm_state == STATE_WAIT_FOR_IPA_RDY) {
+			if (peek_event(port) != EVT_SUSPEND && peek_event(port) != EVT_DISCONNECTED)
+				ret = gsi_start_data(port);
+		} else if (event == EVT_HOST_NRDY && gsi->prot_id == IPA_USB_RNDIS) {
+			if (peek_event(port) == EVT_HOST_READY) {
+				read_event(port);
 				break;
 			}
-
-			ipa_data_path_enable(d_port);
-			d_port->sm_state = STATE_CONNECTED;
-			log_event_dbg("%s: ST_HOST_NRDY_EVT_HRDY_", __func__);
+			gsi_rndis_ipa_reset_trigger(port);
+			ret = gsi_stop_port(port, true);
 		}
 		break;
 	case STATE_SUSPEND_IN_PROGRESS:
-		if (event == EVT_IPA_SUSPEND) {
-			d_port->sm_state = STATE_SUSPENDED;
-			usb_gadget_autopm_put_async(d_port->gadget);
-			log_event_dbg("%s: ST_SUS_IN_PROG_EVT_IPA_SUS",
-					__func__);
-			log_event_dbg("%s: put_async6 = %d",
-						__func__, atomic_read(
-						&gad_dev->power.usage_count));
-		} else	if (event == EVT_RESUMED) {
-			ipa_resume_work_handler(d_port);
-			d_port->sm_state = STATE_CONNECTED;
-			/*
-			 * Increment usage count here to disallow gadget
-			 * parent suspend. This counter will decrement
-			 * after IPA disconnect is done in disconnect work
-			 * (due to cable disconnect) or in suspended state.
-			 */
-			usb_gadget_autopm_get_noresume(d_port->gadget);
-			log_event_dbg("%s: ST_SUS_IN_PROG_EVT_RES", __func__);
-			log_event_dbg("%s: get_nores1 = %d", __func__,
-					atomic_read(
-						&gad_dev->power.usage_count));
-		} else if (event == EVT_DISCONNECTED) {
-			ipa_data_path_disable(d_port);
-			ipa_disconnect_channel(d_port);
-			d_port->sm_state = STATE_INITIALIZED;
-			usb_gadget_autopm_put_async(d_port->gadget);
-			log_event_dbg("%s: ST_SUS_IN_PROG_EVT_DIS", __func__);
-			log_event_dbg("%s: put_async7 = %d", __func__,
-					atomic_read(
-						&gad_dev->power.usage_count));
-		}
-		break;
-
 	case STATE_SUSPENDED:
-		if (event == EVT_RESUMED) {
-			usb_gadget_autopm_get(d_port->gadget);
-			log_event_dbg("%s: ST_SUS_EVT_RES", __func__);
-			log_event_dbg("%s: get = %d", __func__,
-				atomic_read(&gad_dev->power.usage_count));
-			ipa_resume_work_handler(d_port);
-			d_port->sm_state = STATE_CONNECTED;
-		} else if (event == EVT_DISCONNECTED) {
-			usb_gadget_autopm_get(d_port->gadget);
-			ipa_data_path_disable(d_port);
-			ipa_disconnect_channel(d_port);
-			d_port->sm_state = STATE_INITIALIZED;
-			log_event_dbg("%s: ST_SUS_EVT_DIS", __func__);
-			usb_gadget_autopm_put_async(d_port->gadget);
+		if (event == EVT_IPA_SUSPEND && port->sm_state == STATE_SUSPEND_IN_PROGRESS) {
+			port->sm_state = STATE_SUSPENDED;
+			gsi_pm_put(port);
+		} else if (event == EVT_RESUMED) {
+			ret = ipa_resume_work_handler(port);
 		}
 		break;
-	default:
-		log_event_dbg("%s: Invalid state to SM", __func__);
+	case STATE_UNINITIALIZED:
+		break;
 	}
-
-	if (peek_event(d_port) != EVT_NONE) {
-		log_event_dbg("%s: New events to process", __func__);
-		queue_delayed_work(d_port->ipa_usb_wq, &d_port->usb_ipa_w, 0);
-	}
+done:
+	if (ret && ret != -EINPROGRESS)
+		log_event_err("%s: event %u failed: %d", __func__, event, ret);
+	if (peek_event(port) != EVT_NONE)
+		queue_delayed_work(port->ipa_usb_wq, &port->usb_ipa_w, 0);
 }
 
 static struct gsi_ctrl_pkt *gsi_ctrl_pkt_alloc(unsigned int len, gfp_t flags)
