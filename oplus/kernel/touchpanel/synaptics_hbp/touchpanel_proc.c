@@ -25,6 +25,7 @@
 #include "touch_comon_api/touch_comon_api.h"
 #include "tcm/synaptics_touchcom_func_base.h"
 #include "syna_tcm2.h"
+#include "touchpanel_proc.h"
 
 #ifndef CONFIG_REMOVE_OPLUS_FUNCTION
 #ifdef CONFIG_TOUCHPANEL_MTK_PLATFORM
@@ -1551,25 +1552,18 @@ int init_probe_status_proc(struct syna_tcm *tcm)
 {
 	int ret = 0;
 	int i = 0;
-	char name[TP_NAME_SIZE_MAX] = {0};
 	tp_proc_node tp_proc_node[] = {
 		{"probe_status", 0666, NULL, &proc_probe_status_fops, tcm, false, true},
 	};
 
-	if (tcm == NULL) {
-		ret = -ENOMEM;
-		return 0;
-	}
+	if (!tcm)
+		return -EINVAL;
+	if (tcm->prEntry_tp)
+		return -EALREADY;
 
-	snprintf(name, TP_NAME_SIZE_MAX, "%s", "touchpanel");
-	name[TP_NAME_SIZE_MAX -1] = '\0';
-
-	tcm->prEntry_tp = proc_mkdir(name, NULL);
-	if (tcm->prEntry_tp == NULL) {
-		ret = -ENOMEM;
-		TPD_INFO("%s: Couldn't create touchpanel proc entry\n", __func__);
-		return 0;
-	}
+	tcm->prEntry_tp = proc_mkdir("touchpanel", NULL);
+	if (!tcm->prEntry_tp)
+		return -ENOMEM;
 
 	for (i = 0; i < ARRAY_SIZE(tp_proc_node); i++) {
 		if (tp_proc_node[i].is_support) {
@@ -1624,11 +1618,8 @@ static int init_debug_info_proc(struct syna_tcm *tcm,
 	/*proc/touchpanel/debug_info*/
 	prEntry_debug_info = proc_mkdir("debug_info", tcm->prEntry_tp);
 
-	if (prEntry_debug_info == NULL) {
-		ret = -ENOMEM;
-		TP_INFO(tcm->tp_index, "%s: Couldn't create debug_info proc entry\n", __func__);
-	}
-
+	if (!prEntry_debug_info)
+		return -ENOMEM;
 	tcm->prEntry_debug_tp = prEntry_debug_info;
 
 	for (i = 0; i < ARRAY_SIZE(proc_debug_node); i++) {
@@ -1761,7 +1752,8 @@ int init_touchpanel_proc(struct syna_tcm *tcm,
 	}
 
 	/*create debug_info node*/
-	init_debug_info_proc(tcm, pdev);
+	if (!ret)
+		ret = init_debug_info_proc(tcm, pdev);
 
 	/*int aoto test data*/
 	tcm->com_test_data.raw_cap_restriction = 100;
@@ -1771,20 +1763,10 @@ int init_touchpanel_proc(struct syna_tcm *tcm,
 
 void remove_touchpanel_proc(struct syna_tcm *tcm)
 {
-	char name[TP_NAME_SIZE_MAX];
-
-	if (!tcm) {
-		TPD_INFO("%s: tcm is null.\n", __func__);
+	if (!tcm || !tcm->prEntry_tp)
 		return;
-	}
-	/*if (tcm->tp_index == 0) {*/
-		snprintf(name, TP_NAME_SIZE_MAX, "%s", "touchpanel");
 
-	/*} else {
-		snprintf(name, TP_NAME_SIZE_MAX, "%s%d", TPD_DEVICE, tcm->tp_index);
-	}*/
-
-	if (tcm->prEntry_tp) {
-		remove_proc_subtree(name, NULL);
-	}
+	proc_remove(tcm->prEntry_tp);
+	tcm->prEntry_tp = NULL;
+	tcm->prEntry_debug_tp = NULL;
 }
