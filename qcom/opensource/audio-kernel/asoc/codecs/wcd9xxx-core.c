@@ -43,7 +43,6 @@
  * Number of return values needs to be checked for each
  * registration of Slimbus of I2C bus for each codec
  */
-#define NUM_WCD9XXX_REG_RET	5
 
 #define SLIM_USR_MC_REPEAT_CHANGE_VALUE 0x0
 #define SLIM_REPEAT_WRITE_MAX_SLICE 16
@@ -1757,53 +1756,43 @@ static struct i2c_driver wcd934x_i2c_driver = {
 
 int wcd9xxx_init(void)
 {
-	int ret[NUM_WCD9XXX_REG_RET] = {0};
-	int i = 0;
+	int ret;
 
 	wcd9xxx_set_intf_type(WCD9XXX_INTERFACE_TYPE_PROBING);
+	ret = i2c_add_driver(&tabla_i2c_driver);
+	if (ret)
+		return ret;
+	ret = i2c_add_driver(&wcd9xxx_i2c_driver);
+	if (ret)
+		goto tabla;
+	ret = i2c_add_driver(&wcd9335_i2c_driver);
+	if (ret)
+		goto wcd9xxx;
+	ret = slim_driver_register(&wcd_slim_driver);
+	if (ret)
+		goto wcd9335;
+	ret = i2c_add_driver(&wcd934x_i2c_driver);
+	if (!ret)
+		return 0;
 
-	ret[0] = i2c_add_driver(&tabla_i2c_driver);
-	if (ret[0])
-		pr_err("%s: Failed to add the tabla2x I2C driver: %d\n",
-			__func__, ret[0]);
-
-	ret[1] = i2c_add_driver(&wcd9xxx_i2c_driver);
-	if (ret[1])
-		pr_err("%s: Failed to add the wcd9xxx I2C driver: %d\n",
-			__func__, ret[1]);
-
-	ret[2] = i2c_add_driver(&wcd9335_i2c_driver);
-	if (ret[2])
-		pr_err("%s: Failed to add the wcd9335 I2C driver: %d\n",
-			__func__, ret[2]);
-
-	ret[3] = slim_driver_register(&wcd_slim_driver);
-	if (ret[3])
-		pr_err("%s: Failed to register wcd SB driver: %d\n",
-			__func__, ret[3]);
-
-	ret[4] = i2c_add_driver(&wcd934x_i2c_driver);
-	if (ret[4])
-		pr_err("%s: Failed to add the wcd934x I2C driver: %d\n",
-			__func__, ret[4]);
-
-	for (i = 0; i < NUM_WCD9XXX_REG_RET; i++) {
-		if (ret[i])
-			return ret[i];
-	}
-
-	return 0;
+	slim_driver_unregister(&wcd_slim_driver);
+wcd9335:
+	i2c_del_driver(&wcd9335_i2c_driver);
+wcd9xxx:
+	i2c_del_driver(&wcd9xxx_i2c_driver);
+tabla:
+	i2c_del_driver(&tabla_i2c_driver);
+	return ret;
 }
 
 void wcd9xxx_exit(void)
 {
 	wcd9xxx_set_intf_type(WCD9XXX_INTERFACE_TYPE_PROBING);
-
-	i2c_del_driver(&tabla_i2c_driver);
-	i2c_del_driver(&wcd9xxx_i2c_driver);
-	i2c_del_driver(&wcd9335_i2c_driver);
 	i2c_del_driver(&wcd934x_i2c_driver);
 	slim_driver_unregister(&wcd_slim_driver);
+	i2c_del_driver(&wcd9335_i2c_driver);
+	i2c_del_driver(&wcd9xxx_i2c_driver);
+	i2c_del_driver(&tabla_i2c_driver);
 }
 
 MODULE_DESCRIPTION("Codec core driver");
