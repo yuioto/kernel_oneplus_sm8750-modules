@@ -970,7 +970,7 @@ static void tsens_check_persist_data_feature(struct tsens_priv *priv,
 	}
 }
 
-int __init init_common(struct tsens_priv *priv)
+int init_common(struct tsens_priv *priv)
 {
 	void __iomem *tm_base, *srot_base;
 	struct device *dev = priv->dev;
