@@ -4,6 +4,7 @@
  * Copyright (c) 2021-2025, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
@@ -765,6 +766,38 @@ static void tm_err_handler_work(struct work_struct *work)
 	}
 }
 
+struct adc5_tm_client {
+	struct list_head list;
+	struct adc_tm_param param;
+	bool low_set;
+	bool high_set;
+	bool notify_low;
+	bool notify_high;
+};
+
+/* Latch events for the clients armed at interrupt processing time. */
+static void adc_tm_latch_events(struct adc5_channel_prop *prop, bool low, bool high)
+{
+	struct adc5_tm_client *client;
+
+	list_for_each_entry(client, &prop->thr_list, list) {
+		if (low && client->low_set) {
+			client->param.state_request =
+				client->param.state_request == ADC_TM_HIGH_LOW_THR_ENABLE ?
+				ADC_TM_HIGH_THR_ENABLE : ADC_TM_HIGH_LOW_THR_DISABLE;
+			client->notify_low = true;
+			client->low_set = false;
+		}
+		if (high && client->high_set) {
+			client->param.state_request =
+				client->param.state_request == ADC_TM_HIGH_LOW_THR_ENABLE ?
+				ADC_TM_LOW_THR_ENABLE : ADC_TM_HIGH_LOW_THR_DISABLE;
+			client->notify_high = true;
+			client->high_set = false;
+		}
+	}
+}
+
 static void tm_handler_work(struct work_struct *work)
 {
 	struct adc5_channel_prop *chan_prop;
@@ -841,6 +874,7 @@ static void tm_handler_work(struct work_struct *work)
 		}
 
 		if (chan_prop->adc_tm == ADC_TM_NON_THERMAL) {
+			adc_tm_latch_events(chan_prop, lower_set, upper_set);
 			if (lower_set) {
 				chan_prop->low_thr_en = 0;
 				chan_prop->low_thr_triggered = true;
@@ -996,6 +1030,8 @@ static int adc_tm5_gen3_configure(struct adc5_channel_prop *prop)
 	buf[1] = ADC5_GEN3_CHAN_CONV_REQ | prop->tm_chan_index;
 
 	buf[2] = prop->timer;
+	if (prop->adc_tm == ADC_TM_NON_THERMAL && !prop->high_thr_en && !prop->low_thr_en)
+		buf[2] = MEAS_INT_DISABLE;
 
 	/* Digital param selection */
 	adc5_gen3_update_dig_param(adc, prop, &buf[3]);
@@ -1122,314 +1158,203 @@ struct adc5_chip *get_adc_tm_gen3(struct device *dev, const char *name)
 }
 EXPORT_SYMBOL_GPL(get_adc_tm_gen3);
 
-static int32_t adc_tm_add_to_list(struct adc5_chip *chip,
-				uint32_t dt_index,
-				struct adc_tm_param *param)
+static struct adc5_channel_prop *adc_tm_find_channel(struct adc5_chip *chip,
+						   struct adc_tm_param *param)
 {
-	struct adc_tm_client_info *client_info = NULL;
-	bool client_info_exists = false;
+	unsigned int i;
 
-	list_for_each_entry(client_info,
-			&chip->chan_props[dt_index].thr_list, list) {
-		if (client_info->param->id == param->id) {
-			client_info->low_thr_requested = param->low_thr;
-			client_info->high_thr_requested = param->high_thr;
-			client_info->state_request = param->state_request;
-			client_info->notify_low_thr = false;
-			client_info->notify_high_thr = false;
-			client_info_exists = true;
-		}
+	if (!chip || !param)
+		return NULL;
+	for (i = 0; i < chip->nchannels; i++) {
+		struct adc5_channel_prop *prop = &chip->chan_props[i];
+
+		if (prop->adc_tm == ADC_TM_NON_THERMAL && V_CHAN(*prop) == param->channel)
+			return prop;
 	}
-
-	if (!client_info_exists) {
-		client_info = devm_kzalloc(chip->dev,
-			sizeof(struct adc_tm_client_info), GFP_KERNEL);
-		if (!client_info)
-			return -ENOMEM;
-
-		client_info->param->id = (uintptr_t) client_info;
-		client_info->low_thr_requested = param->low_thr;
-		client_info->high_thr_requested = param->high_thr;
-		client_info->state_request = param->state_request;
-
-		list_add_tail(&client_info->list,
-					&chip->chan_props[dt_index].thr_list);
-	}
-	return 0;
+	return NULL;
 }
 
-static int32_t adc_tm_gen3_manage_thresholds(struct adc5_channel_prop *prop)
+static struct adc5_tm_client *adc_tm_find_client(struct adc5_channel_prop *prop,
+						unsigned long id)
 {
-	int high_thr = INT_MAX, low_thr = INT_MIN;
-	struct adc_tm_client_info *client_info = NULL;
-	struct list_head *thr_list;
-	uint32_t scale_type = 0;
-	struct adc_tm_config tm_config;
+	struct adc5_tm_client *client;
 
-	prop->high_thr_en = 0;
-	prop->low_thr_en = 0;
-
-	/*
-	 * Reset the high_thr_set and low_thr_set of all
-	 * clients since the thresholds will be recomputed.
-	 */
-	list_for_each(thr_list, &prop->thr_list) {
-		client_info = list_entry(thr_list,
-					struct adc_tm_client_info, list);
-		client_info->high_thr_set = false;
-		client_info->low_thr_set = false;
-	}
-
-	/* Find the min of high_thr and max of low_thr */
-	list_for_each(thr_list, &prop->thr_list) {
-		client_info = list_entry(thr_list,
-					struct adc_tm_client_info, list);
-
-		if ((client_info->state_request == ADC_TM_HIGH_THR_ENABLE) ||
-			(client_info->state_request ==
-				ADC_TM_HIGH_LOW_THR_ENABLE))
-			if (client_info->high_thr_requested < high_thr)
-				high_thr = client_info->high_thr_requested;
-
-		if ((client_info->state_request == ADC_TM_LOW_THR_ENABLE) ||
-			(client_info->state_request ==
-				ADC_TM_HIGH_LOW_THR_ENABLE))
-			if (client_info->low_thr_requested > low_thr)
-				low_thr = client_info->low_thr_requested;
-
-		pr_debug("threshold compared is high:%d and low:%d\n",
-				client_info->high_thr_requested,
-				client_info->low_thr_requested);
-		pr_debug("current threshold is high:%d and low:%d\n",
-							high_thr, low_thr);
-	}
-
-	/* Check which of the high_thr and low_thr got set */
-	list_for_each(thr_list, &prop->thr_list) {
-		client_info = list_entry(thr_list,
-					struct adc_tm_client_info, list);
-
-		if ((client_info->state_request == ADC_TM_HIGH_THR_ENABLE) ||
-			(client_info->state_request ==
-				ADC_TM_HIGH_LOW_THR_ENABLE))
-			if (high_thr == client_info->high_thr_requested) {
-				prop->high_thr_en = 1;
-				client_info->high_thr_set = true;
-			}
-
-		if ((client_info->state_request == ADC_TM_LOW_THR_ENABLE) ||
-			(client_info->state_request ==
-				ADC_TM_HIGH_LOW_THR_ENABLE))
-			if (low_thr == client_info->low_thr_requested) {
-				prop->low_thr_en = 1;
-				client_info->low_thr_set = true;
-			}
-	}
-
-	tm_config.high_thr_voltage = (int64_t)high_thr;
-	tm_config.low_thr_voltage = (int64_t)low_thr;
-
-	scale_type = prop->adc_rscale_fn;
-	if (scale_type >= SCALE_RSCALE_NONE)
-		return -EBADF;
-
-	adc_tm_rscale_fn[scale_type].chan(&tm_config);
-
-	prop->low_thr_voltage = tm_config.low_thr_voltage;
-	prop->high_thr_voltage = tm_config.high_thr_voltage;
-
-	pr_debug("threshold written is high:%d and low:%d\n",
-							high_thr, low_thr);
-
-	return 0;
+	list_for_each_entry(client, &prop->thr_list, list)
+		if (client->param.id == id)
+			return client;
+	return NULL;
 }
 
-/* Used to notify non-thermal clients of threshold crossing */
-static void notify_adc_tm_fn(struct work_struct *work)
+static bool adc_tm_wants_low(const struct adc5_tm_client *client)
 {
-	struct adc5_channel_prop *prop = container_of(work,
-		struct adc5_channel_prop, work);
-	struct adc_tm_client_info *client_info = NULL;
-	struct adc5_chip *chip;
-	struct list_head *thr_list;
+	enum adc_tm_state_request state = client->param.state_request;
+
+	return state == ADC_TM_LOW_THR_ENABLE || state == ADC_TM_HIGH_LOW_THR_ENABLE;
+}
+
+static bool adc_tm_wants_high(const struct adc5_tm_client *client)
+{
+	enum adc_tm_state_request state = client->param.state_request;
+
+	return state == ADC_TM_HIGH_THR_ENABLE || state == ADC_TM_HIGH_LOW_THR_ENABLE;
+}
+
+static int adc_tm_apply_clients(struct adc5_channel_prop *prop)
+{
+	int high = INT_MAX, low = INT_MIN;
+	struct adc_tm_config config = {};
+	struct adc5_tm_client *client;
+	unsigned int scale = prop->adc_rscale_fn;
 	int ret;
 
-	chip = prop->chip;
+	if (scale >= ARRAY_SIZE(adc_tm_rscale_fn) || !adc_tm_rscale_fn[scale].chan)
+		return -EINVAL;
 
-	mutex_lock(&chip->lock);
-	if (prop->low_thr_triggered) {
-		/* adjust thr, calling manage_thr */
-		list_for_each(thr_list, &prop->thr_list) {
-			client_info = list_entry(thr_list,
-					struct adc_tm_client_info, list);
-			if (client_info->low_thr_set) {
-				client_info->low_thr_set = false;
-				client_info->notify_low_thr = true;
-				if (client_info->state_request ==
-						ADC_TM_HIGH_LOW_THR_ENABLE)
-					client_info->state_request =
-							ADC_TM_HIGH_THR_ENABLE;
-				else
-					client_info->state_request =
-							ADC_TM_LOW_THR_DISABLE;
-			}
+	list_for_each_entry(client, &prop->thr_list, list) {
+		if (adc_tm_wants_low(client)) {
+			if (client->param.low_thr < 0 || client->param.low_thr > ADC_VDD_REF)
+				return -ERANGE;
+			low = max(low, client->param.low_thr);
 		}
-		prop->low_thr_triggered = false;
-	}
-
-	if (prop->high_thr_triggered) {
-		/* adjust thr, calling manage_thr */
-		list_for_each(thr_list, &prop->thr_list) {
-			client_info = list_entry(thr_list,
-					struct adc_tm_client_info, list);
-			if (client_info->high_thr_set) {
-				client_info->high_thr_set = false;
-				client_info->notify_high_thr = true;
-				if (client_info->state_request ==
-						ADC_TM_HIGH_LOW_THR_ENABLE)
-					client_info->state_request =
-							ADC_TM_LOW_THR_ENABLE;
-				else
-					client_info->state_request =
-							ADC_TM_HIGH_THR_DISABLE;
-			}
-		}
-		prop->high_thr_triggered = false;
-	}
-	ret = adc_tm_gen3_manage_thresholds(prop);
-	if (ret < 0)
-		pr_err("Error in reverse scaling:%d\n", ret);
-
-	ret = adc_tm5_gen3_configure(prop);
-	if (ret < 0)
-		pr_err("Error during adc-tm configure:%d\n", ret);
-
-	mutex_unlock(&chip->lock);
-
-	list_for_each_entry(client_info, &prop->thr_list, list) {
-		if (client_info->notify_low_thr &&
-				client_info->param->threshold_notification != NULL) {
-			pr_debug("notify kernel with low state for channel 0x%x\n",
-					prop->channel);
-			client_info->param->threshold_notification(
-				ADC_TM_LOW_STATE,
-				client_info->param->btm_ctx);
-			client_info->notify_low_thr = false;
-		}
-
-		if (client_info->notify_high_thr &&
-				client_info->param->threshold_notification != NULL) {
-			pr_debug("notify kernel with high state for channel 0x%x\n",
-					prop->channel);
-			client_info->param->threshold_notification(
-				ADC_TM_HIGH_STATE,
-				client_info->param->btm_ctx);
-			client_info->notify_high_thr = false;
+		if (adc_tm_wants_high(client)) {
+			if (client->param.high_thr < 0 || client->param.high_thr > ADC_VDD_REF)
+				return -ERANGE;
+			high = min(high, client->param.high_thr);
 		}
 	}
+
+	config.low_thr_voltage = low == INT_MIN ? 0 : low;
+	config.high_thr_voltage = high == INT_MAX ? 0 : high;
+	ret = adc_tm_rscale_fn[scale].chan(&config);
+	if (ret)
+		return ret;
+	prop->low_thr_en = low != INT_MIN;
+	prop->high_thr_en = high != INT_MAX;
+	prop->low_thr_voltage = config.low_thr_voltage;
+	prop->high_thr_voltage = config.high_thr_voltage;
+	list_for_each_entry(client, &prop->thr_list, list) {
+		client->low_set = adc_tm_wants_low(client) && client->param.low_thr == low;
+		client->high_set = adc_tm_wants_high(client) && client->param.high_thr == high;
+	}
+
+	return adc_tm5_gen3_configure(prop);
 }
 
-/* Used by non-thermal clients to configure an ADC_TM channel */
-int32_t adc_tm_channel_measure_gen3(struct adc5_chip *chip,
-					struct adc_tm_param *param)
-
+/* Copy one callback before dropping the lock. A callback may rearm or release. */
+static bool adc_tm_notify_one(struct adc5_channel_prop *prop)
 {
-	int ret, i;
-	uint32_t v_channel, dt_index = 0;
-	bool chan_found = false;
+	struct adc5_tm_client *client;
+	enum adc_tm_state event;
+	void (*notify)(enum adc_tm_state state, void *ctx);
+	void *ctx;
 
-	if (param == NULL)
-		return -EINVAL;
-
-	if (param->threshold_notification == NULL) {
-		pr_debug("No notification for high/low temp\n");
-		return -EINVAL;
-	}
-
-	for (i = 0; i < chip->nchannels; i++) {
-		v_channel = V_CHAN(chip->chan_props[i]);
-		if (v_channel == param->channel) {
-			dt_index = i;
-			chan_found = true;
-			break;
+	list_for_each_entry(client, &prop->thr_list, list) {
+		if (client->notify_low) {
+			client->notify_low = false;
+			event = ADC_TM_LOW_STATE;
+		} else if (client->notify_high) {
+			client->notify_high = false;
+			event = ADC_TM_HIGH_STATE;
+		} else {
+			continue;
 		}
+		notify = client->param.threshold_notification;
+		ctx = client->param.btm_ctx;
+		mutex_unlock(&prop->chip->lock);
+		notify(event, ctx);
+		mutex_lock(&prop->chip->lock);
+		return true;
 	}
+	return false;
+}
 
-	if (!chan_found)  {
-		pr_err("not a valid ADC_TM channel\n");
+static void notify_adc_tm_fn(struct work_struct *work)
+{
+	struct adc5_channel_prop *prop = container_of(work, struct adc5_channel_prop, work);
+	int ret;
+
+	guard(mutex)(&prop->chip->lock);
+	if (!prop->low_thr_triggered && !prop->high_thr_triggered)
+		return;
+	prop->low_thr_triggered = false;
+	prop->high_thr_triggered = false;
+	ret = adc_tm_apply_clients(prop);
+	if (ret)
+		pr_err("Failed to rearm ADC_TM channel %u: %d\n", prop->channel, ret);
+
+	while (adc_tm_notify_one(prop))
+		;
+}
+
+int32_t adc_tm_channel_measure_gen3(struct adc5_chip *chip, struct adc_tm_param *param)
+{
+	static atomic_long_t next_id = ATOMIC_LONG_INIT(0);
+	struct adc5_channel_prop *prop = adc_tm_find_channel(chip, param);
+	struct adc5_tm_client *client, old;
+	bool added;
+	int ret;
+
+	if (!prop || !param->threshold_notification ||
+	    (unsigned int)param->state_request >= ADC_TM_THR_NUM ||
+	    (unsigned int)prop->adc_rscale_fn >= ARRAY_SIZE(adc_tm_rscale_fn))
 		return -EINVAL;
+
+	guard(mutex)(&chip->lock);
+	client = adc_tm_find_client(prop, param->id);
+	added = !client;
+	if (added) {
+		client = devm_kzalloc(chip->dev, sizeof(*client), GFP_KERNEL);
+		if (!client)
+			return -ENOMEM;
+		list_add_tail(&client->list, &prop->thr_list);
+	} else {
+		old = *client;
 	}
 
-	mutex_lock(&chip->lock);
+	client->param = *param;
+	client->notify_low = false;
+	client->notify_high = false;
+	if (added)
+		client->param.id = atomic_long_inc_return(&next_id);
 
-	/* add channel client to channel list */
-	adc_tm_add_to_list(chip, dt_index, param);
-
-	/* set right thresholds for the sensor */
-	ret = adc_tm_gen3_manage_thresholds(&chip->chan_props[dt_index]);
-	if (ret < 0)
-		pr_err("Error in reverse scaling:%d\n", ret);
-
-	/* configure channel */
-	ret = adc_tm5_gen3_configure(&chip->chan_props[dt_index]);
-	if (ret < 0) {
-		pr_err("Error during adc-tm configure:%d\n", ret);
-		goto fail_unlock;
+	ret = adc_tm_apply_clients(prop);
+	if (!ret) {
+		param->id = client->param.id;
+		return 0;
 	}
 
-fail_unlock:
-	mutex_unlock(&chip->lock);
+	if (added) {
+		list_del(&client->list);
+		devm_kfree(chip->dev, client);
+	} else {
+		*client = old;
+	}
+	if (adc_tm_apply_clients(prop))
+		pr_err("Failed to restore ADC_TM channel %u\n", prop->channel);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(adc_tm_channel_measure_gen3);
 
-/* Used by non-thermal clients to release an ADC_TM channel */
-int32_t adc_tm_disable_chan_meas_gen3(struct adc5_chip *chip,
-					struct adc_tm_param *param)
+int32_t adc_tm_disable_chan_meas_gen3(struct adc5_chip *chip, struct adc_tm_param *param)
 {
-	int ret = 0, i;
-	uint32_t dt_index = 0, v_channel;
-	struct adc_tm_client_info *client_info = NULL;
+	struct adc5_channel_prop *prop = adc_tm_find_channel(chip, param);
+	struct adc5_tm_client *client;
+	int ret = 0;
 
-	if (param == NULL)
+	if (!prop)
 		return -EINVAL;
 
-	for (i = 0; i < chip->nchannels; i++) {
-		v_channel = V_CHAN(chip->chan_props[i]);
-		if (v_channel == param->channel) {
-			dt_index = i;
-			break;
+	scoped_guard(mutex, &chip->lock) {
+		client = adc_tm_find_client(prop, param->id);
+		if (client) {
+			list_del(&client->list);
+			devm_kfree(chip->dev, client);
+			ret = adc_tm_apply_clients(prop);
+			param->id = 0;
 		}
 	}
-
-	if (i == chip->nchannels)  {
-		pr_err("not a valid ADC_TM channel\n");
-		return -EINVAL;
-	}
-
-	mutex_lock(&chip->lock);
-	list_for_each_entry(client_info,
-			&chip->chan_props[i].thr_list, list) {
-		if (client_info->param->id == param->id) {
-			client_info->state_request =
-				ADC_TM_HIGH_LOW_THR_DISABLE;
-			ret = adc_tm_gen3_manage_thresholds(&chip->chan_props[i]);
-			if (ret < 0) {
-				pr_err("Error in reverse scaling:%d\n",
-						ret);
-				goto fail;
-			}
-			ret = adc_tm5_gen3_configure(&chip->chan_props[i]);
-			if (ret < 0) {
-				pr_err("Error during adc-tm configure:%d\n",
-						ret);
-				goto fail;
-			}
-		}
-	}
-
-fail:
-	mutex_unlock(&chip->lock);
+	if (current_work() != &prop->work)
+		flush_work(&prop->work);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(adc_tm_disable_chan_meas_gen3);
