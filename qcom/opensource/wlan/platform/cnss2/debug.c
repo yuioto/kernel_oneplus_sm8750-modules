@@ -200,6 +200,9 @@ static int cnss_stats_show_state(struct seq_file *s,
 		case CNSS_RADIO_OFF:
 			seq_puts(s, "RADIO OFF");
 			continue;
+		case CNSS_CAL_START_PENDING:
+			seq_puts(s, "CAL START PENDING");
+			continue;
 		}
 
 		seq_printf(s, "UNKNOWN-%d", i);

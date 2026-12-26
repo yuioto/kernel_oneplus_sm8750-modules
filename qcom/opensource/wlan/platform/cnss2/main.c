@@ -4211,6 +4211,38 @@ int cnss_register_driver_async_data_cb(struct device *dev, void *cb_ctx,
 }
 EXPORT_SYMBOL(cnss_register_driver_async_data_cb);
 
+static bool cnss_boot_cal_needed(struct cnss_plat_data *plat_priv)
+{
+	if (!plat_priv->cbc_enabled || READ_ONCE(plat_priv->charger_mode) ||
+	    test_bit(QMI_BYPASS, &plat_priv->ctrl_params.quirks) ||
+	    !test_bit(CNSS_FS_READY, &plat_priv->driver_state) ||
+	    test_bit(CNSS_WLAN_HW_DISABLED, &plat_priv->driver_state) ||
+	    test_bit(CNSS_IN_REBOOT, &plat_priv->driver_state) ||
+	    test_bit(CNSS_IN_COLD_BOOT_CAL, &plat_priv->driver_state) ||
+	    test_bit(CNSS_COLD_BOOT_CAL_DONE, &plat_priv->driver_state))
+		return false;
+
+	return true;
+}
+
+static int cnss_request_boot_cal(struct cnss_plat_data *plat_priv)
+{
+	int ret;
+
+	/* Pair readiness writes from the charger, filesystem and PCI paths. */
+	scoped_guard(spinlock_irqsave, &plat_priv->event_lock) {
+		if (!cnss_boot_cal_needed(plat_priv) ||
+		    test_and_set_bit(CNSS_CAL_START_PENDING, &plat_priv->driver_state))
+			return 0;
+	}
+
+	ret = cnss_driver_event_post(plat_priv, CNSS_DRIVER_EVENT_COLD_BOOT_CAL_START,
+				     0, NULL);
+	if (ret)
+		clear_bit(CNSS_CAL_START_PENDING, &plat_priv->driver_state);
+	return ret;
+}
+
 static int cnss_cold_boot_cal_start_hdlr(struct cnss_plat_data *plat_priv)
 {
 	int ret = 0;
@@ -4824,7 +4856,9 @@ static void cnss_driver_event_work(struct work_struct *work)
 			ret = cnss_fw_ready_hdlr(plat_priv);
 			break;
 		case CNSS_DRIVER_EVENT_COLD_BOOT_CAL_START:
-			ret = cnss_cold_boot_cal_start_hdlr(plat_priv);
+			clear_bit(CNSS_CAL_START_PENDING, &plat_priv->driver_state);
+			ret = cnss_boot_cal_needed(plat_priv) ?
+				cnss_cold_boot_cal_start_hdlr(plat_priv) : 0;
 			break;
 		case CNSS_DRIVER_EVENT_COLD_BOOT_CAL_DONE:
 			ret = cnss_cold_boot_cal_done_hdlr(plat_priv,
@@ -6503,34 +6537,23 @@ static ssize_t fs_ready_store(struct device *dev,
 			      struct device_attribute *attr,
 			      const char *buf, size_t count)
 {
-	int fs_ready = 0;
 	struct cnss_plat_data *plat_priv = dev_get_drvdata(dev);
+	u8 ready;
+	int ret;
 
-	if (sscanf(buf, "%du", &fs_ready) != 1) {
-		cnss_pr_err("Failed to parse fs_ready from buf=%s\n", buf);
+	if (!plat_priv)
+		return -ENODEV;
+	if (kstrtou8(buf, 10, &ready) || ready > FILE_SYSTEM_READY)
 		return -EINVAL;
-	}
-
-	cnss_pr_dbg("File system is ready, fs_ready is %d, count is %zu\n",
-		    fs_ready, count);
-
-	if (!plat_priv) {
-		cnss_pr_err("plat_priv is NULL\n");
-		return count;
-	}
-
-	if (test_bit(QMI_BYPASS, &plat_priv->ctrl_params.quirks)) {
-		cnss_pr_dbg("QMI is bypassed\n");
+	if (!ready) {
+		clear_bit(CNSS_FS_READY, &plat_priv->driver_state);
 		return count;
 	}
 
 	set_bit(CNSS_FS_READY, &plat_priv->driver_state);
-	if (fs_ready == FILE_SYSTEM_READY && plat_priv->cbc_enabled) {
-		cnss_driver_event_post(plat_priv,
-				       CNSS_DRIVER_EVENT_COLD_BOOT_CAL_START,
-				       0, NULL);
-	}
-
+	ret = cnss_request_boot_cal(plat_priv);
+	if (ret)
+		return ret;
 	return count;
 }
 
@@ -6637,13 +6660,20 @@ static ssize_t charger_mode_store(struct device *dev,
 				  const char *buf, size_t count)
 {
 	struct cnss_plat_data *plat_priv = dev_get_drvdata(dev);
-	int tmp = 0;
+	u8 mode;
+	int ret;
 
-	if (sscanf(buf, "%du", &tmp) != 1)
+	if (!plat_priv)
+		return -ENODEV;
+	if (kstrtou8(buf, 10, &mode) || mode > 1)
 		return -EINVAL;
 
-	plat_priv->charger_mode = tmp;
-	cnss_pr_dbg("Received Charger Mode: %d\n", tmp);
+	WRITE_ONCE(plat_priv->charger_mode, mode);
+	if (!mode) {
+		ret = cnss_request_boot_cal(plat_priv);
+		if (ret)
+			return ret;
+	}
 	return count;
 }
 
@@ -7781,7 +7811,7 @@ int cnss_wlan_hw_enable(void)
 	clear_bit(CNSS_WLAN_HW_DISABLED, &plat_priv->driver_state);
 
 	if (test_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state))
-		goto register_driver;
+		goto request_cal;
 	ret = cnss_wlan_device_init(plat_priv);
 	if (ret) {
 		if (!test_bit(CNSS_WLAN_HW_DISABLED, &plat_priv->driver_state))
@@ -7789,12 +7819,11 @@ int cnss_wlan_hw_enable(void)
 		return ret;
 	}
 
-	if (test_bit(CNSS_FS_READY, &plat_priv->driver_state))
-		cnss_driver_event_post(plat_priv,
-				       CNSS_DRIVER_EVENT_COLD_BOOT_CAL_START,
-				       0, NULL);
+request_cal:
+	ret = cnss_request_boot_cal(plat_priv);
+	if (ret)
+		return ret;
 
-register_driver:
 	if (plat_priv->driver_ops)
 		ret = cnss_wlan_register_driver(plat_priv->driver_ops);
 

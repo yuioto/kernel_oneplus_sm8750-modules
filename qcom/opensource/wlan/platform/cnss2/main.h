@@ -418,6 +418,7 @@ enum cnss_driver_state {
 	CNSS_POWERING_ON,
 	CNSS_SEC_DOWNLOAD,
 	CNSS_RADIO_OFF,
+	CNSS_CAL_START_PENDING,
 };
 
 struct cnss_recovery_data {
