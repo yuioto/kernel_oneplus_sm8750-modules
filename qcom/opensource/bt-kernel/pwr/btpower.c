@@ -446,7 +446,7 @@ struct Crash_struct {
 } CrashInfo;
 
 #ifdef CONFIG_BT_HW_SECURE_DISABLE
-int perisec_cnss_bt_hw_disable_check(struct platform_pwr_data *plat_priv)
+static int perisec_cnss_bt_hw_disable_check(struct platform_pwr_data *plat_priv)
 {
 	struct Object client_env;
 	struct Object app_object;
@@ -507,7 +507,7 @@ end:
 	return ret;
 }
 #else
-int perisec_cnss_bt_hw_disable_check(struct platform_pwr_data *plat_priv)
+static int perisec_cnss_bt_hw_disable_check(struct platform_pwr_data *plat_priv)
 {
 	return 0;
 }
@@ -730,7 +730,7 @@ retry_gpio_req:
 }
 
 #ifdef CONFIG_MSM_BT_OOBS
-void bt_configure_wakeup_gpios(int on)
+static void bt_configure_wakeup_gpios(int on)
 {
 	int bt_gpio_dev_wake = pwr_data->bt_gpio_dev_wake;
 	int bt_host_wake_gpio = pwr_data->bt_gpio_host_wake;
@@ -2015,7 +2015,7 @@ static void btpower_register_client(int client, int cmd)
 	client_state_notified(client);
 }
 
-void log_power_src_val(void)
+static void log_power_src_val(void)
 {
 	int itr = 0;
 
@@ -2246,7 +2246,7 @@ static int schedule_client_voting(enum plt_pwr_state request)
 	return ret;
 }
 
-int btpower_handle_client_request(unsigned int cmd, int arg)
+static int btpower_handle_client_request(unsigned int cmd, int arg)
 {
 	int ret = -1;
 
@@ -2285,7 +2285,7 @@ int btpower_handle_client_request(unsigned int cmd, int arg)
 	return ret;
 }
 
-int btpower_process_access_req(unsigned int cmd, int req)
+static int btpower_process_access_req(unsigned int cmd, int req)
 {
 	int ret = -1;
 
@@ -2306,7 +2306,7 @@ int btpower_process_access_req(unsigned int cmd, int req)
 	return ret;
 }
 
-char* GetUwbSecondaryCrashReason(enum UwbSecondaryReasonCode reason)
+static char *GetUwbSecondaryCrashReason(enum UwbSecondaryReasonCode reason)
 {
   for(int i =0; i < (int)(sizeof(uwbSecReasonMap)/sizeof(UwbSecondaryReasonMap)); i++)
     if (uwbSecReasonMap[i].reason == reason)
@@ -2315,7 +2315,7 @@ char* GetUwbSecondaryCrashReason(enum UwbSecondaryReasonCode reason)
   return CRASH_REASON_NOT_FOUND;
 }
 
-char* GetUwbPrimaryCrashReason(enum UwbPrimaryReasonCode reason)
+static char *GetUwbPrimaryCrashReason(enum UwbPrimaryReasonCode reason)
 {
   for(int i =0; i < (int)(sizeof(uwbPriReasonMap)/sizeof(UwbPrimaryReasonMap)); i++)
     if (uwbPriReasonMap[i].reason == reason)
@@ -2324,7 +2324,7 @@ char* GetUwbPrimaryCrashReason(enum UwbPrimaryReasonCode reason)
   return CRASH_REASON_NOT_FOUND;
 }
 
-const char *GetSourceSubsystemString(uint32_t source_subsystem)
+static const char *GetSourceSubsystemString(uint32_t source_subsystem)
 {
 	switch (source_subsystem) {
 	case PERI_SS:
@@ -2338,7 +2338,7 @@ const char *GetSourceSubsystemString(uint32_t source_subsystem)
 	}
 }
 
-void fmd_set_sdam_bit(unsigned char arg)
+static void fmd_set_sdam_bit(unsigned char arg)
 {
 	int rc = 0;
 	u8 *buf;
@@ -2383,7 +2383,7 @@ void fmd_set_sdam_bit(unsigned char arg)
 	kfree(buf);
 }
 
-void fmd_reboot_on_usb_detection(unsigned char arg)
+static void fmd_reboot_on_usb_detection(unsigned char arg)
 {
 	int rc = 0;
 	u8 *buf;
@@ -2428,7 +2428,7 @@ void fmd_reboot_on_usb_detection(unsigned char arg)
 	kfree(buf);
 }
 
-void fmd_write_stop_counter(unsigned char arg)
+static void fmd_write_stop_counter(unsigned char arg)
 {
 	int rc = 0;
 	u8 *buf;
@@ -2473,7 +2473,7 @@ void fmd_write_stop_counter(unsigned char arg)
 	kfree(buf);
 }
 
-int perform_fmd_operation(void)
+static int perform_fmd_operation(void)
 {
 	int ret = 0;
 	switch ((enum FmdOperation) fmdStruct.fmdOperation) {
@@ -2545,7 +2545,8 @@ int perform_fmd_operation(void)
 	return ret;
 }
 
-int bt_kernel_panic(char *arg) {
+static int bt_kernel_panic(char *arg)
+{
 	int ret = 0;
 
 	pr_info("%s\n", __func__);
@@ -2571,7 +2572,7 @@ int bt_kernel_panic(char *arg) {
 }
 
 #ifdef CONFIG_MSM_BT_OOBS
-int bt_oobs_handler(enum btpower_obs_param clk_cntrl)
+static int bt_oobs_handler(enum btpower_obs_param clk_cntrl)
 {
 	if (!gpio_is_valid(pwr_data->bt_gpio_dev_wake)) {
 		pr_debug("%s: BT_CMD_OBS_VOTE_CLOCK bt_dev_wake_n(%d) not configured\n",
@@ -2717,7 +2718,7 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		break;
 	case BT_CMD_SET_IPA_TCS_INFO:
 		pr_info("%s: BT_CMD_SET_IPA_TCS_INFO\n", __func__);
-		btpower_enable_ipa_vreg(pwr_data);
+		ret = btpower_enable_ipa_vreg(pwr_data);
 		break;
 	case BT_CMD_KERNEL_PANIC:
 
@@ -2829,7 +2830,7 @@ driver_err:
  *
  * Return: 0 for success
  */
-int bt_aop_send_msg(struct platform_pwr_data *plat_priv, char *mbox_msg)
+static int bt_aop_send_msg(struct platform_pwr_data *plat_priv, char *mbox_msg)
 {
 	int ret = 0;
 	ret = qmp_send(plat_priv->qmp, "%s", mbox_msg);
@@ -2903,26 +2904,16 @@ static int btpower_aop_set_vreg_param(struct platform_pwr_data *pdata,
 
 static int btpower_enable_ipa_vreg(struct platform_pwr_data *pdata)
 {
-	int ret = 0;
-	static bool config_done;
+	int ret;
 
-	if (config_done) {
-		pr_info("%s: IPA Vreg already configured\n", __func__);
+	guard(mutex)(&bt_supply_lock);
+	if (!pdata->vreg_ipa || pdata->ipa_configured)
 		return 0;
-	}
 
-	if (!pdata->vreg_ipa) {
-		pr_info("%s: mbox/iPA vreg not configured\n", __func__);
-	} else {
-		ret = btpower_aop_set_vreg_param(pdata,
-					       pdata->vreg_ipa,
-					       BTPOWER_VREG_ENABLE,
-					       BTPOWER_TCS_UP_SEQ, 1);
-		if (ret >=  0) {
-			pr_info("%s:Enabled iPA\n", __func__);
-			config_done = true;
-		}
-	}
+	ret = btpower_aop_set_vreg_param(pdata, pdata->vreg_ipa, BTPOWER_VREG_ENABLE,
+					 BTPOWER_TCS_UP_SEQ, 1);
+	if (!ret)
+		pdata->ipa_configured = true;
 
 	return ret;
 }
