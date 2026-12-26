@@ -759,9 +759,21 @@ struct hw_vphy_info adsp_voocphy_vinf = {
 	.vphy_get_bcc_exit_curr = oplus_adsp_voocphy_get_bcc_exit_curr,
 };
 
+static void adsp_voocphy_stop(void *data)
+{
+	struct oplus_voocphy_manager *chip = data;
+
+	disable_delayed_work_sync(&chip->voocphy_check_charger_out_work);
+	disable_delayed_work_sync(&chip->voocphy_send_ongoing_notify);
+	if (g_voocphy_chip == chip)
+		g_voocphy_chip = NULL;
+}
+
 static int adsp_voocphy_probe(struct platform_device *pdev)
 {
 	struct oplus_voocphy_manager *chip;
+	struct vphy_chip *vchip;
+	int rc;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(struct oplus_voocphy_manager),
 			    GFP_KERNEL);
@@ -774,16 +786,19 @@ static int adsp_voocphy_probe(struct platform_device *pdev)
 	chip->dev = &pdev->dev;
 	chip->ops = &oplus_adsp_voocphy_ops;
 	platform_set_drvdata(pdev, chip);
-	chip->vchip = oplus_chglib_register_vphy(chip->dev, &adsp_voocphy_vinf);
-	if (IS_ERR(chip->vchip)) {
-		chg_err("[%s]: fail to register vphy\n", __func__);
-		return PTR_ERR(chip->vchip);
-	}
-	oplus_adsp_voocphy_clear_status(chip->dev);
 	INIT_DELAYED_WORK(&chip->voocphy_check_charger_out_work,
 			  oplus_voocphy_check_charger_out_work_func);
 	INIT_DELAYED_WORK(&chip->voocphy_send_ongoing_notify,
 			  oplus_adsp_voocphy_send_ongoing_notify);
+	vchip = oplus_chglib_register_vphy(chip->dev, &adsp_voocphy_vinf);
+	if (IS_ERR(vchip)) {
+		adsp_voocphy_stop(chip);
+		return PTR_ERR(vchip);
+	}
+	rc = devm_add_action_or_reset(chip->dev, adsp_voocphy_stop, chip);
+	if (rc)
+		return rc;
+	oplus_adsp_voocphy_clear_status(chip->dev);
 	g_voocphy_chip = chip;
 
 	chg_info("[%s]: adsp voocphy probe success\n", __func__);

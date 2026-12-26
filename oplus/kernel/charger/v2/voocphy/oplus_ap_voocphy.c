@@ -8381,6 +8381,7 @@ static void oplus_voocphy_subscribe_gauge_topic(struct oplus_mms *topic,
 
 int oplus_register_voocphy(struct oplus_voocphy_manager *chip)
 {
+	struct vphy_chip *vchip;
 	int ret;
 
 	ret = oplus_voocphy_init(chip);
@@ -8389,10 +8390,10 @@ int oplus_register_voocphy(struct oplus_voocphy_manager *chip)
 		return ret;
 	}
 
-	chip->vchip = oplus_chglib_register_vphy(chip->dev, &ap_vinf);
-	if (IS_ERR(chip->vchip)) {
+	vchip = oplus_chglib_register_vphy(chip->dev, &ap_vinf);
+	if (IS_ERR(vchip)) {
 		voocphy_info("fail to register vphy\n");
-		return PTR_ERR(IS_ERR);
+		return PTR_ERR(vchip);
 	}
 
 #if IS_ENABLED(CONFIG_OPLUS_DYNAMIC_CONFIG_CHARGER)

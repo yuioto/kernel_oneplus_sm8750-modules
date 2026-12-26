@@ -142,36 +142,38 @@ int oplus_chglib_vooc_fastchg_disable(const char *client_str, bool disable)
         return rc;
 }
 
+static bool chglib_topic_available(struct oplus_mms **cached, const char *name)
+{
+	struct oplus_mms *topic;
+
+	if (READ_ONCE(*cached))
+		return true;
+	topic = oplus_mms_get_by_name(name);
+	if (!topic)
+		return false;
+	if (cmpxchg(cached, NULL, topic))
+		oplus_mms_put(topic);
+	return true;
+}
+
 static bool is_gauge_topic_available(struct vphy_chip *chip)
 {
-	if (!chip->gauge_topic)
-		chip->gauge_topic = oplus_mms_get_by_name("gauge");
-
-	return !!chip->gauge_topic;
+	return chglib_topic_available(&chip->gauge_topic, "gauge");
 }
 
 static bool is_batt_bal_topic_available(struct vphy_chip *chip)
 {
-	if (!chip->batt_bal_topic)
-		chip->batt_bal_topic = oplus_mms_get_by_name("batt_bal");
-
-	return !!chip->batt_bal_topic;
+	return chglib_topic_available(&chip->batt_bal_topic, "batt_bal");
 }
 
 static bool is_main_gauge_topic_available(struct vphy_chip *chip)
 {
-	if (!chip->main_gauge_topic)
-		chip->main_gauge_topic = oplus_mms_get_by_name("gauge:0");
-
-	return !!chip->main_gauge_topic;
+	return chglib_topic_available(&chip->main_gauge_topic, "gauge:0");
 }
 
 static bool is_sub_gauge_topic_available(struct vphy_chip *chip)
 {
-	if (!chip->sub_gauge_topic)
-		chip->sub_gauge_topic = oplus_mms_get_by_name("gauge:1");
-
-	return !!chip->sub_gauge_topic;
+	return chglib_topic_available(&chip->sub_gauge_topic, "gauge:1");
 }
 
 int oplus_chglib_get_soc(struct device *dev)
@@ -616,6 +618,7 @@ int oplus_chglib_upload_fcl_info(struct device *dev, int batt_volt, int batt_cur
 			batt_volt, batt_curr, batt_temp);
 	if (msg == NULL) {
 		chg_err("alloc device id msg error\n");
+		oplus_mms_put(err_topic);
 		return -ENOMEM;
 	}
 
@@ -625,6 +628,7 @@ int oplus_chglib_upload_fcl_info(struct device *dev, int batt_volt, int batt_cur
 		kfree(msg);
 	}
 
+	oplus_mms_put(err_topic);
 	return rc;
 }
 
@@ -1123,9 +1127,10 @@ static void oplus_chglib_subscribe_batt_bal_topic(
 	struct vphy_chip *chip = prv_data;
 	union mms_msg_data data = { 0 };
 
-	chip->batt_bal_topic = topic;
+	if (!is_batt_bal_topic_available(chip))
+		return;
 	chip->batt_bal_subs =
-		oplus_mms_subscribe(chip->batt_bal_topic, chip,
+		oplus_mms_subscribe(topic, chip,
 				    oplus_chglib_batt_bal_subs_callback,
 				    "voocphy_chglib");
 	if (IS_ERR_OR_NULL(chip->batt_bal_subs)) {
@@ -1561,34 +1566,57 @@ static void *vphy_get_func(struct oplus_chg_ic_dev *ic_dev,
 	return func;
 }
 
-static int cp_track_debugfs_init(struct vphy_chip *chip)
+static void chglib_remove_debugfs(void *data)
 {
-	int ret = 0;
-	struct dentry *debugfs_root;
-	struct dentry *debugfs_cp;
-
-	debugfs_root = oplus_chg_track_get_debugfs_root();
-	if (!debugfs_root) {
-		ret = -ENOENT;
-		return ret;
-	}
-
-	debugfs_cp = debugfs_create_dir("cp", debugfs_root);
-	if (!debugfs_cp) {
-		ret = -ENOENT;
-		return ret;
-	}
-
-	chip->debug_cp_err = 0;
-	debugfs_create_u32("debug_dual_chan_err", 0644,
-			   debugfs_cp, &(chip->debug_cp_err));
-
-	return ret;
+	debugfs_remove_recursive(data);
 }
 
+static void cp_track_debugfs_init(struct vphy_chip *chip)
+{
+	struct dentry *root = oplus_chg_track_get_debugfs_root();
+	struct dentry *dir;
+
+	if (IS_ERR_OR_NULL(root))
+		return;
+	dir = debugfs_create_dir("cp", root);
+	if (IS_ERR_OR_NULL(dir))
+		return;
+	if (devm_add_action_or_reset(chip->dev, chglib_remove_debugfs, dir))
+		return;
+
+	debugfs_create_u32("debug_dual_chan_err", 0644, dir, &chip->debug_cp_err);
+}
+
+static void oplus_chglib_release(void *data)
+{
+	struct vphy_chip *chip = data;
+
+	chip->ic_dev->online = false;
+	oplus_mms_cancel_waits(chip);
+	disable_work_sync(&chip->set_spec_current_work);
+	disable_work_sync(&chip->send_adapter_id_work);
+	disable_work_sync(&chip->send_absent_notify_work);
+	disable_work_sync(&chip->check_charger_out_work);
+	disable_work_sync(&chip->err_report_work);
+	disable_work_sync(&chip->i2c_err_report_work);
+	oplus_mms_unsubscribe(chip->wired_subs);
+	oplus_mms_unsubscribe(chip->vooc_subs);
+	oplus_mms_unsubscribe(chip->common_subs);
+	oplus_mms_unsubscribe(chip->parallel_subs);
+	oplus_mms_unsubscribe(chip->batt_bal_subs);
+	if (chip->gauge_topic)
+		oplus_mms_put(chip->gauge_topic);
+	if (chip->main_gauge_topic)
+		oplus_mms_put(chip->main_gauge_topic);
+	if (chip->sub_gauge_topic)
+		oplus_mms_put(chip->sub_gauge_topic);
+	if (chip->batt_bal_topic)
+		oplus_mms_put(chip->batt_bal_topic);
+}
 
 struct vphy_chip *oplus_chglib_register_vphy(struct device *dev, struct hw_vphy_info *vinf)
 {
+	struct oplus_voocphy_manager *manager = dev_get_drvdata(dev);
 	struct vphy_chip *chip;
 	struct device_node *node = dev->of_node;
 	struct oplus_chg_ic_cfg ic_cfg = { 0 };
@@ -1596,6 +1624,8 @@ struct vphy_chip *oplus_chglib_register_vphy(struct device *dev, struct hw_vphy_
 	int ic_index;
 	int rc;
 
+	if (!manager)
+		return ERR_PTR(-ENODEV);
 	chip = devm_kzalloc(dev, sizeof(struct vphy_chip),
 			    GFP_KERNEL);
 	if (!chip) {
@@ -1627,14 +1657,6 @@ struct vphy_chip *oplus_chglib_register_vphy(struct device *dev, struct hw_vphy_
 	ic_cfg.virq_data = vphy_virq_table;
 	ic_cfg.virq_num = ARRAY_SIZE(vphy_virq_table);
 	ic_cfg.of_node = node;
-	chip->ic_dev =
-		devm_oplus_chg_ic_register(chip->dev, &ic_cfg);
-	if (!chip->ic_dev) {
-		rc = -ENODEV;
-		chg_err("register %s error\n", node->name);
-		goto error;
-	}
-
 	chip->switching_curr_limit = 0;
 	chip->switching_hw_status = true;
 	INIT_WORK(&chip->set_spec_current_work, oplus_chglib_set_spec_current_work);
@@ -1643,11 +1665,32 @@ struct vphy_chip *oplus_chglib_register_vphy(struct device *dev, struct hw_vphy_
 	INIT_WORK(&chip->check_charger_out_work, oplus_chglib_check_charger_out_work);
 	INIT_WORK(&chip->err_report_work, oplus_chglib_err_report_work);
 	INIT_WORK(&chip->i2c_err_report_work, oplus_chglib_i2c_err_report_work);
-	oplus_mms_wait_topic("wired", oplus_chglib_subscribe_wired_topic, chip);
-	oplus_mms_wait_topic("vooc", oplus_chglib_subscribe_vooc_topic, chip);
-	oplus_mms_wait_topic("common", oplus_chglib_subscribe_common_topic, chip);
-	oplus_mms_wait_topic("parallel", oplus_chglib_subscribe_parallel_topic, chip);
-	oplus_mms_wait_topic("batt_bal", oplus_chglib_subscribe_batt_bal_topic, chip);
+	manager->vchip = chip;
+	chip->ic_dev = devm_oplus_chg_ic_register(chip->dev, &ic_cfg);
+	if (!chip->ic_dev) {
+		rc = -ENODEV;
+		chg_err("register %s error\n", node->name);
+		goto error;
+	}
+
+	rc = devm_add_action_or_reset(dev, oplus_chglib_release, chip);
+	if (rc)
+		goto error;
+	rc = oplus_mms_wait_topic("wired", oplus_chglib_subscribe_wired_topic, chip);
+	if (rc)
+		goto error;
+	rc = oplus_mms_wait_topic("vooc", oplus_chglib_subscribe_vooc_topic, chip);
+	if (rc)
+		goto error;
+	rc = oplus_mms_wait_topic("common", oplus_chglib_subscribe_common_topic, chip);
+	if (rc)
+		goto error;
+	rc = oplus_mms_wait_topic("parallel", oplus_chglib_subscribe_parallel_topic, chip);
+	if (rc)
+		goto error;
+	rc = oplus_mms_wait_topic("batt_bal", oplus_chglib_subscribe_batt_bal_topic, chip);
+	if (rc)
+		goto error;
 	chg_info("register %s\n", node->name);
 	cp_track_debugfs_init(chip);
 
