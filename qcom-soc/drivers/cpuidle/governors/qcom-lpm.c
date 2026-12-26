@@ -173,7 +173,7 @@ static void biastimer_start(uint32_t time_ns)
  * @cpu_gov:  targeted cpu's lpm data structure
  * @duration_ns:  cpu's scheduler sleep length
  */
-static uint64_t find_deviation(struct lpm_cpu *cpu_gov, int *samples_history,
+static uint64_t find_deviation(struct lpm_cpu *cpu_gov, const u32 *samples_history,
 			       u64 duration_ns)
 {
 	uint64_t max, avg, stddev;
@@ -185,8 +185,10 @@ static uint64_t find_deviation(struct lpm_cpu *cpu_gov, int *samples_history,
 	do {
 		max = avg = divisor = stddev = 0;
 		for (i = 0; i < MAXSAMPLES; i++) {
-			int64_t value = samples_history[i];
+			u32 value = samples_history[i];
 
+			if (value > INT_MAX)
+				return 0;
 			if (value <= thresh) {
 				avg += value;
 				divisor++;
@@ -219,7 +221,7 @@ static uint64_t find_deviation(struct lpm_cpu *cpu_gov, int *samples_history,
 				avg > max_state->target_residency)
 				return 0;
 
-			cpu_gov->next_pred_time = ktime_to_us(cpu_gov->now) + avg;
+			cpu_gov->next_pred_time = ktime_add_us(cpu_gov->now, avg);
 			return avg;
 		}
 		thresh = max - 1;
@@ -240,7 +242,8 @@ static void cpu_predict(struct lpm_cpu *cpu_gov, u64 duration_ns)
 	struct cpuidle_driver *drv = cpu_gov->drv;
 	struct cpuidle_state *min_state = &drv->states[0];
 	struct history_lpm *lpm_history = &cpu_gov->lpm_history;
-	struct history_ipi *ipi_history = &cpu_gov->ipi_history;
+	u32 intervals[MAXSAMPLES];
+	unsigned long flags;
 
 	if (prediction_disabled)
 		return;
@@ -303,8 +306,8 @@ static void cpu_predict(struct lpm_cpu *cpu_gov, u64 duration_ns)
 		if (count >= PRED_PREMATURE_CNT) {
 			do_div(avg_residency, count);
 			cpu_gov->predicted = avg_residency;
-			cpu_gov->next_pred_time = ktime_to_us(cpu_gov->now)
-								+ cpu_gov->predicted;
+			cpu_gov->next_pred_time = ktime_add_us(cpu_gov->now,
+							       cpu_gov->predicted);
 			cpu_gov->pred_type = LPM_PRED_PREMATURE_EXITS;
 			break;
 		}
@@ -313,8 +316,10 @@ static void cpu_predict(struct lpm_cpu *cpu_gov, u64 duration_ns)
 	if (cpu_gov->predicted)
 		return;
 
-	cpu_gov->predicted = find_deviation(cpu_gov, ipi_history->interval,
-					    duration_ns);
+	spin_lock_irqsave(&cpu_gov->lock, flags);
+	memcpy(intervals, cpu_gov->ipi_history.interval, sizeof(intervals));
+	spin_unlock_irqrestore(&cpu_gov->lock, flags);
+	cpu_gov->predicted = find_deviation(cpu_gov, intervals, duration_ns);
 	if (cpu_gov->predicted)
 		cpu_gov->pred_type = LPM_PRED_IPI_PATTERN;
 }
@@ -368,17 +373,18 @@ static void update_cpu_history(struct lpm_cpu *cpu_gov)
 	if (measured_us > target->exit_latency)
 		measured_us -= target->exit_latency;
 
-	if (cpu_gov->htmr_wkup) {
+	if (cpu_gov->htmr_wkup && lpm_history->nsamp) {
 		if (!lpm_history->samples_idx)
 			lpm_history->samples_idx = MAXSAMPLES - 1;
 		else
 			lpm_history->samples_idx--;
 
 		lpm_history->resi[lpm_history->samples_idx] += measured_us;
-		cpu_gov->htmr_wkup = false;
 		tmr = true;
-	} else
+	} else {
 		lpm_history->resi[lpm_history->samples_idx] = measured_us;
+	}
+	cpu_gov->htmr_wkup = false;
 
 	lpm_history->mode[lpm_history->samples_idx] = idx;
 	cpu_gov->pred_type = LPM_PRED_RESET;
@@ -386,7 +392,7 @@ static void update_cpu_history(struct lpm_cpu *cpu_gov)
 	trace_gov_pred_hist(idx, lpm_history->resi[lpm_history->samples_idx],
 			    tmr);
 
-	if (lpm_history->nsamp < MAXSAMPLES)
+	if (!tmr && lpm_history->nsamp < MAXSAMPLES)
 		lpm_history->nsamp++;
 
 	lpm_history->samples_idx++;
@@ -540,7 +546,7 @@ s64 get_cpus_qos(const struct cpumask *mask)
  * @cpu_gov:  cpu's lpm data structure
  * @duration_us:  cpu's scheduled sleep length
  */
-static int start_prediction_timer(struct lpm_cpu *cpu_gov, int duration_us)
+static u32 start_prediction_timer(struct lpm_cpu *cpu_gov, u64 duration_us)
 {
 	struct cpuidle_state *s;
 	uint32_t htime = 0, max_residency;
@@ -604,8 +610,10 @@ static int lpm_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	duration_ns = tick_nohz_get_sleep_length(&delta_tick);
 	update_cpu_history(cpu_gov);
 
-	if (lpm_disallowed(duration_ns, dev->cpu))
+	if (lpm_disallowed(duration_ns, dev->cpu)) {
+		cpu_gov->last_idx = 0;
 		goto done;
+	}
 
 	for (i = drv->state_count - 1; i > 0; i--) {
 		struct cpuidle_state *s = &drv->states[i];
@@ -672,7 +680,8 @@ static void lpm_reflect(struct cpuidle_device *dev, int state)
 {
 	struct lpm_cpu *cpu_gov = this_cpu_ptr(&lpm_cpu_data);
 
-	if (state && cluster_gov_ops && cluster_gov_ops->reflect)
+	cpu_gov->last_idx = state;
+	if (state > 0 && cluster_gov_ops && cluster_gov_ops->reflect)
 		cluster_gov_ops->reflect(cpu_gov);
 }
 

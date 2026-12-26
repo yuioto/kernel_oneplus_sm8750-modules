@@ -99,12 +99,13 @@ static void cluster_predict(struct lpm_cluster *cluster_gov)
 	int64_t cur_time = ktime_to_us(cluster_gov->now);
 	uint64_t avg_residency = 0;
 
-	if (prediction_disabled)
-		return;
-
 	cluster_gov->pred_wakeup = KTIME_MAX;
 	cluster_gov->predicted = false;
 	cluster_gov->pred_residency = 0;
+	cluster_gov->restrict_idx = -1;
+
+	if (READ_ONCE(prediction_disabled))
+		return;
 
 	/*
 	 * Samples are marked invalid when woken-up due to timer,
@@ -160,6 +161,7 @@ static void cluster_predict(struct lpm_cluster *cluster_gov)
 	for (j = 0; j < genpd->state_count; j++) {
 		uint32_t count = 0;
 
+		avg_residency = 0;
 		for (i = 0; i < MAXSAMPLES; i++) {
 
 			if ((cluster_gov->history[i].mode == j) &&
@@ -171,7 +173,7 @@ static void cluster_predict(struct lpm_cluster *cluster_gov)
 			}
 		}
 
-		if (count >= cluster_gov->pred_premature_cnt) {
+		if (count && count >= cluster_gov->pred_premature_cnt) {
 			do_div(avg_residency, count);
 			cluster_gov->pred_residency = avg_residency;
 			cluster_gov->predicted = true;
@@ -222,23 +224,24 @@ static void update_cluster_history(struct lpm_cluster *cluster_gov)
 
 	residency = ktime_sub(cluster_gov->now, cluster_gov->entry_time);
 	residency = ktime_to_us(residency);
-	cluster_gov->history[samples_idx].entry_time = ktime_to_us(cluster_gov->entry_time);
 
-	if (cluster_gov->htmr_wkup) {
+	if (cluster_gov->htmr_wkup && cluster_gov->nsamp) {
 		if (!samples_idx)
 			samples_idx = MAXSAMPLES - 1;
 		else
 			samples_idx--;
 		cluster_gov->history[samples_idx].residency += residency;
-		cluster_gov->htmr_wkup = false;
 		tmr = true;
-	} else
+	} else {
+		cluster_gov->history[samples_idx].entry_time = ktime_to_us(cluster_gov->entry_time);
 		cluster_gov->history[samples_idx].residency = residency;
+	}
+	cluster_gov->htmr_wkup = false;
 
 	cluster_gov->history[samples_idx].mode = idx;
 	cluster_gov->entry_idx = INT_MIN;
 	cluster_gov->entry_time = 0;
-	if (cluster_gov->nsamp < MAXSAMPLES)
+	if (!tmr && cluster_gov->nsamp < MAXSAMPLES)
 		cluster_gov->nsamp++;
 	trace_cluster_pred_hist(cluster_gov->history[samples_idx].mode,
 				cluster_gov->history[samples_idx].residency,
@@ -427,7 +430,7 @@ static int cluster_power_cb(struct notifier_block *nb,
  *			    which are in online for this cluster domain.
  * @cluster_gov: Targeted cluster's lpm data structure
  */
-ktime_t get_cluster_sleep_time(struct lpm_cluster *cluster_gov)
+static ktime_t get_cluster_sleep_time(struct lpm_cluster *cluster_gov)
 {
 	int cpu;
 	ktime_t next_wakeup, next_cpu_wakeup;
