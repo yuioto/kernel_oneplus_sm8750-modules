@@ -355,26 +355,37 @@ void hif_rtpm_open(struct hif_softc *scn)
 
 static int __hif_pm_runtime_allow_suspend(struct hif_pm_runtime_lock *lock);
 
-/**
- * hif_rtpm_sanitize_exit(): sanitize runtime PM gets/puts from driver
- *
- * Ensure all gets/puts are in sync before exiting runtime PM feature.
- * Also make sure all runtime PM locks are deinitialized properly.
- *
- * Return: void
- */
-static void hif_rtpm_sanitize_exit(void)
+static void hif_rtpm_remove_lock(struct hif_pm_runtime_lock *lock)
+{
+	list_del_init(&lock->list);
+	lock->active = false;
+	gp_hif_rtpm_ctx->prevent_cnt--;
+}
+
+static void hif_rtpm_sanitize_exit(bool recovery)
 {
 	struct hif_pm_runtime_lock *ctx, *tmp;
 	struct hif_rtpm_client *client;
+	LIST_HEAD(retired);
 	int i, active_count;
 
 	qdf_spin_lock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
 	list_for_each_entry_safe(ctx, tmp,
 				 &gp_hif_rtpm_ctx->prevent_list, list) {
-		hif_runtime_lock_deinit(ctx);
+		hif_rtpm_remove_lock(ctx);
+		__hif_rtpm_put_noidle(gp_hif_rtpm_ctx->dev);
+		if (!recovery)
+			list_add_tail(&ctx->list, &retired);
 	}
 	qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
+
+	/* Protocol owners reuse their locks after a subsystem restart. */
+	if (recovery)
+		return;
+	list_for_each_entry_safe(ctx, tmp, &retired, list) {
+		list_del(&ctx->list);
+		qdf_mem_free(ctx);
+	}
 
 	/* check if get and put out of sync for all clients */
 	for (i = 0; i < HIF_RTPM_ID_MAX; i++) {
@@ -397,34 +408,13 @@ static void hif_rtpm_sanitize_exit(void)
 	}
 }
 
-/**
- * hif_rtpm_sanitize_ssr_exit() - Empty the suspend list on SSR
- *
- * API is used to empty the runtime pm prevent suspend list.
- *
- * Return: void
- */
-static void hif_rtpm_sanitize_ssr_exit(void)
-{
-	struct hif_pm_runtime_lock *ctx, *tmp;
-
-	qdf_spin_lock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
-	list_for_each_entry_safe(ctx, tmp,
-				 &gp_hif_rtpm_ctx->prevent_list, list) {
-		__hif_pm_runtime_allow_suspend(ctx);
-	}
-	qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
-}
-
 void hif_rtpm_close(struct hif_softc *scn)
 {
 	hif_rtpm_free_last_busy_hist();
 	hif_rtpm_deregister(HIF_RTPM_ID_CE);
 	hif_rtpm_deregister(HIF_RTPM_ID_FORCE_WAKE);
 
-	hif_is_recovery_in_progress(scn) ?
-		hif_rtpm_sanitize_ssr_exit() :
-		hif_rtpm_sanitize_exit();
+	hif_rtpm_sanitize_exit(hif_is_recovery_in_progress(scn));
 
 	qdf_mem_set(gp_hif_rtpm_ctx, sizeof(*gp_hif_rtpm_ctx), 0);
 	gp_hif_rtpm_ctx = NULL;
@@ -786,29 +776,28 @@ QDF_STATUS hif_rtpm_put(uint8_t type, uint32_t id)
 	return QDF_STATUS_SUCCESS;
 }
 
-/**
- * __hif_pm_runtime_prevent_suspend() - prevent runtime suspend for a protocol
- *                                      reason
- * @lock: runtime_pm lock being acquired
- *
- * Return: 0 if successful.
- */
-static int __hif_pm_runtime_prevent_suspend(struct hif_pm_runtime_lock *lock)
+static void hif_rtpm_acquire_lock(struct hif_pm_runtime_lock *lock, bool sync)
 {
-	int ret = 0;
+	int ret;
 
+	qdf_spin_lock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
 	if (lock->active)
-		return 0;
+		goto out;
 
-	ret = __hif_rtpm_get(gp_hif_rtpm_ctx->dev);
+	if (sync) {
+		qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
+		ret = __hif_rtpm_get_sync(gp_hif_rtpm_ctx->dev);
+		qdf_spin_lock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
+		/* Another requester can acquire this lock while resume sleeps. */
+		if (lock->active) {
+			__hif_rtpm_put_noidle(gp_hif_rtpm_ctx->dev);
+			goto out;
+		}
+	} else {
+		ret = __hif_rtpm_get(gp_hif_rtpm_ctx->dev);
+	}
 
-	/**
-	 * The ret can be -EINPROGRESS, if Runtime status is RPM_RESUMING or
-	 * RPM_SUSPENDING. Any other negative value is an error.
-	 * We shouldn't do runtime_put here as in later point allow
-	 * suspend gets called with the context and there the usage count
-	 * is decremented, so suspend will be prevented.
-	 */
+	/* Even a failed runtime get owns a usage reference until allow. */
 	if (ret < 0 && ret != -EINPROGRESS) {
 		gp_hif_rtpm_ctx->stats.runtime_get_err++;
 		hif_err("pm_state: %d ret: %d",
@@ -820,7 +809,8 @@ static int __hif_pm_runtime_prevent_suspend(struct hif_pm_runtime_lock *lock)
 	lock->active = true;
 	gp_hif_rtpm_ctx->prevent_cnt++;
 	gp_hif_rtpm_ctx->stats.prevent_suspend++;
-	return ret;
+out:
+	qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
 }
 
 /**
@@ -837,9 +827,10 @@ static int __hif_pm_runtime_allow_suspend(struct hif_pm_runtime_lock *lock)
 	int ret = 0;
 	int usage_count;
 
-	if (gp_hif_rtpm_ctx->prevent_cnt == 0 || !lock->active)
+	if (!lock->active)
 		return ret;
 
+	hif_rtpm_remove_lock(lock);
 	usage_count = hif_rtpm_read_usage_count();
 	/*
 	 * For runtime PM enabled case, the usage count should never be 0
@@ -858,9 +849,6 @@ static int __hif_pm_runtime_allow_suspend(struct hif_pm_runtime_lock *lock)
 	hif_rtpm_mark_last_busy(HIF_RTPM_ID_RESERVED);
 	ret = __hif_rtpm_put_auto(gp_hif_rtpm_ctx->dev);
 
-	list_del(&lock->list);
-	lock->active = false;
-	gp_hif_rtpm_ctx->prevent_cnt--;
 	gp_hif_rtpm_ctx->stats.allow_suspend++;
 	return ret;
 }
@@ -873,9 +861,7 @@ int hif_pm_runtime_prevent_suspend(struct hif_pm_runtime_lock *lock)
 	if (qdf_in_irq())
 		WARN_ON(1);
 
-	qdf_spin_lock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
-	__hif_pm_runtime_prevent_suspend(lock);
-	qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
+	hif_rtpm_acquire_lock(lock, false);
 
 	if (qdf_atomic_read(&gp_hif_rtpm_ctx->pm_state) >=
 		HIF_RTPM_STATE_SUSPENDING)
@@ -883,47 +869,6 @@ int hif_pm_runtime_prevent_suspend(struct hif_pm_runtime_lock *lock)
 			      lock->name);
 
 	return 0;
-}
-
-/**
- * __hif_pm_runtime_prevent_suspend_sync() - synchronized prevent runtime
- *  suspend for a protocol reason
- * @lock: runtime_pm lock being acquired
- *
- * Return: 0 if successful.
- */
-static
-int __hif_pm_runtime_prevent_suspend_sync(struct hif_pm_runtime_lock *lock)
-{
-	int ret = 0;
-
-	if (lock->active)
-		return 0;
-
-	ret = __hif_rtpm_get_sync(gp_hif_rtpm_ctx->dev);
-
-	/**
-	 * The ret can be -EINPROGRESS, if Runtime status is RPM_RESUMING or
-	 * RPM_SUSPENDING. Any other negative value is an error.
-	 * We shouldn't do runtime_put here as in later point allow
-	 * suspend gets called with the context and there the usage count
-	 * is decremented, so suspend will be prevented.
-	 */
-	if (ret < 0 && ret != -EINPROGRESS) {
-		gp_hif_rtpm_ctx->stats.runtime_get_err++;
-		hif_err("pm_state: %d ret: %d",
-			qdf_atomic_read(&gp_hif_rtpm_ctx->pm_state),
-			ret);
-	}
-
-	qdf_spin_lock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
-	list_add_tail(&lock->list, &gp_hif_rtpm_ctx->prevent_list);
-	lock->active = true;
-	gp_hif_rtpm_ctx->prevent_cnt++;
-	gp_hif_rtpm_ctx->stats.prevent_suspend++;
-	qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
-
-	return ret;
 }
 
 int hif_pm_runtime_prevent_suspend_sync(struct hif_pm_runtime_lock *lock)
@@ -937,7 +882,7 @@ int hif_pm_runtime_prevent_suspend_sync(struct hif_pm_runtime_lock *lock)
 	if (qdf_in_irq())
 		WARN_ON(1);
 
-	__hif_pm_runtime_prevent_suspend_sync(lock);
+	hif_rtpm_acquire_lock(lock, true);
 
 	if (qdf_atomic_read(&gp_hif_rtpm_ctx->pm_state) >=
 		HIF_RTPM_STATE_SUSPENDING)
