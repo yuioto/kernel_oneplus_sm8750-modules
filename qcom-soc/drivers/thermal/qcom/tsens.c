@@ -1154,12 +1154,41 @@ static int tsens_get_temp(struct thermal_zone_device *tz, int *temp)
 	return priv->ops->get_temp(s, temp);
 }
 
-static int  __maybe_unused tsens_suspend(struct device *dev)
+/* Pair wake requests with suspend and resume instead of the lifetime of the IRQ. */
+/* https://android.googlesource.com/kernel/common/+/android18-7.3/drivers/thermal/qcom/tsens.c */
+static void tsens_set_irq_wake(struct tsens_priv *priv, bool enable)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(priv->wake); i++) {
+		struct tsens_wake_irq *wake = &priv->wake[i];
+		int ret;
+
+		if (!wake->irq || wake->armed == enable)
+			continue;
+
+		ret = irq_set_irq_wake(wake->irq, enable);
+		if (ret)
+			dev_warn_ratelimited(priv->dev, "IRQ %d wake %d failed: %d\n",
+					     wake->irq, enable, ret);
+		else
+			wake->armed = enable;
+	}
+}
+
+static int __maybe_unused tsens_suspend(struct device *dev)
 {
 	struct tsens_priv *priv = dev_get_drvdata(dev);
+	int ret;
 
-	if (priv->ops && priv->ops->suspend)
-		return priv->ops->suspend(priv);
+	if (priv->ops && priv->ops->suspend) {
+		ret = priv->ops->suspend(priv);
+		if (ret)
+			return ret;
+	}
+
+	if (device_may_wakeup(dev))
+		tsens_set_irq_wake(priv, true);
 
 	return 0;
 }
@@ -1167,11 +1196,14 @@ static int  __maybe_unused tsens_suspend(struct device *dev)
 static int __maybe_unused tsens_resume(struct device *dev)
 {
 	struct tsens_priv *priv = dev_get_drvdata(dev);
+	int ret = 0;
 
 	if (priv->ops && priv->ops->resume)
-		return priv->ops->resume(priv);
+		ret = priv->ops->resume(priv);
 
-	return 0;
+	tsens_set_irq_wake(priv, false);
+
+	return ret;
 }
 
 static SIMPLE_DEV_PM_OPS(tsens_pm_ops, tsens_suspend, tsens_resume);
@@ -1232,7 +1264,7 @@ static const struct thermal_zone_device_ops tsens_of_ops = {
 };
 
 static int tsens_register_irq(struct tsens_priv *priv, char *irqname,
-			      irq_handler_t thread_fn)
+			      irq_handler_t thread_fn, struct tsens_wake_irq *wake)
 {
 	struct platform_device *pdev;
 	int ret, irq;
@@ -1265,7 +1297,7 @@ static int tsens_register_irq(struct tsens_priv *priv, char *irqname,
 			dev_err(&pdev->dev, "%s: failed to get irq\n",
 				__func__);
 		else
-			enable_irq_wake(irq);
+			wake->irq = irq;
 	}
 
 	put_device(&pdev->dev);
@@ -1407,15 +1439,16 @@ static int tsens_register(struct tsens_priv *priv)
 
 	if (priv->feat->combo_int) {
 		ret = tsens_register_irq(priv, "combined",
-					 tsens_combined_irq_thread);
+					 tsens_combined_irq_thread, &priv->wake[0]);
 	} else {
-		ret = tsens_register_irq(priv, "uplow", tsens_irq_thread);
+		ret = tsens_register_irq(priv, "uplow", tsens_irq_thread,
+					 &priv->wake[0]);
 		if (ret < 0)
 			return ret;
 
 		if (priv->feat->crit_int)
 			ret = tsens_register_irq(priv, "critical",
-						 tsens_critical_irq_thread);
+						 tsens_critical_irq_thread, &priv->wake[1]);
 	}
 
 	return ret;
@@ -1424,6 +1457,7 @@ static int tsens_register(struct tsens_priv *priv)
 static void tsens_disable(struct tsens_priv *priv)
 {
 	tsens_disable_irq(priv);
+	tsens_set_irq_wake(priv, false);
 	if (priv->ops->disable)
 		priv->ops->disable(priv);
 }
@@ -1504,6 +1538,12 @@ static int tsens_probe_common(struct platform_device *pdev)
 	ret = tsens_register(priv);
 	if (ret)
 		goto err_disable;
+
+	if ((priv->wake[0].irq || priv->wake[1].irq) && !device_can_wakeup(&pdev->dev)) {
+		ret = devm_device_init_wakeup(&pdev->dev);
+		if (ret)
+			goto err_disable;
+	}
 
 	tsens_debug_init(pdev);
 	return 0;

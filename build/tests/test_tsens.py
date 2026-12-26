@@ -200,6 +200,8 @@ struct device_node { int count; };
 struct device { struct device_node *of_node; struct device *parent; };
 struct platform_device { struct device dev; struct tsens_priv *data; };
 struct tsens_ops {
+    int (*suspend)(struct tsens_priv *p);
+    int (*resume)(struct tsens_priv *p);
     int (*init)(struct tsens_priv *p);
     int (*calibrate)(struct tsens_priv *p);
     int (*get_temp)(struct tsens_priv *p);
@@ -212,7 +214,9 @@ struct tsens_plat_data {
     const struct tsens_ops *ops;
     void *fields;
 };
+""" + declaration("struct tsens_wake_irq") + r"""
 struct tsens_priv {
+    struct tsens_wake_irq wake[2];
     struct device *dev;
     int num_sensors;
     const struct tsens_ops *ops;
@@ -234,7 +238,24 @@ static int calibrate(struct tsens_priv *p) {
 }
 static void stop(struct tsens_priv *p) { assert(!enabled && !disabled); disabled++; }
 static void tsens_disable_irq(struct tsens_priv *p) { assert(enabled); enabled=0; }
-static const struct tsens_ops ops={start,calibrate,start,stop};
+static const struct tsens_ops ops={NULL,NULL,start,calibrate,start,stop};
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define dev_warn_ratelimited(...)
+#define device_can_wakeup(dev) false
+#define devm_device_init_wakeup(dev) (fail==5 ? -ENOMEM : 0)
+#define __maybe_unused
+#define dev_get_drvdata(dev) (&bank)
+static bool allowed;
+#define device_may_wakeup(dev) allowed
+static int depth[3], calls, fault;
+static int irq_set_irq_wake(int irq,bool on) {
+    assert(irq>0 && irq<=2);
+    calls++;
+    if (fault==irq) return -EIO;
+    depth[irq]+=on ? 1 : -1;
+    assert(depth[irq]>=0 && depth[irq]<=1);
+    return 0;
+}
 static struct tsens_features feat={16};
 static struct tsens_plat_data data_8960={.num_sensors=11,.feat=&feat,.ops=&ops};
 static struct of_device_id { struct tsens_plat_data *data; } match={&data_8960};
@@ -244,7 +265,10 @@ static struct of_device_id { struct tsens_plat_data *data; } match={&data_8960};
 #define platform_set_drvdata(p,d) ((p)->data=d)
 #define dev_err(...)
 #define dev_err_probe(d,rc,...) ((void)(rc))
-static int tsens_register(struct tsens_priv *p) { return fail==4 ? -EIO : 0; }
+static int tsens_register(struct tsens_priv *p) {
+    p->wake[0].irq=1; p->wake[1].irq=2;
+    return fail==4 ? -EIO : 0;
+}
 static void tsens_debug_init(struct platform_device *p) { assert(enabled); ready=1; }
 """
 
@@ -276,10 +300,10 @@ int main(void) {
     for (int rep=0;rep<128;rep++) {
         for (int n=1;n<=16;n++) {
             np.count=n;
-            for (fail=0;fail<=4;fail++) {
+            for (fail=0;fail<=5;fail++) {
                 enabled=disabled=ready=allocs=0;
                 int rc=tsens_probe_common(&p);
-                int errors[]={0,-ENOMEM,-EIO,-517,-EIO};
+                int errors[]={0,-ENOMEM,-EIO,-517,-EIO,-ENOMEM};
                 assert(rc==errors[fail]);
                 assert(ready==!fail && enabled==!fail && disabled==(fail>=3));
                 if (!fail) tsens_disable(p.data);
@@ -343,6 +367,46 @@ int main(void) {
 """
 
 
+PM_MAIN = r"""
+static int suspend(struct tsens_priv *p) { return fail==1 ? -EIO : 0; }
+static int resume(struct tsens_priv *p) { return fail==2 ? -EIO : 0; }
+int main(void) {
+    struct device dev={0};
+    struct tsens_ops callbacks={.suspend=suspend,.resume=resume};
+    bank.ops=&callbacks;
+    for (int rep=0;rep<64;rep++)
+        for (int mask=0;mask<4;mask++)
+            for (int pm=0;pm<2;pm++)
+                for (fail=0;fail<3;fail++)
+                    for (int a=0;a<=2;a++)
+                        for (int b=0;b<=2;b++) {
+                            allowed=pm;
+                            fault=a;
+                            bank.wake[0].irq=mask&1;
+                            bank.wake[1].irq=mask&2;
+                            calls=0;
+                            assert(tsens_suspend(&dev)==(fail==1 ? -EIO : 0));
+                            assert(calls==((pm && fail!=1) ? __builtin_popcount(mask) : 0));
+                            for (int i=1;i<=2;i++)
+                                assert(depth[i]==(pm && fail!=1 && (mask&i) && a!=i));
+                            if (fail!=1) {
+                                allowed=!allowed;
+                                fault=b;
+                                assert(tsens_resume(&dev)==(fail==2 ? -EIO : 0));
+                                for (int i=1;i<=2;i++)
+                                    assert(depth[i]==(pm && (mask&i) && a!=i && b==i));
+                            }
+                            fault=0;
+                            enabled=1; disabled=0;
+                            tsens_disable(&bank);
+                            assert(!depth[1] && !depth[2]);
+                            assert(!bank.wake[0].armed && !bank.wake[1].armed);
+                        }
+    return 0;
+}
+"""
+
+
 class TsensTests(unittest.TestCase):
     def exercise(self, *parts):
         with tempfile.TemporaryDirectory() as folder:
@@ -359,8 +423,13 @@ class TsensTests(unittest.TestCase):
             "tsens_set_interrupt_v1", "tsens_set_interrupt_v2", "tsens_set_interrupt",
             "tsens_read_irq_state", "tsens_set_trips"), WINDOW_MAIN)
 
+    def test_pm(self):
+        self.exercise(PROBE, functions(CODE, "tsens_set_irq_wake", "tsens_suspend",
+                                       "tsens_resume", "tsens_disable"), PM_MAIN)
+
     def test_probe(self):
-        self.exercise(PROBE, functions(CODE, "tsens_disable", "tsens_probe_common"), PROBE_MAIN)
+        self.exercise(PROBE, functions(CODE, "tsens_set_irq_wake", "tsens_disable",
+                                       "tsens_probe_common"), PROBE_MAIN)
 
     def test_parent_resources(self):
         self.exercise(PARENT, functions(CODE, "tsens_release_resources", "tsens_probe"),

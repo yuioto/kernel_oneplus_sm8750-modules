@@ -613,6 +613,11 @@ struct tsens_context {
 	int	control;
 };
 
+struct tsens_wake_irq {
+	int irq;
+	bool armed;
+};
+
 /**
  * struct tsens_priv - private data for each instance of the tsens IP
  * @dev: pointer to struct device
@@ -631,6 +636,7 @@ struct tsens_context {
  * @ops: pointer to list of callbacks supported by this device
  * @debug_root: pointer to debugfs dentry for all tsens
  * @debug: pointer to debugfs dentry for tsens controller
+ * @wake: combined or uplow interrupt, and optional critical interrupt
  * @ipc_log: pointer for first ipc log context id
  * @ipc_log1: pointer for second ipc log context id
  * @sensor: list of sensors attached to this device
@@ -653,6 +659,7 @@ struct tsens_priv {
 	const struct reg_field		*fields;
 	const struct tsens_ops		*ops;
 
+	struct tsens_wake_irq		wake[2];
 	struct dentry			*debug_root;
 	struct dentry			*debug;
 	void				*ipc_log;
