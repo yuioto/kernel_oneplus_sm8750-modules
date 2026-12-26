@@ -317,8 +317,7 @@ static bool ipa3_usb_set_state(enum ipa3_usb_state new_state, bool err_permit,
 		break;
 	case IPA_USB_INITIALIZED:
 		if (state == IPA_USB_STOPPED || state == IPA_USB_INVALID ||
-			((!IPA3_USB_IS_TTYPE_DPL(ttype)) &&
-			(state == IPA_USB_INITIALIZED)))
+		    state == IPA_USB_INITIALIZED)
 			state_legal = true;
 		break;
 	case IPA_USB_CONNECTED:
@@ -425,9 +424,8 @@ static bool ipa3_usb_check_legal_op(enum ipa3_usb_op op,
 			is_legal = true;
 		break;
 	case IPA_USB_OP_RELEASE_CHANNEL:
-		/* when releasing 1st channel state will be changed already */
-		if (state == IPA_USB_STOPPED ||
-			(!is_dpl && state == IPA_USB_INITIALIZED))
+		/* Connection rollback can release a prepared DPL channel too. */
+		if (state == IPA_USB_STOPPED || state == IPA_USB_INITIALIZED)
 			is_legal = true;
 		break;
 	case IPA_USB_OP_DEINIT_TETH_PROT:
@@ -978,7 +976,8 @@ static void ipa3_usb_gsi_chan_err_cb(struct gsi_chan_err_notify *notify)
 	IPA_USB_DBG_LOW("exit\n");
 }
 
-static bool ipa3_usb_check_chan_params(struct ipa_usb_xdci_chan_params *params)
+static bool ipa3_usb_check_chan_params(struct ipa_usb_xdci_chan_params *params,
+				       enum ipa_usb_direction dir)
 {
 	IPA_USB_DBG_LOW("gevntcount_low_addr = %x\n",
 			params->gevntcount_low_addr);
@@ -997,7 +996,13 @@ static bool ipa3_usb_check_chan_params(struct ipa_usb_xdci_chan_params *params)
 
 	if (params->teth_prot < 0 ||
 		params->teth_prot >= IPA_USB_MAX_TETH_PROT_SIZE ||
+		params->xfer_ring_len <= GSI_CHAN_RE_SIZE_16B ||
 		params->xfer_ring_len % GSI_CHAN_RE_SIZE_16B ||
+		!params->data_buff_base_len ||
+		(dir == IPA_USB_DIR_UL && (params->dir != CHAN_DIR_TO_GSI ||
+					   params->teth_prot == IPA_USB_DIAG)) ||
+		(dir == IPA_USB_DIR_DL && params->dir != CHAN_DIR_FROM_GSI) ||
+		(dir != IPA_USB_DIR_UL && dir != IPA_USB_DIR_DL) ||
 		params->xfer_scratch.const_buffer_size < 1 ||
 		params->xfer_scratch.const_buffer_size > 31) {
 		IPA_USB_ERR("Invalid params\n");
@@ -1038,76 +1043,111 @@ static bool ipa3_usb_check_chan_params(struct ipa_usb_xdci_chan_params *params)
 	return true;
 }
 
-static int ipa3_usb_smmu_map_xdci_channel(
-	struct ipa_usb_xdci_chan_params *params, bool map)
+static int ipa3_usb_map_ring(struct ipa_usb_xdci_chan_params *params, bool map)
 {
-	int result;
-	u32 gevntcount_r = rounddown(params->gevntcount_low_addr, PAGE_SIZE);
-	u32 xfer_scratch_r =
-		rounddown(params->xfer_scratch.depcmd_low_addr, PAGE_SIZE);
+	return ipa3_smmu_map_peer_buff(params->xfer_ring_base_addr_iova,
+				       params->xfer_ring_len, map, params->sgt_xfer_rings,
+				       IPA_SMMU_CB_AP);
+}
 
-	if (gevntcount_r != xfer_scratch_r) {
-		IPA_USB_ERR("No support more than 1 page map for USB regs\n");
-		WARN_ON(1);
+static int ipa3_usb_map_data(struct ipa_usb_xdci_chan_params *params, bool map)
+{
+	return ipa3_smmu_map_peer_buff(params->data_buff_base_addr_iova,
+				       params->data_buff_base_len, map, params->sgt_data_buff,
+				       IPA_SMMU_CB_AP);
+}
+
+static int ipa3_usb_smmu_map_xdci_channel(struct ipa_usb_xdci_chan_params *params, bool map)
+{
+	struct ipa3_usb_smmu_reg_map *regs = &ipa3_usb_ctx->smmu_reg_map;
+	phys_addr_t event = ((u64)params->gevntcount_hi_addr << 32) |
+			    params->gevntcount_low_addr;
+	phys_addr_t cmd = ((u64)params->xfer_scratch.depcmd_hi_addr << 32) |
+			  params->xfer_scratch.depcmd_low_addr;
+	phys_addr_t addr = rounddown(event, PAGE_SIZE);
+	int ret, err;
+
+	lockdep_assert_held(&ipa3_usb_ctx->general_mutex);
+	if (addr != rounddown(cmd, PAGE_SIZE) || (regs->cnt && addr != regs->addr))
 		return -EINVAL;
-	}
 
-	if (map) {
-		if (ipa3_usb_ctx->smmu_reg_map.cnt == 0) {
-			ipa3_usb_ctx->smmu_reg_map.addr = gevntcount_r;
-			result = ipa3_smmu_map_peer_reg(
-				ipa3_usb_ctx->smmu_reg_map.addr, true,
-				IPA_SMMU_CB_AP);
-			if (result) {
-				IPA_USB_ERR("failed to map USB regs %d\n",
-					result);
-				return result;
-			}
-		} else {
-			if (gevntcount_r != ipa3_usb_ctx->smmu_reg_map.addr) {
-				IPA_USB_ERR(
-					"No support for map different reg\n");
-				return -EINVAL;
-			}
-		}
-		ipa3_usb_ctx->smmu_reg_map.cnt++;
-	} else {
-		if (gevntcount_r != ipa3_usb_ctx->smmu_reg_map.addr) {
-			IPA_USB_ERR(
-				"No support for map different reg\n");
+	if (!map) {
+		if (!regs->cnt)
 			return -EINVAL;
+		ret = ipa3_usb_map_data(params, false);
+		err = ipa3_usb_map_ring(params, false);
+		if (!--regs->cnt) {
+			int rc = ipa3_smmu_map_peer_reg(addr, false, IPA_SMMU_CB_AP);
+
+			regs->addr = 0;
+			return ret ?: err ?: rc;
 		}
-
-		if (ipa3_usb_ctx->smmu_reg_map.cnt == 1) {
-			result = ipa3_smmu_map_peer_reg(
-				ipa3_usb_ctx->smmu_reg_map.addr, false,
-				IPA_SMMU_CB_AP);
-			if (result) {
-				IPA_USB_ERR("failed to unmap USB regs %d\n",
-					result);
-				return result;
-			}
-		}
-		ipa3_usb_ctx->smmu_reg_map.cnt--;
+		return ret ?: err;
 	}
 
-	result = ipa3_smmu_map_peer_buff(params->xfer_ring_base_addr_iova,
-		params->xfer_ring_len, map, params->sgt_xfer_rings,
-		IPA_SMMU_CB_AP);
-	if (result) {
-		IPA_USB_ERR("failed to map Xfer ring %d\n", result);
-		return result;
+	if (!regs->cnt) {
+		ret = ipa3_smmu_map_peer_reg(addr, true, IPA_SMMU_CB_AP);
+		if (ret)
+			return ret;
 	}
 
-	result = ipa3_smmu_map_peer_buff(params->data_buff_base_addr_iova,
-		params->data_buff_base_len, map, params->sgt_data_buff,
-		IPA_SMMU_CB_AP);
-	if (result) {
-		IPA_USB_ERR("failed to map TRBs buff %d\n", result);
-		return result;
-	}
+	ret = ipa3_usb_map_ring(params, true);
+	if (ret)
+		goto unmap_reg;
+	ret = ipa3_usb_map_data(params, true);
+	if (ret)
+		goto unmap_ring;
 
+	regs->addr = addr;
+	regs->cnt++;
 	return 0;
+
+unmap_ring:
+	if (ipa3_usb_map_ring(params, false))
+		IPA_USB_ERR("failed to undo transfer ring mapping\n");
+unmap_reg:
+	if (!regs->cnt && ipa3_smmu_map_peer_reg(addr, false, IPA_SMMU_CB_AP))
+		IPA_USB_ERR("failed to undo register mapping\n");
+	return ret;
+}
+
+static void ipa3_usb_free_channel_maps(struct ipa_usb_xdci_chan_params *saved)
+{
+	if (ipa3_usb_smmu_map_xdci_channel(saved, false))
+		IPA_USB_ERR("failed to unmap USB channel\n");
+	ipa_smmu_free_sgt(&saved->sgt_data_buff);
+	ipa_smmu_free_sgt(&saved->sgt_xfer_rings);
+	memset(saved, 0, sizeof(*saved));
+}
+
+static int ipa3_usb_prepare_channel_maps(struct ipa_usb_xdci_chan_params *saved,
+					 struct ipa_usb_xdci_chan_params *params)
+{
+	struct ipa_usb_xdci_chan_params copy = *params;
+	int ret;
+
+	if (saved->xfer_ring_len)
+		return -EBUSY;
+	copy.sgt_xfer_rings = NULL;
+	copy.sgt_data_buff = NULL;
+	ret = ipa_smmu_store_sgt(&copy.sgt_xfer_rings, params->sgt_xfer_rings);
+	if (ret)
+		return ret;
+	ret = ipa_smmu_store_sgt(&copy.sgt_data_buff, params->sgt_data_buff);
+	if (ret)
+		goto free_ring;
+	ret = ipa3_usb_smmu_map_xdci_channel(&copy, true);
+	if (ret)
+		goto free_data;
+
+	*saved = copy;
+	return 0;
+
+free_data:
+	ipa_smmu_free_sgt(&copy.sgt_data_buff);
+free_ring:
+	ipa_smmu_free_sgt(&copy.sgt_xfer_rings);
+	return ret;
 }
 
 static int ipa3_usb_request_xdci_channel(
@@ -1125,7 +1165,7 @@ static int ipa3_usb_request_xdci_channel(
 
 	IPA_USB_DBG_LOW("entry\n");
 	if (params == NULL || out_params == NULL ||
-		!ipa3_usb_check_chan_params(params)) {
+		!ipa3_usb_check_chan_params(params, dir)) {
 		IPA_USB_ERR("bad parameters\n");
 		return -EINVAL;
 	}
@@ -1145,7 +1185,7 @@ static int ipa3_usb_request_xdci_channel(
 
 	memset(&chan_params, 0, sizeof(struct ipa_request_gsi_channel_params));
 	chan_params.ipa_ep_cfg.mode.mode = IPA_BASIC;
-	if (params->dir == GSI_CHAN_DIR_TO_GSI)
+	if (params->dir == CHAN_DIR_TO_GSI)
 		chan_params.client = IPA_CLIENT_USB_PROD;
 	else
 		chan_params.client = (params->teth_prot == IPA_USB_DIAG) ?
@@ -1153,7 +1193,7 @@ static int ipa3_usb_request_xdci_channel(
 	switch (params->teth_prot) {
 	case IPA_USB_RNDIS:
 		chan_params.priv = rndis_ptr->private;
-		if (params->dir == GSI_CHAN_DIR_FROM_GSI)
+		if (params->dir == CHAN_DIR_FROM_GSI)
 			chan_params.notify = rndis_ptr->ipa_tx_notify;
 		else
 			chan_params.notify = rndis_ptr->ipa_rx_notify;
@@ -1161,7 +1201,7 @@ static int ipa3_usb_request_xdci_channel(
 		break;
 	case IPA_USB_ECM:
 		chan_params.priv = ecm_ptr->private;
-		if (params->dir == GSI_CHAN_DIR_FROM_GSI)
+		if (params->dir == CHAN_DIR_FROM_GSI)
 			chan_params.notify = ecm_ptr->ecm_ipa_tx_dp_notify;
 		else
 			chan_params.notify = ecm_ptr->ecm_ipa_rx_dp_notify;
@@ -1193,32 +1233,15 @@ static int ipa3_usb_request_xdci_channel(
 		break;
 	}
 
-	result = ipa3_usb_smmu_map_xdci_channel(params, true);
-	if (result) {
-		IPA_USB_ERR("failed to smmu map %d\n", result);
-		return result;
-	}
-
-	/* store channel params for SMMU unmap */
 	if (dir == IPA_USB_DIR_UL)
 		xdci_ch_params = &ipa3_usb_ctx->ttype_ctx[ttype].ul_ch_params;
 	else
 		xdci_ch_params = &ipa3_usb_ctx->ttype_ctx[ttype].dl_ch_params;
 
-	*xdci_ch_params = *params;
-	result = ipa_smmu_store_sgt(
-		&xdci_ch_params->sgt_xfer_rings,
-		params->sgt_xfer_rings);
+	result = ipa3_usb_prepare_channel_maps(xdci_ch_params, params);
 	if (result)
 		return result;
 
-	result = ipa_smmu_store_sgt(
-		&xdci_ch_params->sgt_data_buff,
-		params->sgt_data_buff);
-	if (result) {
-		ipa_smmu_free_sgt(&xdci_ch_params->sgt_xfer_rings);
-		return result;
-	}
 	chan_params.keep_ipa_awake = params->keep_ipa_awake;
 	chan_params.evt_ring_params.intf = GSI_EVT_CHTYPE_XDCI_EV;
 	chan_params.evt_ring_params.intr = GSI_INTR_MSI;
@@ -1228,7 +1251,6 @@ static int ipa3_usb_request_xdci_channel(
 	chan_params.evt_ring_params.ring_base_addr =
 		params->xfer_ring_base_addr_iova;
 	chan_params.evt_ring_params.ring_base_vaddr = NULL;
-	chan_params.evt_ring_params.int_modt = 0;
 	chan_params.evt_ring_params.int_modt = 0;
 	chan_params.evt_ring_params.intvec = 0;
 	chan_params.evt_ring_params.msi_addr =
@@ -1243,7 +1265,8 @@ static int ipa3_usb_request_xdci_channel(
 	chan_params.evt_scratch.xdci.gevntcount_hi_addr =
 		params->gevntcount_hi_addr;
 	chan_params.chan_params.prot = GSI_CHAN_PROT_XDCI;
-	chan_params.chan_params.dir = (enum gsi_chan_dir)(params->dir);
+	chan_params.chan_params.dir = params->dir == CHAN_DIR_TO_GSI ?
+		GSI_CHAN_DIR_TO_GSI : GSI_CHAN_DIR_FROM_GSI;
 	/* chan_id is set in ipa3_request_gsi_channel() */
 	chan_params.chan_params.re_size = GSI_CHAN_RE_SIZE_16B;
 	chan_params.chan_params.ring_len = params->xfer_ring_len;
@@ -1256,7 +1279,7 @@ static int ipa3_usb_request_xdci_channel(
 		chan_params.chan_params.use_db_eng = GSI_CHAN_DB_MODE;
 	chan_params.chan_params.db_in_bytes = 1;
 	chan_params.chan_params.max_prefetch = GSI_ONE_PREFETCH_SEG;
-	if (params->dir == GSI_CHAN_DIR_FROM_GSI)
+	if (params->dir == CHAN_DIR_FROM_GSI)
 		chan_params.chan_params.low_weight =
 			IPA_USB_DL_CHAN_LOW_WEIGHT;
 	else
@@ -1292,7 +1315,7 @@ static int ipa3_usb_request_xdci_channel(
 	result = ipa3_request_gsi_channel(&chan_params, out_params);
 	if (result) {
 		IPA_USB_ERR("failed to allocate GSI channel\n");
-		ipa3_usb_smmu_map_xdci_channel(params, false);
+		ipa3_usb_free_channel_maps(xdci_ch_params);
 		return result;
 	}
 
@@ -1318,24 +1341,19 @@ static int ipa3_usb_release_xdci_channel(u32 clnt_hdl,
 		return -EPERM;
 	}
 
-	/* Release channel */
+	if (dir == IPA_USB_DIR_UL)
+		xdci_ch_params = &ipa3_usb_ctx->ttype_ctx[ttype].ul_ch_params;
+	else
+		xdci_ch_params = &ipa3_usb_ctx->ttype_ctx[ttype].dl_ch_params;
+	if (!xdci_ch_params->xfer_ring_len)
+		return -EINVAL;
+
 	result = ipa3_release_gsi_channel(clnt_hdl);
 	if (result) {
 		IPA_USB_ERR("failed to deallocate channel\n");
 		return result;
 	}
-
-	if (dir == IPA_USB_DIR_UL)
-		xdci_ch_params = &ipa3_usb_ctx->ttype_ctx[ttype].ul_ch_params;
-	else
-		xdci_ch_params = &ipa3_usb_ctx->ttype_ctx[ttype].dl_ch_params;
-
-	result = ipa3_usb_smmu_map_xdci_channel(xdci_ch_params, false);
-
-	if (xdci_ch_params->sgt_xfer_rings != NULL)
-		ipa_smmu_free_sgt(&xdci_ch_params->sgt_xfer_rings);
-	if (xdci_ch_params->sgt_data_buff != NULL)
-		ipa_smmu_free_sgt(&xdci_ch_params->sgt_data_buff);
+	ipa3_usb_free_channel_maps(xdci_ch_params);
 
 	/* Change ipa_usb state to INITIALIZED */
 	if (!ipa3_usb_set_state(IPA_USB_INITIALIZED, false, ttype))
@@ -1928,8 +1946,10 @@ int ipa_usb_xdci_connect(struct ipa_usb_xdci_chan_params *ul_chan_params,
 	IPA_USB_DBG_LOW("entry\n");
 	if (connect_params == NULL || dl_chan_params == NULL ||
 		dl_out_params == NULL ||
+		dl_chan_params->teth_prot != connect_params->teth_prot ||
 		(connect_params->teth_prot != IPA_USB_DIAG &&
-		(ul_chan_params == NULL || ul_out_params == NULL))) {
+		 (!ul_chan_params || !ul_out_params ||
+		  ul_chan_params->teth_prot != connect_params->teth_prot))) {
 		IPA_USB_ERR("bad parameters\n");
 		result = -EINVAL;
 		goto bad_params;
