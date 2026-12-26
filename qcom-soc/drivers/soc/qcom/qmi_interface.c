@@ -170,6 +170,7 @@ static void qmi_send_new_lookup(struct qmi_handle *qmi, struct qmi_service *svc)
 	struct kvec iv = { &pkt, sizeof(pkt) };
 	int ret;
 
+	lockdep_assert_held(&qmi->sock_lock);
 	memset(&pkt, 0, sizeof(pkt));
 	pkt.cmd = cpu_to_le32(QRTR_TYPE_NEW_LOOKUP);
 	pkt.server.service = cpu_to_le32(svc->service);
@@ -182,21 +183,19 @@ static void qmi_send_new_lookup(struct qmi_handle *qmi, struct qmi_service *svc)
 	msg.msg_name = &sq;
 	msg.msg_namelen = sizeof(sq);
 
-	mutex_lock(&qmi->sock_lock);
 	if (qmi->sock) {
 		ret = kernel_sendmsg(qmi->sock, &msg, &iv, 1, sizeof(pkt));
 		if (ret < 0)
 			pr_err("failed to send lookup registration: %d\n", ret);
 	}
-	mutex_unlock(&qmi->sock_lock);
 }
 
 /**
  * qmi_add_lookup() - register a new lookup with the name service
  * @qmi:	qmi handle
  * @service:	service id of the request
- * @instance:	instance id of the request
  * @version:	version number of the request
+ * @instance:	instance id of the request
  *
  * Registering a lookup query with the name server will cause the name server
  * to send NEW_SERVER and DEL_SERVER control messages to this socket as
@@ -217,9 +216,10 @@ int qmi_add_lookup(struct qmi_handle *qmi, unsigned int service,
 	svc->version = version;
 	svc->instance = instance;
 
+	mutex_lock(&qmi->sock_lock);
 	list_add(&svc->list_node, &qmi->lookups);
-
 	qmi_send_new_lookup(qmi, svc);
+	mutex_unlock(&qmi->sock_lock);
 
 	return 0;
 }
@@ -233,6 +233,7 @@ static void qmi_send_new_server(struct qmi_handle *qmi, struct qmi_service *svc)
 	struct kvec iv = { &pkt, sizeof(pkt) };
 	int ret;
 
+	lockdep_assert_held(&qmi->sock_lock);
 	memset(&pkt, 0, sizeof(pkt));
 	pkt.cmd = cpu_to_le32(QRTR_TYPE_NEW_SERVER);
 	pkt.server.service = cpu_to_le32(svc->service);
@@ -247,13 +248,11 @@ static void qmi_send_new_server(struct qmi_handle *qmi, struct qmi_service *svc)
 	msg.msg_name = &sq;
 	msg.msg_namelen = sizeof(sq);
 
-	mutex_lock(&qmi->sock_lock);
 	if (qmi->sock) {
 		ret = kernel_sendmsg(qmi->sock, &msg, &iv, 1, sizeof(pkt));
 		if (ret < 0)
 			pr_err("send service registration failed: %d\n", ret);
 	}
-	mutex_unlock(&qmi->sock_lock);
 }
 
 /**
@@ -281,9 +280,10 @@ int qmi_add_server(struct qmi_handle *qmi, unsigned int service,
 	svc->version = version;
 	svc->instance = instance;
 
+	mutex_lock(&qmi->sock_lock);
 	list_add(&svc->list_node, &qmi->services);
-
 	qmi_send_new_server(qmi, svc);
+	mutex_unlock(&qmi->sock_lock);
 
 	return 0;
 }
@@ -468,13 +468,13 @@ static void qmi_handle_net_reset(struct qmi_handle *qmi)
 	mutex_lock(&qmi->sock_lock);
 	qmi->sock = sock;
 	qmi->sq = sq;
-	mutex_unlock(&qmi->sock_lock);
 
 	list_for_each_entry(svc, &qmi->lookups, list_node)
 		qmi_send_new_lookup(qmi, svc);
 
 	list_for_each_entry(svc, &qmi->services, list_node)
 		qmi_send_new_server(qmi, svc);
+	mutex_unlock(&qmi->sock_lock);
 }
 
 static void qmi_handle_message(struct qmi_handle *qmi,

@@ -74,8 +74,8 @@ static struct socket *qmi_sock_create(struct qmi_handle *q,struct sockaddr_qrtr 
 static void qmi_recv_del_server(struct qmi_handle *q,int n,int p) {
     assert(!q->sock_lock && n==-1 && p==-1);
 }
-#define qmi_send_new_lookup(q,s) (sends++)
-#define qmi_send_new_server(q,s) (sends++)
+#define qmi_send_new_lookup(q,s) do {assert((q)->sock_lock && (q)->sock); sends++;} while (0)
+#define qmi_send_new_server(q,s) do {assert((q)->sock_lock && (q)->sock); sends++;} while (0)
 """, functions(code, "qmi_sock_detach", "qmi_data_ready", "qmi_handle_net_reset"), r"""
 static void disable_work_sync(int *work) {
     assert(!(*work)++);
@@ -115,6 +115,63 @@ int main(void) {
         assert(!q.sock_lock && !q.txn_lock);
         for (int i=0;i<2;i++) assert(!pthread_rwlock_destroy(&sk[i].sk_callback_lock));
     }
+    return 0;
+}
+""")
+
+
+    def test_service_lists(self):
+        code = QMI.read_text()
+        exercise(r"""
+#define mutex_lock(x) assert(!(*(x))++)
+#define mutex_unlock(x) assert((*(x))--==1)
+#define lockdep_assert_held(x) assert(*(x)==1)
+#define QRTR_TYPE_NEW_LOOKUP 3
+#define QRTR_TYPE_NEW_SERVER 4
+#define QRTR_PORT_CTRL 9
+#define cpu_to_le32(v) (v)
+struct list_head {int added;};
+struct sockaddr_qrtr {int sq_family,sq_node,sq_port;};
+struct qrtr_ctrl_pkt {u32 cmd; struct {u32 service,instance,node,port;} server;};
+struct msghdr {void *msg_name; size_t msg_namelen;};
+struct kvec {struct qrtr_ctrl_pkt *base; size_t len;};
+struct qmi_handle {
+    int sock_lock;
+    void *sock;
+    struct sockaddr_qrtr sq;
+    struct list_head lookups,services;
+};
+struct qmi_service {int service,version,instance; struct list_head list_node;};
+static struct qmi_handle h;
+static struct qmi_service slot;
+static int count,fail;
+#define kzalloc(size,gfp) (fail ? NULL : &slot)
+#define list_add(p,head) do {assert(h.sock_lock==1); (head)->added++;} while (0)
+#define pr_err(...)
+static int kernel_sendmsg(void *sock,struct msghdr *msg,struct kvec *vec,int n,int len) {
+    assert(h.sock_lock && h.sock==sock && n==1 && vec->len==len);
+    struct qrtr_ctrl_pkt *pkt=vec->base;
+    struct sockaddr_qrtr *to=msg->msg_name;
+    assert(to->sq_node==h.sq.sq_node && to->sq_port==QRTR_PORT_CTRL);
+    assert(pkt->server.service==17 && pkt->server.instance==(4|(2<<8)));
+    if (pkt->cmd==QRTR_TYPE_NEW_SERVER) {
+        assert(pkt->server.node==h.sq.sq_node && pkt->server.port==h.sq.sq_port);
+        assert(h.services.added);
+    } else assert(pkt->cmd==QRTR_TYPE_NEW_LOOKUP && h.lookups.added);
+    count++;
+    return 0;
+}
+""", functions(code, "qmi_send_new_lookup", "qmi_add_lookup", "qmi_send_new_server", "qmi_add_server"), r"""
+int main(void) {
+    h.sq=(struct sockaddr_qrtr){42,1,123};
+    assert(!qmi_add_lookup(&h,17,4,2) && !count);
+    h.sock=&h;
+    assert(!qmi_add_lookup(&h,17,4,2));
+    assert(!qmi_add_server(&h,17,4,2));
+    fail=1;
+    assert(qmi_add_lookup(&h,17,4,2)==-ENOMEM);
+    assert(qmi_add_server(&h,17,4,2)==-ENOMEM);
+    assert(count==2 && h.lookups.added==2 && h.services.added==1 && !h.sock_lock);
     return 0;
 }
 """)
