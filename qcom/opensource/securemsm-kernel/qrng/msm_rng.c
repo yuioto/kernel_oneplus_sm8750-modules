@@ -18,7 +18,7 @@
 #include <linux/of.h>
 #include <linux/qrng.h>
 #include <linux/fs.h>
-#include <linux/cdev.h>
+#include <linux/mutex.h>
 #include <linux/delay.h>
 #include <linux/crypto.h>
 #include <crypto/internal/rng.h>
@@ -55,38 +55,28 @@ struct msm_rng_device {
 	bool suspended;
 };
 
-static struct msm_rng_device msm_rng_device_info;
 static struct msm_rng_device *msm_rng_dev_cached;
-static struct mutex cached_rng_lock;
-static long msm_rng_ioctl(struct file *filp, unsigned int cmd,
-				unsigned long arg)
-{
-	long ret = 0;
+static DEFINE_MUTEX(cached_rng_lock);
 
-	switch (cmd) {
-	case QRNG_IOCTL_RESET_BUS_BANDWIDTH:
-		pr_debug("calling msm_rng_bus_scale(LOW)\n");
-		ret = icc_set_bw(msm_rng_device_info.icc_path, 0, 0);
-		if (ret)
-			pr_err("failed qrng_reset_bus_bw, ret = %ld\n", ret);
-		break;
-	default:
-		pr_err("Unsupported IOCTL call\n");
-		break;
-	}
-	return ret;
+static long msm_rng_ioctl(struct file *filp, unsigned int cmd,
+			  unsigned long arg)
+{
+	struct msm_rng_device *rng;
+
+	if (cmd != QRNG_IOCTL_RESET_BUS_BANDWIDTH)
+		return -ENOTTY;
+
+	guard(mutex)(&cached_rng_lock);
+	rng = msm_rng_dev_cached;
+	if (!rng)
+		return -ENODEV;
+	guard(mutex)(&rng->rng_lock);
+	return icc_set_bw(rng->icc_path, 0, 0);
 }
 
-/*
- *
- *  This function calls hardware random bit generator directory and retuns it
- *  back to caller
- *
- */
 static int msm_rng_direct_read(struct msm_rng_device *msm_rng_dev,
 					void *data, size_t max)
 {
-	struct platform_device *pdev;
 	void __iomem *base;
 	size_t currsize = 0;
 	u32 val = 0;
@@ -94,7 +84,6 @@ static int msm_rng_direct_read(struct msm_rng_device *msm_rng_dev,
 	int ret;
 	int failed = 0;
 
-	pdev = msm_rng_dev->pdev;
 	base = msm_rng_dev->base;
 
 	/* no room for word data */
@@ -102,6 +91,8 @@ static int msm_rng_direct_read(struct msm_rng_device *msm_rng_dev,
 		return 0;
 
 	mutex_lock(&msm_rng_dev->rng_lock);
+	if (msm_rng_dev->suspended)
+		goto bus_err;
 
 	if (msm_rng_dev->icc_path) {
 		ret = icc_set_bw(msm_rng_dev->icc_path, 0, 300000);
@@ -111,7 +102,7 @@ static int msm_rng_direct_read(struct msm_rng_device *msm_rng_dev,
 		}
 	}
 	/* enable PRNG clock */
-	if ((msm_rng_dev->prng_clk) && (!msm_rng_dev->suspended)) {
+	if (msm_rng_dev->prng_clk) {
 		ret = clk_prepare_enable(msm_rng_dev->prng_clk);
 		if (ret) {
 			pr_err("failed to enable prng clock\n");
@@ -142,7 +133,7 @@ static int msm_rng_direct_read(struct msm_rng_device *msm_rng_dev,
 				break;
 		}
 
-	} while ((currsize < max) && !msm_rng_dev->suspended);
+	} while (currsize < max);
 
 	/* vote to turn off clock */
 	if (msm_rng_dev->prng_clk)
@@ -161,16 +152,8 @@ bus_err:
 }
 static int msm_rng_read(struct hwrng *rng, void *data, size_t max, bool wait)
 {
-	struct msm_rng_device *msm_rng_dev;
-	int rv = 0;
-
-	msm_rng_dev = (struct msm_rng_device *)rng->priv;
-	if (!msm_rng_dev->suspended)
-		rv = msm_rng_direct_read(msm_rng_dev, data, max);
-
-	return rv;
+	return msm_rng_direct_read((struct msm_rng_device *)rng->priv, data, max);
 }
-
 
 static struct hwrng msm_rng = {
 	.name = DRIVER_NAME,
@@ -195,7 +178,9 @@ static int msm_rng_enable_hw(struct msm_rng_device *msm_rng_dev)
 		if (ret) {
 			dev_err(&(msm_rng_dev->pdev)->dev,
 				"failed to enable clock in probe\n");
-			return -EPERM;
+			if (msm_rng_dev->icc_path)
+				icc_set_bw(msm_rng_dev->icc_path, 0, 0);
+			return ret;
 		}
 	}
 
@@ -235,10 +220,10 @@ static int msm_rng_enable_hw(struct msm_rng_device *msm_rng_dev)
 }
 
 static const struct file_operations msm_rng_fops = {
+	.owner = THIS_MODULE,
 	.unlocked_ioctl = msm_rng_ioctl,
 };
 static struct class *msm_rng_class;
-static struct cdev msm_rng_cdev;
 
 static int msm_rng_probe(struct platform_device *pdev)
 {
@@ -249,6 +234,9 @@ static int msm_rng_probe(struct platform_device *pdev)
 	int error = 0;
 	struct device *dev;
 
+	guard(mutex)(&cached_rng_lock);
+	if (msm_rng_dev_cached)
+		return -EBUSY;
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (res == NULL) {
 		dev_err(&pdev->dev, "invalid address\n");
@@ -282,17 +270,15 @@ static int msm_rng_probe(struct platform_device *pdev)
 
 	if (IS_ERR(msm_rng_dev->prng_clk)) {
 		dev_err(&pdev->dev, "failed to register clock source\n");
-		error = -ENODEV;
+		error = PTR_ERR(msm_rng_dev->prng_clk);
 		goto err_clk_get;
 	}
 
 	/* save away pdev and register driver data */
 	msm_rng_dev->pdev = pdev;
-	platform_set_drvdata(pdev, msm_rng_dev);
 
 	if (pdev->dev.of_node) {
 		msm_rng_dev->icc_path = of_icc_get(&pdev->dev, "data_path");
-		msm_rng_device_info.icc_path = msm_rng_dev->icc_path;
 		if (IS_ERR(msm_rng_dev->icc_path)) {
 			error = PTR_ERR(msm_rng_dev->icc_path);
 			dev_err(&pdev->dev, "get icc path err %d\n", error);
@@ -309,11 +295,10 @@ static int msm_rng_probe(struct platform_device *pdev)
 	if (configure_qrng) {
 		error = msm_rng_enable_hw(msm_rng_dev);
 		if (error)
-			goto err_icc_get;
+			goto err_reg_hwrng;
 	}
 
 	mutex_init(&msm_rng_dev->rng_lock);
-	mutex_init(&cached_rng_lock);
 
 	/* register with hwrng framework */
 	msm_rng.priv = (unsigned long) msm_rng_dev;
@@ -346,7 +331,7 @@ static int msm_rng_probe(struct platform_device *pdev)
 		error = PTR_ERR(dev);
 		goto err_create_dev;
 	}
-	cdev_init(&msm_rng_cdev, &msm_rng_fops);
+	platform_set_drvdata(pdev, msm_rng_dev);
 	msm_rng_dev_cached = msm_rng_dev;
 	return error;
 
@@ -357,6 +342,7 @@ err_create_cls:
 err_reg_chrdev:
 	hwrng_unregister(&msm_rng);
 err_reg_hwrng:
+	msm_rng.priv = 0;
 	if (msm_rng_dev->icc_path)
 		icc_put(msm_rng_dev->icc_path);
 err_icc_get:
@@ -374,11 +360,13 @@ static void msm_rng_remove(struct platform_device *pdev)
 {
 	struct msm_rng_device *msm_rng_dev = platform_get_drvdata(pdev);
 
-	cdev_del(&msm_rng_cdev);
+	guard(mutex)(&cached_rng_lock);
+	msm_rng_dev_cached = NULL;
 	device_destroy(msm_rng_class, MKDEV(QRNG_IOC_MAGIC, 0));
 	class_destroy(msm_rng_class);
 	unregister_chrdev(QRNG_IOC_MAGIC, DRIVER_NAME);
 	hwrng_unregister(&msm_rng);
+	msm_rng.priv = 0;
 	if (msm_rng_dev->prng_clk)
 		clk_put(msm_rng_dev->prng_clk);
 	iounmap(msm_rng_dev->base);
@@ -387,74 +375,32 @@ static void msm_rng_remove(struct platform_device *pdev)
 		icc_put(msm_rng_dev->icc_path);
 
 	kfree_sensitive(msm_rng_dev);
-	msm_rng_dev_cached = NULL;
 }
 
+#if IS_ENABLED(CONFIG_CRYPTO_RNG)
 static int qrng_get_random(struct crypto_rng *tfm, const u8 *src,
 				unsigned int slen, u8 *rdata,
 				unsigned int dlen)
 {
-	int sizeread = 0;
-	int rv = -EFAULT;
+	int ret;
 
+	if (!rdata)
+		return -EINVAL;
+	if (mutex_lock_interruptible(&cached_rng_lock))
+		return -ERESTARTSYS;
 	if (!msm_rng_dev_cached) {
-		pr_err("%s: msm_rng_dev is not initialized\n", __func__);
-		rv = -ENODEV;
-		goto err_exit;
+		ret = -ENODEV;
+	} else {
+		ret = msm_rng_direct_read(msm_rng_dev_cached, rdata, dlen);
+		if (ret >= 0)
+			ret = (unsigned int)ret == dlen ? 0 : -EFAULT;
 	}
-
-	if (!rdata) {
-		pr_err("%s: data buffer is null\n", __func__);
-		rv = -EINVAL;
-		goto err_exit;
-	}
-
-	if (signal_pending(current) ||
-		mutex_lock_interruptible(&cached_rng_lock)) {
-		pr_err("%s: mutex lock interrupted\n", __func__);
-		rv = -ERESTARTSYS;
-		goto err_exit;
-	}
-
-	if (!msm_rng_dev_cached->suspended)
-		sizeread = msm_rng_direct_read(msm_rng_dev_cached, rdata, dlen);
-	else {
-		mutex_unlock(&cached_rng_lock);
-		pr_info("%s: device is in suspend. returning -EFAULT\n", __func__);
-		goto err_exit;
-	}
-
-	if (sizeread == dlen)
-		rv = 0;
-
 	mutex_unlock(&cached_rng_lock);
-err_exit:
-	return rv;
-
+	return ret;
 }
 
 static int qrng_reset(struct crypto_rng *tfm, const u8 *seed, unsigned int slen)
 {
-	return 0;
-}
-
-static int msm_rng_suspend(struct device *dev)
-{
-	struct msm_rng_device *msm_rng_dev = dev_get_drvdata(dev);
-
-	msm_rng_dev->suspended = true;
-	pr_info("%s: Suspended MSM RNG driver\n", __func__);
-
-	return 0;
-}
-
-static int msm_rng_resume(struct device *dev)
-{
-	struct msm_rng_device *msm_rng_dev = dev_get_drvdata(dev);
-
-	msm_rng_dev->suspended = false;
-	pr_info("%s: Resumed MSM RNG driver\n", __func__);
-
 	return 0;
 }
 
@@ -470,6 +416,29 @@ static struct rng_alg rng_algs[] = { {
 		.cra_module		= THIS_MODULE,
 	}
 } };
+#endif
+
+static int msm_rng_suspend(struct device *dev)
+{
+	struct msm_rng_device *msm_rng_dev = dev_get_drvdata(dev);
+
+	guard(mutex)(&msm_rng_dev->rng_lock);
+	msm_rng_dev->suspended = true;
+	pr_info("%s: Suspended MSM RNG driver\n", __func__);
+
+	return 0;
+}
+
+static int msm_rng_resume(struct device *dev)
+{
+	struct msm_rng_device *msm_rng_dev = dev_get_drvdata(dev);
+
+	guard(mutex)(&msm_rng_dev->rng_lock);
+	msm_rng_dev->suspended = false;
+	pr_info("%s: Resumed MSM RNG driver\n", __func__);
+
+	return 0;
+}
 
 static const struct of_device_id qrng_match[] = {
 	{.compatible = "qcom,msm-rng"},
@@ -506,6 +475,7 @@ static int __init msm_rng_init(void)
 	if (ret) {
 		pr_err("%s: crypto_register_algs error:%d\n",
 			__func__, ret);
+		platform_driver_unregister(&rng_driver);
 		goto err_exit;
 	}
 #endif
