@@ -9,7 +9,8 @@
 #include <linux/notifier.h>
 #include <linux/cpumask.h>
 
-#if IS_ENABLED(CONFIG_QTI_CPU_PAUSE_COOLING_DEVICE)
+/* Duty-cycle cooling does not imply WALT CPU isolation. */
+#if IS_ENABLED(CONFIG_QTI_CPU_PAUSE_COOLING_DEVICE) && IS_ENABLED(CONFIG_SCHED_WALT)
 extern void thermal_pause_notifier_register(struct notifier_block *n);
 extern void thermal_pause_notifier_unregister(struct notifier_block *n);
 extern const struct cpumask *thermal_paused_cpumask(void);
@@ -28,6 +29,6 @@ static inline const struct cpumask *thermal_paused_cpumask(void)
 {
 	return cpu_none_mask;
 }
-#endif /* CONFIG_QTI_CPU_PAUSE_COOLING_DEVICE */
+#endif
 
 #endif /* _LINUX_THERMAL_PAUSE_H */
