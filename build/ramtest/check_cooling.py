@@ -13,7 +13,7 @@ sys.path.insert(0, str(BASE.parent))
 import gki_signing
 from ramtest import android_cc, check_image
 
-DRIVERS = ("qti_userspace_cdev", "cpu_hotplug")
+DRIVERS = ("qti_userspace_cdev", "cpu_hotplug", "thermal_pause")
 OOT_NOTICE = ("qti_userspace_cdev: module verification failed: signature and/or required key missing "
               "- tainting kernel")
 MACHINE = "virt,gic-version=3,highmem=off,mte=on"
@@ -44,6 +44,18 @@ def overlay(handles):
         compatible = "qcom,cpu-hotplug";
         {hotplug}
     }};
+    qcom,cpu-pause {{
+        compatible = "qcom,thermal-pause";
+        cpu1-pause {{
+            qcom,cpus = <{handles[1]}>;
+            #cooling-cells = <2>;
+        }};
+        pair-pause {{
+            qcom,cpus = <{handles[1]} {handles[2]}>;
+            qcom,cdev-alias = "thermal-pause-6";
+            #cooling-cells = <2>;
+        }};
+    }};
 }};
 """
 
@@ -62,7 +74,7 @@ def make_dtb(work, kout):
 
 def make_ramdisk(work, kout, modules, ndk):
     android_cc.build(BASE / "virt_cooling.c", work / "init", ndk=ndk)
-    entries = ["file /init init 755 0 0", "dir /dev 755 0 0", "dir /sys 755 0 0",
+    entries = ["file /init init 755 0 0", "dir /dev 755 0 0", "dir /sys 755 0 0", "dir /proc 755 0 0",
                "nod /dev/console 600 0 0 c 5 1"]
     for name in DRIVERS:
         filename = name + ".ko"
@@ -84,7 +96,8 @@ def check_result(console, release):
         raise ValueError("expected the first unsigned vendor module notice")
     lines = check_image.guest_lines(console.replace(OOT_NOTICE, "", 1))
     expected = {"PKR110_COOLING_PASS": 1, f"PKR110_VM cooling={release}": 1,
-                "PKR110_VM display=17": 2, "PKR110_VM hotplug=owned": 2}
+                "PKR110_VM display=17": 2, "PKR110_VM hotplug=owned": 2,
+                "PKR110_VM pause=overlap": 2}
     for line, count in expected.items():
         if lines.count(line) != count:
             raise ValueError(f"expected {count} occurrences of {line!r}")

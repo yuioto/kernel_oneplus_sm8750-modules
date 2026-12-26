@@ -18,7 +18,7 @@ class VirtCoolingTests(unittest.TestCase):
     def test_fail_closed(self):
         init = "KernelAddressSanitizer initialized (hw-tags, mode=sync, vmalloc=on)"
         log = "\n".join([init, vm.OOT_NOTICE, "PKR110_VM cooling=release",
-                         *(["PKR110_VM display=17", "PKR110_VM hotplug=owned"] * 2),
+                         *(["PKR110_VM display=17", "PKR110_VM hotplug=owned", "PKR110_VM pause=overlap"] * 2),
                          "PKR110_COOLING_PASS"])
         vm.check_result(log, "release")
         for more in (vm.OOT_NOTICE, "GKI: module verification failed", "WARNING:", "BUG: KASAN:",

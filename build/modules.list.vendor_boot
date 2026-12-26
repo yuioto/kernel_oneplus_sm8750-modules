@@ -90,6 +90,7 @@ qcom-dload-mode.ko
 qcom-reboot-reason.ko
 qcom_tsens.ko
 cpu_hotplug.ko
+thermal_pause.ko
 qcom-cpufreq-hw.ko
 qcom-cpufreq-thermal.ko
 qcom_lpm.ko

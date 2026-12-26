@@ -164,6 +164,109 @@ static void check_hotplug(void)
 	puts("PKR110_VM hotplug=owned");
 }
 
+static void injector_status(int cpu, char *status)
+{
+	DIR *dir = opendir("/proc");
+	struct dirent *entry;
+	char target[40];
+
+	if (!dir)
+		fail("/proc");
+	snprintf(target, sizeof(target), "idle_inject/%d", cpu);
+	while ((entry = readdir(dir))) {
+		char name[80], path[320];
+		FILE *fp;
+
+		if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+			continue;
+		snprintf(path, sizeof(path), "/proc/%s/comm", entry->d_name);
+		fp = fopen(path, "r");
+		if (!fp)
+			continue;
+		bool found = fscanf(fp, "%79s", name) == 1 && !strcmp(name, target);
+
+		fclose(fp);
+		if (found) {
+			snprintf(status, 320, "/proc/%s/status", entry->d_name);
+			closedir(dir);
+			return;
+		}
+	}
+	closedir(dir);
+	fail(target);
+}
+
+static unsigned long switches(const char *path)
+{
+	unsigned long count;
+	char buf[256];
+	FILE *fp = fopen(path, "r");
+
+	if (!fp)
+		fail(path);
+	while (fgets(buf, sizeof(buf), fp)) {
+		if (sscanf(buf, "voluntary_ctxt_switches: %lu", &count) == 1) {
+			fclose(fp);
+			return count;
+		}
+	}
+	fail(path);
+}
+
+static void check_injection(const char *first, const char *second, int mask)
+{
+	/* Count real injector wakeups after the previous work has settled. */
+	usleep(30000);
+	unsigned long a = switches(first), b = switches(second);
+
+	for (int i = 0; i < 20; i++) {
+		usleep(20000);
+		int observed = (switches(first) > a) | ((switches(second) > b) << 1);
+
+		if (observed & ~mask)
+			fail("unexpected injector wakeups");
+		if (observed == mask && i >= 2)
+			return;
+	}
+	fail("missing injector wakeups");
+}
+
+static void check_pause(void)
+{
+	char first[320], second[320], one[320], pair[320];
+
+	injector_status(1, first);
+	injector_status(2, second);
+	load("/thermal_pause.ko");
+	find_cdev("thermal-pause-2", "1", one);
+	find_cdev("thermal-pause-6", "1", pair);
+	check_injection(first, second, 0);
+	change(one, "1", 0);
+	expect(one, "1", true);
+	check_injection(first, second, 1);
+	change(pair, "1", 0);
+	expect(pair, "1", true);
+	change(one, "0", 0);
+	expect(one, "0", true);
+	check_injection(first, second, 3);
+	change(CPU2, "0", 0);
+	change(CPU2, "1", 0);
+	check_injection(first, second, 3);
+	change(one, "1", 0);
+	change(pair, "0", 0);
+	expect(pair, "0", true);
+	check_injection(first, second, 1);
+	change(one, "0", 0);
+	expect(one, "0", true);
+	check_injection(first, second, 0);
+	change(pair, "1", 0);
+	expect(pair, "1", true);
+	unload("thermal_pause");
+	check_injection(first, second, 0);
+	find_cdev("thermal-pause-6", NULL, NULL);
+	puts("PKR110_VM pause=overlap");
+}
+
 int main(void)
 {
 	static const char virt[] = "linux,dummy-virt";
@@ -183,10 +286,13 @@ int main(void)
 	    memcmp(value, virt, sizeof(virt)))
 		return 2;
 	close(fd);
+	if (mount("proc", "/proc", "proc", MS_RDONLY | MS_NOEXEC | MS_NOSUID | MS_NODEV, ""))
+		fail("/proc");
 	printf("PKR110_VM cooling=%s\n", uts.release);
 	for (int n = 0; n < 2; n++) {
 		check_display();
 		check_hotplug();
+		check_pause();
 	}
 	puts("PKR110_COOLING_PASS");
 	poweroff();

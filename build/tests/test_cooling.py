@@ -222,6 +222,100 @@ int main(void) {
 }
 """)
 
+    def test_pause(self):
+        code = (BASE / "thermal_pause.c").read_text()
+        self.exercise(CPU, code[code.index("struct pause_cpu {"):code.index("static int pause_get_max_state")],
+                      r"""
+struct idle_inject_device { int cpu; bool active, registered; };
+struct device_node { int count, list[8]; };
+static struct idle_inject_device devices[NR_CPUS];
+static int fail_start=-1, fail_init=-1, count, queues;
+#define __free(x)
+#define of_count_phandle_with_args(c,k,p) ((c)->count)
+#define of_parse_phandle(c,k,i) ((struct device_node *)(intptr_t)((c)->list[i]+2))
+#define of_cpu_node_to_id(p) ((int)(intptr_t)(p)-2)
+#define get_cpu_device(i) ((i)<NR_CPUS)
+#define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
+#define TICK_USEC 4000
+#define queue_work(q,w) (queues++)
+static struct idle_inject_device *idle_inject_register(cpumask_t *mask) {
+    int cpu=cpumask_first(mask);
+    assert(*mask==BIT(cpu) && !devices[cpu].registered);
+    if (cpu==fail_init) return NULL;
+    devices[cpu]=(struct idle_inject_device){cpu,false,true};
+    count++;
+    return &devices[cpu];
+}
+static void idle_inject_set_duration(struct idle_inject_device *data,int run,int idle) {
+    assert(data->registered && !data->active && run==445 && idle==4000);
+}
+static void idle_inject_unregister(struct idle_inject_device *data) {
+    assert(data->registered); data->registered=false; data->active=false; count--;
+}
+static int idle_inject_start(struct idle_inject_device *data) {
+    assert(data->registered && !data->active);
+    if (data->cpu==fail_start) return -EINVAL;
+    data->active=true; return 0;
+}
+static void idle_inject_stop(struct idle_inject_device *data) {
+    assert(data->registered && data->active); data->active=false;
+}
+""", functions(code, "pause_get_max_state", "pause_get_cur_state", "pause_set_cur_state",
+               "pause_put_cpu", "pause_apply", "pause_release", "pause_init_cpus"), r"""
+static struct pause_controller *ctrl;
+static struct pause_group groups[18];
+static void request(int i,int on,int expect) {
+    struct thermal_cooling_device cdev={&groups[i]};
+    unsigned long state;
+    assert(!pause_get_max_state(&cdev,&state) && state==1);
+    assert(pause_set_cur_state(&cdev,2)==-EINVAL);
+    assert(!pause_set_cur_state(&cdev,!on));
+    assert(!pause_set_cur_state(&cdev,on));
+    pause_apply(&groups[i].work);
+    pause_apply(&groups[i].work);
+    assert(!pause_get_cur_state(&cdev,&state) && state==expect);
+}
+static void check(unsigned int set) {
+    for (int i=0;i<8;i++) {
+        int expected=!!(set&BIT(i))+!!(set&BIT(i+10));
+        if (i>=2) expected+=!!(set&BIT(i<6 ? 8 : 9));
+        assert(ctrl->cpu[i].votes==expected);
+        assert(devices[i].active==!!expected);
+    }
+}
+int main(void) {
+    size_t size=sizeof(*ctrl)+NR_CPUS*sizeof(struct pause_cpu);
+    ctrl=calloc(1,size); assert(ctrl);
+    struct device_node bad[]={{0},{1,{-1}},{1,{-2}},{1,{12}},{2,{0,0}},{3,{1,2,3}}};
+    int errors[]={-EINVAL,-ENODEV,-EINVAL,-ENODEV,-EINVAL,-EBUSY};
+    for (int i=0;i<6;i++) {
+        struct pause_group group={.ctrl=ctrl};
+        fail_init=3;
+        assert(pause_init_cpus(&group,&bad[i])==errors[i]);
+        pause_release(ctrl); assert(count==0); memset(ctrl,0,size);
+    }
+    fail_init=-1;
+    for (int i=0;i<18;i++) {
+        struct device_node group={1,{i<8 ? i : i-10}};
+        if (i==8) group=(struct device_node){4,{2,3,4,5}};
+        if (i==9) group=(struct device_node){2,{6,7}};
+        groups[i].ctrl=ctrl;
+        assert(!pause_init_cpus(&groups[i],&group));
+    }
+    assert(count==8);
+    request(2,1,1); fail_start=4; request(8,1,0);
+    check(BIT(2)); fail_start=-1; request(2,0,0);
+    for (unsigned int n=1;n<=BIT(18);n++) {
+        unsigned int next=n==BIT(18) ? 0 : (n^(n>>1));
+        int i=n==BIT(18) ? 17 : __builtin_ctz(n);
+        request(i,!!(next&BIT(i)),!!(next&BIT(i)));
+        check(next);
+    }
+    request(8,1,1); request(9,1,1);
+    pause_release(ctrl); assert(!count); free(ctrl); return 0;
+}
+""")
+
 
 if __name__ == "__main__":
     unittest.main()
