@@ -33,9 +33,10 @@ struct kgsl_power_stats {
  * @accum_stats - Accumulated statistics for various frequency calculations
  * @enabled - Whether or not power scaling is enabled
  * @time - Last submitted sample timestamp
- * @devfreq_wq - Main devfreq workqueue
- * @devfreq_suspend_ws - Pass device suspension to devfreq
- * @devfreq_resume_ws - Pass device resume to devfreq
+ * @devfreq_pm_work - Apply the requested power state on the notification worker
+ * @asleep - GPU requested slumber
+ * @suspended - Worker holds one local suspend reference
+ * @devfreq_link - The devfreq symlink was created
  * @next_governor_call - Timestamp after which the governor may be notified of
  * a new sample
  * @ctxt_aware_enable - Whether or not ctxt aware DCVS feature is enabled
@@ -52,9 +53,10 @@ struct kgsl_pwrscale {
 	struct kgsl_power_stats accum_stats;
 	bool enabled;
 	ktime_t time;
-	struct workqueue_struct *devfreq_wq;
-	struct work_struct devfreq_suspend_ws;
-	struct work_struct devfreq_resume_ws;
+	struct kthread_work devfreq_pm_work;
+	bool asleep;
+	bool suspended;
+	bool devfreq_link;
 	/** @devfreq_notify_worker: kthread worker to handle devfreq notify event */
 	struct kthread_worker *devfreq_notify_worker;
 	/** @devfreq_notify_work: work struct to update devfreq as per request */
@@ -64,7 +66,7 @@ struct kgsl_pwrscale {
 	unsigned int ctxt_aware_target_pwrlevel;
 	unsigned int ctxt_aware_busy_penalty;
 	/** @busmondev: A child device for the busmon  governor */
-	struct device busmondev;
+	struct device *busmondev;
 	/** @bus_devfreq: Pointer to the bus devfreq device */
 	struct devfreq *bus_devfreq;
 	/** @devfreq_enabled: Whether or not devfreq is enabled */
