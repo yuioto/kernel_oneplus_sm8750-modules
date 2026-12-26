@@ -15,6 +15,7 @@
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
 #include <linux/rfkill.h>
+#include <linux/rwsem.h>
 #include <linux/skbuff.h>
 #include <linux/gpio.h>
 #include <linux/gpio/consumer.h>
@@ -420,11 +421,11 @@ static const struct of_device_id bt_power_match_table[] = {
 };
 
 static struct platform_pwr_data *pwr_data;
+static DECLARE_RWSEM(btpower_devices);
 static bool previous;
 static struct class *bt_class;
 static int bt_major;
 static int soc_id;
-static bool probe_finished;
 static struct fmdOperationStruct fmdStruct;
 char *default_crash_reason = "Crash reason not found";
 
@@ -1401,8 +1402,9 @@ static int btpower_toggle_radio(void *data, bool blocked)
 	int ret = 0;
 	int (*power_control)(int Core, int enable);
 
-	power_control =
-		((struct platform_pwr_data *)data)->power_setup;
+	if (!data)
+		return blocked ? 0 : -ENODEV;
+	power_control = ((struct platform_pwr_data *)data)->power_setup;
 
 	if (previous != blocked)
 		ret = (*power_control)(BT_CORE, !blocked);
@@ -1418,7 +1420,7 @@ static const struct rfkill_ops btpower_rfkill_ops = {
 static ssize_t extldo_show(struct device *dev, struct device_attribute *attr,
 			char *buf)
 {
-	return scnprintf(buf, 6, "false\n");
+	return sysfs_emit(buf, "false\n");
 }
 
 static DEVICE_ATTR_RO(extldo);
@@ -1430,7 +1432,7 @@ static int btpower_rfkill_probe(struct platform_device *pdev)
 
 	rfkill = rfkill_alloc("bt_power", &pdev->dev, RFKILL_TYPE_BLUETOOTH,
 						&btpower_rfkill_ops,
-						pdev->dev.platform_data);
+						pwr_data->bt_sec_hw_disable ? NULL : pwr_data);
 
 	if (!rfkill) {
 		dev_err(&pdev->dev, "rfkill allocate failed\n");
@@ -1438,11 +1440,6 @@ static int btpower_rfkill_probe(struct platform_device *pdev)
 	}
 
 	/* add file into rfkill0 to handle LDO27 */
-	ret = device_create_file(&pdev->dev, &dev_attr_extldo);
-	if (ret < 0)
-		pr_err("%s: device create file error\n", __func__);
-
-	/* force Bluetooth off during init to allow for user control */
 	rfkill_init_sw_state(rfkill, 1);
 	previous = true;
 
@@ -1452,6 +1449,10 @@ static int btpower_rfkill_probe(struct platform_device *pdev)
 		rfkill_destroy(rfkill);
 		return ret;
 	}
+
+	ret = device_create_file(&pdev->dev, &dev_attr_extldo);
+	if (ret)
+		dev_warn(&pdev->dev, "Cannot expose extldo: %d\n", ret);
 
 	platform_set_drvdata(pdev, rfkill);
 
@@ -1464,10 +1465,12 @@ static void btpower_rfkill_remove(struct platform_device *pdev)
 
 	pr_debug("%s\n", __func__);
 
+	device_remove_file(&pdev->dev, &dev_attr_extldo);
 	rfkill = platform_get_drvdata(pdev);
-	if (rfkill)
+	if (rfkill) {
 		rfkill_unregister(rfkill);
-	rfkill_destroy(rfkill);
+		rfkill_destroy(rfkill);
+	}
 	platform_set_drvdata(pdev, NULL);
 }
 
@@ -1779,24 +1782,30 @@ static int bt_power_populate_dt_pinfo(struct platform_device *pdev)
 	return 0;
 }
 
-static void bt_power_pdc_init_params(struct platform_pwr_data *pdata)
+static int bt_power_pdc_init_params(struct platform_pwr_data *pdata)
 {
-	int ret;
 	struct device *dev = &pdata->pdev->dev;
-	pdata->pdc_init_table_len = of_property_count_strings(dev->of_node,
-				"qcom,pdc_init_table");
-	if (pdata->pdc_init_table_len > 0) {
-		pdata->pdc_init_table = kcalloc(pdata->pdc_init_table_len,
-				sizeof(char *), GFP_KERNEL);
-		ret = of_property_read_string_array(dev->of_node, "qcom,pdc_init_table",
-			pdata->pdc_init_table, pdata->pdc_init_table_len);
-		if (ret < 0)
-			pr_err("Failed to get PDC Init Table\n");
-		else
-			pr_info("PDC Init table configured\n");
-	} else {
-		pr_debug("PDC Init Table not configured\n");
-	}
+	int count, ret;
+
+	if (!of_property_present(dev->of_node, "qcom,pdc_init_table"))
+		return 0;
+
+	count = of_property_count_strings(dev->of_node, "qcom,pdc_init_table");
+	if (count <= 0)
+		return count;
+
+	pdata->pdc_init_table = devm_kcalloc(dev, count, sizeof(*pdata->pdc_init_table),
+					    GFP_KERNEL);
+	if (!pdata->pdc_init_table)
+		return -ENOMEM;
+
+	ret = of_property_read_string_array(dev->of_node, "qcom,pdc_init_table",
+					    pdata->pdc_init_table, count);
+	if (ret != count)
+		return ret < 0 ? ret : -EINVAL;
+
+	pdata->pdc_init_table_len = count;
+	return 0;
 }
 
 static void bt_signal_handler(struct work_struct *w_arg)
@@ -1835,31 +1844,10 @@ static void uwb_signal_handler(struct work_struct *w_arg)
 				pwr_data->reftask_uwb->pid);
 }
 
-static int bt_power_probe(struct platform_device *pdev)
+static int btpower_get_fmd_cells(struct device *devi)
 {
-	int ret = 0;
-	int itr;
+	int rc;
 
-	/* Fill whole array with -2 i.e NOT_AVAILABLE state by default
-	 * for any GPIO or Reg handle.
-	 */
-	for (itr = PWR_SRC_INIT_STATE_IDX; itr < BT_POWER_SRC_SIZE; ++itr) {
-		power_src.bt_state[itr] = PWR_SRC_NOT_AVAILABLE;
-		power_src.platform_state[itr] = PWR_SRC_NOT_AVAILABLE;
-		power_src.uwb_state[itr] = PWR_SRC_NOT_AVAILABLE;
-	}
-
-	pwr_data = kzalloc(sizeof(*pwr_data), GFP_KERNEL);
-
-	if (!pwr_data)
-		return -ENOMEM;
-
-	pwr_data->pdev = pdev;
-	pwr_data->reftask_bt = NULL;
-	pwr_data->reftask_uwb = NULL;
-
-	struct device *devi = &pwr_data->pdev->dev;
-	int rc = 0;
 	pr_info("%s: Get FMD nvmem-cells\n", __func__);
 /* Get fmd_set NVMEM  Cell Handler */
 	pwr_data->nvmem_cell_fmd_set =
@@ -1897,19 +1885,54 @@ static int bt_power_probe(struct platform_device *pdev)
 			pr_info("%s: Got fmd_cnt2_stop nvmem-cells\n", __func__);
 		}
 	}
-	pr_info("%s: FMD nvmem-cells read completed\n", __func__);
+	if (PTR_ERR_OR_ZERO(pwr_data->nvmem_cell_fmd_set) == -EPROBE_DEFER ||
+	    PTR_ERR_OR_ZERO(pwr_data->nvmem_cell_fmd_chg_pon) == -EPROBE_DEFER ||
+	    PTR_ERR_OR_ZERO(pwr_data->nvmem_cell_fmd_cnt2_stop) == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 
-	pwr_data->is_ganges_dt = of_property_read_bool(pdev->dev.of_node,
-							"qcom,peach-bt") ||
-							of_property_read_bool(pdev->dev.of_node,
-							"qcom,wcn786x");
-	pr_info("%s: is_ganges_dt = %d\n", __func__, pwr_data->is_ganges_dt);
+	return 0;
+}
 
-	pwr_data->workq = alloc_workqueue("workq", WQ_HIGHPRI | WQ_PERCPU, WQ_DFL_ACTIVE);
-	if (!pwr_data->workq) {
-		pr_err("%s: Failed to creat the Work Queue (workq)\n",
-			__func__);
+static int bt_power_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	int itr, ret;
+
+	guard(rwsem_write)(&btpower_devices);
+	if (pwr_data)
+		return -EBUSY;
+
+	if (dev->of_node)
+		pwr_data = devm_kzalloc(dev, sizeof(*pwr_data), GFP_KERNEL);
+	else if (dev->platform_data)
+		pwr_data = devm_kmemdup(dev, dev->platform_data, sizeof(*pwr_data), GFP_KERNEL);
+	else
+		return -ENODEV;
+	if (!pwr_data)
 		return -ENOMEM;
+
+	for (itr = PWR_SRC_INIT_STATE_IDX; itr < BT_POWER_SRC_SIZE; ++itr) {
+		power_src.bt_state[itr] = PWR_SRC_NOT_AVAILABLE;
+		power_src.platform_state[itr] = PWR_SRC_NOT_AVAILABLE;
+		power_src.uwb_state[itr] = PWR_SRC_NOT_AVAILABLE;
+	}
+
+	pwr_data->pdev = pdev;
+	pwr_data->reftask_bt = NULL;
+	pwr_data->reftask_uwb = NULL;
+	pwr_data->qmp = NULL;
+	ret = btpower_get_fmd_cells(dev);
+	if (ret)
+		goto clear;
+
+	if (dev->of_node)
+		pwr_data->is_ganges_dt = of_property_read_bool(dev->of_node, "qcom,peach-bt") ||
+					 of_property_read_bool(dev->of_node, "qcom,wcn786x");
+
+	pwr_data->workq = alloc_workqueue("btpower", WQ_HIGHPRI | WQ_PERCPU, WQ_DFL_ACTIVE);
+	if (!pwr_data->workq) {
+		ret = -ENOMEM;
+		goto clear;
 	}
 
 	INIT_WORK(&pwr_data->uwb_wq, uwb_signal_handler);
@@ -1930,62 +1953,58 @@ static int bt_power_probe(struct platform_device *pdev)
 
 	perisec_cnss_bt_hw_disable_check(pwr_data);
 
-	if (pdev->dev.of_node) {
+	if (dev->of_node) {
 		ret = bt_power_populate_dt_pinfo(pdev);
-		if (ret < 0) {
-			pr_err("%s, Failed to populate device tree info\n",
-				__func__);
-			goto free_pdata;
-		}
-		if (pwr_data->bt_sec_hw_disable) {
-			pr_info("%s: bt is in secure mode\n", __func__);
-		} else {
-			pr_info(" %s:send platform data of btpower\n", __func__);
-			pdev->dev.platform_data = pwr_data;
-		}
-	} else if (pdev->dev.platform_data) {
-		/* Optional data set to default if not provided */
-		if (!((struct platform_pwr_data *)
-			(pdev->dev.platform_data))->power_setup)
-			((struct platform_pwr_data *)
-				(pdev->dev.platform_data))->power_setup =
-						power_regulators;
+		if (ret)
+			goto destroy_wq;
 
-		memcpy(pwr_data, pdev->dev.platform_data,
-			sizeof(struct platform_pwr_data));
-	} else {
-		pr_err("%s: Failed to get platform data\n", __func__);
-		goto free_pdata;
+		ret = bt_power_pdc_init_params(pwr_data);
+		if (ret)
+			goto destroy_wq;
+
+		ret = btpower_aop_mbox_init(pwr_data);
+		if (ret)
+			goto release_qmp;
+
+		if (!pwr_data->bt_sec_hw_disable)
+			dev->platform_data = pwr_data;
+	} else if (!pwr_data->power_setup) {
+		pwr_data->power_setup = power_regulators;
 	}
 
-	if (btpower_rfkill_probe(pdev) < 0)
-		goto free_pdata;
+	ret = btpower_rfkill_probe(pdev);
+	if (!ret)
+		return 0;
 
-	bt_power_pdc_init_params(pwr_data);
-	btpower_aop_mbox_init(pwr_data);
-
-	probe_finished = true;
-	return 0;
-
-free_pdata:
-	kfree(pwr_data);
+release_qmp:
+	if (dev->platform_data == pwr_data)
+		dev->platform_data = NULL;
+	qmp_put(pwr_data->qmp);
+destroy_wq:
+	destroy_workqueue(pwr_data->workq);
+clear:
+	pwr_data = NULL;
 	return ret;
 }
 
 static void bt_power_remove(struct platform_device *pdev)
 {
-	dev_dbg(&pdev->dev, "%s\n", __func__);
-	probe_finished = false;
+	guard(rwsem_write)(&btpower_devices);
 	btpower_rfkill_remove(pdev);
-	if (pwr_data->is_ganges_dt)
-		destroy_workqueue(pwr_data->workq);
-	kfree(pwr_data);
+	cancel_work_sync(&pwr_data->wq_pwr_voting);
+	skb_queue_purge(&pwr_data->rxq);
+	destroy_workqueue(pwr_data->workq);
+	qmp_put(pwr_data->qmp);
+	if (pdev->dev.platform_data == pwr_data)
+		pdev->dev.platform_data = NULL;
+	pwr_data = NULL;
 }
 
 int btpower_register_slimdev(struct device *dev)
 {
 	pr_debug("%s\n", __func__);
-	if (!pwr_data || (dev == NULL)) {
+	guard(rwsem_write)(&btpower_devices);
+	if (!pwr_data || !dev) {
 		pr_err("%s: Failed to allocate memory\n", __func__);
 		return -EINVAL;
 	}
@@ -2936,7 +2955,8 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	unsigned short primary_reason = 0, sec_reason = 0, source_subsystem = 0;
 	int current_ssr_state = SUB_STATE_IDLE;
 
-	if (!pwr_data || !probe_finished) {
+	guard(rwsem_read)(&btpower_devices);
+	if (!pwr_data) {
 		pr_err("%s: BTPower Probing Pending.Try Again\n", __func__);
 		return -EAGAIN;
 	}
@@ -3089,15 +3109,16 @@ static struct platform_driver bt_power_driver = {
 };
 
 static const struct file_operations bt_dev_fops = {
+	.owner = THIS_MODULE,
 	.unlocked_ioctl = bt_ioctl,
 	.compat_ioctl = bt_ioctl,
 };
 
 static int __init btpower_init(void)
 {
-	int ret = 0;
+	struct device *dev;
+	int ret;
 
-	probe_finished = false;
 	ret = platform_driver_register(&bt_power_driver);
 	if (ret) {
 		pr_err("%s: platform_driver_register error: %d\n",
@@ -3108,20 +3129,20 @@ static int __init btpower_init(void)
 	bt_major = register_chrdev(0, "bt", &bt_dev_fops);
 	if (bt_major < 0) {
 		pr_err("%s: failed to allocate char dev\n", __func__);
-		ret = -1;
+		ret = bt_major;
 		goto chrdev_err;
 	}
 
 	bt_class = class_create("bt-dev");
 	if (IS_ERR(bt_class)) {
 		pr_err("%s: coudn't create class\n", __func__);
-		ret = -1;
+		ret = PTR_ERR(bt_class);
 		goto class_err;
 	}
 
-	if (device_create(bt_class, NULL, MKDEV(bt_major, 0),
-		NULL, "btpower") == NULL) {
-		pr_err("%s: failed to allocate char dev\n", __func__);
+	dev = device_create(bt_class, NULL, MKDEV(bt_major, 0), NULL, "btpower");
+	if (IS_ERR(dev)) {
+		ret = PTR_ERR(dev);
 		goto device_err;
 	}
 	return 0;
@@ -3179,26 +3200,19 @@ int bt_aop_pdc_reconfig(struct platform_pwr_data *pdata)
 
 int btpower_aop_mbox_init(struct platform_pwr_data *pdata)
 {
-	int ret = 0;
-// ret = of_find_property(pdata->pdev->dev.of_node, "qcom,qmp", NULL);
-	pdata->qmp = qmp_get(&pdata->pdev->dev);
-	if (IS_ERR(pdata->qmp)) {
-		pr_err("%s: failed to get qmp\n", __func__);
-		return PTR_ERR(pdata->qmp);
-	}
-	ret = of_property_read_string(pdata->pdev->dev.of_node,
-				      "qcom,vreg_ipa",
-				      &pdata->vreg_ipa);
-	if (ret)
-		pr_info("%s: vreg for iPA not configured\n", __func__);
-	else
-		pr_info("%s: qmp initialized\n", __func__);
+	struct device *dev = &pdata->pdev->dev;
+	struct qmp *qmp;
 
-	ret = bt_aop_pdc_reconfig(pdata);
-	if (ret)
-		pr_err("Failed to reconfig BT WLAN PDC, err = %d\n", ret);
+	if (!of_property_present(dev->of_node, "qcom,qmp"))
+		return pdata->pdc_init_table_len ? -ENODEV : 0;
 
-	return 0;
+	qmp = qmp_get(dev);
+	if (IS_ERR(qmp))
+		return PTR_ERR(qmp);
+
+	pdata->qmp = qmp;
+	of_property_read_string(dev->of_node, "qcom,vreg_ipa", &pdata->vreg_ipa);
+	return bt_aop_pdc_reconfig(pdata);
 }
 
 static int btpower_aop_set_vreg_param(struct platform_pwr_data *pdata,
@@ -3257,7 +3271,9 @@ static int btpower_enable_ipa_vreg(struct platform_pwr_data *pdata)
 
 static void __exit btpower_exit(void)
 {
-	qmp_put(pwr_data->qmp);
+	device_destroy(bt_class, MKDEV(bt_major, 0));
+	class_destroy(bt_class);
+	unregister_chrdev(bt_major, "bt");
 	platform_driver_unregister(&bt_power_driver);
 }
 
