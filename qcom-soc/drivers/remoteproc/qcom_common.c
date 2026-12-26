@@ -340,7 +340,7 @@ void qcom_minidump(struct rproc *rproc, struct device *md_dev, unsigned int mini
 		return;
 
 #ifdef OPLUS_FEATURE_MODEM_MINIDUMP
-	if (xchg(&SKIP_GENERATE_RAMDUMP, false))
+	if (strstr(rproc->name, "remoteproc-mss") && xchg(&SKIP_GENERATE_RAMDUMP, false))
 		return;
 #endif
 

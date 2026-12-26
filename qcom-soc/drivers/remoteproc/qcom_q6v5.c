@@ -7,6 +7,7 @@
  * Copyright (c) 2012-2013, The Linux Foundation. All rights reserved.
  * Copyright (c) 2024-2025, Qualcomm Innovation Center, Inc. All rights reserved.
  */
+#include <linux/cleanup.h>
 #include <linux/glob.h>
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
@@ -18,7 +19,6 @@
 #include <linux/soc/qcom/smem_state.h>
 #include <linux/remoteproc.h>
 #include <linux/delay.h>
-#include <asm/timex.h>
 
 #include "qcom_common.h"
 #include "qcom_q6v5.h"
@@ -43,13 +43,12 @@ struct dev_crash_report_work {
 	char   crash_reason[MAX_REASON_LEN];
 };
 
-static struct workqueue_struct *crash_report_workqueue = NULL;
+static struct workqueue_struct *crash_report_workqueue;
 #endif
 
 #ifdef OPLUS_FEATURE_MODEM_MINIDUMP
 //Add for customized subsystem ramdump to skip generate dump cause by SAU
 #define MAX_MODEM_SSR_REASON_LEN   256U
-#define MAX_SSR_DEFAULT_REASON_LEN 16
 #define REMOTEPROC_MSS "remoteproc-mss"
 extern bool SKIP_GENERATE_RAMDUMP;
 extern void mdmreason_set(char * buf);
@@ -109,7 +108,8 @@ static void __modem_send_uevent(struct device *dev, char *reason)
 	return;
 }
 
-void __adsp_send_uevent(struct device *dev, char *reason)
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
+static void __adsp_send_uevent(struct device *dev, char *reason)
 {
 	int ret_val;
 	char adsp_event[] = "ADSP_EVENT=adsp_crash";
@@ -136,64 +136,57 @@ void __adsp_send_uevent(struct device *dev, char *reason)
 	}
 }
 
+#endif
+
 static void subsystem_send_uevent(struct work_struct *wk)
 {
-	struct dev_crash_report_work  *crash_report_wk = container_of(wk, struct dev_crash_report_work, work);
-	char *device_name = crash_report_wk->device_name;
+	struct dev_crash_report_work *report = container_of(wk, struct dev_crash_report_work, work);
 
-	pr_info("[crash_log]: %s to send crash_uevnet\n", device_name);
-	if (crash_report_wk && crash_report_wk->crash_dev) {
-		if (strstr(device_name, REMOTEPROC_MSS)) {
-			__modem_send_uevent(crash_report_wk->crash_dev, (char*)&crash_report_wk->crash_reason);
-			pr_info("[crash_log]: %s send crash_uevnet\n", device_name);
-		}
+	if (strstr(report->device_name, REMOTEPROC_MSS))
+		__modem_send_uevent(report->crash_dev, report->crash_reason);
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
-		else if (strstr(device_name, REMOTEPROC_ADSP)) {
-			__adsp_send_uevent(crash_report_wk->crash_dev, (char*)&crash_report_wk->crash_reason);
-		}
-#endif /* CONFIG_OPLUS_FEATURE_MM_FEEDBACK */
-	}
-
-	kfree(crash_report_wk);
-
-	return;
+	else if (strstr(report->device_name, REMOTEPROC_ADSP))
+		__adsp_send_uevent(report->crash_dev, report->crash_reason);
+#endif
+	put_device(report->crash_dev);
+	kfree(report);
 }
 
 void subsystem_schedule_crash_uevent_work(struct device *dev, const char *device_name, char *reason)
 {
-	struct dev_crash_report_work *crash_report_wk;
+	struct dev_crash_report_work *report;
 
-	if (!device_name) {
+	if (!dev || !device_name)
 		return;
-	}
-
-	crash_report_wk = (struct dev_crash_report_work*)kzalloc(sizeof(struct dev_crash_report_work), GFP_ATOMIC);
-	if (crash_report_wk == NULL) {
-		printk("alloc dev_crash_report_work fail\n");
+	report = kzalloc(sizeof(*report), GFP_ATOMIC);
+	if (!report)
 		return;
-	}
-	INIT_WORK(&(crash_report_wk->work), subsystem_send_uevent);
-	crash_report_wk->crash_dev = dev;
-	//strlcpy((char*)&crash_report_wk->device_name, device_name, sizeof(crash_report_wk->device_name));
-	strscpy(crash_report_wk->device_name, device_name, sizeof(crash_report_wk->device_name));
-	crash_report_wk->device_name[sizeof(crash_report_wk->device_name) - 1] = '\0';
-	if (reason) {
-		//strlcpy((char*)&crash_report_wk->crash_reason, reason, sizeof(crash_report_wk->crash_reason));
-		strscpy(crash_report_wk->crash_reason, reason, sizeof(crash_report_wk->crash_reason));
-		crash_report_wk->crash_reason[sizeof(crash_report_wk->crash_reason) - 1] = '\0';
-	}
 
-	if (crash_report_workqueue) {
-		printk("\n");
-		pr_info("[crash_log]: queue_work crash_report_workqueue(%s)  \n", device_name);
-		queue_work(crash_report_workqueue, &(crash_report_wk->work));
-	} else {
-		kfree(crash_report_wk);
-	}
+	INIT_WORK(&report->work, subsystem_send_uevent);
+	report->crash_dev = get_device(dev);
+	strscpy(report->device_name, device_name, sizeof(report->device_name));
+	if (reason)
+		strscpy(report->crash_reason, reason, sizeof(report->crash_reason));
 
-	return;
+	if (!queue_work(crash_report_workqueue, &report->work)) {
+		put_device(report->crash_dev);
+		kfree(report);
+	}
 }
 EXPORT_SYMBOL(subsystem_schedule_crash_uevent_work);
+
+static int __init q6v5_report_init(void)
+{
+	crash_report_workqueue = alloc_ordered_workqueue("crash_report_workqueue", 0);
+	return crash_report_workqueue ? 0 : -ENOMEM;
+}
+module_init(q6v5_report_init);
+
+static void __exit q6v5_report_exit(void)
+{
+	destroy_workqueue(crash_report_workqueue);
+}
+module_exit(q6v5_report_exit);
 #endif
 
 
@@ -282,18 +275,25 @@ void qcom_q6v5_register_glink_subdev(struct qcom_q6v5 *q6v5, struct rproc_subdev
 }
 EXPORT_SYMBOL_GPL(qcom_q6v5_register_glink_subdev);
 
+static char *q6v5_read_message(unsigned int host, unsigned int item)
+{
+	size_t len;
+	const char *msg;
+
+	msg = qcom_smem_get(host, item, &len);
+	if (IS_ERR_OR_NULL(msg) || !len || !READ_ONCE(*msg))
+		return NULL;
+
+	return kstrndup(msg, min_t(size_t, len, PAGE_SIZE - 1),
+			GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
+}
+
 static void qcom_q6v5_crash_handler_work(struct work_struct *work)
 {
 	struct qcom_q6v5 *q6v5 = container_of(work, struct qcom_q6v5, crash_handler);
 	struct rproc *rproc = q6v5->rproc;
 	struct rproc_subdev *subdev;
 	int votes;
-#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
-	size_t len = 0;
-	char *msg = NULL;
-	char reason[MAX_MODEM_SSR_REASON_LEN];
-	const char *defaultMsg = "Unknown reason!";
-#endif /* OPLUS_FEATURE_MODEM_MINIDUMP */
 
 	mutex_lock(&rproc->lock);
 	votes = atomic_read(&rproc->power);
@@ -319,31 +319,16 @@ static void qcom_q6v5_crash_handler_work(struct work_struct *work)
 	 * sync() and fclose() on attempting the dump.
 	 */
 	msleep(100);
-#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
-	if (strstr(q6v5->rproc->name, REMOTEPROC_MSS)) {
-		dev_err(q6v5->dev, "remoteproc %s crashed\n", q6v5->rproc->name);
-		msg = qcom_smem_get(QCOM_SMEM_HOST_ANY, q6v5->crash_reason, &len);
-		if (msg != NULL) {
-			memset(reason, 0, sizeof(reason));
-			//strlcpy(reason, msg, min(len, (size_t)(MAX_MODEM_SSR_REASON_LEN -1)));
-			strscpy(reason, msg, min_t(size_t, len, sizeof(reason)));
-			reason[min(len, (size_t)(MAX_MODEM_SSR_REASON_LEN -1)) -1] = '\0';
-			dev_err(q6v5->dev, "remoteproc crashed reason: %s\n", reason);
-		} else {
-			dev_err(q6v5->dev, "Can not get crash reason from smem");
-			memset(reason, 0, sizeof(reason));
-			//strlcpy(reason, defaultMsg, MAX_SSR_DEFAULT_REASON_LEN);
-			strscpy(reason, defaultMsg, sizeof(reason));
-			reason[MAX_SSR_DEFAULT_REASON_LEN - 1] = '\0';
-		}
-		panic("Panicking, remoteproc %s crashed reason: %s\n", q6v5->rproc->name, reason);
-	} else {
-		panic("Panicking, remoteproc %s crashed\n", q6v5->rproc->name);
-	}
-#else /* OPLUS_FEATURE_MODEM_MINIDUMP */
-	panic("Panicking, remoteproc %s crashed\n", q6v5->rproc->name);
-#endif /* OPLUS_FEATURE_MODEM_MINIDUMP */
 
+#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
+	if (strstr(rproc->name, REMOTEPROC_MSS)) {
+		char *msg __free(kfree) = q6v5_read_message(QCOM_SMEM_HOST_ANY, q6v5->crash_reason);
+
+		panic("Panicking, remoteproc %s crashed reason: %s\n",
+		      rproc->name, msg ?: "Unknown reason!");
+	}
+#endif
+	panic("Panicking, remoteproc %s crashed\n", rproc->name);
 }
 
 static inline void qcom_q6v5_conditional_recovery(struct qcom_q6v5 *q6v5, const char *msg)
@@ -373,241 +358,93 @@ static void q6v5_notify_ssr(struct qcom_q6v5 *q6v5)
 		qcom_notify_early_ssr_clients(subdev);
 }
 
-static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
-{
-	struct qcom_q6v5 *q6v5 = data;
-	size_t len;
-	char *msg;
 #ifdef OPLUS_FEATURE_MODEM_MINIDUMP
-	char reason[MAX_MODEM_SSR_REASON_LEN];
-	const char *name =	q6v5->rproc->name;
+static void q6v5_report_reason(struct qcom_q6v5 *q6v5, const char *msg)
+{
+	const char *name = q6v5->rproc->name;
+	char reason[MAX_MODEM_SSR_REASON_LEN] = {};
+
+	if (msg)
+		strscpy(reason, msg, sizeof(reason));
+
+	if (strstr(name, REMOTEPROC_MSS)) {
+		if (reason[0])
+			mdmreason_set(reason);
+		WRITE_ONCE(SKIP_GENERATE_RAMDUMP,
+			   !!strstr(reason, "OPLUS_MODEM_NO_RAMDUMP_EXPECTED") ||
+			   !!strstr(reason, "oplusmsg:go_to_error_fatal"));
+		subsystem_schedule_crash_uevent_work(q6v5->dev, name, reason);
+	}
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
+	if (strstr(name, REMOTEPROC_ADSP))
+		subsystem_schedule_crash_uevent_work(q6v5->dev, name, reason);
 #endif
+}
+#endif
+
+static irqreturn_t q6v5_crash_interrupt(struct qcom_q6v5 *q6v5, enum rproc_crash_type type)
+{
+	bool watchdog = type == RPROC_WATCHDOG;
+	char *msg __free(kfree) = NULL;
+	char *stack __free(kfree) = NULL;
+	const char *reason;
 
 	if (q6v5->early_boot && !completion_done(&q6v5->subsys_booted))
 		complete(&q6v5->subsys_booted);
 
-	/* Sometimes the stop triggers a watchdog rather than a stop-ack */
-	if (!READ_ONCE(q6v5->running)) {
-		complete(&q6v5->stop_done);
+	/* A watchdog and a fatal IRQ can describe the same restart. */
+	if (!xchg(&q6v5->running, false)) {
+		if (watchdog)
+			complete(&q6v5->stop_done);
 		return IRQ_HANDLED;
 	}
 
-	dev_err(q6v5->dev, "rproc crash at cycle:%llu, recovery state: %s\n",
-		get_cycles(),
-		q6v5->rproc->recovery_disabled ? "disabled and lead to device crash" :
-		"enabled and kick recovery process");
-
 	q6v5->crash_seq = q6v5->seq;
-	msg = qcom_smem_get(QCOM_SMEM_HOST_ANY, q6v5->crash_reason, &len);
-	if (!IS_ERR(msg) && len > 0 && msg[0]) {
-		dev_err(q6v5->dev, "watchdog received: %s\n", msg);
+	msg = q6v5_read_message(QCOM_SMEM_HOST_ANY, q6v5->crash_reason);
+	reason = msg ?: (watchdog ? "watchdog without message" : "fatal error without message");
+	dev_err(q6v5->dev, "%s: %s\n", watchdog ? "watchdog" : "fatal error", reason);
+	if (msg)
 		qcom_q6v5_conditional_recovery(q6v5, msg);
-	} else
-		dev_err(q6v5->dev, "watchdog without message\n");
-
-	WRITE_ONCE(q6v5->running, false);
 
 	q6v5_notify_ssr(q6v5);
+	if (q6v5->rproc->recovery_disabled)
+		panic("Panicking, remoteproc %s crashed reason: %s\n", q6v5->rproc->name, reason);
 
-	if (q6v5->rproc->recovery_disabled) {
-		panic("Panicking, remoteproc %s crashed reason: %s\n", q6v5->rproc->name, msg);
-		//queue_work(system_unbound_wq, &q6v5->crash_handler);
-	} else {
-		__pm_stay_awake(q6v5->ws);
-		rproc_report_crash(q6v5->rproc, RPROC_WATCHDOG);
-	}
+#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
+	q6v5_report_reason(q6v5, msg);
+#endif
+	if (q6v5->crash_stack)
+		stack = q6v5_read_message(q6v5->smem_host_id, q6v5->crash_stack);
+
+	/* The remoteproc core holds the parent awake throughout recovery. */
+	rproc_report_crash(q6v5->rproc, type);
 
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
 	if (strstr(q6v5->rproc->name, REMOTEPROC_ADSP)) {
-		if (!IS_ERR(msg) && len > 0 && msg[0]) {
-			if (strstr(msg, "err_inject_crash")) {
-				//Via Diag trigger adsp crash reported to the 10050 event
-				mm_fb_audio_kevent_named(OPLUS_AUDIO_EVENTID_DAEMON, \
-					MM_FB_KEY_RATELIMIT_5MIN, "FieldData@@%s$$detailData@@audio$$module@@adsp", msg);
-			} else {
-				mm_fb_audio_kevent_named(OPLUS_AUDIO_EVENTID_ADSP_CRASH, \
-					MM_FB_KEY_RATELIMIT_5MIN, "FieldData@@%s$$detailData@@audio$$module@@adsp", msg);
-			}
-		} else {
-			mm_fb_audio_kevent_named(OPLUS_AUDIO_EVENTID_ADSP_CRASH, \
-				MM_FB_KEY_RATELIMIT_5MIN, "FieldData@@watchdog without message$$detailData@@audio$$module@@adsp");
-		}
-	}
-#endif /* CONFIG_OPLUS_FEATURE_MM_FEEDBACK */
-
-#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
-	if (!IS_ERR(msg) && len > 0 && msg[0]) {
-		//strlcpy(reason, msg, min(len, (size_t)(MAX_MODEM_SSR_REASON_LEN -1)));
-		strscpy(reason, msg, min_t(size_t, len, sizeof(reason)));
-		reason[min(len, (size_t)(MAX_MODEM_SSR_REASON_LEN -1)) -1] = '\0';
-		dev_err(q6v5->dev, "%s subsystem failure reason: %s.\n", name, reason);
-		//Add for customized subsystem ramdump to skip generate dump cause by SAU
-		if (strstr(name, REMOTEPROC_MSS)) {
-			mdmreason_set(reason);
-			dev_err(q6v5->dev, "debug modem subsystem failure reason: %s.\n", reason);
-			if (strstr(reason, "OPLUS_MODEM_NO_RAMDUMP_EXPECTED") || strstr(reason, "oplusmsg:go_to_error_fatal")) {
-				dev_err(q6v5->dev, "%s will subsys reset", __func__);
-				SKIP_GENERATE_RAMDUMP = true;
-			}
-			#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
-			dev_err(q6v5->dev, "[crash_log]: %s to schedule crash work1!\n", name);
-			subsystem_schedule_crash_uevent_work(q6v5->dev, name, reason);
-			#endif
-		}
-
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
-/* Add for  report adsp crash uevent */
-		if (strstr(name, REMOTEPROC_ADSP)) {
-			dev_err(q6v5->dev, "[crash_log]: %s to schedule crash work2!\n", name);
-			subsystem_schedule_crash_uevent_work(q6v5->dev, name, reason);
-		}
-#endif /* CONFIG_OPLUS_FEATURE_MM_FEEDBACK */
-	}
-	else {
-		dev_err(q6v5->dev, "%s SFR: (unknown, empty string found).\n", name);
-		if (strstr(name, REMOTEPROC_MSS)) {
-			subsystem_schedule_crash_uevent_work(q6v5->dev, name, 0);
-		}
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
-/* Add for  report adsp crash uevent */
-		if (strstr(name, REMOTEPROC_ADSP)) {
-			subsystem_schedule_crash_uevent_work(q6v5->dev, name, 0);
-		}
-#endif /* CONFIG_OPLUS_FEATURE_MM_FEEDBACK */
+		if (strstr(reason, "err_inject_crash"))
+			mm_fb_audio_kevent_named(OPLUS_AUDIO_EVENTID_DAEMON,
+				MM_FB_KEY_RATELIMIT_5MIN,
+				"FieldData@@%s$$detailData@@audio$$module@@adsp", reason);
+		else
+			mm_fb_audio_kevent_named(OPLUS_AUDIO_EVENTID_ADSP_CRASH,
+				MM_FB_KEY_RATELIMIT_5MIN,
+				"FieldData@@%s$$detailData@@audio$$module@@adsp", reason);
 	}
 #endif
-
-	dev_err(q6v5->dev, "return watchdog IRQ_HANDLED at cycle:%llu, crash_stack state: %s\n",
-		get_cycles(),
-		q6v5->crash_stack ? "q6v5->crash_stack is true" :
-		"q6v5->crash_stack is false");
-
-	if (q6v5->crash_stack) {
-		msg = qcom_smem_get(q6v5->smem_host_id, q6v5->crash_stack, &len);
-		if (!IS_ERR(msg) && len > 0 && msg[0])
-			dev_err(q6v5->dev, "%s\n", msg);
-	}
-	trace_rproc_qcom_event(dev_name(q6v5->dev), "q6v5_wdog", msg);
-
+	if (stack)
+		dev_err(q6v5->dev, "%s\n", stack);
+	trace_rproc_qcom_event(dev_name(q6v5->dev), watchdog ? "q6v5_wdog" : "q6v5_fatal", reason);
 	return IRQ_HANDLED;
+}
+
+static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
+{
+	return q6v5_crash_interrupt(data, RPROC_WATCHDOG);
 }
 
 static irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
 {
-	struct qcom_q6v5 *q6v5 = data;
-	size_t len;
-	char *msg;
-
-#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
-	char reason[MAX_MODEM_SSR_REASON_LEN];
-	const char *name =	q6v5->rproc->name;
-#endif
-
-	if (q6v5->early_boot && !completion_done(&q6v5->subsys_booted))
-		complete(&q6v5->subsys_booted);
-
-	if (!READ_ONCE(q6v5->running))
-		return IRQ_HANDLED;
-
-	dev_err(q6v5->dev, "rproc crash at cycle:%llu, recovery state: %s\n",
-		get_cycles(),
-		q6v5->rproc->recovery_disabled ? "disabled and lead to device crash" :
-		"enabled and kick recovery process");
-
-	q6v5->crash_seq = q6v5->seq;
-	msg = qcom_smem_get(QCOM_SMEM_HOST_ANY, q6v5->crash_reason, &len);
-	if (!IS_ERR(msg) && len > 0 && msg[0]) {
-		dev_err(q6v5->dev, "fatal error received: %s\n", msg);
-		qcom_q6v5_conditional_recovery(q6v5, msg);
-	} else
-		dev_err(q6v5->dev, "fatal error without message\n");
-
-	WRITE_ONCE(q6v5->running, false);
-
-	q6v5_notify_ssr(q6v5);
-
-	if (q6v5->rproc->recovery_disabled) {
-		panic("Panicking, remoteproc %s crashed reason: %s\n", q6v5->rproc->name, msg);
-		//queue_work(system_unbound_wq, &q6v5->crash_handler);
-	} else {
-		__pm_stay_awake(q6v5->ws);
-		rproc_report_crash(q6v5->rproc, RPROC_FATAL_ERROR);
-	}
-
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
-	if (strstr(q6v5->rproc->name, REMOTEPROC_ADSP)) {
-		if (!IS_ERR(msg) && len > 0 && msg[0]) {
-			if (strstr(msg, "err_inject_crash")) {
-				//Via Diag trigger adsp crash reported to the 10050 event
-				mm_fb_audio_kevent_named(OPLUS_AUDIO_EVENTID_DAEMON, \
-					MM_FB_KEY_RATELIMIT_5MIN, "FieldData@@%s$$detailData@@audio$$module@@adsp", msg);
-			} else {
-				mm_fb_audio_kevent_named(OPLUS_AUDIO_EVENTID_ADSP_CRASH, \
-					MM_FB_KEY_RATELIMIT_5MIN, "FieldData@@%s$$detailData@@audio$$module@@adsp", msg);
-			}
-		} else {
-			mm_fb_audio_kevent_named(OPLUS_AUDIO_EVENTID_ADSP_CRASH, \
-				MM_FB_KEY_RATELIMIT_5MIN, "FieldData@@fatal error without message$$detailData@@audio$$module@@adsp");
-		}
-	}
-#endif /* CONFIG_OPLUS_FEATURE_MM_FEEDBACK */
-
-#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
-	if (!IS_ERR(msg) && len > 0 && msg[0]) {
-		//strlcpy(reason, msg, min(len, (size_t)(MAX_MODEM_SSR_REASON_LEN -1)));
-		strscpy(reason, msg, min_t(size_t, len, sizeof(reason)));
-		reason[min(len, (size_t)(MAX_MODEM_SSR_REASON_LEN -1)) -1] = '\0';
-		dev_err(q6v5->dev, "%s subsystem failure reason: %s.\n", name, reason);
-		//Add for customized subsystem ramdump to skip generate dump cause by SAU
-		if (strstr(name, REMOTEPROC_MSS)) {
-			mdmreason_set(reason);
-			dev_err(q6v5->dev, "debug modem subsystem failure reason: %s.\n", reason);
-			if (strstr(reason, "OPLUS_MODEM_NO_RAMDUMP_EXPECTED") || strstr(reason, "oplusmsg:go_to_error_fatal")) {
-				dev_err(q6v5->dev, "%s will subsys reset", __func__);
-				SKIP_GENERATE_RAMDUMP = true;
-			}
-
-			#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
-			dev_err(q6v5->dev, "[crash_log]: %s to schedule crash work1!\n", name);
-			subsystem_schedule_crash_uevent_work(q6v5->dev, name, reason);
-			#endif
-		}
-
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
-/* Add for  report adsp crash uevent */
-		if (strstr(name, REMOTEPROC_ADSP)) {
-			dev_err(q6v5->dev, "[crash_log]: %s to schedule crash work2!\n", name);
-			subsystem_schedule_crash_uevent_work(q6v5->dev, name, reason);
-		}
-#endif /* CONFIG_OPLUS_FEATURE_MM_FEEDBACK */
-	}
-	else {
-		dev_err(q6v5->dev, "%s SFR: (unknown, empty string found).\n", name);
-		if (strstr(name, REMOTEPROC_MSS)) {
-			subsystem_schedule_crash_uevent_work(q6v5->dev, name, 0);
-		}
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
-/* Add for  report adsp crash uevent */
-		if (strstr(name, REMOTEPROC_ADSP)) {
-			subsystem_schedule_crash_uevent_work(q6v5->dev, name, 0);
-		}
-#endif /* CONFIG_OPLUS_FEATURE_MM_FEEDBACK */
-	}
-#endif
-
-	dev_err(q6v5->dev, "return fatal error IRQ_HANDLED at cycle:%llu, crash_stack state: %s\n",
-		get_cycles(),
-		q6v5->crash_stack ? "q6v5->crash_stack is true" :
-		"q6v5->crash_stack is false");
-
-	if (q6v5->crash_stack) {
-		msg = qcom_smem_get(q6v5->smem_host_id, q6v5->crash_stack, &len);
-		if (!IS_ERR(msg) && len > 0 && msg[0])
-			dev_err(q6v5->dev, "%s\n", msg);
-	}
-	trace_rproc_qcom_event(dev_name(q6v5->dev), "q6v5_fatal", msg);
-
-	return IRQ_HANDLED;
+	return q6v5_crash_interrupt(data, RPROC_FATAL_ERROR);
 }
 
 static irqreturn_t q6v5_ready_interrupt(int irq, void *data)
@@ -618,9 +455,6 @@ static irqreturn_t q6v5_ready_interrupt(int irq, void *data)
 
 	if (q6v5->early_boot && !completion_done(&q6v5->subsys_booted))
 		complete(&q6v5->subsys_booted);
-
-	if (!q6v5->rproc->recovery_disabled)
-		__pm_relax(q6v5->ws);
 
 	return IRQ_HANDLED;
 }
@@ -818,8 +652,6 @@ static void q6v5_release_runtime(void *data)
 	cancel_work_sync(&q6v5->crash_handler);
 	qmp_put(q6v5->qmp);
 	q6v5->qmp = NULL;
-	wakeup_source_unregister(q6v5->ws);
-	q6v5->ws = NULL;
 }
 
 static int q6v5_init_resources(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
@@ -855,12 +687,6 @@ static int q6v5_init_resources(struct qcom_q6v5 *q6v5, struct platform_device *p
 	ret = devm_add_action_or_reset(q6v5->dev, q6v5_release_reasons, reasons);
 	if (ret)
 		return ret;
-
-	q6v5->ws = wakeup_source_register(q6v5->dev, "remoteproc SSR wake lock");
-	if (!q6v5->ws) {
-		dev_err(&pdev->dev, "failed to allocate wakeup source\n");
-		return -ENOMEM;
-	}
 
 	ret = devm_add_action_or_reset(q6v5->dev, q6v5_release_runtime, q6v5);
 	if (ret)
@@ -971,14 +797,6 @@ static int q6v5_init_resources(struct qcom_q6v5 *q6v5, struct platform_device *p
 		return ret;
 	}
 
-#ifdef OPLUS_FEATURE_MODEM_MINIDUMP
-	if (crash_report_workqueue == NULL) {
-		crash_report_workqueue = create_singlethread_workqueue("crash_report_workqueue");
-		if (crash_report_workqueue == NULL) {
-			dev_err(&pdev->dev,"crash_report_workqueue alloc fail\n");
-		}
-	}
-#endif
 
 	return 0;
 }
