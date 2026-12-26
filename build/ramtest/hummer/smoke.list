@@ -27,6 +27,8 @@ clk-dummy.ko
 clk-rpmh.ko
 gcc-sun.ko
 tcsrcc-sun.ko
+camcc-sun.ko
+dispcc-sun.ko
 rpmh-regulator.ko
 stub-regulator.ko
 qti-fixed-regulator.ko

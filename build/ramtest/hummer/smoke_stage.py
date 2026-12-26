@@ -27,7 +27,9 @@ def recipe(dist, out, console=False):
     load = verify_dist.lines(dist / "vendor_boot/lib/modules/modules.load")
     allow = verify_dist.lines(HERE / "smoke.list")
     ordered = make_stage0.stage0(load, graph, allow)
-    if ordered != allow or not {"wcd_usbss_i2c.ko", "qcom_cpucp.ko", "dwc3-msm.ko"} <= set(ordered):
+    required = {"camcc-sun.ko", "dispcc-sun.ko", "qnoc-sun.ko",
+                "wcd_usbss_i2c.ko", "qcom_cpucp.ko", "dwc3-msm.ko"}
+    if ordered != allow or not required <= set(ordered):
         raise ValueError("unexpected module order or missing early providers")
     release = (dist / "kernel.release").read_text().strip()
     if not re.fullmatch(r"7\.3(?:\.\d+)?-4k-g[0-9a-f]{12,40}", release):

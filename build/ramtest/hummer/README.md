@@ -36,6 +36,12 @@ configuration, cpio contents and v4 envelope. Use only local trusted build
 outputs. This detects stale files and mixed builds. It cannot authenticate
 an arbitrary directory received from someone else.
 
+Keep the Sun camera and display clock providers in the early list. The
+USB parent has interconnect suppliers whose BCM voters depend on the
+camera RSC and display CRM. The relevant dependencies include device
+tree references and a CRM name lookup outside the module symbol graph.
+Loading the two clock providers does not load a camera or display stack.
+
 ## Optional restart log
 
 Add `--console` before the new output directory in the build command to
