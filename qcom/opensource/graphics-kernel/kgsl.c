@@ -5249,46 +5249,38 @@ static int _register_device(struct kgsl_device *device)
 	return 0;
 }
 
-int kgsl_request_irq(struct platform_device *pdev, const  char *name,
+static int kgsl_request_disabled_irq(struct platform_device *pdev, int num, const char *name,
 		irq_handler_t handler, void *data)
 {
-	int ret, num = platform_get_irq_byname(pdev, name);
+	int ret;
 
 	if (num < 0)
 		return num;
 
-	ret = devm_request_irq(&pdev->dev, num, handler, IRQF_TRIGGER_HIGH,
-		name, data);
+	ret = devm_request_irq(&pdev->dev, num, handler, IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
+				name, data);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "Unable to get interrupt %s\n", name);
 
-	if (ret) {
-		dev_err(&pdev->dev, "Unable to get interrupt %s: %d\n",
-			name, ret);
-		return ret;
-	}
-
-	disable_irq(num);
 	return num;
 }
 
-int kgsl_request_irq_optional(struct platform_device *pdev, const  char *name,
+int kgsl_request_irq(struct platform_device *pdev, const char *name,
 		irq_handler_t handler, void *data)
 {
-	int ret, num = platform_get_irq_byname_optional(pdev, name);
+	int num = platform_get_irq_byname(pdev, name);
 
-	if (num < 0)
-		return num;
+	return kgsl_request_disabled_irq(pdev, num, name, handler, data);
+}
 
-	ret = devm_request_irq(&pdev->dev, num, handler, IRQF_TRIGGER_HIGH,
-		name, data);
+int kgsl_request_irq_optional(struct platform_device *pdev, const char *name,
+		irq_handler_t handler, void *data)
+{
+	int num = platform_get_irq_byname_optional(pdev, name);
 
-	if (ret) {
-		dev_err(&pdev->dev, "Unable to get interrupt %s: %d\n",
-			name, ret);
-		return ret;
-	}
-
-	disable_irq(num);
-	return num;
+	if (num == -ENXIO)
+		return 0;
+	return kgsl_request_disabled_irq(pdev, num, name, handler, data);
 }
 
 int kgsl_of_property_read_ddrtype(struct device_node *node, const char *base,

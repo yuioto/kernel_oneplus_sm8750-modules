@@ -2384,6 +2384,8 @@ int gen8_probe_common(struct platform_device *pdev,
 
 	device->cx_host_irq_num = kgsl_request_irq_optional(pdev,
 		"cx_host_irq", gen8_cx_host_irq_handler, device);
+	if (device->cx_host_irq_num < 0)
+		return device->cx_host_irq_num;
 
 	ret = adreno_device_probe(pdev, adreno_dev);
 	if (ret)

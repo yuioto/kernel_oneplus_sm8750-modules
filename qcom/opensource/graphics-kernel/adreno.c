@@ -1424,11 +1424,19 @@ int adreno_device_probe(struct platform_device *pdev,
 
 	device->pwrctrl.interrupt_num = status;
 
-	device->freq_limiter_intr_num = kgsl_request_irq_optional(pdev, "freq_limiter_irq",
-				adreno_freq_limiter_irq_handler, device);
-
-	device->freq_limiter_irq_clear =
-		devm_reset_control_get(&pdev->dev, "freq_limiter_irq_clear");
+	status = kgsl_request_irq_optional(pdev, "freq_limiter_irq",
+					  adreno_freq_limiter_irq_handler, device);
+	if (status < 0)
+		goto err_unbind;
+	device->freq_limiter_intr_num = status;
+	if (status) {
+		device->freq_limiter_irq_clear =
+			devm_reset_control_get(&pdev->dev, "freq_limiter_irq_clear");
+		if (IS_ERR(device->freq_limiter_irq_clear)) {
+			status = PTR_ERR(device->freq_limiter_irq_clear);
+			goto err_unbind;
+		}
+	}
 
 	status = kgsl_device_platform_probe(device);
 	if (status)
