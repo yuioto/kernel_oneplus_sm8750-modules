@@ -686,18 +686,20 @@ static int syna_dev_parse_custom_touch_data_cb(const unsigned char code,
  */
 static void syna_dev_free_input_events(struct syna_tcm *tcm)
 {
-	struct input_dev *input_dev = tcm->input_dev;
+	struct input_dev *input_dev;
 #ifdef TYPE_B_PROTOCOL
 	unsigned int idx;
 #endif
 
-	if (input_dev == NULL)
-		return;
-
 	syna_pal_mutex_lock(&tcm->tp_event_mutex);
+	input_dev = tcm->input_dev;
+	if (!input_dev) {
+		syna_pal_mutex_unlock(&tcm->tp_event_mutex);
+		return;
+	}
 
 #ifdef TYPE_B_PROTOCOL
-	for (idx = 0; idx < MAX_NUM_OBJECTS; idx++) {
+	for (idx = 0; idx < tcm->input_dev_params.max_objects; idx++) {
 		input_mt_slot(input_dev, idx);
 		input_mt_report_slot_state(input_dev, MT_TOOL_FINGER, 0);
 	}
@@ -736,18 +738,21 @@ static void syna_dev_report_input_events(struct syna_tcm *tcm)
 	int wy;
 	unsigned int status;
 	unsigned int touch_count;
-	struct input_dev *input_dev = tcm->input_dev;
-	unsigned int max_objects = tcm->tcm_dev->max_objects;
+	struct input_dev *input_dev;
+	unsigned int max_objects;
 	struct tcm_touch_data_blob *touch_data;
 	struct tcm_objects_data_blob *object_data;
 	struct fp_underscreen_info fp_info;
 	struct touchpanel_snr *snr = tcm->snr;
 
-	if (input_dev == NULL)
-		return;
-
 	syna_pal_mutex_lock(&tcm->tp_event_mutex);
+	input_dev = tcm->input_dev;
+	if (!input_dev) {
+		syna_pal_mutex_unlock(&tcm->tp_event_mutex);
+		return;
+	}
 
+	max_objects = tcm->input_dev_params.max_objects;
 	touch_data = &tcm->tp_data;
 	object_data = &tcm->tp_data.object_data[0];
 
@@ -985,7 +990,7 @@ static int syna_dev_create_input_device(struct syna_tcm *tcm)
 #endif
 	if (input_dev == NULL) {
 		LOGE("Fail to allocate input device\n");
-		return -ENODEV;
+		return -ENOMEM;
 	}
 
 	input_dev->name = TOUCH_INPUT_NAME;
@@ -1030,8 +1035,11 @@ static int syna_dev_create_input_device(struct syna_tcm *tcm)
 	input_set_abs_params(input_dev,
 			ABS_MT_POSITION_Y, 0, tcm_dev->max_y, 0, 0);
 
-	input_mt_init_slots(input_dev, tcm_dev->max_objects,
-			INPUT_MT_DIRECT);
+	retval = input_mt_init_slots(input_dev, tcm_dev->max_objects, INPUT_MT_DIRECT);
+	if (retval < 0) {
+		input_free_device(input_dev);
+		return retval;
+	}
 
 #ifdef REPORT_TOUCH_WIDTH
 	input_set_abs_params(input_dev,
@@ -1039,10 +1047,6 @@ static int syna_dev_create_input_device(struct syna_tcm *tcm)
 	input_set_abs_params(input_dev,
 			ABS_MT_TOUCH_MINOR, 0, 255, 0, 0);
 #endif
-
-	tcm->input_dev_params.max_x = tcm_dev->max_x;
-	tcm->input_dev_params.max_y = tcm_dev->max_y;
-	tcm->input_dev_params.max_objects = tcm_dev->max_objects;
 
 	retval = input_register_device(input_dev);
 	if (retval < 0) {
@@ -1052,6 +1056,9 @@ static int syna_dev_create_input_device(struct syna_tcm *tcm)
 		return retval;
 	}
 
+	tcm->input_dev_params.max_x = tcm_dev->max_x;
+	tcm->input_dev_params.max_y = tcm_dev->max_y;
+	tcm->input_dev_params.max_objects = tcm_dev->max_objects;
 	tcm->input_dev = input_dev;
 
 	return 0;
@@ -1089,35 +1096,20 @@ static void syna_dev_release_input_device(struct syna_tcm *tcm)
  *    [ in] tcm: the driver handle
  *
  * @return
- *    positive value to indicate mismatching parameters; otherwise, return 0.
+ *    1 for changed parameters, 0 for unchanged, or a negative error.
  */
 static int syna_dev_check_input_params(struct syna_tcm *tcm)
 {
 	struct tcm_dev *tcm_dev = tcm->tcm_dev;
 
-	if (tcm_dev->max_x == 0 && tcm_dev->max_y == 0) {
-		LOGE("max_x == 0 && max_y == 0\n");
-		return 0;
-	}
+	if (!tcm_dev->max_x || !tcm_dev->max_y || !tcm_dev->max_objects ||
+	    tcm_dev->max_objects > MAX_NUM_OBJECTS)
+		return -EINVAL;
 
-	if (tcm->input_dev_params.max_x != tcm_dev->max_x)
-		return 1;
-
-	if (tcm->input_dev_params.max_y != tcm_dev->max_y)
-		return 1;
-
-	if (tcm->input_dev_params.max_objects != tcm_dev->max_objects)
-		return 1;
-
-	if (tcm_dev->max_objects > MAX_NUM_OBJECTS) {
-		LOGW("Out of max num objects defined, in app_info: %d\n",
-			tcm_dev->max_objects);
-		return 0;
-	}
-
-	LOGN("Input parameters unchanged\n");
-
-	return 0;
+	return !tcm->input_dev ||
+		tcm->input_dev_params.max_x != tcm_dev->max_x ||
+		tcm->input_dev_params.max_y != tcm_dev->max_y ||
+		tcm->input_dev_params.max_objects != tcm_dev->max_objects;
 }
 
 /**
@@ -1147,10 +1139,8 @@ static int syna_dev_set_up_input_device(struct syna_tcm *tcm)
 	syna_pal_mutex_lock(&tcm->tp_event_mutex);
 
 	retval = syna_dev_check_input_params(tcm);
-	if (retval == 0) {
-		LOGI("Failed to check input params, exit.\n");
+	if (retval <= 0)
 		goto exit;
-	}
 
 	if (tcm->input_dev != NULL)
 		syna_dev_release_input_device(tcm);
