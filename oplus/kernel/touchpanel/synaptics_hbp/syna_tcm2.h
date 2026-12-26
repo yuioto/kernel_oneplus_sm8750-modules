@@ -696,10 +696,11 @@ struct syna_tcm {
 	struct workqueue_struct *reflash_workqueue;
 
 	/* IOCTL-related variables */
-	pid_t proc_pid;
-	struct task_struct *proc_task;
+	spinlock_t signal_lock;
+	struct pid *signal_pid;
 
 	/* flags */
+	bool panel_notifier_registered;
 	int probe_done;
 	int is_update_log;
 	int pwr_state;
@@ -888,6 +889,7 @@ int syna_dev_disable_hbp_mode(struct syna_tcm *tcm);
 void syna_dev_update_lpwg_status(struct syna_tcm *tcm);
 int syna_dev_set_irq_wake(struct syna_tcm *tcm, bool enable);
 
+int syna_set_signal_pid(struct syna_tcm *tcm, pid_t nr);
 void syna_send_signal(struct syna_tcm *tcm, int signal_num);
 
 /**
@@ -913,8 +915,12 @@ int syna_dev_enable_lowpwr_gesture(struct syna_tcm *tcm, bool en);
  */
 #ifdef HAS_SYSFS_INTERFACE
 
+int syna_cdev_prepare(struct syna_tcm *ptcm);
+
 int syna_cdev_create_sysfs(struct syna_tcm *ptcm,
 		struct platform_device *pdev);
+
+void syna_cdev_stop(struct syna_tcm *ptcm);
 
 void syna_cdev_remove_sysfs(struct syna_tcm *ptcm);
 
@@ -938,15 +944,6 @@ void syna_cdev_update_power_state_report_queue(struct syna_tcm *tcm, bool wakeup
 
 #define UNLOCK_BUFFER(buffer) \
 	mutex_unlock(&buffer.buf_mutex)
-
-#define RELEASE_BUFFER(buffer) \
-	do { \
-        if (buffer.clone == false) { \
-			kfree(buffer.buf); \
-			buffer.buf_size = 0; \
-			buffer.data_length = 0; \
-        } \
-	} while (0)
 
 struct syna_tcm_report {
 	unsigned char id;

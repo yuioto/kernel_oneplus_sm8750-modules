@@ -274,6 +274,8 @@ static void syna_dev_reset_detected_cb(void *callback_data)
 {
 	struct syna_tcm *tcm = (struct syna_tcm *)callback_data;
 
+	if (READ_ONCE(tcm->driver_current_state) == IS_REMOVE)
+		return;
 	if (!tcm->helper.workqueue) {
 		LOGW("No helper thread created\n");
 		return;
@@ -859,7 +861,7 @@ static void syna_dev_report_input_events(struct syna_tcm *tcm)
 	if (tcm->pwr_state == LOW_PWR)
 		goto exit;
 
-	if (tcm->char_dev_ref_count) {
+	if (READ_ONCE(tcm->char_dev_ref_count)) {
 		LOGI("cdev already open, points report by daemon only.\n");
 		goto exit;
 	}
@@ -1777,7 +1779,7 @@ static void syna_dev_reflash_startup_work(struct work_struct *work)
 	/* ensure the settings of input device
 	 * if needed, re-create a new input device
 	 */
-	if (!tcm->input_dev || !tcm->char_dev_ref_count) {
+	if (!tcm->input_dev || !READ_ONCE(tcm->char_dev_ref_count)) {
 		retval = syna_dev_set_up_input_device(tcm);
 		if (retval < 0) {
 			LOGE("Fail to register input device\n");
@@ -1925,7 +1927,7 @@ static void syna_dev_fw_update_in_bl(struct syna_tcm *tcm)
 	/* ensure the settings of input device
 	 * if needed, re-create a new input device
 	 */
-	if (!tcm->input_dev || !tcm->char_dev_ref_count) {
+	if (!tcm->input_dev || !READ_ONCE(tcm->char_dev_ref_count)) {
 		retval = syna_dev_set_up_input_device(tcm);
 		if (retval < 0) {
 			LOGE("Fail to register input device\n");
@@ -2040,37 +2042,51 @@ static int syna_dev_enter_lowpwr_sensing(struct syna_tcm *tcm)
 }
 #endif
 
-static bool is_touch_daemon(struct task_struct *t)
+int syna_set_signal_pid(struct syna_tcm *tcm, pid_t nr)
 {
-	if (!t)
-		return false;
+	struct pid *new_pid = NULL, *old;
+	unsigned long flags;
 
-	if (!strcmp(t->comm, "touchDaemon"))
-		return true;
+	if (!tcm || nr < 0)
+		return -EINVAL;
+	if (nr) {
+		new_pid = find_get_pid(nr);
+		if (!new_pid)
+			return -ESRCH;
+	}
 
-	LOGE("app pid name: %s\n", t->comm);
-	return false;
+	spin_lock_irqsave(&tcm->signal_lock, flags);
+	old = tcm->signal_pid;
+	tcm->signal_pid = new_pid;
+	spin_unlock_irqrestore(&tcm->signal_lock, flags);
+	put_pid(old);
+	return 0;
 }
 
 void syna_send_signal(struct syna_tcm *tcm, int signal_num)
 {
-	tcm->proc_task = pid_task(find_vpid(tcm->proc_pid), PIDTYPE_PID);
-	if (!tcm->proc_task) {
-		LOGE("Fail to locate task, pid: %d\n", (unsigned int)tcm->proc_pid);
-		return;
-	}
+	struct task_struct *task;
+	unsigned long flags;
+	char comm[TASK_COMM_LEN];
+	struct pid *pid;
 
-	if (!is_touch_daemon(tcm->proc_task)) {
-		LOGE("app pid: %d is not touchDaemon\n", (unsigned int)tcm->proc_pid);
+	if (!tcm || !READ_ONCE(tcm->char_dev_ref_count) ||
+	    READ_ONCE(tcm->driver_current_state) == IS_REMOVE)
 		return;
-	}
+	spin_lock_irqsave(&tcm->signal_lock, flags);
+	pid = get_pid(tcm->signal_pid);
+	spin_unlock_irqrestore(&tcm->signal_lock, flags);
+	if (!pid)
+		return;
 
-	if (tcm && tcm->proc_task != NULL && tcm->char_dev_ref_count && tcm->proc_pid != 0) {
-		LOGI("Sending signal[%d] to app pid: %d\n", signal_num, (unsigned int)tcm->proc_pid);
-		if (send_sig(signal_num, tcm->proc_task, 0) < 0) {
-			LOGE("Unable to send signal\n");
-		}
-	}
+	task = get_pid_task(pid, PIDTYPE_PID);
+	put_pid(pid);
+	if (!task)
+		return;
+	if (!strcmp(get_task_comm(comm, task), "touchDaemon") &&
+	    send_sig(signal_num, task, 0) < 0)
+		LOGE("Unable to send signal\n");
+	put_task_struct(task);
 }
 
 /**
@@ -2131,7 +2147,7 @@ static void syna_speedup_resume(struct work_struct *work)
 	/*step1: get mutex for locking i2c acess flow*/
 	mutex_lock(&tcm->mutex);
 
-	if (IS_REMOVE == tcm->driver_current_state) {
+	if (READ_ONCE(tcm->driver_current_state) == IS_REMOVE) {
 		LOGE("%s:driver is remove!!\n", __func__);
 		mutex_unlock(&tcm->mutex);
 		return;
@@ -2180,7 +2196,8 @@ static void syna_speedup_resume(struct work_struct *work)
 	}
 
 	if ((!tcm->is_fp_down)||(tcm->pwr_state == PWR_UNKNOWN)) {
-		if (tcm->probe_done && tcm->tcm_dev->firmware_mode_count % FWUPDATE_BL_MAX == 0 && tcm->tcm_dev->firmware_mode_count) {
+		if (READ_ONCE(tcm->probe_done) && tcm->tcm_dev->firmware_mode_count &&
+		    !(tcm->tcm_dev->firmware_mode_count % FWUPDATE_BL_MAX)) {
 			LOGE("bootloader trigger fw update\n");
 			tcm->tcm_dev->firmware_mode_count = 0;
 			syna_dev_fw_update_in_bl(tcm);
@@ -2208,7 +2225,7 @@ static void syna_speedup_resume(struct work_struct *work)
 		}
 		LOGI("Exit power saved mode\n");
 	}
-	if (tcm->char_dev_ref_count) {
+	if (READ_ONCE(tcm->char_dev_ref_count)) {
 		retval = syna_dev_disable_lbp_mode(tcm);
 		if (retval < 0) {
 			LOGE("Fail to disable lbp mode\n");
@@ -2296,7 +2313,7 @@ static int syna_dev_suspend(struct device *dev)
 
 	/*mutex_lock(&tcm->mutex);*/
 
-	if (IS_REMOVE == tcm->driver_current_state) {
+	if (READ_ONCE(tcm->driver_current_state) == IS_REMOVE) {
 		LOGE("%s:driver is remove!!\n", __func__);
 		/*mutex_unlock(&tcm->mutex);*/
 		return -EINVAL;
@@ -2412,7 +2429,7 @@ static int syna_dev_early_suspend(struct device *dev)
 	}
 	mutex_lock(&tcm->mutex);
 
-	if (IS_REMOVE == tcm->driver_current_state) {
+	if (READ_ONCE(tcm->driver_current_state) == IS_REMOVE) {
 		LOGE("%s:driver is remove!!\n", __func__);
 		mutex_unlock(&tcm->mutex);
 		return -EINVAL;
@@ -2480,7 +2497,7 @@ static void ts_panel_notifier_callback(enum panel_event_notifier_tag tag,
 		LOGE("Invalid notification\n");
 		return;
 	}
-	if (!tcm || IS_REMOVE == tcm->driver_current_state) {
+	if (!tcm || READ_ONCE(tcm->driver_current_state) == IS_REMOVE) {
 		LOGE("%s: driver is remove!!\n", __func__);
 		return;
 	};
@@ -2575,7 +2592,7 @@ static int ts_mtk_drm_notifier_callback(struct notifier_block *nb,
 	LOGE("mtk gki notifier event:%lu, blank:%d",
 			event, *blank);
 
-	if (!tcm || IS_REMOVE == tcm->driver_current_state) {
+	if (!tcm || READ_ONCE(tcm->driver_current_state) == IS_REMOVE) {
 		LOGE("%s: driver is remove!!\n", __func__);
 		return 0;
 	};
@@ -2639,7 +2656,7 @@ static int fb_notifier_callback(struct notifier_block *self, unsigned long event
 
 	struct syna_tcm *tcm = container_of(nb, struct syna_tcm, fb_notifier);
 
-	if (!tcm || IS_REMOVE == tcm->driver_current_state) {
+	if (!tcm || READ_ONCE(tcm->driver_current_state) == IS_REMOVE) {
 		LOGE("%s: driver is remove!!\n", __func__);
 		return 0;
 	};
@@ -3392,6 +3409,106 @@ EXIT:
 }
 
 
+static int syna_register_panel_notifier(struct syna_tcm *tcm)
+{
+	int ret = 0;
+
+#if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY)
+	tcm->fb_notifier.notifier_call = fb_notifier_callback;
+	ret = drm_panel_notifier_register(tcm->active_panel, &tcm->fb_notifier);
+#elif IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
+	void *cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
+			PANEL_EVENT_NOTIFIER_CLIENT_PRIMARY_TOUCH, tcm->active_panel,
+			ts_panel_notifier_callback, tcm);
+
+	if (IS_ERR_OR_NULL(cookie))
+		return cookie ? PTR_ERR(cookie) : -ENODEV;
+	tcm->notifier_cookie = cookie;
+#elif IS_ENABLED(CONFIG_OPLUS_MTK_DRM_GKI_NOTIFY)
+	tcm->disp_notifier.notifier_call = ts_mtk_drm_notifier_callback;
+	ret = mtk_disp_notifier_register("Oplus_touch_v2", &tcm->disp_notifier);
+#elif IS_ENABLED(CONFIG_DRM_MSM) || IS_ENABLED(CONFIG_DRM_OPLUS_NOTIFY)
+	tcm->fb_notifier.notifier_call = fb_notifier_callback;
+	ret = msm_drm_register_client(&tcm->fb_notifier);
+#elif IS_ENABLED(CONFIG_FB)
+	tcm->fb_notifier.notifier_call = fb_notifier_callback;
+	ret = fb_register_client(&tcm->fb_notifier);
+#else
+	return 0;
+#endif
+	if (!ret)
+		tcm->panel_notifier_registered = true;
+	return ret;
+}
+
+static void syna_unregister_panel_notifier(struct syna_tcm *tcm)
+{
+	if (!tcm->panel_notifier_registered)
+		return;
+#if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY)
+	drm_panel_notifier_unregister(tcm->active_panel, &tcm->fb_notifier);
+#elif IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
+	panel_event_notifier_unregister(tcm->notifier_cookie);
+	tcm->notifier_cookie = NULL;
+#elif IS_ENABLED(CONFIG_OPLUS_MTK_DRM_GKI_NOTIFY)
+	mtk_disp_notifier_unregister(&tcm->disp_notifier);
+#elif IS_ENABLED(CONFIG_DRM_MSM) || IS_ENABLED(CONFIG_DRM_OPLUS_NOTIFY)
+	msm_drm_unregister_client(&tcm->fb_notifier);
+#elif IS_ENABLED(CONFIG_FB)
+	fb_unregister_client(&tcm->fb_notifier);
+#endif
+	tcm->panel_notifier_registered = false;
+}
+
+static void syna_dev_teardown(struct syna_tcm *tcm)
+{
+	struct platform_device *pdev = tcm->pdev;
+
+	WRITE_ONCE(tcm->driver_current_state, IS_REMOVE);
+	WRITE_ONCE(tcm->probe_done, 0);
+#ifdef HAS_SYSFS_INTERFACE
+	syna_cdev_stop(tcm);
+#endif
+	remove_touchpanel_proc(tcm);
+	syna_unregister_panel_notifier(tcm);
+
+	if (tcm->speedup_resume_wq) {
+		cancel_work_sync(&tcm->speed_up_work);
+		destroy_workqueue(tcm->speedup_resume_wq);
+	}
+
+	if (tcm->is_connected && tcm->dev_disconnect(tcm) < 0)
+		LOGE("Fail to disconnect device\n");
+	hrtimer_cancel(&tcm->insert_timestamp_timer);
+#ifdef ENABLE_HELPER
+	if (tcm->helper.workqueue) {
+		syna_tcm_set_reset_occurrence_callback(tcm->tcm_dev, NULL, NULL);
+		cancel_work_sync(&tcm->helper.work);
+		destroy_workqueue(tcm->helper.workqueue);
+	}
+#endif
+#ifdef HAS_SYSFS_INTERFACE
+	syna_cdev_remove_sysfs(tcm);
+#endif
+	if (platform_get_drvdata(pdev) == tcm) {
+		device_init_wakeup(&pdev->dev, false);
+		platform_set_drvdata(pdev, NULL);
+	}
+	syna_tcm_remove_device(tcm->tcm_dev);
+	if (tcm->health_monitor_support)
+		tp_healthinfo_release(&tcm->monitor_data);
+	syna_tcm_buf_release(&tcm->event_data);
+	mutex_destroy(&tcm->mutex);
+	syna_pal_mutex_free(&tcm->tp_event_mutex);
+	kfree(tcm->test_hcd->report.buf);
+	kfree(tcm->test_hcd->test_resp.buf);
+	kfree(tcm->test_hcd->test_out.buf);
+	mutex_destroy(&tcm->test_hcd->report.buf_mutex);
+	mutex_destroy(&tcm->test_hcd->test_resp.buf_mutex);
+	mutex_destroy(&tcm->test_hcd->test_out.buf_mutex);
+	syna_pal_mem_free(tcm);
+}
+
 /**
  * syna_dev_probe()
  *
@@ -3412,9 +3529,6 @@ static int syna_dev_probe(struct platform_device *pdev)
 	struct device *parent = pdev->dev.parent;
 #if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY) || IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
 	struct drm_panel *panel;
-#endif
-#if IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
-	void *cookie = NULL;
 #endif
 	u64 time_counter = 0;
 
@@ -3448,18 +3562,33 @@ static int syna_dev_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 
-	INIT_BUFFER(tcm->test_hcd->report, false);
-	INIT_BUFFER(tcm->test_hcd->test_resp, false);
-	INIT_BUFFER(tcm->test_hcd->test_out, false);
-
 	/* allocate the TouchCom device handle
 	 * recommend to set polling mode here because isr is not registered yet
 	 */
 	retval = syna_tcm_allocate_device(&tcm_dev, hw_if, RESP_IN_POLLING);
 	if ((retval < 0) || (!tcm_dev)) {
 		LOGE("Fail to allocate TouchCom device handle\n");
-		goto err_allocate_cdev;
+		syna_pal_mem_free(tcm);
+		return retval < 0 ? retval : -ENOMEM;
 	}
+
+	INIT_BUFFER(tcm->test_hcd->report, false);
+	INIT_BUFFER(tcm->test_hcd->test_resp, false);
+	INIT_BUFFER(tcm->test_hcd->test_out, false);
+
+	syna_tcm_buf_init(&tcm->event_data);
+
+	syna_pal_mutex_alloc(&tcm->tp_event_mutex);
+
+	mutex_init(&tcm->mutex);
+	init_completion(&tcm->fw_complete);
+	init_waitqueue_head(&tcm->wait);
+
+	spin_lock_init(&tcm->signal_lock);
+	raw_spin_lock_init(&tcm->timestamp_lock);
+	hrtimer_setup(&tcm->insert_timestamp_timer, set_insert_timestamp,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	init_completion(&tcm->report_complete);
 
 	retval = tp_healthinfo_init(parent, &tcm->monitor_data);
 
@@ -3489,28 +3618,17 @@ static int syna_dev_probe(struct platform_device *pdev)
 
 	if (retval < 0) {
 		TP_INFO(tcm->tp_index, "%s: dts init failed.\n", __func__);
-		goto err_manufacture_info;
+		goto err_teardown;
 	}
 
-	/*step9 : panel data init*/
 	retval = tp_paneldata_init(tcm);
-
-	if (retval < 0) {
-		goto err_manufacture_info;
-	}
+	if (retval < 0)
+		goto err_teardown;
 
 #ifndef CONFIG_REMOVE_OPLUS_FUNCTION
 	/*step10 : FTM process*/
 	tcm->boot_mode = get_boot_mode();
 #endif
-
-	syna_tcm_buf_init(&tcm->event_data);
-
-	syna_pal_mutex_alloc(&tcm->tp_event_mutex);
-
-	mutex_init(&tcm->mutex);
-	init_completion(&tcm->fw_complete);
-	init_waitqueue_head(&tcm->wait);
 
 #ifdef USE_CUSTOM_TOUCH_REPORT_CONFIG
 	tcm->has_custom_tp_config = true;
@@ -3562,35 +3680,28 @@ static int syna_dev_probe(struct platform_device *pdev)
 	tcm->wait_for_ioctl_operation = 0;
 	tcm->waiting_frame = 0;
 	tcm->use_short_frame_waiting = 0;
-	raw_spin_lock_init(&tcm->timestamp_lock);
-	hrtimer_setup(&tcm->insert_timestamp_timer, set_insert_timestamp,
-		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	tcm->primary_timestamp_enabled = 1;
 	tcm->differ_read_every_frame = false;
 
+#ifdef HAS_SYSFS_INTERFACE
+	retval = syna_cdev_prepare(tcm);
+	if (retval)
+		goto err_teardown;
+#endif
 	platform_set_drvdata(pdev, tcm);
+	retval = device_init_wakeup(&pdev->dev, true);
+	if (retval)
+		goto err_teardown;
 
-	device_init_wakeup(&pdev->dev, 1);
-	init_completion(&tcm->report_complete);
-
-	tcm->is_update_log = 0;
-	init_probe_status_proc(tcm);
-
-#if defined(TCM_CONNECT_IN_PROBE)
-	/* connect to target device */
+	retval = init_probe_status_proc(tcm);
+	if (retval)
+		goto err_teardown;
+#ifdef TCM_CONNECT_IN_PROBE
 	retval = tcm->dev_connect(tcm);
-	if (retval < 0) {
-		LOGE("Fail to connect to the device\n");
-		mutex_destroy(&tcm->mutex);
-		syna_pal_mutex_free(&tcm->tp_event_mutex);
-		goto err_connect;
-	}
+	if (retval < 0)
+		goto err_teardown;
 #endif
 
-#ifndef CONFIG_REMOVE_OPLUS_FUNCTION
-	/*step10 : FTM process*/
-	tcm->boot_mode = get_boot_mode();
-#endif
 	if (is_ftm_boot_mode(tcm)) {
 		retval = syna_tcm_sleep(tcm->tcm_dev, true);
 		if (retval < 0) {
@@ -3606,94 +3717,39 @@ static int syna_dev_probe(struct platform_device *pdev)
 		return 0;
 	}
 
-#ifdef HAS_SYSFS_INTERFACE
-	/* create the device file and register to char device classes */
-	retval = syna_cdev_create_sysfs(tcm, pdev);
-	if (retval < 0) {
-		LOGE("Fail to create the device sysfs\n");
-		mutex_destroy(&tcm->mutex);
-		syna_pal_mutex_free(&tcm->tp_event_mutex);
-		goto err_create_cdev;
+	tcm->speedup_resume_wq = create_singlethread_workqueue("sp_resume0");
+	if (!tcm->speedup_resume_wq) {
+		retval = -ENOMEM;
+		goto err_teardown;
 	}
-#endif
-	retval = init_touchpanel_proc(tcm, pdev);
-	if (retval < 0) {
-		LOGE("Fail to create the touchpanel proc\n");
-		mutex_destroy(&tcm->mutex);
-		syna_pal_mutex_free(&tcm->tp_event_mutex);
-		goto err_create_cdev;
-	}
-
-/*step15 : suspend && resume fuction register*/
-
-#if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY)
-	tcm->fb_notifier.notifier_call = fb_notifier_callback;
-	if (tcm->active_panel) {
-		ret = drm_panel_notifier_register(tcm->active_panel,
-			&tcm->fb_notifier);
-	}
-#elif IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
-	if (tcm->active_panel) {
-		cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
-				PANEL_EVENT_NOTIFIER_CLIENT_PRIMARY_TOUCH, tcm->active_panel,
-				&ts_panel_notifier_callback, tcm);
-
-		if (!cookie) {
-			LOGE("Unable to register fb_notifier\n");
-			goto err_create_cdev;
-		}
-		tcm->notifier_cookie = cookie;
-		LOGI("Success to register fb_notifier\n");
-	}
-
-#elif IS_ENABLED(CONFIG_OPLUS_MTK_DRM_GKI_NOTIFY)
-	tcm->disp_notifier.notifier_call = ts_mtk_drm_notifier_callback;
-	if (mtk_disp_notifier_register("Oplus_touch_v2", &tcm->disp_notifier)) {
-		LOGE("Failed to register disp notifier client!!\n");
-		goto err_create_cdev;
-	}
-
-#elif IS_ENABLED(CONFIG_DRM_MSM) || IS_ENABLED(CONFIG_DRM_OPLUS_NOTIFY)
-	tcm->fb_notifier.notifier_call = fb_notifier_callback;
-	ret = msm_drm_register_client(&tcm->fb_notifier);
-
-	if (ret) {
-		LOGE("Unable to register fb_notifier: %d\n", ret);
-		goto err_create_cdev;
-	}
-
-#elif IS_ENABLED(CONFIG_FB)
-	tcm->fb_notifier.notifier_call = fb_notifier_callback;
-	ret = fb_register_client(&tcm->fb_notifier);
-
-	if (ret) {
-		LOGE("Unable to register fb_notifier: %d\n", ret);
-		goto err_create_cdev;
-	}
-
-#endif
-
-
-#if defined(ENABLE_HELPER)
-	ATOMIC_SET(tcm->helper.task, HELP_NONE);
-	tcm->helper.workqueue =
-			create_singlethread_workqueue("synaptics_tcm_helper");
-	INIT_WORK(&tcm->helper.work, syna_dev_helper_work);
-	/* set up custom touch data parsing method */
-	syna_tcm_set_reset_occurrence_callback(tcm_dev,
-			syna_dev_reset_detected_cb,
-			(void *)tcm);
-#endif
-	/*step16 : workqueue create(syna_speedup_resume)*/
-	tcm->speedup_resume_wq =
-			create_singlethread_workqueue("sp_resume0");
 	INIT_WORK(&tcm->speed_up_work, syna_speedup_resume);
-
-	/* syna_tcm_enable_predict_reading */
+#ifdef ENABLE_HELPER
+	ATOMIC_SET(tcm->helper.task, HELP_NONE);
+	tcm->helper.workqueue = create_singlethread_workqueue("synaptics_tcm_helper");
+	if (!tcm->helper.workqueue) {
+		retval = -ENOMEM;
+		goto err_teardown;
+	}
+	INIT_WORK(&tcm->helper.work, syna_dev_helper_work);
+	retval = syna_tcm_set_reset_occurrence_callback(tcm_dev, syna_dev_reset_detected_cb, tcm);
+	if (retval)
+		goto err_teardown;
+#endif
 	syna_tcm_enable_predict_reading(tcm->tcm_dev, true);
+	retval = syna_register_panel_notifier(tcm);
+	if (retval)
+		goto err_teardown;
 
-	tcm->probe_done = 1;
+	retval = init_touchpanel_proc(tcm, pdev);
+	if (retval)
+		goto err_teardown;
+#ifdef HAS_SYSFS_INTERFACE
+	retval = syna_cdev_create_sysfs(tcm, pdev);
+	if (retval)
+		goto err_teardown;
+#endif
 
+	WRITE_ONCE(tcm->probe_done, 1);
 	if (tcm->health_monitor_support) {
 		tp_healthinfo_report(&tcm->monitor_data, HEALTH_PROBE, &time_counter);
 	}
@@ -3704,25 +3760,11 @@ static int syna_dev_probe(struct platform_device *pdev)
 
 	return 0;
 
-#ifdef HAS_SYSFS_INTERFACE
-err_create_cdev:
-	remove_touchpanel_proc(tcm);
-	syna_tcm_remove_device(tcm->tcm_dev);
-#endif
-#if defined(TCM_CONNECT_IN_PROBE)
-	tcm->dev_disconnect(tcm);
-err_manufacture_info:
-err_connect:
-#endif
-	if (tcm->exception_upload_support) {
-		tp_exception_report(&tcm->exception_data, EXCEP_PROBE, "tp_probe_failed", sizeof("tp_probe_failed"));
-	}
-	syna_tcm_buf_release(&tcm->event_data);
-	mutex_destroy(&tcm->mutex);
-	syna_pal_mutex_free(&tcm->tp_event_mutex);
-err_allocate_cdev:
-	syna_pal_mem_free((void *)tcm);
-
+err_teardown:
+	if (tcm->exception_upload_support)
+		tp_exception_report(&tcm->exception_data, EXCEP_PROBE, "tp_probe_failed",
+				    sizeof("tp_probe_failed"));
+	syna_dev_teardown(tcm);
 	return retval;
 }
 
@@ -3744,74 +3786,11 @@ static int syna_dev_remove(struct platform_device *pdev)
 #endif
 {
 	struct syna_tcm *tcm = platform_get_drvdata(pdev);
-#if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY)|| IS_ENABLED(CONFIG_DRM_MSM)\
-||IS_ENABLED(CONFIG_DRM_OPLUS_NOTIFY) || IS_ENABLED(CONFIG_FB)
-	int ret = 0;
-#endif
 
-	if (!tcm) {
-		LOGW("Invalid handle to remove\n");
+	if (tcm)
+		syna_dev_teardown(tcm);
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0))
-#else
-		return 0;
-#endif
-	}
-
-	syna_send_signal(tcm, SIGKILL);
-	syna_pal_sleep_ms(25);
-	tcm->driver_current_state = IS_REMOVE;
-
-	mutex_lock(&tcm->mutex);
-#if defined(ENABLE_HELPER)
-	cancel_work_sync(&tcm->helper.work);
-	flush_workqueue(tcm->helper.workqueue);
-	destroy_workqueue(tcm->helper.workqueue);
-#endif
-
-	/* check the connection status, and do disconnection */
-	if (tcm->dev_disconnect(tcm) < 0)
-		LOGE("Fail to do device disconnection\n");
-
-	mutex_unlock(&tcm->mutex);
-	/*step7 : suspend && resume fuction register*/
-#if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY)
-	if (tcm->active_panel && tcm->fb_notifier.notifier_call) {
-		ret = drm_panel_notifier_unregister(tcm->active_panel,
-			&tcm->fb_notifier);
-		if (ret) {
-			LOGW("Unable to unregister fb_notifier: %d\n", ret);
-		}
-	}
-#elif IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
-	if (tcm->active_panel && tcm->notifier_cookie) {
-		panel_event_notifier_unregister(tcm->notifier_cookie);
-	}
-#elif IS_ENABLED(CONFIG_OPLUS_MTK_DRM_GKI_NOTIFY)
-	if (tcm->disp_notifier.notifier_call) {
-		mtk_disp_notifier_unregister(&tcm->disp_notifier);
-	}
-#elif IS_ENABLED(CONFIG_DRM_MSM) || IS_ENABLED(CONFIG_DRM_OPLUS_NOTIFY)
-
-	if (tcm->fb_notifier.notifier_call) {
-		ret = msm_drm_unregister_client(&tcm->fb_notifier);
-
-		if (ret) {
-			LOGW("Unable to register fb_notifier: %d\n", ret);
-		}
-	}
-
-#elif IS_ENABLED(CONFIG_FB)
-
-	if (tcm->fb_notifier.notifier_call) {
-		ret = fb_unregister_client(&tcm->fb_notifier);
-
-		if (ret) {
-			LOGW("Unable to unregister fb_notifier: %d\n", ret);
-		}
-	}
-
-#endif/*CONFIG_FB*/
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0))
+	return;
 #else
 	return 0;
 #endif

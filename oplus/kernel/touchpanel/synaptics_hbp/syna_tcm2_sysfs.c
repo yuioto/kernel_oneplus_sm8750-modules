@@ -35,6 +35,8 @@
  * This file implements cdev and ioctl interface in the reference driver.
  */
 
+#include <linux/compat.h>
+#include <linux/rwsem.h>
 #include <linux/string.h>
 
 #include "syna_tcm2.h"
@@ -57,25 +59,13 @@
 #define USE_UNLOCKED_IOCTL
 #endif
 
-#if defined(CONFIG_COMPAT) && defined(HAVE_COMPAT_IOCTL)
+#if defined(CONFIG_COMPAT) && defined(HAVE_COMPAT_IOCTL) && defined(USE_UNLOCKED_IOCTL)
 #define USE_COMPAT_IOCTL
 #endif
 
 #if (KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE)
 #define REPLACE_KTIME
 #endif
-
-#define IF_ARG_NULL_OUT(arg) \
-		do{ \
-			if (IS_ERR_OR_NULL(arg)) { \
-				LOGE("%s:arg is NULL\n", __func__); \
-				return -EINVAL; \
-			} \
-		}while(0) \
-
-#define ENABLE_PID_TASK
-
-#define SIG_ATTN (46)
 
 /* structure for IOCTLs
  */
@@ -89,7 +79,7 @@ struct syna_ioctl_data {
 struct syna_tcm_ioctl_data_compat {
 	unsigned int data_length;
 	unsigned int buf_size;
-	compat_uptr_t __user *buf;
+	compat_uptr_t buf;
 };
 #endif
 
@@ -178,9 +168,12 @@ typedef struct hbp_driver_info_s {
 #define IOCTL_CUS_SET_DRIVER_STATUS \
 	_IOWR(IOCTL_MAGIC, CUS_SET_DRIVER_STATUS_ID, struct syna_ioctl_data *)
 
-/* g_sysfs_dir represents the root directory of sysfs nodes being created
- */
-static struct kobject *g_sysfs_dir;
+/* Serialize the singleton's publication separately from in-flight operations. */
+static DEFINE_MUTEX(syna_cdev_admin);
+static DECLARE_RWSEM(syna_cdev_users);
+static struct syna_tcm *syna_cdev_owner;
+static struct cdev *syna_cdev_node;
+static bool syna_cdev_stopping = true;
 
 /* g_cdev_buf is a temporary buffer storing the data from userspace
  */
@@ -203,9 +196,6 @@ unsigned int g_sysfs_io_polling_interval;
  * to read. Thus, driver may need to append the requested bytes.
  */
 static int g_sysfs_extra_bytes_read;
-
-static bool syna_cdev_stopping;
-static int g_sysfs_has_remove = 0;
 
 void syna_cdev_update_doze_state_report_queue(struct syna_tcm *tcm);
 
@@ -271,6 +261,45 @@ struct drv_param {
 };
 
 
+/* The VFS pins the opened cdev through ->release, even after cdev_del(). */
+static struct syna_tcm *syna_cdev_begin(struct cdev *node,
+		struct kobject *dir, bool wake_frame)
+{
+	struct syna_tcm *tcm;
+
+	down_read(&syna_cdev_users);
+	tcm = syna_cdev_owner;
+	if (!tcm || !syna_cdev_node || READ_ONCE(syna_cdev_stopping) ||
+	    (dir ? dir != tcm->sysfs_dir : node != syna_cdev_node) ||
+	    READ_ONCE(tcm->driver_current_state) == IS_REMOVE)
+		goto unavailable;
+
+#ifdef ENABLE_EXTERNAL_FRAME_PROCESS
+	/* A frame waiter holds extif_mutex until this notification arrives. */
+	if (wake_frame) {
+		WRITE_ONCE(tcm->use_short_frame_waiting, 1);
+		syna_cdev_update_doze_state_report_queue(tcm);
+	}
+#endif
+	syna_pal_mutex_lock(&tcm->extif_mutex);
+	if (READ_ONCE(syna_cdev_stopping) ||
+	    READ_ONCE(tcm->driver_current_state) == IS_REMOVE) {
+		syna_pal_mutex_unlock(&tcm->extif_mutex);
+		goto unavailable;
+	}
+	return tcm;
+
+unavailable:
+	up_read(&syna_cdev_users);
+	return NULL;
+}
+
+static void syna_cdev_end(struct syna_tcm *tcm)
+{
+	syna_pal_mutex_unlock(&tcm->extif_mutex);
+	up_read(&syna_cdev_users);
+}
+
 /**
  * syna_sysfs_info_show()
  *
@@ -290,18 +319,14 @@ static ssize_t syna_sysfs_info_show(struct kobject *kobj,
 {
 	int retval;
 	unsigned int count;
-	struct device *p_dev;
-	struct kobject *p_kobj;
 	struct syna_tcm *tcm;
 	struct tcm_dev *tcm_dev;
 	int i;
 
-	p_kobj = g_sysfs_dir->parent;
-	p_dev = container_of(p_kobj, struct device, kobj);
-	tcm = dev_get_drvdata(p_dev);
+	tcm = syna_cdev_begin(NULL, kobj, false);
+	if (!tcm)
+		return -ENODEV;
 	tcm_dev = tcm->tcm_dev;
-
-	syna_pal_mutex_lock(&tcm->extif_mutex);
 
 	count = 0;
 
@@ -332,7 +357,6 @@ static ssize_t syna_sysfs_info_show(struct kobject *kobj,
 		retval = count;
 		goto exit;
 	}
-
 
 	retval = snprintf(buf, PAGE_SIZE - count,
 			"TouchComm version:  %d\n", tcm_dev->id_info.version);
@@ -473,7 +497,7 @@ static ssize_t syna_sysfs_info_show(struct kobject *kobj,
 	retval = count;
 
 exit:
-	syna_pal_mutex_unlock(&tcm->extif_mutex);
+	syna_cdev_end(tcm);
 	return retval;
 }
 
@@ -499,26 +523,25 @@ static ssize_t syna_sysfs_irq_en_store(struct kobject *kobj,
 {
 	int retval = 0;
 	unsigned int input;
-	struct device *p_dev;
-	struct kobject *p_kobj;
 	struct syna_tcm *tcm;
 
-	p_kobj = g_sysfs_dir->parent;
-	p_dev = container_of(p_kobj, struct device, kobj);
-	tcm = dev_get_drvdata(p_dev);
+	tcm = syna_cdev_begin(NULL, kobj, false);
+	if (!tcm)
+		return -ENODEV;
 
-	if (kstrtouint(buf, 10, &input))
-		return -EINVAL;
+	if (kstrtouint(buf, 10, &input)) {
+		retval = -EINVAL;
+		goto exit;
+	}
 
 	if (!tcm->hw_if->ops_enable_irq)
-		return 0;
+		goto exit;
 
 	if (!tcm->is_connected) {
 		LOGW("Device is NOT connected\n");
+		syna_cdev_end(tcm);
 		return count;
 	}
-
-	syna_pal_mutex_lock(&tcm->extif_mutex);
 
 	/* disable the interrupt line */
 	if (input == 0) {
@@ -543,7 +566,7 @@ static ssize_t syna_sysfs_irq_en_store(struct kobject *kobj,
 	retval = count;
 
 exit:
-	syna_pal_mutex_unlock(&tcm->extif_mutex);
+	syna_cdev_end(tcm);
 	return retval;
 }
 
@@ -570,23 +593,22 @@ static ssize_t syna_sysfs_reset_store(struct kobject *kobj,
 {
 	int retval = 0;
 	unsigned int input;
-	struct device *p_dev;
-	struct kobject *p_kobj;
 	struct syna_tcm *tcm;
 
-	p_kobj = g_sysfs_dir->parent;
-	p_dev = container_of(p_kobj, struct device, kobj);
-	tcm = dev_get_drvdata(p_dev);
+	tcm = syna_cdev_begin(NULL, kobj, false);
+	if (!tcm)
+		return -ENODEV;
 
-	if (kstrtouint(buf, 10, &input))
-		return -EINVAL;
+	if (kstrtouint(buf, 10, &input)) {
+		retval = -EINVAL;
+		goto exit;
+	}
 
 	if (!tcm->is_connected) {
 		LOGW("Device is NOT connected\n");
+		syna_cdev_end(tcm);
 		return count;
 	}
-
-	syna_pal_mutex_lock(&tcm->extif_mutex);
 
 	if (input == 1) {
 		retval = syna_tcm_reset(tcm->tcm_dev);
@@ -629,7 +651,7 @@ static ssize_t syna_sysfs_reset_store(struct kobject *kobj,
 	retval = count;
 
 exit:
-	syna_pal_mutex_unlock(&tcm->extif_mutex);
+	syna_cdev_end(tcm);
 	return retval;
 }
 
@@ -655,27 +677,24 @@ static ssize_t syna_sysfs_pwr_store(struct kobject *kobj,
 		struct kobj_attribute *attr, const char *buf, size_t count)
 {
 	int retval = 0;
-	struct device *p_dev;
-	struct kobject *p_kobj;
 	struct syna_tcm *tcm;
 
-	p_kobj = g_sysfs_dir->parent;
-	p_dev = container_of(p_kobj, struct device, kobj);
-	tcm = dev_get_drvdata(p_dev);
+	tcm = syna_cdev_begin(NULL, kobj, false);
+	if (!tcm)
+		return -ENODEV;
 
 	if (!tcm->is_connected) {
 		LOGW("Device is NOT connected\n");
+		syna_cdev_end(tcm);
 		return count;
 	}
 
-	syna_pal_mutex_lock(&tcm->extif_mutex);
-
 	if (strncmp(buf, "resume", 6) == 0) {
 		if (tcm->dev_resume)
-			tcm->dev_resume(p_dev);
+			tcm->dev_resume(&tcm->pdev->dev);
 	} else if (strncmp(buf, "suspend", 7) == 0) {
 		if (tcm->dev_suspend)
-			tcm->dev_suspend(p_dev);
+			tcm->dev_suspend(&tcm->pdev->dev);
 	} else {
 		LOGW("Unknown option %s\n", buf);
 		retval = -EINVAL;
@@ -685,7 +704,7 @@ static ssize_t syna_sysfs_pwr_store(struct kobject *kobj,
 	retval = count;
 
 exit:
-	syna_pal_mutex_unlock(&tcm->extif_mutex);
+	syna_cdev_end(tcm);
 	return retval;
 }
 
@@ -701,8 +720,6 @@ static ssize_t syna_sysfs_gesture_coordinate_show(struct kobject *kobj,
 		struct kobj_attribute *attr, char *buf)
 {
 	int retval;
-	struct device *p_dev;
-	struct kobject *p_kobj;
 	struct syna_tcm *tcm;
 	struct tcm_touch_data_blob *touch_data;
 	uint32_t gesture_type = UNKOWN_GESTURE;
@@ -714,12 +731,10 @@ static ssize_t syna_sysfs_gesture_coordinate_show(struct kobject *kobj,
 	struct Coordinate Point_3rd;
 	struct Coordinate Point_4th;
 
-	p_kobj = g_sysfs_dir->parent;
-	p_dev = container_of(p_kobj, struct device, kobj);
-	tcm = dev_get_drvdata(p_dev);
+	tcm = syna_cdev_begin(NULL, kobj, false);
+	if (!tcm)
+		return -ENODEV;
 	touch_data = &tcm->tp_data;
-
-	syna_pal_mutex_lock(&tcm->extif_mutex);
 
 	memset(&Point_start, 0, sizeof(struct Coordinate));
 	memset(&Point_end, 0, sizeof(struct Coordinate));
@@ -881,7 +896,7 @@ static ssize_t syna_sysfs_gesture_coordinate_show(struct kobject *kobj,
 		goto exit;
 
 exit:
-	syna_pal_mutex_unlock(&tcm->extif_mutex);
+	syna_cdev_end(tcm);
 	return retval;
 }
 
@@ -907,20 +922,17 @@ static ssize_t syna_sysfs_fingerprint_trigger_store(struct kobject *kobj,
 		struct kobj_attribute *attr, const char *buf, size_t count)
 {
 	int is_down, x_pos, y_pos = 0;
-	struct device *p_dev;
-	struct kobject *p_kobj;
 	struct syna_tcm *tcm;
 
-	p_kobj = g_sysfs_dir->parent;
-	p_dev = container_of(p_kobj, struct device, kobj);
-	tcm = dev_get_drvdata(p_dev);
+	tcm = syna_cdev_begin(NULL, kobj, false);
+	if (!tcm)
+		return -ENODEV;
 
 	if (!tcm->is_connected) {
 		LOGW("Device is NOT connected\n");
+		syna_cdev_end(tcm);
 		return count;
 	}
-
-	syna_pal_mutex_lock(&tcm->extif_mutex);
 
 	if (sscanf(buf, "%d,%d,%d", &is_down, &x_pos, &y_pos)) {
 		if(is_down) {
@@ -943,7 +955,7 @@ static ssize_t syna_sysfs_fingerprint_trigger_store(struct kobject *kobj,
 		LOGE("invalid content: '%s', length = %zd\n", buf, count);
 	}
 
-	syna_pal_mutex_unlock(&tcm->extif_mutex);
+	syna_cdev_end(tcm);
 	return count;
 }
 
@@ -980,69 +992,43 @@ static struct attribute_group attr_group = {
  * @return
  *    on success, 0; otherwise, negative value on error.
  */
-int syna_sysfs_create_dir(struct syna_tcm *tcm,
+static int syna_sysfs_create_dir(struct syna_tcm *tcm,
 		struct platform_device *pdev)
 {
-	int retval = 0;
+	int retval;
 
-	g_sysfs_dir = kobject_create_and_add("sysfs",
-			&pdev->dev.kobj);
-	if (!g_sysfs_dir) {
-		LOGE("Fail to create sysfs directory\n");
-		return -ENOTDIR;
-	}
+	tcm->sysfs_dir = kobject_create_and_add("sysfs", &pdev->dev.kobj);
+	if (!tcm->sysfs_dir)
+		return -ENOMEM;
 
-	tcm->sysfs_dir = g_sysfs_dir;
-
-	retval = sysfs_create_group(g_sysfs_dir, &attr_group);
-	if (retval < 0) {
-		LOGE("Fail to create sysfs group\n");
-
-		kobject_put(tcm->sysfs_dir);
-		return retval;
-	}
-
+	retval = sysfs_create_group(tcm->sysfs_dir, &attr_group);
+	if (retval < 0)
+		goto put_dir;
 #ifdef HAS_TESTING_FEATURE
-	retval = syna_testing_create_dir(tcm, g_sysfs_dir);
+	retval = syna_testing_create_dir(tcm, tcm->sysfs_dir);
 	if (retval < 0) {
-		LOGE("Fail to create testing sysfs\n");
-
 		sysfs_remove_group(tcm->sysfs_dir, &attr_group);
-		kobject_put(tcm->sysfs_dir);
-		return retval;
+		goto put_dir;
 	}
 #endif
-
 	return 0;
+
+put_dir:
+	kobject_put(tcm->sysfs_dir);
+	tcm->sysfs_dir = NULL;
+	return retval;
 }
-/**
- * syna_sysfs_remove_dir()
- *
- * Remove the allocate sysfs directory
- *
- * @param
- *    [ in] tcm: the driver handle
- *
- * @return
- *    on success, 0; otherwise, negative value on error.
- */
-void syna_sysfs_remove_dir(struct syna_tcm *tcm)
+
+static void syna_sysfs_remove_dir(struct syna_tcm *tcm)
 {
-	if (!tcm) {
-		LOGE("Invalid tcm device handle\n");
+	if (!tcm->sysfs_dir)
 		return;
-	}
-
-	if (tcm->sysfs_dir) {
 #ifdef HAS_TESTING_FEATURE
-		syna_testing_remove_dir();
+	syna_testing_remove_dir();
 #endif
-
-		sysfs_remove_group(tcm->sysfs_dir, &attr_group);
-
-		kobject_put(tcm->sysfs_dir);
-	}
-
+	sysfs_remove_group(tcm->sysfs_dir, &attr_group);
+	kobject_put(tcm->sysfs_dir);
+	tcm->sysfs_dir = NULL;
 }
 #ifdef ENABLE_EXTERNAL_FRAME_PROCESS
 /* Build the complete wire frame before an insertion can evict the oldest one. */
@@ -1687,6 +1673,8 @@ static int syna_cdev_ioctl_send_message(struct syna_tcm *tcm,
 			retryCnt = SYNA_RETRY_CNT;
 retry:
 			syna_pal_sleep_ms(5);
+			if (READ_ONCE(syna_cdev_stopping))
+				return -ENODEV;
 			retryCnt--;
 			if ((tcm->sub_pwr_state >= SUB_PWR_EARLY_SUSPENDING)
 					   && (tcm->sub_pwr_state < SUB_PWR_SUSPEND_DONE) && (retryCnt > 0))
@@ -1695,10 +1683,6 @@ retry:
 			if(retryCnt <= 0) {
 				LOGE("retryCnt is too small, Please Incress the retryCnt\n");
 			}
-			if (IS_REMOVE == tcm->driver_current_state) {
-				LOGE("%s:driver is remove!!\n", __func__);
-				return -EINVAL;
-			};
 		}
 	}
 
@@ -1706,6 +1690,8 @@ retry:
 	if ((tcm->is_fp_down == true) && (tcm->sub_pwr_state != SUB_PWR_RESUME_DONE)) {
 		while (tcm->sub_pwr_state != SUB_PWR_RESUME_DONE) {
 			syna_pal_sleep_ms(20);
+			if (READ_ONCE(syna_cdev_stopping))
+				return -ENODEV;
 			retryCnt += 1;
 			if (retryCnt > 5) {
 				LOGE("%s:Wait resume time out..\n", __func__);
@@ -1714,6 +1700,8 @@ retry:
 		}
 	}
 
+	if (READ_ONCE(syna_cdev_stopping) || READ_ONCE(tcm->driver_current_state) == IS_REMOVE)
+		return -ENODEV;
 	mutex_lock(&tcm->mutex);
 
 	/* init a buffer for the response data */
@@ -2028,7 +2016,7 @@ static int syna_cdev_ioctl_store_pid(struct syna_tcm *tcm,
 		return -EINVAL;
 	}
 
-	if (data_size < 4 || data_size > PAGE_SIZE) {
+	if (data_size < 4 || data_size > buf_size) {
 		LOGE("Invalid data_size\n");
 		return -EINVAL;
 	}
@@ -2051,22 +2039,7 @@ static int syna_cdev_ioctl_store_pid(struct syna_tcm *tcm,
 		goto exit;
 	}
 
-	tcm->proc_pid = syna_pal_le4_to_uint(&data[0]);
-
-	LOGD("PID: %d\n", (unsigned int)tcm->proc_pid);
-#ifdef ENABLE_PID_TASK
-	if (tcm->proc_pid) {
-		tcm->proc_task = pid_task(
-				find_vpid(tcm->proc_pid),
-				PIDTYPE_PID);
-		if (!tcm->proc_task) {
-			LOGE("Fail to locate task, pid: %d\n",
-				(unsigned int)tcm->proc_pid);
-			retval = -ESRCH;
-			goto exit;
-		}
-	}
-#endif
+	retval = syna_set_signal_pid(tcm, syna_pal_le4_to_uint(data));
 exit:
 	syna_tcm_buf_unlock(&g_cdev_cbuf);
 
@@ -2358,7 +2331,7 @@ static int syna_cdev_ioctl_config(struct syna_tcm *tcm,
 			/* config the feature of extra bytes reading */
 			extra_bytes = param->feature_extra_reads;
 			if (g_sysfs_extra_bytes_read != extra_bytes) {
-				g_sysfs_extra_bytes_read = extra_bytes;
+				WRITE_ONCE(g_sysfs_extra_bytes_read, extra_bytes);
 				LOGE("request to read in %d extra bytes\n", extra_bytes);
 			}
 		} else {
@@ -2367,7 +2340,7 @@ static int syna_cdev_ioctl_config(struct syna_tcm *tcm,
 				tcm->tcm_dev->max_wr_size = ptr->wr_chunk_size;
 			if (tcm->tcm_dev->max_rd_size != ptr->rd_chunk_size)
 				tcm->tcm_dev->max_rd_size = ptr->rd_chunk_size;
-			g_sysfs_extra_bytes_read = 0;
+			WRITE_ONCE(g_sysfs_extra_bytes_read, 0);
 			tcm->tcm_dev->msg_data.predict_reads = false;
 		}
 	}
@@ -2533,10 +2506,10 @@ static int syna_cdev_ioctl_set_driver_status(struct syna_tcm *tcm,
 	drv_info = (hbp_driver_info_t *)data;
 
 	/* set the usage of frame waiting */
-	tcm->use_short_frame_waiting = drv_info->short_frame_waiting;
+	WRITE_ONCE(tcm->use_short_frame_waiting, drv_info->short_frame_waiting);
 	kfree(data);
 
-	LOGE("use_short_frame_waiting: %d\n", tcm->use_short_frame_waiting);
+	LOGE("use_short_frame_waiting: %d\n", READ_ONCE(tcm->use_short_frame_waiting));
 exit:
 	return retval;
 }
@@ -2726,50 +2699,15 @@ static int syna_cdev_ioctls(struct inode *inp, struct file *filp,
 		unsigned int cmd, unsigned long arg)
 #endif
 {
-	int retval = 0;
-	struct device *p_dev;
-	struct kobject *p_kobj;
+	int retval;
 	struct syna_tcm *tcm;
 	struct syna_ioctl_data ioc_data;
-	unsigned char *ptr = NULL;
+	unsigned char *ptr;
 
-	if (g_sysfs_has_remove == 1) {
-		LOGE("%s:driver is remove!!\n", __func__);
-		return -EINVAL;
-	}
-
-	IF_ARG_NULL_OUT(g_sysfs_dir);
-	p_kobj = g_sysfs_dir->parent;
-	IF_ARG_NULL_OUT(p_kobj);
-	p_dev = container_of(p_kobj, struct device, kobj);
-	IF_ARG_NULL_OUT(p_dev);
-	tcm = dev_get_drvdata(p_dev);
-	IF_ARG_NULL_OUT(tcm);
-
-	if (IS_REMOVE == tcm->driver_current_state) {
-		LOGE("%s:driver is remove!! do not use any ioctl\n", __func__);
-		return -EINVAL;
-	};
-	LOGD("syna_cdev_ioctls Enter, IOC_ID:0x%02X\n", (unsigned int)_IOC_NR(cmd));
-	if ((_IOC_NR(cmd) == CUS_SET_DRIVER_STATUS_ID)/* && tcm->waiting_frame == 1*/) {
-		LOGE("IOC_ID:0x%02X CUS received\n", (unsigned int)_IOC_NR(cmd));
-		/* instert one report to wakeup wait_frame */
-		tcm->use_short_frame_waiting = 1;
-		syna_cdev_update_doze_state_report_queue(tcm);
-		LOGE("Pre set short_frame_waiting = 1 \n");
-	}
-
-	syna_pal_mutex_lock(&tcm->extif_mutex);
-
-	if (IS_REMOVE == tcm->driver_current_state) {
-		LOGE("%s:driver is remove!! do not use any ioctl\n", __func__);
-		syna_pal_mutex_unlock(&tcm->extif_mutex);
-		return -EINVAL;
-	};
-
-	retval = 0;
-
-	LOGD("IOC_ID:0x%02X received\n", (unsigned int)_IOC_NR(cmd));
+	tcm = syna_cdev_begin(filp->private_data, NULL,
+			      _IOC_NR(cmd) == CUS_SET_DRIVER_STATUS_ID);
+	if (!tcm)
+		return -ENODEV;
 
 	/* handle the old IOCTLs */
 	if ((_IOC_NR(cmd)) < STD_IOCTL_BEGIN) {
@@ -2816,10 +2754,8 @@ static int syna_cdev_ioctls(struct inode *inp, struct file *filp,
 	}
 
 exit:
-	syna_pal_mutex_unlock(&tcm->extif_mutex);
 	tcm->waiting_frame = 0;
-	LOGD("syna_cdev_ioctls Exit\n");
-
+	syna_cdev_end(tcm);
 	return retval;
 }
 
@@ -2840,20 +2776,15 @@ exit:
 static long syna_cdev_compat_ioctls(struct file *filp,
 		unsigned int cmd, unsigned long arg)
 {
-	int retval = 0;
-	struct device *p_dev;
-	struct kobject *p_kobj;
+	int retval;
 	struct syna_tcm *tcm;
 	struct syna_tcm_ioctl_data_compat ioc_data;
-	unsigned char *ptr = NULL;
+	unsigned char *ptr;
 
-	p_kobj = g_sysfs_dir->parent;
-	p_dev = container_of(p_kobj, struct device, kobj);
-	tcm = dev_get_drvdata(p_dev);
-
-	syna_pal_mutex_lock(&tcm->extif_mutex);
-
-	retval = 0;
+	tcm = syna_cdev_begin(filp->private_data, NULL,
+			      _IOC_NR(cmd) == CUS_SET_DRIVER_STATUS_ID);
+	if (!tcm)
+		return -ENODEV;
 
 	/* handle the old IOCTLs */
 	if ((_IOC_NR(cmd)) < STD_IOCTL_BEGIN) {
@@ -2865,6 +2796,9 @@ static long syna_cdev_compat_ioctls(struct file *filp,
 		retval = 1;
 		goto exit;
 	}
+
+	if (_IOC_NR(cmd) == STD_CHECK_FRAMES_ID)
+		tcm->waiting_frame = 1;
 
 	retval = copy_from_user(&ioc_data,
 		(struct syna_tcm_ioctl_data_compat __user *) compat_ptr(arg),
@@ -2897,8 +2831,8 @@ static long syna_cdev_compat_ioctls(struct file *filp,
 	}
 
 exit:
-	syna_pal_mutex_unlock(&tcm->extif_mutex);
-
+	tcm->waiting_frame = 0;
+	syna_cdev_end(tcm);
 	return retval;
 }
 #endif
@@ -2939,43 +2873,16 @@ static loff_t syna_cdev_llseek(struct file *filp,
 static ssize_t syna_cdev_read(struct file *filp,
 		char __user *buf, size_t count, loff_t *f_pos)
 {
-	int retval = 0;
-	struct device *p_dev;
-	struct kobject *p_kobj;
 	struct syna_tcm *tcm;
+	int retval = 0;
 
-	if (g_sysfs_has_remove == 1) {
-		LOGE("%s:driver is remove!!\n", __func__);
-		return -EINVAL;
-	}
-	IF_ARG_NULL_OUT(g_sysfs_dir);
-	p_kobj = g_sysfs_dir->parent;
-	IF_ARG_NULL_OUT(p_kobj);
-	p_dev = container_of(p_kobj, struct device, kobj);
-	IF_ARG_NULL_OUT(p_dev);
-	tcm = dev_get_drvdata(p_dev);
-	IF_ARG_NULL_OUT(tcm);
-
-	if (count == 0)
-		return 0;
-
-	syna_pal_mutex_lock(&tcm->extif_mutex);
-
-	if (IS_REMOVE == tcm->driver_current_state) {
-		LOGE("%s:driver is remove!! do not use any ioctl\n", __func__);
-		syna_pal_mutex_unlock(&tcm->extif_mutex);
-		return -EINVAL;
-	};
-
-	retval = syna_cdev_ioctl_raw_read(tcm,
-			(const unsigned char *)buf, count, count);
-	if (retval != count) {
-		LOGE("Invalid read operation, request:%d, return:%d\n",
-			(unsigned int)count, retval);
-	}
-
-	syna_pal_mutex_unlock(&tcm->extif_mutex);
-
+	tcm = syna_cdev_begin(filp->private_data, NULL, false);
+	if (!tcm)
+		return -ENODEV;
+	if (count)
+		retval = syna_cdev_ioctl_raw_read(tcm,
+				(const unsigned char *)buf, count, count);
+	syna_cdev_end(tcm);
 	return retval;
 }
 /**
@@ -2996,41 +2903,16 @@ static ssize_t syna_cdev_read(struct file *filp,
 static ssize_t syna_cdev_write(struct file *filp,
 		const char __user *buf, size_t count, loff_t *f_pos)
 {
-	int retval = 0;
-	struct device *p_dev;
-	struct kobject *p_kobj;
 	struct syna_tcm *tcm;
+	int retval = 0;
 
-	if (g_sysfs_has_remove == 1) {
-		LOGE("%s:driver is remove!!\n", __func__);
-		return -EINVAL;
-	}
-
-	p_kobj = g_sysfs_dir->parent;
-	IF_ARG_NULL_OUT(p_kobj);
-	p_dev = container_of(p_kobj, struct device, kobj);
-	IF_ARG_NULL_OUT(p_dev);
-	tcm = dev_get_drvdata(p_dev);
-	IF_ARG_NULL_OUT(tcm);
-
-	if (count == 0)
-		return 0;
-
-	syna_pal_mutex_lock(&tcm->extif_mutex);
-	if (IS_REMOVE == tcm->driver_current_state) {
-		LOGE("%s:driver is remove!! do not use any ioctl\n", __func__);
-		syna_pal_mutex_unlock(&tcm->extif_mutex);
-		return -EINVAL;
-	};
-	retval = syna_cdev_ioctl_raw_write(tcm,
-			(const unsigned char *)buf, count, count);
-	if (retval != count) {
-		LOGE("Invalid write operation, request:%d, return:%d\n",
-			(unsigned int)count, retval);
-	}
-
-	syna_pal_mutex_unlock(&tcm->extif_mutex);
-
+	tcm = syna_cdev_begin(filp->private_data, NULL, false);
+	if (!tcm)
+		return -ENODEV;
+	if (count)
+		retval = syna_cdev_ioctl_raw_write(tcm,
+				(const unsigned char *)buf, count, count);
+	syna_cdev_end(tcm);
 	return retval;
 }
 /**
@@ -3048,122 +2930,52 @@ static ssize_t syna_cdev_write(struct file *filp,
  */
 static int syna_cdev_open(struct inode *inp, struct file *filp)
 {
-	struct device *p_dev;
-	struct kobject *p_kobj;
 	struct syna_tcm *tcm;
 
-	if (g_sysfs_has_remove == 1) {
-		LOGE("%s:driver is remove!!\n", __func__);
-		return -EINVAL;
-	}
-
-	p_kobj = g_sysfs_dir->parent;
-	IF_ARG_NULL_OUT(p_kobj);
-	p_dev = container_of(p_kobj, struct device, kobj);
-	IF_ARG_NULL_OUT(p_dev);
-	tcm = dev_get_drvdata(p_dev);
-	IF_ARG_NULL_OUT(tcm);
-
-	syna_pal_mutex_lock(&tcm->extif_mutex);
-
-	if (tcm->char_dev_ref_count != 0) {
-		LOGN("cdev already open, %d\n",
-			tcm->char_dev_ref_count);
-		syna_pal_mutex_unlock(&tcm->extif_mutex);
+	tcm = syna_cdev_begin(inp->i_cdev, NULL, false);
+	if (!tcm)
+		return -ENODEV;
+	if (tcm->char_dev_ref_count) {
+		syna_cdev_end(tcm);
 		return -EBUSY;
 	}
 
-	tcm->char_dev_ref_count++;
-
+	syna_set_signal_pid(tcm, 0);
+	filp->private_data = inp->i_cdev;
+	WRITE_ONCE(tcm->char_dev_ref_count, 1);
 	g_sysfs_io_polling_interval = 0;
-
-	g_sysfs_extra_bytes_read = 0;
-
+	WRITE_ONCE(g_sysfs_extra_bytes_read, 0);
 #ifdef ENABLE_EXTERNAL_FRAME_PROCESS
 	syna_cdev_clean_queue(tcm);
 #endif
-	syna_pal_mutex_unlock(&tcm->extif_mutex);
-
-	LOGE("cdev open, char_dev_ref_count:%d\n", tcm->char_dev_ref_count);
-
+	syna_cdev_end(tcm);
 	return 0;
 }
-/**
- * syna_cdev_release()
- *
- * Invoked when the device file is being released
- *
- * @param
- *    [ in] inp:  represents a file in rootfs
- *    [ in] filp: represents the file descriptor
- *
- * @return
- *    on success, 0; otherwise, negative value on error.
- */
+
 static int syna_cdev_release(struct inode *inp, struct file *filp)
 {
-	int retval = 0;
-	struct device *p_dev;
-	struct kobject *p_kobj;
 	struct syna_tcm *tcm;
 
-	if (g_sysfs_has_remove == 1) {
-		LOGE("%s:driver is remove!!\n", __func__);
-		return -EINVAL;
-	}
-
-
-	LOGE("%s:Enter\n", __func__);
-	IF_ARG_NULL_OUT(g_sysfs_dir);
-
-	p_kobj = g_sysfs_dir->parent;
-	IF_ARG_NULL_OUT(p_kobj);
-	p_dev = container_of(p_kobj, struct device, kobj);
-	IF_ARG_NULL_OUT(p_dev);
-	tcm = dev_get_drvdata(p_dev);
-	IF_ARG_NULL_OUT(tcm);
-
-	tcm->proc_pid = 0;
-
-	mutex_lock(&tcm->mutex);
-	syna_pal_mutex_lock(&tcm->extif_mutex);
-
-	if (IS_REMOVE == tcm->driver_current_state) {
-		LOGE("%s:driver is remove!! do not use any ioctl\n", __func__);
-		syna_pal_mutex_unlock(&tcm->extif_mutex);
-		mutex_unlock(&tcm->mutex);
-		return -EINVAL;
-	};
-
-	if (tcm->char_dev_ref_count <= 0) {
-		LOGN("cdev already closed, %d\n",
-			tcm->char_dev_ref_count);
-		syna_pal_mutex_unlock(&tcm->extif_mutex);
-		mutex_unlock(&tcm->mutex);
+	tcm = syna_cdev_begin(filp->private_data, NULL, false);
+	filp->private_data = NULL;
+	if (!tcm)
 		return 0;
-	}
 
-	tcm->char_dev_ref_count--;
-
+	/* Use the same extif_mutex -> mutex order as SEND_MESSAGE. */
+	mutex_lock(&tcm->mutex);
+	syna_set_signal_pid(tcm, 0);
+	WRITE_ONCE(tcm->char_dev_ref_count, 0);
 	tcm->is_attn_redirecting = false;
 	syna_pal_mem_set(tcm->report_to_queue, 0, REPORT_TYPES);
 #ifdef ENABLE_EXTERNAL_FRAME_PROCESS
-	if(tcm->hbp_enabled) {
-		retval = syna_dev_disable_hbp_mode(tcm);
-		if (retval < 0) {
-			LOGE("Fail to disable hbp mode\n");
-		}
-	}
+	if (tcm->hbp_enabled && syna_dev_disable_hbp_mode(tcm) < 0)
+		LOGE("Fail to disable hbp mode\n");
 	syna_cdev_clean_queue(tcm);
 #endif
-	syna_pal_mutex_unlock(&tcm->extif_mutex);
-	mutex_unlock(&tcm->mutex);
-
 	g_sysfs_io_polling_interval = 0;
-
-	g_sysfs_extra_bytes_read = 0;
-
-	LOGE("cdev close, char_dev_ref_count:%d\n", tcm->char_dev_ref_count);
+	WRITE_ONCE(g_sysfs_extra_bytes_read, 0);
+	mutex_unlock(&tcm->mutex);
+	syna_cdev_end(tcm);
 	return 0;
 }
 
@@ -3199,8 +3011,6 @@ static const struct file_operations device_fops = {
  */
 void syna_cdev_redirect_attn(struct syna_tcm *tcm)
 {
-	if (tcm->proc_pid)
-		return;
 }
 #ifdef ENABLE_EXTERNAL_FRAME_PROCESS
 /**
@@ -3293,156 +3103,191 @@ static char *syna_cdev_devnode(struct device *dev, umode_t *mode)
 
 	return kasprintf(GFP_KERNEL, "%s", dev_name(dev));
 }
-/**
- * syna_cdev_create_sysfs()
- *
- * Create a device node and register it with sysfs.
- *
- * @param
- *    [ in] tcm: the driver handle
- *    [ in] pdev: an instance of platform device
- *
- * @return
- *    on success, 0; otherwise, negative value on error.
- */
-int syna_cdev_create_sysfs(struct syna_tcm *tcm,
-		struct platform_device *pdev)
+
+/* Prepare all shared state before enabling interrupts or firmware work. */
+int syna_cdev_prepare(struct syna_tcm *tcm)
 {
 	int retval = 0;
-	struct class *device_class = NULL;
-	struct device *device = NULL;
-	static int cdev_major_num;
 
-	tcm->device_class = NULL;
-	tcm->device = NULL;
-
-	tcm->is_attn_redirecting = false;
+	if (!tcm)
+		return -EINVAL;
+	mutex_lock(&syna_cdev_admin);
+	if (syna_cdev_owner) {
+		retval = -EBUSY;
+		goto out;
+	}
 
 	syna_pal_mutex_alloc(&tcm->extif_mutex);
+	syna_tcm_buf_init(&g_cdev_cbuf);
 #ifdef ENABLE_EXTERNAL_FRAME_PROCESS
 	syna_pal_mutex_alloc(&g_fifo_queue_mutex);
+	INIT_LIST_HEAD(&tcm->frame_fifo_queue);
+	init_waitqueue_head(&tcm->wait_frame);
+	WRITE_ONCE(tcm->fifo_remaining_frame, 0);
 #endif
-	syna_tcm_buf_init(&g_cdev_cbuf);
+	tcm->is_attn_redirecting = false;
+	tcm->char_dev_ref_count = 0;
+	tcm->waiting_frame = 0;
+	tcm->use_short_frame_waiting = 0;
+	tcm->sysfs_dir = NULL;
+	tcm->device_class = NULL;
+	tcm->device = NULL;
+	tcm->char_dev_num = 0;
+	syna_pal_mem_set(tcm->report_to_queue, 0, REPORT_TYPES);
+	g_sysfs_io_polling_interval = 0;
+	WRITE_ONCE(g_sysfs_extra_bytes_read, 0);
+	down_write(&syna_cdev_users);
+	syna_cdev_owner = tcm;
+	WRITE_ONCE(syna_cdev_stopping, false);
+	up_write(&syna_cdev_users);
+out:
+	mutex_unlock(&syna_cdev_admin);
+	return retval;
+}
 
-	if (cdev_major_num) {
-		tcm->char_dev_num = MKDEV(cdev_major_num, 0);
-		retval = register_chrdev_region(tcm->char_dev_num, 1,
-				PLATFORM_DRIVER_NAME);
-		if (retval < 0) {
-			LOGE("Fail to register char device\n");
-			goto err_register_chrdev_region;
-		}
-	} else {
-		retval = alloc_chrdev_region(&tcm->char_dev_num, 0, 1,
-				PLATFORM_DRIVER_NAME);
-		if (retval < 0) {
-			LOGE("Fail to allocate char device\n");
-			goto err_alloc_chrdev_region;
-		}
+int syna_cdev_create_sysfs(struct syna_tcm *tcm, struct platform_device *pdev)
+{
+	struct class *device_class;
+	struct device *device;
+	struct cdev *node;
+	int retval;
 
-		cdev_major_num = MAJOR(tcm->char_dev_num);
+	if (!tcm || !pdev)
+		return -EINVAL;
+	mutex_lock(&syna_cdev_admin);
+	if (syna_cdev_owner != tcm || READ_ONCE(syna_cdev_stopping) ||
+	    READ_ONCE(tcm->driver_current_state) == IS_REMOVE) {
+		retval = -ENODEV;
+		goto out;
+	}
+	if (syna_cdev_node) {
+		retval = -EBUSY;
+		goto out;
 	}
 
-	cdev_init(&tcm->char_dev, &device_fops);
-	tcm->char_dev.owner = THIS_MODULE;
-
-	retval = cdev_add(&tcm->char_dev, tcm->char_dev_num, 1);
-	if (retval < 0) {
-		LOGE("Fail to add cdev_add\n");
-		goto err_add_chardev;
-	}
+	retval = alloc_chrdev_region(&tcm->char_dev_num, 0, 1, PLATFORM_DRIVER_NAME);
+	if (retval < 0)
+		goto out;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
 	device_class = class_create(THIS_MODULE, PLATFORM_DRIVER_NAME);
 #else
 	device_class = class_create(PLATFORM_DRIVER_NAME);
 #endif
 	if (IS_ERR(device_class)) {
-		LOGE("Fail to create device class\n");
 		retval = PTR_ERR(device_class);
-		goto err_create_class;
+		goto unregister;
 	}
-
 	device_class->devnode = syna_cdev_devnode;
 
-	device = device_create(device_class, NULL,
-			tcm->char_dev_num, NULL,
-			CHAR_DEVICE_NAME"%d", MINOR(tcm->char_dev_num));
-	if (IS_ERR(tcm->device)) {
-		LOGE("Fail to create character device\n");
-		retval = -ENOENT;
-		goto err_create_device;
+	node = cdev_alloc();
+	if (!node) {
+		retval = -ENOMEM;
+		goto destroy_class;
 	}
-
-	tcm->device_class = device_class;
-
-	tcm->device = device;
-
-	tcm->char_dev_ref_count = 0;
-	tcm->proc_pid = 0;
-
-	g_sysfs_extra_bytes_read = 0;
-
-#ifdef ENABLE_EXTERNAL_FRAME_PROCESS
-	INIT_LIST_HEAD(&tcm->frame_fifo_queue);
-	init_waitqueue_head(&tcm->wait_frame);
-#endif
-	syna_pal_mem_set(tcm->report_to_queue, 0, REPORT_TYPES);
+	node->ops = &device_fops;
+	node->owner = THIS_MODULE;
 
 	retval = syna_sysfs_create_dir(tcm, pdev);
-	if (retval < 0) {
-		LOGE("Fail to create sysfs dir\n");
-		retval = -ENOTDIR;
-		goto err_create_dir;
+	if (retval)
+		goto put_node;
+
+	/* Defer opens racing the device uevent until publication completes. */
+	down_write(&syna_cdev_users);
+	retval = cdev_add(node, tcm->char_dev_num, 1);
+	if (retval) {
+		up_write(&syna_cdev_users);
+		goto remove_dir;
 	}
+	device = device_create(device_class, NULL, tcm->char_dev_num, NULL,
+			       CHAR_DEVICE_NAME "%d", MINOR(tcm->char_dev_num));
+	if (IS_ERR(device)) {
+		retval = PTR_ERR(device);
+		up_write(&syna_cdev_users);
+		cdev_del(node);
+		syna_sysfs_remove_dir(tcm);
+		goto destroy_class;
+	}
+	tcm->device_class = device_class;
+	tcm->device = device;
+	syna_cdev_node = node;
+	up_write(&syna_cdev_users);
+	goto out;
 
-	g_sysfs_has_remove = 0;
-	return 0;
-
-err_create_dir:
-	device_destroy(device_class, tcm->char_dev_num);
-err_create_device:
+remove_dir:
+	syna_sysfs_remove_dir(tcm);
+put_node:
+	kobject_put(&node->kobj);
+destroy_class:
 	class_destroy(device_class);
-err_create_class:
-	cdev_del(&tcm->char_dev);
-err_add_chardev:
+unregister:
 	unregister_chrdev_region(tcm->char_dev_num, 1);
-err_alloc_chrdev_region:
-err_register_chrdev_region:
+	tcm->char_dev_num = 0;
+out:
+	mutex_unlock(&syna_cdev_admin);
 	return retval;
 }
-/**
- * syna_cdev_remove_sysfs()
- *
- * Remove the allocate cdev device node and release the resource
- *
- * @param
- *    [ in] tcm: the driver handle
- *
- * @return
- *    none.
- */
-void syna_cdev_remove_sysfs(struct syna_tcm *tcm)
+
+/* Wake blocked readers before waiting for them to release the read lock. */
+static void syna_cdev_stop_locked(struct syna_tcm *tcm)
 {
-	if (!tcm) {
-		LOGE("Invalid tcm driver handle\n");
+	struct cdev *node;
+
+	if (READ_ONCE(syna_cdev_stopping))
 		return;
-	}
 
-	syna_sysfs_remove_dir(tcm);
+	WRITE_ONCE(syna_cdev_stopping, true);
+#ifdef ENABLE_EXTERNAL_FRAME_PROCESS
+	wake_up_interruptible_all(&tcm->wait_frame);
+#endif
+	down_write(&syna_cdev_users);
+	node = syna_cdev_node;
+	syna_cdev_node = NULL;
+	up_write(&syna_cdev_users);
 
-	syna_pal_mem_set(tcm->report_to_queue, 0, REPORT_TYPES);
-
-	tcm->char_dev_ref_count = 0;
-	tcm->proc_pid = 0;
-
-	if (tcm->device) {
+	if (node) {
+		cdev_del(node);
 		device_destroy(tcm->device_class, tcm->char_dev_num);
 		class_destroy(tcm->device_class);
-		cdev_del(&tcm->char_dev);
 		unregister_chrdev_region(tcm->char_dev_num, 1);
+		tcm->device = NULL;
+		tcm->device_class = NULL;
+		tcm->char_dev_num = 0;
+		syna_sysfs_remove_dir(tcm);
 	}
-
-	g_sysfs_has_remove = 1;
+	WRITE_ONCE(tcm->char_dev_ref_count, 0);
+	syna_set_signal_pid(tcm, 0);
 }
 
+void syna_cdev_stop(struct syna_tcm *tcm)
+{
+	mutex_lock(&syna_cdev_admin);
+	if (tcm && tcm == syna_cdev_owner)
+		syna_cdev_stop_locked(tcm);
+	mutex_unlock(&syna_cdev_admin);
+}
 
+/* Call after quiescing IRQs, notifiers, deferred work and other producers. */
+void syna_cdev_remove_sysfs(struct syna_tcm *tcm)
+{
+	mutex_lock(&syna_cdev_admin);
+	if (!tcm || tcm != syna_cdev_owner)
+		goto out;
+
+	syna_cdev_stop_locked(tcm);
+	down_write(&syna_cdev_users);
+	syna_cdev_owner = NULL;
+	up_write(&syna_cdev_users);
+
+	syna_pal_mem_set(tcm->report_to_queue, 0, REPORT_TYPES);
+#ifdef ENABLE_EXTERNAL_FRAME_PROCESS
+	syna_cdev_clean_queue(tcm);
+	syna_pal_mutex_free(&g_fifo_queue_mutex);
+#endif
+	syna_tcm_buf_release(&g_cdev_cbuf);
+	g_cdev_cbuf.buf = NULL;
+	syna_pal_mem_free(tcm->userspace_app_info);
+	tcm->userspace_app_info = NULL;
+	syna_pal_mutex_free(&tcm->extif_mutex);
+out:
+	mutex_unlock(&syna_cdev_admin);
+}

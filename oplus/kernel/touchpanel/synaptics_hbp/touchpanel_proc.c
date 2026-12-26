@@ -211,7 +211,7 @@ static ssize_t proc_fw_update_write(struct file *file,
 		return count;
 	}
 
-	if (IS_REMOVE == tcm->driver_current_state) {
+	if (READ_ONCE(tcm->driver_current_state) == IS_REMOVE) {
 		LOGE("%s:driver is removed!!\n", __func__);
 		return count;
 	}
