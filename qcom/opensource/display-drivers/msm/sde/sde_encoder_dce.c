@@ -249,7 +249,7 @@ static void _dce_dsc_pipe_cfg(struct sde_hw_dsc *hw_dsc,
 	if (mode_3d && disable_merge_3d && hw_pp->ops.reset_3d_mode) {
 		SDE_DEBUG("disabling 3d mux \n");
 		hw_pp->ops.reset_3d_mode(hw_pp);
-	} else if (mode_3d && disable_merge_3d && hw_pp->ops.setup_3d_mode) {
+	} else if (mode_3d && !disable_merge_3d && hw_pp->ops.setup_3d_mode) {
 		SDE_DEBUG("enabling 3d mux \n");
 		hw_pp->ops.setup_3d_mode(hw_pp, mode_3d);
 	}
@@ -268,23 +268,22 @@ static void _dce_vdc_pipe_cfg(struct sde_hw_vdc *hw_vdc,
 		bool disable_merge_3d, bool enable,
 		bool is_video_mode)
 {
+	if (!enable) {
+		if (hw_vdc && hw_vdc->ops.vdc_disable)
+			hw_vdc->ops.vdc_disable(hw_vdc);
+
+		if (hw_vdc && hw_vdc->ops.bind_pingpong_blk)
+			hw_vdc->ops.bind_pingpong_blk(hw_vdc, false,
+					PINGPONG_MAX);
+
+		if (mode_3d && hw_pp && hw_pp->ops.reset_3d_mode)
+			hw_pp->ops.reset_3d_mode(hw_pp);
+		return;
+	}
 
 	if (!vdc || !hw_vdc || !hw_pp) {
 		SDE_ERROR("invalid params %d %d %d\n", !vdc, !hw_vdc,
 				!hw_pp);
-		return;
-	}
-
-	if (!enable) {
-		if (hw_vdc->ops.vdc_disable)
-			hw_vdc->ops.vdc_disable(hw_vdc);
-
-		if (hw_vdc->ops.bind_pingpong_blk)
-			hw_vdc->ops.bind_pingpong_blk(hw_vdc, false,
-					PINGPONG_MAX);
-
-		if (mode_3d && hw_pp->ops.reset_3d_mode)
-			hw_pp->ops.reset_3d_mode(hw_pp);
 		return;
 	}
 
@@ -320,7 +319,8 @@ static int _dce_dsc_setup_single(struct sde_encoder_virt *sde_enc,
 		struct msm_display_dsc_info *dsc,
 		unsigned long affected_displays, int index,
 		const struct sde_rect *roi, int dsc_common_mode,
-		bool merge_3d, bool disable_merge_3d, bool mode_3d,
+		bool merge_3d, bool disable_merge_3d,
+		enum sde_3d_blend_mode mode_3d,
 		bool dsc_4hsmerge, bool half_panel_partial_update,
 		int ich_res)
 {
