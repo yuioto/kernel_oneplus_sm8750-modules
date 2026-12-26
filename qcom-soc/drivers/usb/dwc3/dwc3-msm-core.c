@@ -345,6 +345,8 @@ struct dwc3_hw_ep {
 };
 
 struct dwc3_msm_req_complete {
+	struct dwc3_ep *dep;
+	bool ebc;
 	struct list_head list_item;
 	struct usb_request *req;
 	void (*orig_complete)(struct usb_ep *ep,
@@ -1483,48 +1485,34 @@ static void dwc3_msm_req_complete_func(struct usb_ep *ep,
 	struct dwc3_ep *dep = to_dwc3_ep(ep);
 	struct dwc3 *dwc = dep->dwc;
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
-	struct dwc3_msm_req_complete *req_complete = NULL;
+	struct dwc3_msm_req_complete *entry;
+	unsigned long flags;
 
-	/* Find original request complete function and remove it from list */
-	list_for_each_entry(req_complete, &mdwc->req_complete_list, list_item) {
-		if (req_complete->req == request)
-			break;
+	/* ACK gives requests back outside the controller lock. */
+	spin_lock_irqsave(&dwc->lock, flags);
+	list_for_each_entry(entry, &mdwc->req_complete_list, list_item) {
+		if (entry->req == request && entry->dep == dep)
+			goto found;
 	}
-	if (!req_complete || req_complete->req != request) {
-		dev_err(dep->dwc->dev, "%s: could not find the request\n",
-					__func__);
-		return;
+	spin_unlock_irqrestore(&dwc->lock, flags);
+	dev_err(dwc->dev, "could not find the completed offload request\n");
+	return;
+
+found:
+	list_del(&entry->list_item);
+	/* An offloaded endpoint owns one request, including any link TRB. */
+	dep->trb_dequeue = dep->trb_enqueue;
+	if (!entry->ebc) {
+		dbm_ep_unconfig(mdwc, dep->number);
+		if (!dbm_get_num_of_eps_configured(mdwc))
+			dbm_event_buffer_config(mdwc, 0, 0, 0);
 	}
-	list_del(&req_complete->list_item);
+	request->complete = entry->orig_complete;
+	spin_unlock_irqrestore(&dwc->lock, flags);
 
-	/*
-	 * Release another one TRB to the pool since DBM queue took 2 TRBs
-	 * (normal and link), and the dwc3/gadget.c :: dwc3_gadget_giveback
-	 * released only one.
-	 */
-	dep->trb_dequeue++;
-
-	/* Unconfigure dbm ep */
-	dbm_ep_unconfig(mdwc, dep->number);
-
-	/*
-	 * If this is the last endpoint we unconfigured, than reset also
-	 * the event buffers; unless unconfiguring the ep due to lpm,
-	 * in which case the event buffer only gets reset during the
-	 * block reset.
-	 */
-	if (dbm_get_num_of_eps_configured(mdwc) == 0)
-		dbm_event_buffer_config(mdwc, 0, 0, 0);
-
-	/*
-	 * Call original complete function, notice that dwc->lock is already
-	 * taken by the caller of this function (dwc3_gadget_giveback()).
-	 */
-	request->complete = req_complete->orig_complete;
+	kfree(entry);
 	if (request->complete)
 		request->complete(ep, request);
-
-	kfree(req_complete);
 }
 
 /**
@@ -1579,10 +1567,8 @@ static int __dwc3_msm_ebc_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req
 	u32 cmd, param1;
 	int ret = 0;
 
-	req->status = DWC3_REQUEST_STATUS_STARTED;
-	req->num_trbs++;
+	req->num_trbs = 1;
 	dep->trb_enqueue++;
-	list_add_tail(&req->list, &dep->started_list);
 	if (dep->direction)
 		param1 = 0x0;
 	else
@@ -1600,7 +1586,6 @@ static int __dwc3_msm_ebc_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req
 			"%s: failed to send STARTTRANSFER command\n",
 			__func__);
 
-		list_del(&req->list);
 		return ret;
 	}
 
@@ -1626,16 +1611,6 @@ static int __dwc3_msm_dbm_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req
 	u32 cmd;
 	int ret = 0, size;
 
-	/* We push the request to the dep->started_list list to indicate that
-	 * this request is issued with start transfer. The request will be out
-	 * from this list in 2 cases. The first is that the transfer will be
-	 * completed (not if the transfer is endless using a circular TRBs with
-	 * link TRB). The second case is an option to do stop stransfer, this
-	 * can be initiated by the function driver when calling dequeue.
-	 */
-	req->status = DWC3_REQUEST_STATUS_STARTED;
-	list_add_tail(&req->list, &dep->started_list);
-
 	size = dwc3_msm_read_reg(mdwc->base, DWC3_GEVNTSIZ(0));
 	dbm_event_buffer_config(mdwc,
 		dwc3_msm_read_reg(mdwc->base, DWC3_GEVNTADRLO(0)),
@@ -1649,7 +1624,7 @@ static int __dwc3_msm_dbm_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req
 	memset(trb, 0, sizeof(*trb));
 
 	req->trb = trb;
-	req->num_trbs++;
+	req->num_trbs = 1;
 	trb->bph = DBM_TRB_BIT | DBM_TRB_DMA | DBM_TRB_EP_NUM(dep->number);
 	trb->size = DWC3_TRB_SIZE_LENGTH(req->request.length);
 	trb->ctrl = DWC3_TRBCTL_NORMAL | DWC3_TRB_CTRL_HWO |
@@ -1683,7 +1658,6 @@ static int __dwc3_msm_dbm_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req
 			"%s: failed to send STARTTRANSFER command\n",
 			__func__);
 
-		list_del(&req->list);
 		return ret;
 	}
 
@@ -1718,108 +1692,82 @@ static int __dwc3_msm_dbm_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req
 static int dwc3_msm_ep_queue(struct usb_ep *ep,
 			     struct usb_request *request, gfp_t gfp_flags)
 {
-	struct dwc3_request *req = to_dwc3_request(request);
 	struct dwc3_ep *dep = to_dwc3_ep(ep);
 	struct dwc3 *dwc = dep->dwc;
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
-	struct dwc3_msm_req_complete *req_complete;
+	struct dwc3_msm_req_complete *entry, *pending;
+	struct dwc3_request *req;
 	unsigned long flags;
-	int ret = 0;
+	unsigned int index;
+	bool ebc;
+	int ret;
 
-	/*
-	 * We must obtain the lock of the dwc3 core driver,
-	 * including disabling interrupts, so we will be sure
-	 * that we are the only ones that configure the HW device
-	 * core and ensure that we queuing the request will finish
-	 * as soon as possible so we will release back the lock.
-	 */
+	if (!request || dep->number < 2 || dep->number >= ARRAY_SIZE(mdwc->hw_eps))
+		return -EINVAL;
+	req = to_dwc3_request(request);
+	if (req->dep != dep)
+		return -EINVAL;
+
+	entry = kzalloc(sizeof(*entry), gfp_flags);
+	if (!entry)
+		return -ENOMEM;
+
 	spin_lock_irqsave(&dwc->lock, flags);
-	if (!dep->endpoint.desc) {
-		dev_err(mdwc->dev,
-			"%s: trying to queue request %pK to disabled ep %s\n",
-			__func__, request, ep->name);
-		spin_unlock_irqrestore(&dwc->lock, flags);
-		return -EPERM;
+	ret = -ESHUTDOWN;
+	if (!dep->endpoint.desc || !mdwc->original_ep_ops[dep->number])
+		goto out;
+
+	ret = -EINVAL;
+	ebc = mdwc->hw_eps[dep->number].mode == USB_EP_EBC;
+	if (!ebc && (mdwc->hw_eps[dep->number].mode != USB_EP_BAM ||
+		     !dep->trb_pool || request->length < 0x2000))
+		goto out;
+
+	ret = -EBUSY;
+	if (req->status < DWC3_REQUEST_STATUS_COMPLETED ||
+	    dep->trb_dequeue != dep->trb_enqueue ||
+	    !list_empty(&dep->pending_list) || !list_empty(&dep->started_list))
+		goto out;
+	list_for_each_entry(pending, &mdwc->req_complete_list, list_item) {
+		if (pending->dep == dep)
+			goto out;
 	}
 
-	if (!mdwc->original_ep_ops[dep->number]) {
-		dev_err(mdwc->dev,
-			"ep [%s,%d] was unconfigured as msm endpoint\n",
-			ep->name, dep->number);
-		spin_unlock_irqrestore(&dwc->lock, flags);
-		return -EINVAL;
-	}
-
-	if (!request) {
-		dev_err(mdwc->dev, "%s: request is NULL\n", __func__);
-		spin_unlock_irqrestore(&dwc->lock, flags);
-		return -EINVAL;
-	}
-
-	/* HW restriction regarding TRB size (8KB) */
-	if (mdwc->hw_eps[dep->number].mode == USB_EP_BAM && req->request.length < 0x2000) {
-		dev_err(mdwc->dev, "%s: Min TRB size is 8KB\n", __func__);
-		spin_unlock_irqrestore(&dwc->lock, flags);
-		return -EINVAL;
-	}
-
-	if (dep->number == 0 || dep->number == 1) {
-		dev_err(mdwc->dev,
-			"%s: trying to queue dbm request %pK to ep %s\n",
-			__func__, request, ep->name);
-		spin_unlock_irqrestore(&dwc->lock, flags);
-		return -EPERM;
-	}
-
-	if (dep->trb_dequeue != dep->trb_enqueue
-					|| !list_empty(&dep->pending_list)
-					|| !list_empty(&dep->started_list)) {
-		dev_err(mdwc->dev,
-			"%s: trying to queue dbm request %pK tp ep %s\n",
-			__func__, request, ep->name);
-		spin_unlock_irqrestore(&dwc->lock, flags);
-		return -EPERM;
-	}
+	index = dep->trb_enqueue;
 	dep->trb_dequeue = 0;
 	dep->trb_enqueue = 0;
-
-	/*
-	 * Override req->complete function, but before doing that,
-	 * store it's original pointer in the req_complete_list.
-	 */
-	req_complete = kzalloc(sizeof(*req_complete), gfp_flags);
-
-	if (!req_complete) {
-		spin_unlock_irqrestore(&dwc->lock, flags);
-		return -ENOMEM;
-	}
-
-	req_complete->req = request;
-	req_complete->orig_complete = request->complete;
-	list_add_tail(&req_complete->list_item, &mdwc->req_complete_list);
-	request->complete = dwc3_msm_req_complete_func;
-
-	dev_vdbg(dwc->dev, "%s: queuing request %pK to ep %s length %d\n",
-			__func__, request, ep->name, request->length);
-
-	if (mdwc->hw_eps[dep->number].mode == USB_EP_EBC)
+	/* dwc3_gadget_giveback() drops this vote for non-control endpoints. */
+	pm_runtime_get(dwc->dev);
+	if (ebc)
 		ret = __dwc3_msm_ebc_ep_queue(dep, req);
 	else
 		ret = __dwc3_msm_dbm_ep_queue(dep, req);
 	if (ret < 0) {
-		dev_err(mdwc->dev,
-			"error %d after queuing %s req\n", ret,
-			mdwc->hw_eps[dep->number].mode == USB_EP_EBC ? "ebc" : "dbm");
-		goto err;
+		pm_runtime_put(dwc->dev);
+		dep->trb_dequeue = index;
+		dep->trb_enqueue = index;
+		req->num_trbs = 0;
+		req->trb = NULL;
+		req->trb_dma = 0;
+		goto out;
 	}
 
+	request->actual = 0;
+	request->status = -EINPROGRESS;
+	req->status = DWC3_REQUEST_STATUS_STARTED;
+	list_add_tail(&req->list, &dep->started_list);
+	entry->req = request;
+	entry->dep = dep;
+	entry->ebc = ebc;
+	entry->orig_complete = request->complete;
+	list_add_tail(&entry->list_item, &mdwc->req_complete_list);
+	request->complete = dwc3_msm_req_complete_func;
 	spin_unlock_irqrestore(&dwc->lock, flags);
-
 	return 0;
 
-err:
+out:
 	spin_unlock_irqrestore(&dwc->lock, flags);
-	kfree(req_complete);
+	kfree(entry);
 	return ret;
 }
 
