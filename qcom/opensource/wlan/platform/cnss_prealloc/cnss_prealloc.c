@@ -96,7 +96,12 @@ struct cnss_pool {
 	struct cnss_alloc_info *alloc_info;
 	int table_capacity;
 	struct cnss_pool_stats stats;
+	struct kobject *kobj;
+};
+
+struct cnss_pool_kobj {
 	struct kobject kobj;
+	struct cnss_pool *pool;
 };
 
 #ifdef CONFIG_WCNSS_SKB_PRE_ALLOC
@@ -283,14 +288,15 @@ static struct cnss_skb_pool cnss_skb_pools_qcn7605[] = {
 
 struct cnss_pool *cnss_pools;
 unsigned int cnss_prealloc_pool_size = ARRAY_SIZE(cnss_pools_default);
-spinlock_t pool_table_lock;
+static DEFINE_SPINLOCK(pool_table_lock);
+static DEFINE_MUTEX(cnss_pool_lock);
 bool mempool_initialization_done;
 bool cnss_force_prealloc_pool;
 
 #ifdef CONFIG_WCNSS_SKB_PRE_ALLOC
 struct cnss_skb_pool *cnss_skb_pool;
 unsigned int cnss_prealloc_skb_pool_size;
-spinlock_t skb_alloc_lock;
+static DEFINE_SPINLOCK(skb_alloc_lock);
 bool skb_initialization_done;
 #endif
 
@@ -300,7 +306,7 @@ static struct kobject *cnss_prealloc_kobj;
 static ssize_t enable_stats_show(struct kobject *kobj,
 				 struct kobj_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "%d\n", cnss_prealloc_sysfs_stats);
+	return sysfs_emit(buf, "%d\n", READ_ONCE(cnss_prealloc_sysfs_stats));
 }
 
 static ssize_t enable_stats_store(struct kobject *kobj,
@@ -310,6 +316,7 @@ static ssize_t enable_stats_store(struct kobject *kobj,
 	bool val;
 	int ret;
 
+	guard(mutex)(&cnss_pool_lock);
 	if (mempool_initialization_done) {
 		pr_err("cnss_prealloc: Cannot change stats enablement after pool init\n");
 		return -EPERM;
@@ -324,7 +331,7 @@ static ssize_t enable_stats_store(struct kobject *kobj,
 		return -EPERM;
 	}
 
-	cnss_prealloc_sysfs_stats = val;
+	WRITE_ONCE(cnss_prealloc_sysfs_stats, val);
 	return count;
 }
 
@@ -335,8 +342,8 @@ static struct kobj_attribute enable_stats_attribute = __ATTR_RW(enable_stats);
 static ssize_t _name##_show(struct kobject *kobj, struct kobj_attribute *attr, \
 			 char *buf) \
 { \
-	struct cnss_pool *pool = container_of(kobj, struct cnss_pool, kobj); \
-	return sysfs_emit(buf, "%zu\n", pool->stats._name); \
+	struct cnss_pool *pool = container_of(kobj, struct cnss_pool_kobj, kobj)->pool; \
+	return sysfs_emit(buf, "%zu\n", READ_ONCE(pool->stats._name)); \
 } \
 static struct kobj_attribute _name##_attribute = __ATTR_RO(_name);
 
@@ -364,7 +371,7 @@ static struct attribute_group cnss_pool_attr_group = {
 static ssize_t active_allocations_show(struct kobject *kobj,
 				       struct kobj_attribute *attr, char *buf)
 {
-	struct cnss_pool *pool = container_of(kobj, struct cnss_pool, kobj);
+	struct cnss_pool *pool = container_of(kobj, struct cnss_pool_kobj, kobj)->pool;
 	ssize_t count = 0;
 	unsigned long irq_flags;
 	int i, len;
@@ -435,15 +442,21 @@ static struct attribute_group cnss_pool_debug_attr_group = {
 	.attrs = cnss_pool_debug_attrs,
 };
 
+static const struct attribute_group *cnss_pool_groups[] = {
+	&cnss_pool_attr_group,
+	&cnss_pool_debug_attr_group,
+	NULL,
+};
+
 static void cnss_pool_kobj_release(struct kobject *kobj)
 {
-	struct cnss_pool *pool = container_of(kobj, struct cnss_pool, kobj);
-	pr_debug("cnss_prealloc: kobject %s released\n", pool->name);
+	kfree(container_of(kobj, struct cnss_pool_kobj, kobj));
 }
 
-static struct kobj_type cnss_pool_kobj_type = {
+static const struct kobj_type cnss_pool_kobj_type = {
 	.release = cnss_pool_kobj_release,
 	.sysfs_ops = &kobj_sysfs_ops,
+	.default_groups = cnss_pool_groups,
 };
 
 static int cnss_prealloc_sysfs_init(void)
@@ -460,6 +473,7 @@ static int cnss_prealloc_sysfs_init(void)
 	if (ret) {
 		pr_err("cnss_prealloc: failed to create enable_stats file\n");
 		kobject_put(cnss_prealloc_kobj);
+		cnss_prealloc_kobj = NULL;
 		return ret;
 	}
 
@@ -471,52 +485,39 @@ static void cnss_prealloc_sysfs_exit(void)
 	if (cnss_prealloc_kobj) {
 		sysfs_remove_file(cnss_prealloc_kobj, &enable_stats_attribute.attr);
 		kobject_put(cnss_prealloc_kobj);
+		cnss_prealloc_kobj = NULL;
 	}
 }
 
 static int cnss_pool_sysfs_init(struct cnss_pool *pool)
 {
+	struct cnss_pool_kobj *entry;
 	int ret;
 
 	if (!cnss_prealloc_kobj)
 		return -ENODEV;
 
-	memset(&pool->stats, 0, sizeof(struct cnss_pool_stats));
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry)
+		return -ENOMEM;
 
-	ret = kobject_init_and_add(&pool->kobj, &cnss_pool_kobj_type,
+	entry->pool = pool;
+	ret = kobject_init_and_add(&entry->kobj, &cnss_pool_kobj_type,
 				   cnss_prealloc_kobj, "%s", pool->name);
 	if (ret) {
-		pr_err("cnss_prealloc: failed to create kobject for %s\n",
-		       pool->name);
-		kobject_put(&pool->kobj);
+		pr_err("cnss_prealloc: failed to create stats for %s: %d\n",
+		       pool->name, ret);
+		kobject_put(&entry->kobj);
 		return ret;
 	}
 
-	ret = sysfs_create_group(&pool->kobj, &cnss_pool_attr_group);
-	if (ret) {
-		pr_err("cnss_prealloc: failed to create attribute group for %s\n",
-		       pool->name);
-		kobject_del(&pool->kobj);
-		kobject_put(&pool->kobj);
-		return ret;
-	}
-
-	ret = sysfs_create_group(&pool->kobj, &cnss_pool_debug_attr_group);
-	if (ret) {
-		pr_err("cnss_prealloc: failed to create debug attribute group for %s\n",
-		       pool->name);
-		sysfs_remove_group(&pool->kobj, &cnss_pool_attr_group);
-		kobject_del(&pool->kobj);
-		kobject_put(&pool->kobj);
-		return ret;
-	}
-
+	pool->kobj = &entry->kobj;
 	return 0;
 }
 
 static void cnss_pool_sysfs_exit(struct cnss_pool *pool)
 {
-	if (!cnss_prealloc_kobj)
+	if (!pool->kobj)
 		return;
 
 	pr_info("cnss_prealloc: Final stats for %s: alloc_count=%zu, free_count=%zu, current_bytes=%zu, peak_bytes=%zu, larger_pool_allocs=%zu, wasted_bytes=%zu\n",
@@ -527,10 +528,9 @@ static void cnss_pool_sysfs_exit(struct cnss_pool *pool)
 		pool->stats.larger_pool_alloc_count,
 		pool->stats.wasted_bytes_larger_pool);
 
-	sysfs_remove_group(&pool->kobj, &cnss_pool_debug_attr_group);
-	sysfs_remove_group(&pool->kobj, &cnss_pool_attr_group);
-	kobject_del(&pool->kobj);
-	kobject_put(&pool->kobj);
+	kobject_del(pool->kobj);
+	kobject_put(pool->kobj);
+	pool->kobj = NULL;
 }
 
 static inline void cnss_pool_update_stats(struct cnss_pool *pool,
@@ -573,8 +573,7 @@ static inline size_t cnss_pool_alloc_threshold(void)
 static inline void cnss_stack_track_init(struct cnss_pool *cnss_pool)
 {
 	pr_info("Initializing stack track info\n");
-	cnss_pool->alloc_info = kzalloc(cnss_pool->min *
-						sizeof(struct cnss_alloc_info),
+	cnss_pool->alloc_info = kcalloc(cnss_pool->min, sizeof(*cnss_pool->alloc_info),
 					GFP_KERNEL);
 	if (!cnss_pool->alloc_info)
 		pr_err("cnss_prealloc: failed to create alloc_info for %s\n",
@@ -636,32 +635,31 @@ static int cnss_pool_init(void)
 			continue;
 		}
 
-		cnss_pools[i].table_capacity = cnss_pools[i].min;
-		cnss_pools[i].pool_ptrs = kzalloc(cnss_pools[i].min * sizeof(void *),
+		cnss_pools[i].pool_ptrs = kcalloc(cnss_pools[i].min, sizeof(void *),
 						  GFP_KERNEL);
-
 		if (!cnss_pools[i].pool_ptrs) {
-			pr_err("cnss_prealloc: failed to create mempool %s of min size %d * %zu\n",
-			       cnss_pools[i].name, cnss_pools[i].min,
-			       cnss_pools[i].size);
-			kfree(cnss_pools[i].pool_ptrs);
-			cnss_pools[i].pool_ptrs = NULL;
-			WARN_ON(1);
+			pr_err("cnss_prealloc: no tracking table for %s\n",
+			       cnss_pools[i].name);
+			mempool_destroy(cnss_pools[i].mp);
+			kmem_cache_destroy(cnss_pools[i].cache);
+			cnss_pools[i].mp = NULL;
+			cnss_pools[i].cache = NULL;
+			continue;
 		}
 
-		/* Initialize sysfs for this pool if debug leak tracking is enabled */
-		if (cnss_prealloc_sysfs_stats)
+		cnss_pools[i].table_capacity = cnss_pools[i].min;
+		cnss_stack_track_init(&cnss_pools[i]);
+		if (cnss_prealloc_sysfs_stats) {
+			memset(&cnss_pools[i].stats, 0, sizeof(cnss_pools[i].stats));
 			cnss_pool_sysfs_init(&cnss_pools[i]);
+		}
 
 		pr_info("cnss_prealloc: created mempool %s of min size %d * %zu\n",
 			cnss_pools[i].name, cnss_pools[i].min,
 			cnss_pools[i].size);
-
-		cnss_stack_track_init(&cnss_pools[i]);
 	}
 
-	mempool_initialization_done = true;
-	spin_lock_init(&pool_table_lock);
+	smp_store_release(&mempool_initialization_done, true);
 
 	return 0;
 }
@@ -677,10 +675,13 @@ static void cnss_pool_deinit(void)
 {
 	int i;
 
-	if (!cnss_pools)
+	if (!cnss_pools || !mempool_initialization_done)
 		return;
 
+	WRITE_ONCE(mempool_initialization_done, false);
 	for (i = 0; i < cnss_prealloc_pool_size; i++) {
+		if (!cnss_pools[i].mp)
+			continue;
 		pr_info("cnss_prealloc: destroy mempool %s\n",
 			cnss_pools[i].name);
 		if (cnss_prealloc_sysfs_stats)
@@ -691,11 +692,9 @@ static void cnss_pool_deinit(void)
 		cnss_pools[i].cache = NULL;
 		kfree(cnss_pools[i].pool_ptrs);
 		cnss_pools[i].pool_ptrs = NULL;
-
+		cnss_pools[i].table_capacity = 0;
 		cnss_stack_track_deinit(&cnss_pools[i]);
 	}
-
-	mempool_initialization_done = false;
 }
 
 #ifdef CONFIG_WCNSS_SKB_PRE_ALLOC
@@ -746,14 +745,15 @@ static void cnss_skb_pool_init(void)
 			cnss_skb_pool[i].size);
 	}
 
-	skb_initialization_done = true;
-	spin_lock_init(&skb_alloc_lock);
+	smp_store_release(&skb_initialization_done, true);
 }
 
 static void cnss_skb_pool_deinit(void)
 {
 	int i, j;
 
+	scoped_guard(spinlock_irqsave, &skb_alloc_lock)
+		skb_initialization_done = false;
 	for (i = 0; i < cnss_prealloc_skb_pool_size; i++) {
 		if (cnss_skb_pool[i].ptr) {
 			for (j = 0; j < cnss_skb_pool[i].min; j++) {
@@ -769,12 +769,15 @@ static void cnss_skb_pool_deinit(void)
 		kfree(cnss_skb_pool[i].occupied);
 		cnss_skb_pool[i].occupied = NULL;
 	}
-	skb_initialization_done = false;
 }
 #endif /* CONFIG_WCNSS_SKB_PRE_ALLOC */
 
 static void cnss_assign_prealloc_pool(unsigned long device_id)
 {
+#ifdef CONFIG_WCNSS_SKB_PRE_ALLOC
+	cnss_skb_pool = NULL;
+	cnss_prealloc_skb_pool_size = 0;
+#endif
 	cnss_force_prealloc_pool = false;
 
 	switch (device_id) {
@@ -843,6 +846,10 @@ static void cnss_assign_prealloc_pool(unsigned long device_id)
 
 void cnss_initialize_prealloc_pool(unsigned long device_id)
 {
+	guard(mutex)(&cnss_pool_lock);
+	if (mempool_initialization_done)
+		return;
+
 	cnss_assign_prealloc_pool(device_id);
 	cnss_pool_init();
 #ifdef CONFIG_WCNSS_SKB_PRE_ALLOC
@@ -853,6 +860,7 @@ EXPORT_SYMBOL(cnss_initialize_prealloc_pool);
 
 void cnss_deinitialize_prealloc_pool(void)
 {
+	guard(mutex)(&cnss_pool_lock);
 	cnss_pool_deinit();
 #ifdef CONFIG_WCNSS_SKB_PRE_ALLOC
 	cnss_skb_pool_deinit();
@@ -1112,7 +1120,7 @@ void *wcnss_prealloc_get(size_t size)
 	gfp_t mask = GFP_KERNEL;
 	int i;
 
-	if (!cnss_pools || !mempool_initialization_done ||
+	if (!smp_load_acquire(&mempool_initialization_done) || !cnss_pools ||
 	    size <= cnss_pool_alloc_threshold())
 		return NULL;
 
@@ -1173,7 +1181,7 @@ int wcnss_prealloc_put(void *mem)
 	int ret;
 	unsigned long irq_flags;
 
-	if (!mem || !cnss_pools || !mempool_initialization_done)
+	if (!mem || !smp_load_acquire(&mempool_initialization_done) || !cnss_pools)
 		return 0;
 
 	for (i = 0; i < cnss_prealloc_pool_size; i++) {
@@ -1240,7 +1248,7 @@ int wcnss_prealloc_put(void *mem)
 	int ret;
 	unsigned long irq_flags;
 
-	if (!mem || !cnss_pools || !mempool_initialization_done)
+	if (!mem || !smp_load_acquire(&mempool_initialization_done) || !cnss_pools)
 		return 0;
 
 	i = cnss_pool_get_index(mem);
@@ -1281,10 +1289,11 @@ struct sk_buff *wcnss_skb_prealloc_get(unsigned int size)
 	int i, j;
 	unsigned long flags;
 
-	if (!cnss_skb_pool || !skb_initialization_done)
-		return NULL;
-
 	spin_lock_irqsave(&skb_alloc_lock, flags);
+	if (!smp_load_acquire(&skb_initialization_done) || !cnss_skb_pool) {
+		spin_unlock_irqrestore(&skb_alloc_lock, flags);
+		return NULL;
+	}
 	for (i = 0; i < cnss_prealloc_skb_pool_size; i++) {
 		if (!cnss_skb_pool[i].ptr || !cnss_skb_pool[i].occupied)
 			continue;
@@ -1314,10 +1323,11 @@ int wcnss_skb_prealloc_put(struct sk_buff *skb)
 	int i, j;
 	unsigned long flags;
 
-	if (!skb || !cnss_skb_pool || !skb_initialization_done)
-		return 0;
-
 	spin_lock_irqsave(&skb_alloc_lock, flags);
+	if (!skb || !smp_load_acquire(&skb_initialization_done) || !cnss_skb_pool) {
+		spin_unlock_irqrestore(&skb_alloc_lock, flags);
+		return 0;
+	}
 	for (i = 0; i < cnss_prealloc_skb_pool_size; i++) {
 		if (!cnss_skb_pool[i].ptr || !cnss_skb_pool[i].occupied)
 			continue;
@@ -1356,12 +1366,11 @@ static bool cnss_prealloc_is_valid_dt_node_found(void)
 	struct device_node *dn = NULL;
 
 	for_each_node_with_property(dn, "qcom,wlan") {
-		if (of_device_is_available(dn))
-			break;
+		if (of_device_is_available(dn)) {
+			of_node_put(dn);
+			return true;
+		}
 	}
-
-	if (dn)
-		return true;
 
 	return false;
 }
