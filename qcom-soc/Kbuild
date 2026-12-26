@@ -573,6 +573,9 @@ qti_cpufreq_cdev-y := drivers/thermal/qcom/qti_cpufreq_cdev.o
 obj-m += qti_devfreq_cdev.o
 qti_devfreq_cdev-y := drivers/thermal/qcom/qti_devfreq_cdev.o
 
+obj-m += qti_userspace_cdev.o
+qti_userspace_cdev-y := drivers/thermal/qcom/qti_userspace_cdev.o
+
 # GPU devfreq governors
 obj-m += governor_msm_adreno_tz.o
 governor_msm_adreno_tz-y := drivers/devfreq/governor_msm_adreno_tz.o
