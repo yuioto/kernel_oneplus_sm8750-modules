@@ -783,8 +783,10 @@ void bt_configure_wakeup_gpios(int on)
 				 bt_gpio_dev_wake);
 		}
 
-		if (gpio_is_valid(bt_host_wake_gpio)) {
+		if (gpio_is_valid(bt_host_wake_gpio) && !pwr_data->irq_requested) {
 			pwr_data->irq = gpio_to_irq(bt_host_wake_gpio);
+			if (pwr_data->irq < 0)
+				return;
 			pr_debug("%s: BT-ON bt-host_wake-gpio(%d) IRQ(%d)\n",
 				__func__, bt_host_wake_gpio, pwr_data->irq);
 			rc = request_irq(pwr_data->irq,
@@ -795,13 +797,16 @@ void bt_configure_wakeup_gpios(int on)
 			if (rc)
 				pr_err("%s: unable to request IRQ %d (%d)\n",
 				__func__, bt_host_wake_gpio, rc);
+			else
+				pwr_data->irq_requested = true;
 		}
 	} else {
-		if (gpio_is_valid(bt_host_wake_gpio)) {
+		if (pwr_data->irq_requested) {
 			pr_debug("%s: BT-OFF bt-hostwake-gpio(%d) IRQ(%d) value(%d)\n",
 				 __func__, bt_host_wake_gpio, pwr_data->irq,
 				 gpio_get_value(bt_host_wake_gpio));
 			free_irq(pwr_data->irq, pwr_data);
+			pwr_data->irq_requested = false;
 		}
 
 		if (gpio_is_valid(bt_gpio_dev_wake))
@@ -882,6 +887,9 @@ static int bt_configure_gpios(int on)
 	int bt_resetb_gpio = pwr_data->bt_gpio_resetb;
 	int assert_dbg_gpio = 0;
 
+	if (!!on == pwr_data->reset_held)
+		return 0;
+
 	if (on) {
 		rc = gpio_request(bt_reset_gpio, "bt_sys_rst_n");
 		/* Fall back to gpiod when Linux 7.3 gpiolib-shared claims shared BT/WLAN reset GPIO.
@@ -906,13 +914,15 @@ static int bt_configure_gpios(int on)
 					__func__, bt_reset_gpio, rc);
 			return rc;
 		}
-		if (bt_resetb_gpio  >=  0) {
+		pwr_data->reset_held = true;
+		if (bt_resetb_gpio >= 0) {
 			rc = gpio_request(bt_resetb_gpio, "bt_resetb_gpio_n");
 			if (rc) {
 				pr_err("%s: unable to request gpio %d (%d)\n",
 						__func__, bt_resetb_gpio, rc);
 				return rc;
 			}
+			pwr_data->resetb_held = true;
 		}
 
 		pr_info("BTON:Turn Bt OFF asserting BT_EN to low\n");
@@ -959,6 +969,7 @@ static int bt_configure_gpios(int on)
 			pr_info("BTON: WLAN ON Asserting BT_EN to high\n");
 			rc = bt_gpio_dir_out(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio, 1);
 			if (rc) {
+				btpower_set_xo_clk_gpio_state(false);
 				pr_err("%s: Unable to set direction\n", __func__);
 				return rc;
 			}
@@ -981,7 +992,9 @@ static int bt_configure_gpios(int on)
 					bt_gpio_get_val(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio);
 				if (bt_resetb_gpio  >=  0) {
 					pr_err("BTON:Turn resetb High\n");
-					bt_pull_resetb(bt_resetb_gpio, RESETB_GPIO_HIGH);
+					rc = bt_pull_resetb(bt_resetb_gpio, RESETB_GPIO_HIGH);
+					if (rc)
+						return rc;
 				}
 			}
 			pr_info("BTON: WLAN OFF waiting for 100ms delay\n");
@@ -989,10 +1002,16 @@ static int bt_configure_gpios(int on)
 			msleep(100);
 			pr_info("BTON: WLAN OFF Asserting BT_EN to high\n");
 			btpower_set_xo_clk_gpio_state(true);
-			if (bt_resetb_gpio  >=  0)
-				bt_resetb_operation(bt_resetb_gpio);
+			if (bt_resetb_gpio >= 0) {
+				rc = bt_resetb_operation(bt_resetb_gpio);
+				if (rc) {
+					btpower_set_xo_clk_gpio_state(false);
+					return rc;
+				}
+			}
 			rc = bt_gpio_dir_out(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio, 1);
 			if (rc) {
+				btpower_set_xo_clk_gpio_state(false);
 				pr_err("%s: Unable to set direction\n", __func__);
 				return rc;
 			}
@@ -1010,6 +1029,7 @@ static int bt_configure_gpios(int on)
 			pr_info("Asserting BT_EN to high\n");
 			rc = bt_gpio_dir_out(pwr_data->bt_sys_rst_gpiod, bt_reset_gpio, 1);
 			if (rc) {
+				btpower_set_xo_clk_gpio_state(false);
 				pr_err("%s: Unable to set direction\n", __func__);
 				return rc;
 			}
@@ -1038,7 +1058,8 @@ static int bt_configure_gpios(int on)
 			if  (rc)  {
 				pr_err("unable to request Debug Gpio\n");
 			}  else  {
-				rc = gpio_direction_output(bt_debug_gpio,  1);
+				pwr_data->debug_held = true;
+				rc = gpio_direction_output(bt_debug_gpio, 1);
 				if (rc)
 					pr_err("%s:Prob Set Debug-Gpio\n",
 						__func__);
@@ -1071,6 +1092,32 @@ static int bt_configure_gpios(int on)
 	pr_info("%s: bt_gpio= %d on: %d\n", __func__, bt_reset_gpio, on);
 
 	return rc;
+}
+
+static void bt_release_power_gpios(void)
+{
+#ifdef CONFIG_MSM_BT_OOBS
+	if (pwr_data->irq_requested)
+		bt_configure_wakeup_gpios(false);
+#endif
+	if (pwr_data->debug_held) {
+		gpio_free(pwr_data->bt_gpio_debug);
+		pwr_data->debug_held = false;
+	}
+	if (pwr_data->resetb_held) {
+		gpio_free(pwr_data->bt_gpio_resetb);
+		pwr_data->resetb_held = false;
+	}
+	if (!pwr_data->reset_held)
+		return;
+
+	if (pwr_data->bt_sys_rst_gpiod) {
+		gpiod_put(pwr_data->bt_sys_rst_gpiod);
+		pwr_data->bt_sys_rst_gpiod = NULL;
+	} else {
+		gpio_free(pwr_data->bt_gpio_sys_rst);
+	}
+	pwr_data->reset_held = false;
 }
 
 static int handle_pwr_disable_req(int core, int reg_num, int retenion_state, int fmd_state)
@@ -1166,18 +1213,9 @@ static int bt_regulators_pwr(int pwr_state)
 		}
 gpio_fail:
 		if (!get_fmd_mode()) {
-			if (pwr_data->bt_sys_rst_gpiod) {
-				gpiod_put(pwr_data->bt_sys_rst_gpiod);
-				pwr_data->bt_sys_rst_gpiod = NULL;
-			} else if (pwr_data->bt_gpio_sys_rst > 0) {
-				gpio_free(pwr_data->bt_gpio_sys_rst);
-			}
-			if (pwr_data->bt_gpio_debug  >  0)
-				gpio_free(pwr_data->bt_gpio_debug);
-			if (pwr_data->bt_chip_clk)
+			bt_release_power_gpios();
+			if (pwr_data->bt_chip_clk && pwr_data->bt_chip_clk->is_enabled)
 				bt_clk_disable(pwr_data->bt_chip_clk);
-			if (pwr_data->bt_gpio_resetb  >  0)
-				gpio_free(pwr_data->bt_gpio_resetb);
 		}
 regulator_fail:
 		rc = handle_pwr_disable_req(BT_CORE,
@@ -1342,16 +1380,8 @@ static int platform_regulators_pwr(int pwr_state)
 			}
 		}
 gpio_failed:
-		if (!get_fmd_mode()) {
-			if (pwr_data->bt_sys_rst_gpiod) {
-				gpiod_put(pwr_data->bt_sys_rst_gpiod);
-				pwr_data->bt_sys_rst_gpiod = NULL;
-			} else if (pwr_data->bt_gpio_sys_rst > 0) {
-				gpio_free(pwr_data->bt_gpio_sys_rst);
-			}
-			if (pwr_data->bt_gpio_debug  >  0)
-				gpio_free(pwr_data->bt_gpio_debug);
-		}
+		if (!get_fmd_mode())
+			bt_release_power_gpios();
 regulator_failed:
 		rc = handle_pwr_disable_req(PLATFORM_CORE,
 			platform_num_vregs,
@@ -1962,6 +1992,9 @@ static void bt_power_remove(struct platform_device *pdev)
 	guard(rwsem_write)(&btpower_devices);
 	btpower_rfkill_remove(pdev);
 	destroy_workqueue(pwr_data->workq);
+	bt_release_power_gpios();
+	if (pwr_data->bt_chip_clk && pwr_data->bt_chip_clk->is_enabled)
+		bt_clk_disable(pwr_data->bt_chip_clk);
 	btpower_set_client(pwr_data, BLUETOOTH, NULL);
 	btpower_set_client(pwr_data, UWB, NULL);
 	qmp_put(pwr_data->qmp);

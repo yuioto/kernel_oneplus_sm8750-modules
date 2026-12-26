@@ -629,6 +629,9 @@ struct btpower_state_machine {
  */
 struct platform_pwr_data {
 	struct platform_device *pdev;
+	bool reset_held;
+	bool resetb_held;
+	bool debug_held;
 	struct gpio_desc *bt_sys_rst_gpiod;    /* Shared-GPIO handle for BT reset */
 	struct gpio_desc *wl_sys_rst_gpiod;    /* Shared-GPIO handle for WLAN reset */
 	struct gpio_desc *bt_sw_ctrl_gpiod;    /* Shared-GPIO handle for SW_CTRL */
@@ -642,6 +645,7 @@ struct platform_pwr_data {
 #ifdef CONFIG_MSM_BT_OOBS
 	int bt_gpio_dev_wake;                  /* Bluetooth bt_wake */
 	int bt_gpio_host_wake;                 /* Bluetooth bt_host_wake */
+	bool irq_requested;
 	int irq;                               /* Bluetooth host_wake IRQ */
 #endif
 	int sw_cntrl_gpio;
