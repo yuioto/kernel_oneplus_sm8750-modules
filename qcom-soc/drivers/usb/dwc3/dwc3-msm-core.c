@@ -559,6 +559,9 @@ struct dwc3_msm {
 	struct workqueue_struct *dwc3_wq;
 	struct workqueue_struct *sm_usb_wq;
 	struct work_struct	sm_work;
+	struct delayed_work	core_retry;
+	unsigned int		core_retries;
+	bool			removing;
 	unsigned long		inputs;
 	enum dwc3_drd_state	drd_state;
 	enum usb_dr_mode	dr_mode;
@@ -6038,7 +6041,9 @@ static void dwc3_msm_unregister_child_pm(void *data)
 static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
 {
 	struct device_node *node = mdwc->dev->of_node, *dwc3_node;
-	struct dwc3	*dwc;
+	struct platform_device *child;
+	struct dwc3 *dwc;
+	bool ss;
 	int ret = 0;
 	u32 val;
 
@@ -6050,14 +6055,15 @@ static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
 	ret = usb_phy_init(mdwc->hs_phy);
 	if (ret) {
 		dev_err(mdwc->dev, "failed to init HS PHY\n");
-		goto err;
+		return ret;
 	}
 
-	if (dwc3_msm_get_max_speed(mdwc) >= USB_SPEED_SUPER) {
+	ss = dwc3_msm_get_max_speed(mdwc) >= USB_SPEED_SUPER;
+	if (ss) {
 		ret = usb_phy_init(mdwc->ss_phy);
 		if (ret) {
 			dev_err(mdwc->dev, "failed to init SS PHY\n");
-			goto err;
+			goto shutdown_hs;
 		}
 	}
 
@@ -6066,7 +6072,7 @@ static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
 	if (!dwc3_node) {
 		dev_err(mdwc->dev, "failed to find dwc3 child\n");
 		ret = -ENODEV;
-		goto err;
+		goto shutdown_ss;
 	}
 
 	ret = of_platform_populate(node, NULL, NULL, mdwc->dev);
@@ -6074,24 +6080,24 @@ static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
 		dev_err(mdwc->dev,
 				"failed to add create dwc3 core\n");
 		of_node_put(dwc3_node);
-		goto err;
+		goto depopulate;
 	}
 
-	mdwc->dwc3 = of_find_device_by_node(dwc3_node);
+	child = of_find_device_by_node(dwc3_node);
 	of_node_put(dwc3_node);
-	if (!mdwc->dwc3) {
+	if (!child) {
 		dev_err(mdwc->dev, "failed to get dwc3 platform device\n");
 		ret = -ENODEV;
 		goto depopulate;
 	}
 
-	dwc = platform_get_drvdata(mdwc->dwc3);
+	dwc = platform_get_drvdata(child);
 	if (!dwc) {
 		dev_err(mdwc->dev, "Failed to get dwc3 device\n");
-		mdwc->dwc3 = NULL;
-		ret = -ENODEV;
-		goto depopulate;
+		ret = -EPROBE_DEFER;
+		goto put_child;
 	}
+	mdwc->dwc3 = child;
 
 	if (mdwc->override_usb_speed &&
 		mdwc->override_usb_speed <= dwc3_msm_get_max_speed(mdwc)) {
@@ -6112,10 +6118,13 @@ static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
 	}
 
 	mdwc->dwc3_drd_sw = usb_role_switch_find_by_fwnode(dev_fwnode(dwc->dev));
-	if (IS_ERR(mdwc->dwc3_drd_sw)) {
+	if (IS_ERR(mdwc->dwc3_drd_sw) ||
+	    (!mdwc->dwc3_drd_sw && dwc->dr_mode == USB_DR_MODE_OTG)) {
 		dev_err(mdwc->dev, "failed to find dwc3 drd role switch\n");
-		ret = PTR_ERR(mdwc->dwc3_drd_sw);
-		goto depopulate;
+		ret = mdwc->dwc3_drd_sw ? PTR_ERR(mdwc->dwc3_drd_sw) : -EPROBE_DEFER;
+		mdwc->dwc3_drd_sw = NULL;
+		mdwc->dwc3 = NULL;
+		goto put_child;
 	}
 
 	val = dwc3_msm_read_reg(mdwc->base, DWC3_GSNPSID);
@@ -6129,11 +6138,35 @@ static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
 
 	return 0;
 
+put_child:
+	platform_device_put(child);
 depopulate:
 	of_platform_depopulate(mdwc->dev);
-
-err:
+shutdown_ss:
+	if (ss)
+		usb_phy_shutdown(mdwc->ss_phy);
+shutdown_hs:
+	usb_phy_shutdown(mdwc->hs_phy);
 	return ret;
+}
+
+static void dwc3_msm_core_retry(struct work_struct *work)
+{
+	struct dwc3_msm *mdwc = container_of(to_delayed_work(work),
+					    struct dwc3_msm, core_retry);
+
+	if (!READ_ONCE(mdwc->removing) && !mdwc->dwc3)
+		queue_work(mdwc->sm_usb_wq, &mdwc->sm_work);
+}
+
+static void dwc3_msm_retry_later(struct dwc3_msm *mdwc)
+{
+	unsigned int delay;
+
+	if (READ_ONCE(mdwc->removing) || mdwc->core_retries >= 8)
+		return;
+	delay = 50U << mdwc->core_retries++;
+	mod_delayed_work(mdwc->sm_usb_wq, &mdwc->core_retry, msecs_to_jiffies(delay));
 }
 
 static int dwc3_msm_get_repeater_ver(struct dwc3_msm *mdwc)
@@ -6568,6 +6601,7 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	INIT_WORK(&mdwc->resume_work, dwc3_resume_work);
 	INIT_WORK(&mdwc->restart_usb_work, dwc3_restart_usb_work);
 	INIT_WORK(&mdwc->sm_work, dwc3_otg_sm_work);
+	INIT_DELAYED_WORK(&mdwc->core_retry, dwc3_msm_core_retry);
 	INIT_DELAYED_WORK(&mdwc->perf_vote_work, msm_dwc3_perf_vote_work);
 
 	dwc3_msm_debug_init(mdwc);
@@ -6650,7 +6684,8 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 		}
 	}
 
-	if (dwc3_msm_check_extcon_prop(pdev))
+	ret = dwc3_msm_check_extcon_prop(pdev);
+	if (ret)
 		goto put_dwc3;
 
 	mdwc->dp_state = DP_NONE;
@@ -6658,6 +6693,9 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	return 0;
 
 put_dwc3:
+	WRITE_ONCE(mdwc->removing, true);
+	disable_work_sync(&mdwc->sm_work);
+	cancel_delayed_work_sync(&mdwc->core_retry);
 	usb_role_switch_unregister(mdwc->role_switch);
 	for (i = 0; i < ARRAY_SIZE(mdwc->icc_paths); i++)
 		icc_put(mdwc->icc_paths[i]);
@@ -6674,8 +6712,13 @@ put_pd:
 static void dwc3_msm_remove(struct platform_device *pdev)
 {
 	struct dwc3_msm	*mdwc = platform_get_drvdata(pdev);
-	struct dwc3 *dwc = platform_get_drvdata(mdwc->dwc3);
+	struct dwc3 *dwc;
 	int i, ret_pm;
+
+	WRITE_ONCE(mdwc->removing, true);
+	disable_work_sync(&mdwc->sm_work);
+	cancel_delayed_work_sync(&mdwc->core_retry);
+	dwc = mdwc->dwc3 ? platform_get_drvdata(mdwc->dwc3) : NULL;
 
 	if (diag_dload)
 		iounmap(diag_dload);
@@ -6714,12 +6757,17 @@ static void dwc3_msm_remove(struct platform_device *pdev)
 	}
 
 	msm_dwc3_perf_vote_enable(mdwc, false);
-	cancel_work_sync(&mdwc->sm_work);
 
 	dwc3_msm_clear_usbphy_flags(mdwc->hs_phy, PHY_HOST_MODE);
-	dwc3_msm_notify_event(dwc, DWC3_GSI_EVT_BUF_FREE, 0);
-	platform_device_put(mdwc->dwc3);
-	of_platform_depopulate(&pdev->dev);
+	if (dwc)
+		dwc3_msm_notify_event(dwc, DWC3_GSI_EVT_BUF_FREE, 0);
+	usb_role_switch_put(mdwc->dwc3_drd_sw);
+	mdwc->dwc3_drd_sw = NULL;
+	if (mdwc->dwc3) {
+		of_platform_depopulate(&pdev->dev);
+		platform_device_put(mdwc->dwc3);
+		mdwc->dwc3 = NULL;
+	}
 
 	usb_put_redriver(mdwc->redriver);
 
@@ -7447,6 +7495,8 @@ static void dwc3_otg_sm_work(struct work_struct *w)
 	int ret = 0;
 	const char *state;
 
+	if (READ_ONCE(mdwc->removing))
+		return;
 	if (mdwc->dwc3)
 		dwc = platform_get_drvdata(mdwc->dwc3);
 
@@ -7474,6 +7524,7 @@ static void dwc3_otg_sm_work(struct work_struct *w)
 			dev_err(mdwc->dev, "%s: pm_runtime_resume_and_get failed\n", __func__);
 			pm_runtime_set_suspended(mdwc->dev);
 			pm_runtime_disable(mdwc->dev);
+			dwc3_msm_retry_later(mdwc);
 			break;
 		}
 		ret = dwc3_msm_core_init(mdwc);
@@ -7481,10 +7532,12 @@ static void dwc3_otg_sm_work(struct work_struct *w)
 			dbg_event(0xFF, "core_init failed", ret);
 			pm_runtime_put_sync_suspend(mdwc->dev);
 			pm_runtime_disable(mdwc->dev);
-			work = true;
+			dwc3_msm_retry_later(mdwc);
 			break;
 		}
 
+		cancel_delayed_work(&mdwc->core_retry);
+		mdwc->core_retries = 0;
 		mdwc->drd_state = DRD_STATE_IDLE;
 
 		/* put controller and phy in suspend if no cable connected */
