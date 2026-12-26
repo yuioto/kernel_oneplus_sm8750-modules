@@ -7982,6 +7982,46 @@ void cnss_pci_collect_host_dump_info(struct cnss_pci_data *pci_priv)
 }
 #endif
 
+static int cnss_pci_prepare_dump_link(struct cnss_pci_data *pci_priv,
+				      bool *rtpm_resume_vote)
+{
+	struct cnss_plat_data *plat_priv = pci_priv->plat_priv;
+	unsigned long *quirks = &plat_priv->ctrl_params.quirks;
+	int ret;
+
+	mutex_lock(&pci_priv->bus_lock);
+	ret = cnss_pci_check_link_status(pci_priv);
+	if (ret != -EACCES)
+		goto out;
+
+	if (!plat_priv->rc_pm_control) {
+		ret = cnss_pci_resume_bus(pci_priv);
+		goto out;
+	}
+
+	if (test_and_set_bit(CNSS_INTERNAL_RESUME, quirks)) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	/* Synchronous runtime resume takes bus_lock in cnss_auto_resume(). */
+	mutex_unlock(&pci_priv->bus_lock);
+	ret = cnss_pci_pm_runtime_get_sync(pci_priv, RTPM_ID_CNSS);
+	clear_bit(CNSS_INTERNAL_RESUME, quirks);
+	if (ret < 0) {
+		cnss_pci_pm_runtime_put_noidle(pci_priv, RTPM_ID_CNSS);
+		return ret;
+	}
+
+	*rtpm_resume_vote = true;
+	mutex_lock(&pci_priv->bus_lock);
+	ret = cnss_pci_check_link_status(pci_priv);
+out:
+	mutex_unlock(&pci_priv->bus_lock);
+
+	return ret;
+}
+
 int cnss_pci_collect_dump_info(struct cnss_pci_data *pci_priv, bool in_panic)
 {
 	struct cnss_plat_data *plat_priv = pci_priv->plat_priv;
@@ -8015,34 +8055,9 @@ int cnss_pci_collect_dump_info(struct cnss_pci_data *pci_priv, bool in_panic)
 	}
 
 	if (!in_panic) {
-		mutex_lock(&pci_priv->bus_lock);
-		ret = cnss_pci_check_link_status(pci_priv);
-		if (ret) {
-			if (ret != -EACCES) {
-				mutex_unlock(&pci_priv->bus_lock);
-				goto out;
-			}
-			if (plat_priv->rc_pm_control) {
-				set_bit(CNSS_INTERNAL_RESUME,
-					&plat_priv->ctrl_params.quirks);
-				rtpm_resume_vote = true;
-				if (cnss_pci_pm_runtime_get_sync(pci_priv,
-								 RTPM_ID_CNSS) < 0) {
-					clear_bit(CNSS_INTERNAL_RESUME,
-						  &plat_priv->ctrl_params.quirks);
-					mutex_unlock(&pci_priv->bus_lock);
-					goto out;
-				}
-				clear_bit(CNSS_INTERNAL_RESUME,
-					  &plat_priv->ctrl_params.quirks);
-			} else {
-				if (cnss_pci_resume_bus(pci_priv)) {
-					mutex_unlock(&pci_priv->bus_lock);
-					goto out;
-				}
-			}
-		}
-		mutex_unlock(&pci_priv->bus_lock);
+		ret = cnss_pci_prepare_dump_link(pci_priv, &rtpm_resume_vote);
+		if (ret)
+			goto out;
 	} else {
 		if (cnss_pci_check_link_status(pci_priv))
 			goto out;
