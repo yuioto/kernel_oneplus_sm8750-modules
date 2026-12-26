@@ -25,7 +25,7 @@
 #include <linux/of_fdt.h>
 #include <linux/of_device.h>
 #include <linux/mutex.h>
-#include <linux/cpu.h>
+#include <linux/math64.h>
 #include <linux/spinlock.h>
 #include <trace/hooks/sched.h>
 #include <soc/qcom/dcvs.h>
@@ -231,7 +231,6 @@ struct memlat_dev_data {
 	struct workqueue_struct		*memlat_wq;
 	u32				sample_ms;
 	struct hrtimer			timer;
-	ktime_t				last_update_ts;
 	ktime_t				last_jiffy_ts;
 	struct memlat_group		*groups[MAX_MEMLAT_GRPS];
 	int				num_grps;
@@ -915,111 +914,90 @@ out:
 	return mem_khz;
 }
 
+static u64 memlat_delta(u64 value, u64 prev)
+{
+	return value >= prev ? value - prev : 0;
+}
+
+static u32 memlat_percent(u64 part, u64 total)
+{
+	if (!total)
+		return 0;
+	if (part >= total)
+		return 100;
+	return mult_frac(100, part, total);
+}
+
 static void calculate_sampling_stats(void)
 {
-	int i, grp, cpu, level = 0;
-	unsigned long flags;
-	struct cpu_stats *stats;
-	struct cpu_ctrs *delta;
-	struct memlat_group *memlat_grp;
 	ktime_t now = ktime_get();
-	s64 delta_us, update_us;
-
-	update_us = ktime_us_delta(now, memlat_data->last_update_ts);
-	memlat_data->last_update_ts = now;
-
-	local_irq_save(flags);
-	for_each_possible_cpu(cpu) {
-		stats = per_cpu(sampling_stats, cpu);
-		if (level == 0)
-			spin_lock(&stats->ctrs_lock);
-		else
-			spin_lock_nested(&stats->ctrs_lock, level);
-		level++;
-	}
+	int cpu;
 
 	for_each_possible_cpu(cpu) {
-		stats = per_cpu(sampling_stats, cpu);
-		delta = &stats->delta;
-		/* use update_us and now to synchronize idle cpus */
-		if (stats->idle_sample) {
-			delta_us = update_us;
-			stats->last_sample_ts = now;
-		} else {
-			delta_us = ktime_us_delta(stats->sample_ts,
-							stats->last_sample_ts);
-			stats->last_sample_ts = stats->sample_ts;
+		struct cpu_stats *stats = per_cpu(sampling_stats, cpu);
+		struct cpu_ctrs sample, *delta = &stats->delta;
+		ktime_t sample_ts, prev_ts;
+		unsigned long flags;
+		s64 delta_us;
+		u64 cycles;
+		int i, grp;
+
+		/* The worker owns prev and delta. Only the live sample needs locking. */
+		spin_lock_irqsave(&stats->ctrs_lock, flags);
+		sample = stats->curr;
+		prev_ts = stats->last_sample_ts;
+		sample_ts = stats->idle_sample ? now : stats->sample_ts;
+		if (sample_ts > prev_ts)
+			stats->last_sample_ts = sample_ts;
+		spin_unlock_irqrestore(&stats->ctrs_lock, flags);
+
+		delta_us = ktime_us_delta(sample_ts, prev_ts);
+		if (!prev_ts || delta_us <= 0) {
+			if (sample_ts > prev_ts)
+				stats->prev = sample;
+			memset(delta, 0, sizeof(*delta));
+			stats->freq_mhz = 0;
+			stats->fe_stall_pct = 0;
+			stats->be_stall_pct = 0;
+			memset(stats->ipm, 0, sizeof(stats->ipm));
+			memset(stats->wb_pct, 0, sizeof(stats->wb_pct));
+			continue;
 		}
-		for (i = 0; i < NUM_COMMON_EVS; i++) {
-			if (!memlat_data->common_ev_ids[i])
-				continue;
-			delta->common_ctrs[i] = stats->curr.common_ctrs[i] -
-						stats->prev.common_ctrs[i];
-		}
+
+		for (i = 0; i < NUM_COMMON_EVS; i++)
+			delta->common_ctrs[i] = memlat_delta(sample.common_ctrs[i],
+							     stats->prev.common_ctrs[i]);
+
+		cycles = delta->common_ctrs[CYC_IDX];
+		stats->freq_mhz = div64_u64(cycles, delta_us);
+		stats->fe_stall_pct = !memlat_data->common_ev_ids[FE_STALL_IDX] ? 100 :
+			memlat_percent(delta->common_ctrs[FE_STALL_IDX], cycles);
+		stats->be_stall_pct = !memlat_data->common_ev_ids[BE_STALL_IDX] ? 100 :
+			memlat_percent(delta->common_ctrs[BE_STALL_IDX], cycles);
 
 		for (grp = 0; grp < MAX_MEMLAT_GRPS; grp++) {
-			memlat_grp = memlat_data->groups[grp];
-			if (!memlat_grp)
+			struct memlat_group *group = memlat_data->groups[grp];
+			u64 *ctrs = delta->grp_ctrs[grp];
+			u64 ipm = delta->common_ctrs[INST_IDX];
+
+			if (!group)
 				continue;
-			for (i = 0; i < NUM_GRP_EVS; i++) {
-				if (!memlat_grp->grp_ev_ids[i])
-					continue;
-				delta->grp_ctrs[grp][i] =
-					    stats->curr.grp_ctrs[grp][i] -
-					    stats->prev.grp_ctrs[grp][i];
-			}
-		}
+			for (i = 0; i < NUM_GRP_EVS; i++)
+				ctrs[i] = memlat_delta(sample.grp_ctrs[grp][i],
+						       stats->prev.grp_ctrs[grp][i]);
 
-		stats->freq_mhz = delta->common_ctrs[CYC_IDX] / delta_us;
-		if (!memlat_data->common_ev_ids[FE_STALL_IDX])
-			stats->fe_stall_pct = 100;
-		else
-			stats->fe_stall_pct = mult_frac(100,
-					       delta->common_ctrs[FE_STALL_IDX],
-					       delta->common_ctrs[CYC_IDX]);
-		if (!memlat_data->common_ev_ids[BE_STALL_IDX])
-			stats->be_stall_pct = 100;
-		else
-			stats->be_stall_pct = mult_frac(100,
-					       delta->common_ctrs[BE_STALL_IDX],
-					       delta->common_ctrs[CYC_IDX]);
-		for (grp = 0; grp < MAX_MEMLAT_GRPS; grp++) {
-			memlat_grp = memlat_data->groups[grp];
-			if (!memlat_grp) {
-				stats->ipm[grp] = 0;
-				stats->wb_pct[grp] = 0;
-				continue;
-			}
-			stats->ipm[grp] = delta->common_ctrs[INST_IDX];
-			if (delta->grp_ctrs[grp][MISS_IDX])
-				stats->ipm[grp] /=
-					delta->grp_ctrs[grp][MISS_IDX];
-
-			if (!memlat_grp->grp_ev_ids[WB_IDX]
-					|| !memlat_grp->grp_ev_ids[ACC_IDX])
-				stats->wb_pct[grp] = 0;
-			else
-				stats->wb_pct[grp] = mult_frac(100,
-						delta->grp_ctrs[grp][WB_IDX],
-						delta->grp_ctrs[grp][ACC_IDX]);
-
-			/* one meas event per memlat_group with group name */
-			trace_memlat_dev_meas(dev_name(memlat_grp->dev), cpu,
-					delta->common_ctrs[INST_IDX],
-					delta->grp_ctrs[grp][MISS_IDX],
+			if (ctrs[MISS_IDX])
+				ipm = div64_u64(ipm, ctrs[MISS_IDX]);
+			stats->ipm[grp] = min_t(u64, ipm, U32_MAX);
+			stats->wb_pct[grp] = memlat_percent(ctrs[WB_IDX], ctrs[ACC_IDX]);
+			trace_memlat_dev_meas(dev_name(group->dev), cpu,
+					delta->common_ctrs[INST_IDX], ctrs[MISS_IDX],
 					stats->freq_mhz, stats->be_stall_pct,
 					stats->wb_pct[grp], stats->ipm[grp],
 					stats->fe_stall_pct);
-
 		}
-		memcpy(&stats->prev, &stats->curr, sizeof(stats->curr));
+		stats->prev = sample;
 	}
-
-	for_each_possible_cpu(cpu) {
-		stats = per_cpu(sampling_stats, cpu);
-		spin_unlock(&stats->ctrs_lock);
-	}
-	local_irq_restore(flags);
 }
 
 static inline void set_higher_freq(int *max_cpu, int cpu, u32 *max_cpufreq,
@@ -1165,6 +1143,8 @@ static void memlat_update_work(struct work_struct *work)
 	if (!memlat_data->sampling_enabled)
 		return;
 
+	calculate_sampling_stats();
+
 	/* aggregate mons to calculate max freq per memlat_group */
 	for (grp = 0; grp < MAX_MEMLAT_GRPS; grp++) {
 		memlat_grp = memlat_data->groups[grp];
@@ -1211,8 +1191,7 @@ static void memlat_update_work(struct work_struct *work)
 static enum hrtimer_restart memlat_hrtimer_handler(struct hrtimer *timer)
 {
 	if (memlat_data->sampling_enabled)
-		calculate_sampling_stats();
-	queue_work(memlat_data->memlat_wq, &memlat_data->work);
+		queue_work(memlat_data->memlat_wq, &memlat_data->work);
 
 	return HRTIMER_NORESTART;
 }
@@ -1310,14 +1289,14 @@ static void memlat_sched_tick_cb(void *unused, struct rq *rq)
 	delta_ns = now - stats->last_sample_ts + HALF_TICK_NS;
 	if (delta_ns < ms_to_ktime(memlat_data->sample_ms))
 		goto out;
-	stats->sample_ts = now;
-	stats->idle_sample = false;
 	stats->raw_ctrs.num_evs = 0;
 	ret = qcom_pmu_read_all_local(&stats->raw_ctrs);
 	if (ret < 0 || stats->raw_ctrs.num_evs == 0) {
-		pr_err("error reading pmu counters on cpu%d: %d\n", cpu, ret);
+		pr_err_ratelimited("error reading pmu counters on cpu%d: %d\n", cpu, ret);
 		goto out;
 	}
+	stats->sample_ts = now;
+	stats->idle_sample = false;
 	process_raw_ctrs(stats);
 
 out:
