@@ -206,7 +206,7 @@ struct qcom_adsp {
 
 	bool dma_phys_below_32b;
 	bool subsys_recovery_disabled;
-	bool region_assigned;
+	bool region_assigned[MAX_ASSIGN_COUNT];
 
 	struct qcom_rproc_glink glink_subdev;
 	struct qcom_rproc_subdev smd_subdev;
@@ -817,6 +817,9 @@ static int adsp_assign_memory_region(struct qcom_adsp *adsp)
 		return 0;
 
 	for (offset = 0; offset < adsp->region_assign_count; ++offset) {
+		if (adsp->region_assigned[offset])
+			continue;
+
 		node = of_parse_phandle(adsp->dev->of_node, "memory-region",
 					adsp->region_assign_idx + offset);
 		if (!node) {
@@ -825,6 +828,7 @@ static int adsp_assign_memory_region(struct qcom_adsp *adsp)
 		}
 
 		ret = of_address_to_resource(node, 0, &r);
+		of_node_put(node);
 		if (ret)
 			return ret;
 
@@ -850,9 +854,10 @@ static int adsp_assign_memory_region(struct qcom_adsp *adsp)
 					  &adsp->region_assign_owners[offset],
 					  perm, perm_size);
 		if (ret < 0) {
-			dev_err(adsp->dev, "assign memory %d failed\n", offset);
+			dev_err(adsp->dev, "assign memory %d failed: %d\n", offset, ret);
 			return ret;
 		}
+		adsp->region_assigned[offset] = true;
 	}
 
 	return 0;
@@ -866,7 +871,10 @@ static void adsp_unassign_memory_region(struct qcom_adsp *adsp)
 	if (!adsp->region_assign_idx || adsp->region_assign_shared)
 		return;
 
-	for (offset = 0; offset < adsp->region_assign_count; ++offset) {
+	for (offset = adsp->region_assign_count - 1; offset >= 0; --offset) {
+		if (!adsp->region_assigned[offset])
+			continue;
+
 		perm.vmid = QCOM_SCM_VMID_HLOS;
 		perm.perm = QCOM_SCM_PERM_RW;
 
@@ -874,8 +882,11 @@ static void adsp_unassign_memory_region(struct qcom_adsp *adsp)
 					  adsp->region_assign_size[offset],
 					  &adsp->region_assign_owners[offset],
 					  &perm, 1);
-		if (ret < 0)
-			dev_err(adsp->dev, "unassign memory failed\n");
+		if (ret < 0) {
+			dev_err(adsp->dev, "unassign memory %d failed: %d\n", offset, ret);
+			continue;
+		}
+		adsp->region_assigned[offset] = false;
 	}
 }
 
@@ -922,13 +933,9 @@ static int adsp_start(struct rproc *rproc)
 		goto exit_start;
 
 	prepared = true;
-	if (!adsp->region_assign_shared ||
-			(adsp->region_assign_shared && !adsp->region_assigned)) {
-		ret = adsp_assign_memory_region(adsp);
-		if (ret)
-			goto disable_irqs;
-	}
-	adsp->region_assigned = true;
+	ret = adsp_assign_memory_region(adsp);
+	if (ret)
+		goto unassign_memory;
 
 	ret = adsp_pds_enable(adsp, adsp->proxy_pds, adsp->proxy_pd_count);
 	if (ret < 0)
@@ -1053,9 +1060,7 @@ disable_xo_clk:
 disable_proxy_pds:
 	adsp_pds_disable(adsp, adsp->proxy_pds, adsp->proxy_pd_count);
 unassign_memory:
-	adsp->region_assigned = false;
 	adsp_unassign_memory_region(adsp);
-disable_irqs:
 	if (prepared)
 		qcom_q6v5_unprepare(&adsp->q6v5);
 exit_start:
