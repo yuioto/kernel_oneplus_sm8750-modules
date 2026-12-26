@@ -232,6 +232,7 @@ static int oplus_voocphy_slave_get_chg_enable(struct oplus_voocphy_manager *chip
 #define MAX_BOOST_TIME	    15000
 struct oplus_voocphy_qos {
 	struct pm_qos_request latency;
+	struct oplus_mms *batt_bal_topic;
 	struct mutex lock;
 	struct cpufreq_policy *policy[MAX_SUPPORT_CLUSTER];
 	struct freq_qos_request request[MAX_SUPPORT_CLUSTER];
@@ -782,11 +783,14 @@ static int oplus_voocphy_monitor_timer_stop(struct oplus_voocphy_manager *chip,
 
 static void oplus_voocphy_basetimer_monitor_start(struct oplus_voocphy_manager *chip)
 {
-	if (chip && !hrtimer_active(&chip->monitor_btimer)) {
-		chip->moniotr_kt = ktime_set(0,5000000);// 0s	5000000ns	= 5ms
+	if (!chip)
+		return;
+	mutex_lock(&chip->qos->lock);
+	if (!chip->qos->stopping && !hrtimer_active(&chip->monitor_btimer)) {
+		chip->moniotr_kt = ms_to_ktime(5);
 		hrtimer_start(&chip->monitor_btimer, chip->moniotr_kt, HRTIMER_MODE_REL);
-		voocphy_info("finihed\n");
 	}
+	mutex_unlock(&chip->qos->lock);
 }
 
 static void oplus_voocphy_basetimer_monitor_stop(struct oplus_voocphy_manager *chip)
@@ -5400,22 +5404,32 @@ static void oplus_voocphy_set_status_and_notify_ap(struct oplus_voocphy_manager 
 	oplus_voocphy_wake_notify_fastchg_work(chip);
 }
 
-static bool is_batt_bal_topic_available(void)
+static bool is_batt_bal_topic_available(struct oplus_voocphy_manager *chip)
 {
-	static struct oplus_mms *batt_bal_topic;
+	struct oplus_mms *topic;
 
-	if (!batt_bal_topic)
-		batt_bal_topic = oplus_mms_get_by_name("batt_bal");
-
-	return !!batt_bal_topic;
+	if (READ_ONCE(chip->qos->batt_bal_topic))
+		return true;
+	topic = oplus_mms_get_by_name("batt_bal");
+	if (!topic)
+		return false;
+	if (cmpxchg(&chip->qos->batt_bal_topic, NULL, topic))
+		oplus_mms_put(topic);
+	return true;
 }
 
-__maybe_unused static bool
-is_gauge_topic_available(struct oplus_voocphy_manager *chip)
+static bool is_gauge_topic_available(struct oplus_voocphy_manager *chip)
 {
-	if (!chip->gauge_topic)
-		chip->gauge_topic = oplus_mms_get_by_name("gauge");
-	return !!chip->gauge_topic;
+	struct oplus_mms *topic;
+
+	if (READ_ONCE(chip->gauge_topic))
+		return true;
+	topic = oplus_mms_get_by_name("gauge");
+	if (!topic)
+		return false;
+	if (cmpxchg(&chip->gauge_topic, NULL, topic))
+		oplus_mms_put(topic);
+	return true;
 }
 
 unsigned char oplus_voocphy_set_fastchg_current(struct oplus_voocphy_manager *chip)
@@ -5436,7 +5450,7 @@ unsigned char oplus_voocphy_set_fastchg_current(struct oplus_voocphy_manager *ch
 	chip->current_expect =
 		chip->current_expect > chip->current_batt_temp ? chip->current_batt_temp : chip->current_expect;
 	if ((chip->parallel_charge_project == PARALLEL_MOS_CTRL ||
-	     is_batt_bal_topic_available()) && chip->current_spec > 0) {
+	     is_batt_bal_topic_available(chip)) && chip->current_spec > 0) {
 		voocphy_info("batt_spec_curr[%d]", chip->current_spec);
 		chip->current_expect =
 			chip->current_expect > chip->current_spec ? chip->current_spec : chip->current_expect;
@@ -7687,6 +7701,40 @@ void update_highcap_mask(struct cpumask *cpu_highcap_mask)
 }
 #endif
 
+static void voocphy_clear_owner(void *data)
+{
+	struct oplus_voocphy_manager *chip = data;
+
+	if (g_voocphy_chip == chip)
+		g_voocphy_chip = NULL;
+	if (chip->gauge_topic)
+		oplus_mms_put(chip->gauge_topic);
+	if (chip->qos->batt_bal_topic)
+		oplus_mms_put(chip->qos->batt_bal_topic);
+}
+
+static void voocphy_stop(void *data)
+{
+	struct oplus_voocphy_manager *chip = data;
+
+	oplus_mms_cancel_waits(chip);
+	voocphy_stop_boost(chip);
+	hrtimer_cancel(&chip->monitor_btimer);
+	disable_delayed_work_sync(&chip->voocphy_service_work);
+	disable_delayed_work_sync(&chip->notify_fastchg_work);
+	disable_delayed_work_sync(&chip->monitor_work);
+	disable_delayed_work_sync(&chip->monitor_start_work);
+	disable_delayed_work_sync(&chip->check_chg_out_work);
+	disable_delayed_work_sync(&chip->voocphy_send_ongoing_notify);
+	disable_delayed_work_sync(&chip->recovery_system_work);
+	disable_delayed_work_sync(&chip->pcc_work);
+	disable_work_sync(&chip->first_ask_batvol_work);
+	disable_delayed_work_sync(&chip->clear_ic_abnormal_status_work);
+	disable_delayed_work_sync(&chip->voocphy_fcs_work);
+	disable_delayed_work_sync(&chip->set_fcs_icl_work);
+	oplus_mms_unsubscribe(chip->plc_subs);
+}
+
 static int oplus_voocphy_init(struct oplus_voocphy_manager *chip)
 {
 	if (NULL == chip) {
@@ -7715,8 +7763,6 @@ static int oplus_voocphy_init(struct oplus_voocphy_manager *chip)
 	INIT_DELAYED_WORK(&chip->voocphy_send_ongoing_notify, oplus_ap_voocphy_send_ongoing_notify);
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
 	INIT_DELAYED_WORK(&(chip->clear_boost_work), oplus_voocphy_clear_boost_work);
-	if (devm_add_action_or_reset(chip->dev, voocphy_stop_boost, chip))
-		return -ENOMEM;
 #endif
 	INIT_DELAYED_WORK(&(chip->recovery_system_work), oplus_voocphy_recovery_system_work);
 	INIT_DELAYED_WORK(&(chip->pcc_work), oplus_voocphy_pcc_work);
@@ -7727,6 +7773,8 @@ static int oplus_voocphy_init(struct oplus_voocphy_manager *chip)
 	if (chip->ops && chip->ops->hardware_init)
 		chip->ops->hardware_init(chip);
 	g_voocphy_chip = chip;
+	if (devm_add_action_or_reset(chip->dev, voocphy_clear_owner, chip))
+		return -ENOMEM;
 
 	oplus_voocphy_clear_dbg_info(chip);
 	oplus_voocphy_clear_cnt_info(chip);
@@ -8357,9 +8405,10 @@ static void oplus_voocphy_subscribe_plc_topic(struct oplus_mms *topic,
 static void oplus_voocphy_subscribe_gauge_topic(struct oplus_mms *topic,
                           void *prv_data)
 {
-    struct oplus_voocphy_manager *chip = prv_data;
-    chip->gauge_topic = topic;
-    oplus_gauge_get_fcl_support(chip->gauge_topic, &chip->fcl_support);
+	struct oplus_voocphy_manager *chip = prv_data;
+
+	if (is_gauge_topic_available(chip))
+		oplus_gauge_get_fcl_support(topic, &chip->fcl_support);
 }
 
 int oplus_register_voocphy(struct oplus_voocphy_manager *chip)
@@ -8376,15 +8425,19 @@ int oplus_register_voocphy(struct oplus_voocphy_manager *chip)
 	vchip = oplus_chglib_register_vphy(chip->dev, &ap_vinf);
 	if (IS_ERR(vchip)) {
 		voocphy_info("fail to register vphy\n");
+		voocphy_stop(chip);
 		return PTR_ERR(vchip);
 	}
+	ret = devm_add_action_or_reset(chip->dev, voocphy_stop, chip);
+	if (ret)
+		return ret;
 
 #if IS_ENABLED(CONFIG_OPLUS_DYNAMIC_CONFIG_CHARGER)
 	(void)oplus_voocphy_reg_debug_config(chip);
 #endif
 
-	oplus_mms_wait_topic("plc", oplus_voocphy_subscribe_plc_topic, chip);
-	oplus_mms_wait_topic("gauge", oplus_voocphy_subscribe_gauge_topic, chip);
-
-	return 0;
+	ret = oplus_mms_wait_topic("plc", oplus_voocphy_subscribe_plc_topic, chip);
+	if (ret)
+		return ret;
+	return oplus_mms_wait_topic("gauge", oplus_voocphy_subscribe_gauge_topic, chip);
 }
