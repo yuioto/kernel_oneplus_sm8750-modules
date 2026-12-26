@@ -38,9 +38,9 @@ enum FmdOperation {
 
 enum power_states {
 	IDLE = 0,
-	BT_ON,
-	UWB_ON,
-	ALL_CLIENTS_ON,
+	BT_ON = 1,
+	UWB_ON = 2,
+	ALL_CLIENTS_ON = BT_ON | UWB_ON,
 };
 
 enum retention_states {
@@ -621,7 +621,7 @@ struct bt_power_clk_data {
 struct btpower_state_machine {
 	struct mutex state_machine_lock;
 	enum power_states power_state;
-	enum retention_states retention_mode;
+	enum power_states retained_clients;
 	enum grant_states grant_state;
 	enum grant_states grant_pending;
 };

@@ -432,7 +432,6 @@ static struct fmdOperationStruct fmdStruct;
 char *default_crash_reason = "Crash reason not found";
 
 static int btpower_enable_ipa_vreg(struct platform_pwr_data *pdata);
-static inline int btpower_get_retenion_mode_state(void);
 
 static struct {
 	int platform_state[BT_POWER_SRC_SIZE];
@@ -1757,7 +1756,7 @@ static int bt_power_probe(struct platform_device *pdev)
 
 	mutex_init(&pwr_data->btpower_state.state_machine_lock);
 	pwr_data->btpower_state.power_state = IDLE;
-	pwr_data->btpower_state.retention_mode = RETENTION_IDLE;
+	pwr_data->btpower_state.retained_clients = IDLE;
 	pwr_data->btpower_state.grant_state = NO_GRANT_FOR_ANY_SS;
 	pwr_data->btpower_state.grant_pending = NO_OTHER_CLIENT_WAITING_FOR_GRANT;
 
@@ -1889,11 +1888,11 @@ static void  set_pwr_srcs_status(struct vreg_data *handle,
 	}
 }
 
-static inline void update_pwr_state(int state)
+static void btpower_set_state(int active, int retained)
 {
-	mutex_lock(&pwr_data->btpower_state.state_machine_lock);
-	pwr_data->btpower_state.power_state = state;
-	mutex_unlock(&pwr_data->btpower_state.state_machine_lock);
+	guard(mutex)(&pwr_data->btpower_state.state_machine_lock);
+	pwr_data->btpower_state.power_state = active;
+	pwr_data->btpower_state.retained_clients = retained;
 }
 
 static inline int get_pwr_state(void)
@@ -1901,22 +1900,6 @@ static inline int get_pwr_state(void)
 	int state;
 	mutex_lock(&pwr_data->btpower_state.state_machine_lock);
 	state = (int)pwr_data->btpower_state.power_state;
-	mutex_unlock(&pwr_data->btpower_state.state_machine_lock);
-	return state;
-}
-
-static inline void btpower_set_retenion_mode_state(int state)
-{
-	mutex_lock(&pwr_data->btpower_state.state_machine_lock);
-	pwr_data->btpower_state.retention_mode = state;
-	mutex_unlock(&pwr_data->btpower_state.state_machine_lock);
-}
-
-static inline int btpower_get_retenion_mode_state(void)
-{
-	int state;
-	mutex_lock(&pwr_data->btpower_state.state_machine_lock);
-	state = (int)pwr_data->btpower_state.retention_mode;
 	mutex_unlock(&pwr_data->btpower_state.state_machine_lock);
 	return state;
 }
@@ -1963,47 +1946,6 @@ static void update_sub_state(int state)
 	WRITE_ONCE(pwr_data->sub_state, state);
 }
 
-int power_enable (enum SubSystem SubSystemType)
-{
-	int ret;
-
-	switch (get_pwr_state()) {
-	case IDLE:
-		ret = power_regulators(PLATFORM_CORE, POWER_ENABLE);
-		if (SubSystemType == BLUETOOTH) {
-			ret = power_regulators(BT_CORE, POWER_ENABLE);
-			update_pwr_state(BT_ON);
-		} else {
-			ret = power_regulators(UWB_CORE, POWER_ENABLE);
-			update_pwr_state(UWB_ON);
-		}
-		break;
-	case BT_ON:
-		if (SubSystemType == BLUETOOTH) {
-			pr_err("%s: BT Regulators already Voted-On\n",
-				__func__);
-			return 0;
-		}
-		ret = power_regulators(UWB_CORE, POWER_ENABLE);
-		update_pwr_state(ALL_CLIENTS_ON);
-		break;
-	case UWB_ON:
-		if (SubSystemType == UWB) {
-			pr_err("%s: UWB Regulators already Voted-On\n",
-				__func__);
-			return 0;
-		}
-		ret = power_regulators(BT_CORE, POWER_ENABLE);
-		update_pwr_state(ALL_CLIENTS_ON);
-		break;
-	case ALL_CLIENTS_ON:
-		pr_err("%s: Both BT and UWB Regulators already Voted-On\n",
-			__func__);
-		return 0;
-	}
-	return ret;
-}
-
 static void btpower_release_grant(enum grant_states pending)
 {
 	enum grant_states next = NO_GRANT_FOR_ANY_SS;
@@ -2018,77 +1960,28 @@ static void btpower_release_grant(enum grant_states pending)
 	btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
 }
 
-int power_disable (enum SubSystem SubSystemType)
+static void btpower_client_off(bool bt, int remaining)
 {
-	int ret = 0;
-	int ret_mode_state = btpower_get_retenion_mode_state();
-	enum grant_states grant_state = btpower_get_grant_state();
-	enum grant_states grant_pending = btpower_get_grant_pending_state();
+	enum grant_states grant = btpower_get_grant_state();
+	enum grant_states pending = btpower_get_grant_pending_state();
 
-	switch (get_pwr_state()) {
-	case IDLE:
-		pr_err("%s: both BT and UWB regulators already voted-Off\n", __func__);
-		return 0;
-	case ALL_CLIENTS_ON:
-		if (SubSystemType == BLUETOOTH) {
-			ret = power_regulators(BT_CORE, POWER_DISABLE);
-			update_pwr_state(UWB_ON);
-			if (ret_mode_state == BOTH_CLIENTS_IN_RETENTION)
-				btpower_set_retenion_mode_state(UWB_IN_RETENTION);
-			else if (ret_mode_state == BT_IN_RETENTION)
-				btpower_set_retenion_mode_state(RETENTION_IDLE);
-			if(get_sub_state() == SSR_ON_BT) {
-				btpower_notify(pwr_data, UWB, BT_SSR_COMPLETED);
-			}
-			if (grant_state == BT_HAS_GRANT)
-				btpower_release_grant(grant_pending);
-			else if (grant_pending == BT_WAITING_FOR_GRANT)
-				btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
-		} else {
-			ret  = power_regulators(UWB_CORE, POWER_DISABLE);
-			update_pwr_state(BT_ON);
-			if (ret_mode_state == BOTH_CLIENTS_IN_RETENTION)
-				btpower_set_retenion_mode_state(BT_IN_RETENTION);
-			else if (ret_mode_state == UWB_IN_RETENTION)
-				btpower_set_retenion_mode_state(RETENTION_IDLE);
-			if(get_sub_state() == SSR_ON_UWB) {
-				btpower_notify(pwr_data, BLUETOOTH,
-					(SIGIO_NOTIFICATION_SIGNAL|SIGIO_UWB_SSR_COMPLETED));
-			}
-			if (grant_state == UWB_HAS_GRANT)
-				btpower_release_grant(grant_pending);
-			else if (grant_pending == UWB_WAITING_FOR_GRANT)
-				btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
-		}
-		break;
-	case UWB_ON:
-		if (SubSystemType == BLUETOOTH) {
-			pr_err("%s: BT Regulator already Voted-Off\n", __func__);
-			return 0;
-		}
-		ret = power_regulators(UWB_CORE, POWER_DISABLE);
-		ret = power_regulators(PLATFORM_CORE, POWER_DISABLE);
-		update_pwr_state(IDLE);
+	if (!remaining) {
 		update_sub_state(SUB_STATE_IDLE);
-		btpower_set_retenion_mode_state(RETENTION_IDLE);
 		btpower_set_grant_state(NO_GRANT_FOR_ANY_SS);
 		btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
-		break;
-	case BT_ON:
-		if (SubSystemType == UWB) {
-			pr_err("%s: UWB Regulator already Voted-Off\n", __func__);
-			return 0;
-		}
-		ret = power_regulators(BT_CORE, POWER_DISABLE);
-		ret = power_regulators(PLATFORM_CORE, POWER_DISABLE);
-		update_pwr_state(IDLE);
-		update_sub_state(SUB_STATE_IDLE);
-		btpower_set_retenion_mode_state(RETENTION_IDLE);
-		btpower_set_grant_state(NO_GRANT_FOR_ANY_SS);
-		btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
-		break;
+		return;
 	}
-	return ret;
+
+	if (bt && get_sub_state() == SSR_ON_BT)
+		btpower_notify(pwr_data, UWB, BT_SSR_COMPLETED);
+	else if (!bt && get_sub_state() == SSR_ON_UWB)
+		btpower_notify(pwr_data, BLUETOOTH,
+			       SIGIO_NOTIFICATION_SIGNAL | SIGIO_UWB_SSR_COMPLETED);
+
+	if (grant == (bt ? BT_HAS_GRANT : UWB_HAS_GRANT))
+		btpower_release_grant(pending);
+	else if (pending == (bt ? BT_WAITING_FOR_GRANT : UWB_WAITING_FOR_GRANT))
+		btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
 }
 
 static int client_state_notified(int SubSystemType)
@@ -2142,87 +2035,108 @@ void log_power_src_val(void)
 }
 
 
-int btpower_retenion(enum plt_pwr_state client)
+/* Only the ordered vote worker changes the active and retained client masks. */
+static int btpower_retention(enum plt_pwr_state client)
 {
+	bool bt = client == POWER_ON_BT_RETENION;
+	int bit = bt ? BT_ON : UWB_ON;
+	int core = bt ? BT_CORE : UWB_CORE;
+	int active = get_pwr_state();
+	int retained = pwr_data->btpower_state.retained_clients;
 	int ret;
-	int current_pwr_state = get_pwr_state();
-	int retention_mode_state = btpower_get_retenion_mode_state();
 
-	if (current_pwr_state == IDLE) {
-		pr_err("%s: invalid retention_mode request", __func__);
-		return -1;
-	}
-	
-	ret = power_regulators((client == POWER_ON_BT_RETENION ? BT_CORE : UWB_CORE),
-				POWER_RETENTION);
-	if (ret < 0)
+	if (!(active & bit))
+		return -EINVAL;
+	if (retained & bit)
+		return 0;
+
+	ret = power_regulators(core, POWER_RETENTION);
+	if (ret)
 		return ret;
 
-	if ((current_pwr_state == BT_ON || current_pwr_state == UWB_ON) &&
-	     retention_mode_state == IDLE) {
+	if ((retained | bit) == active) {
 		ret = power_regulators(PLATFORM_CORE, POWER_RETENTION);
-		if (ret < 0)
+		if (ret) {
+			power_regulators(core, POWER_DISABLE_RETENTION);
 			return ret;
-		btpower_set_retenion_mode_state(client == POWER_ON_BT_RETENION ? BT_IN_RETENTION: UWB_IN_RETENTION);
-	} else if (current_pwr_state == ALL_CLIENTS_ON && retention_mode_state == IDLE) {
-		btpower_set_retenion_mode_state(client == POWER_ON_BT_RETENION ? BT_IN_RETENTION: UWB_IN_RETENTION);
-	} else if (current_pwr_state == ALL_CLIENTS_ON &&
-		   (retention_mode_state == BT_IN_RETENTION ||
-		    retention_mode_state == UWB_IN_RETENTION)) {
-		ret = power_regulators(PLATFORM_CORE, POWER_RETENTION);
-		if (ret < 0)
-			return ret;
-		btpower_set_retenion_mode_state(BOTH_CLIENTS_IN_RETENTION);
-	} else if (retention_mode_state == UWB_OUT_OF_RETENTION ||
-		   retention_mode_state == BT_OUT_OF_RETENTION) {
-		ret = power_regulators(PLATFORM_CORE, POWER_RETENTION);
-		if (ret < 0)
-			return ret;
-		btpower_set_retenion_mode_state(BOTH_CLIENTS_IN_RETENTION);
+		}
 	}
-
-	return ret;
+	btpower_set_state(active, retained | bit);
+	return 0;
 }
 
-int btpower_off(enum plt_pwr_state client)
+static int btpower_off(enum plt_pwr_state client)
 {
-	return power_disable((client == POWER_OFF_BT) ? BLUETOOTH : UWB);
+	bool bt = client == POWER_OFF_BT;
+	int bit = bt ? BT_ON : UWB_ON;
+	int core = bt ? BT_CORE : UWB_CORE;
+	int active = get_pwr_state();
+	int retained = pwr_data->btpower_state.retained_clients;
+	int remaining = active & ~bit;
+	int ret;
+
+	if (!(active & bit))
+		return 0;
+
+	ret = power_regulators(core, POWER_DISABLE);
+	if (ret)
+		return ret;
+
+	if (!remaining)
+		ret = power_regulators(PLATFORM_CORE, POWER_DISABLE);
+	else if (active != retained && remaining == (retained & remaining))
+		ret = power_regulators(PLATFORM_CORE, POWER_RETENTION);
+
+	if (ret) {
+		if (!remaining) {
+			power_regulators(PLATFORM_CORE, POWER_ENABLE);
+			if (active == retained)
+				power_regulators(PLATFORM_CORE, POWER_RETENTION);
+		}
+		power_regulators(core, POWER_ENABLE);
+		if (retained & bit)
+			power_regulators(core, POWER_RETENTION);
+		return ret;
+	}
+
+	btpower_set_state(remaining, retained & remaining);
+	btpower_client_off(bt, remaining);
+	return 0;
 }
 
-int btpower_on(enum plt_pwr_state client)
+static int btpower_on(enum plt_pwr_state client)
 {
-	int ret = 0;
-	int current_ssr_state = get_sub_state();
-	int retention_mode_state = btpower_get_retenion_mode_state();
+	bool bt = client == POWER_ON_BT;
+	int bit = bt ? BT_ON : UWB_ON;
+	int core = bt ? BT_CORE : UWB_CORE;
+	int active = get_pwr_state();
+	int retained = pwr_data->btpower_state.retained_clients;
+	int ret;
 
-	if (retention_mode_state == UWB_IN_RETENTION ||
-	    retention_mode_state == BT_IN_RETENTION) {
-		ret = power_regulators(PLATFORM_CORE, POWER_DISABLE_RETENTION);
-		if (ret < 0)
+	if (get_sub_state() != SUB_STATE_IDLE)
+		return -EBUSY;
+	if ((active & bit) && !(retained & bit))
+		return active;
+
+	if (active == retained) {
+		ret = power_regulators(PLATFORM_CORE,
+				       active ? POWER_DISABLE_RETENTION : POWER_ENABLE);
+		if (ret)
 			return ret;
-		if (retention_mode_state == BT_IN_RETENTION) 
-			btpower_set_retenion_mode_state(BT_OUT_OF_RETENTION);
-		else
-			btpower_set_retenion_mode_state(UWB_OUT_OF_RETENTION);
 	}
 
-	/* No Point in going further if SSR is on any subsystem */
-	if (current_ssr_state != SUB_STATE_IDLE) {
-		pr_err("%s: %s not allowing to power on\n", __func__,
-			ConvertSsrStatusToString(current_ssr_state));
-		return -1;
+	ret = power_regulators(core, (active & bit) ? POWER_DISABLE_RETENTION : POWER_ENABLE);
+	if (ret) {
+		if (active == retained)
+			power_regulators(PLATFORM_CORE, active ? POWER_RETENTION : POWER_DISABLE);
+		return ret;
 	}
 
-	ret = power_enable(client == POWER_ON_BT ? BLUETOOTH : UWB);
-
-	/* Return current state machine to clients */
-	if (!ret) {
-		ret = (int)get_pwr_state();
-	}
-	return ret;
+	btpower_set_state(active | bit, retained & ~bit);
+	return active | bit;
 }
 
-int btpower_access_ctrl(enum plt_pwr_state request)
+static int btpower_access_ctrl(enum plt_pwr_state request)
 {
 	enum grant_states grant_state = btpower_get_grant_state();
 	enum grant_states grant_pending = btpower_get_grant_pending_state();
@@ -2291,7 +2205,7 @@ static void bt_power_vote(struct work_struct *work)
 		break;
 	case POWER_ON_BT_RETENION:
 	case POWER_ON_UWB_RETENION:
-		vote->status = btpower_retenion(vote->request);
+		vote->status = btpower_retention(vote->request);
 		break;
 	default:
 		vote->status = btpower_access_ctrl(vote->request);
