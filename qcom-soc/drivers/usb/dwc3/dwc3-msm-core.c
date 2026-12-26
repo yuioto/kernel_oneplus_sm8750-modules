@@ -334,6 +334,7 @@ struct dwc3_hw_ep {
 	struct dwc3_trb		*ebc_trb_pool;
 	struct dwc3_trb		*gsi_trbs;
 	dma_addr_t		gsi_trbs_dma;
+	void __iomem		*gsi_db;
 	struct usb_gsi_request	*gsi_request;
 	size_t			gsi_data_len;
 	u8 dbm_ep_num;
@@ -2075,104 +2076,80 @@ static int gsi_startxfer_for_ep(struct usb_ep *ep, struct usb_gsi_request *req)
  * @usb_ep - pointer to usb_ep instance.
  * @request - USB GSI request to get Doorbell address obtained from IPA driver
  */
-static void gsi_store_ringbase_dbl_info(struct usb_ep *ep,
-			struct usb_gsi_request *request)
+static int gsi_store_ringbase_dbl_info(struct usb_ep *ep,
+				       struct usb_gsi_request *request)
 {
 	struct dwc3_ep *dep = to_dwc3_ep(ep);
-	struct dwc3	*dwc = dep->dwc;
-	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
-	dma_addr_t dma = mdwc->hw_eps[dep->number].gsi_trbs_dma;
-	int n = request->ep_intr_num - 1;
-
-	dwc3_msm_write_reg(mdwc->base, GSI_RING_BASE_ADDR_L(mdwc->gsi_reg, n),
-		lower_32_bits(dma));
-	dwc3_msm_write_reg(mdwc->base, GSI_RING_BASE_ADDR_H(mdwc->gsi_reg, n),
-		upper_32_bits(dma));
-
-	dev_dbg(mdwc->dev, "Ring Base Addr %d: %x (LSB) %x (MSB)\n", n,
-		lower_32_bits(dma),
-		upper_32_bits(dma));
-
-	if (!request->mapped_db_reg_phs_addr_lsb) {
-		request->mapped_db_reg_phs_addr_lsb =
-			dma_map_resource(dwc->sysdev,
-				(phys_addr_t)request->db_reg_phs_addr_lsb,
-				PAGE_SIZE, DMA_BIDIRECTIONAL, 0);
-		if (dma_mapping_error(dwc->sysdev,
-				request->mapped_db_reg_phs_addr_lsb))
-			dev_err(mdwc->dev, "mapping error for db_reg_phs_addr_lsb\n");
-	}
-
-	dev_dbg(mdwc->dev, "ep:%s dbl_addr_lsb:%x mapped_dbl_addr_lsb:%llx\n",
-		ep->name, request->db_reg_phs_addr_lsb,
-		(unsigned long long)request->mapped_db_reg_phs_addr_lsb);
-
-	dbg_log_string("ep:%s dbl_addr_lsb:%x mapped_addr:%llx\n",
-		ep->name, request->db_reg_phs_addr_lsb,
-		(unsigned long long)request->mapped_db_reg_phs_addr_lsb);
-
-	/*
-	 * Replace dummy doorbell address with real one as IPA connection
-	 * is setup now and GSI must be ready to handle doorbell updates.
-	 */
-	dwc3_msm_write_reg(mdwc->base, GSI_DBL_ADDR_H(mdwc->gsi_reg, n),
-		upper_32_bits(request->mapped_db_reg_phs_addr_lsb));
-
-	dwc3_msm_write_reg(mdwc->base, GSI_DBL_ADDR_L(mdwc->gsi_reg, n),
-		lower_32_bits(request->mapped_db_reg_phs_addr_lsb));
-
-	dev_dbg(mdwc->dev, "GSI DB Addr %d: %pad\n", n,
-		&request->mapped_db_reg_phs_addr_lsb);
-}
-
-/**
- * Rings Doorbell for GSI Channel
- *
- * @usb_ep - pointer to usb_ep instance.
- * @request - pointer to GSI request. This is used to pass in the
- * address of the GSI doorbell obtained from IPA driver
- */
-static void gsi_ring_db(struct usb_ep *ep, struct usb_gsi_request *request)
-{
-	void __iomem *gsi_dbl_address_lsb;
-	void __iomem *gsi_dbl_address_msb;
-	dma_addr_t trb_dma;
-	struct dwc3_ep *dep = to_dwc3_ep(ep);
-	struct dwc3	*dwc = dep->dwc;
+	struct dwc3 *dwc = dep->dwc;
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
 	struct dwc3_hw_ep *hw = &mdwc->hw_eps[dep->number];
+	phys_addr_t addr = request->db_reg_phs_addr_lsb;
+	int n = request->ep_intr_num - 1;
+	void __iomem *db;
+	dma_addr_t dma;
 
-	gsi_dbl_address_lsb = ioremap(request->db_reg_phs_addr_lsb,
-				sizeof(u32));
-	if (!gsi_dbl_address_lsb) {
-		dev_err(mdwc->dev, "Failed to map GSI DBL address LSB 0x%x\n",
-				request->db_reg_phs_addr_lsb);
-		return;
+	if (hw->gsi_db)
+		return -EBUSY;
+	if (!addr || !IS_ALIGNED(addr, sizeof(u32)) ||
+	    request->db_reg_phs_addr_msb != addr + sizeof(u32))
+		return -EINVAL;
+
+	db = ioremap(addr, sizeof(u64));
+	if (!db)
+		return -ENOMEM;
+	dma = dma_map_resource(dwc->sysdev, addr, sizeof(u64), DMA_BIDIRECTIONAL, 0);
+	if (dma_mapping_error(dwc->sysdev, dma)) {
+		iounmap(db);
+		return -EIO;
 	}
 
-	gsi_dbl_address_msb = ioremap(request->db_reg_phs_addr_msb,
-				sizeof(u32));
-	if (!gsi_dbl_address_msb) {
-		dev_err(mdwc->dev, "Failed to map GSI DBL address MSB 0x%x\n",
-				request->db_reg_phs_addr_msb);
-		iounmap(gsi_dbl_address_lsb);
+	hw->gsi_db = db;
+	request->mapped_db_reg_phs_addr_lsb = dma;
+	dwc3_msm_write_reg(mdwc->base, GSI_RING_BASE_ADDR_L(mdwc->gsi_reg, n),
+			   lower_32_bits(hw->gsi_trbs_dma));
+	dwc3_msm_write_reg(mdwc->base, GSI_RING_BASE_ADDR_H(mdwc->gsi_reg, n),
+			   upper_32_bits(hw->gsi_trbs_dma));
+	dwc3_msm_write_reg(mdwc->base, GSI_DBL_ADDR_H(mdwc->gsi_reg, n), upper_32_bits(dma));
+	dwc3_msm_write_reg(mdwc->base, GSI_DBL_ADDR_L(mdwc->gsi_reg, n), lower_32_bits(dma));
+	return 0;
+}
+
+static void gsi_unmap_db(struct dwc3_ep *dep, struct usb_gsi_request *request)
+{
+	struct dwc3 *dwc = dep->dwc;
+	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
+	struct dwc3_hw_ep *hw = &mdwc->hw_eps[dep->number];
+	int n = request->ep_intr_num - 1;
+
+	if (!hw->gsi_db)
 		return;
-	}
+
+	dwc3_msm_write_reg(mdwc->base, GSI_DBL_ADDR_H(mdwc->gsi_reg, n),
+			   upper_32_bits(mdwc->dummy_gsi_db_dma));
+	dwc3_msm_write_reg(mdwc->base, GSI_DBL_ADDR_L(mdwc->gsi_reg, n),
+			   lower_32_bits(mdwc->dummy_gsi_db_dma));
+	dma_unmap_resource(dwc->sysdev, request->mapped_db_reg_phs_addr_lsb,
+			   sizeof(u64), DMA_BIDIRECTIONAL, 0);
+	request->mapped_db_reg_phs_addr_lsb = 0;
+	iounmap(hw->gsi_db);
+	hw->gsi_db = NULL;
+}
+
+static int gsi_ring_db(struct usb_ep *ep)
+{
+	struct dwc3_ep *dep = to_dwc3_ep(ep);
+	struct dwc3_msm *mdwc = dev_get_drvdata(dep->dwc->dev->parent);
+	struct dwc3_hw_ep *hw = &mdwc->hw_eps[dep->number];
+	dma_addr_t trb_dma;
+
+	if (!hw->gsi_db)
+		return -EINVAL;
 
 	trb_dma = hw->gsi_trbs_dma + (hw->num_trbs - 1) * sizeof(*hw->gsi_trbs);
-	dev_dbg(mdwc->dev, "Writing link TRB addr: %pad to %pK (lsb:%x msb:%x) for ep:%s\n",
-		&trb_dma, gsi_dbl_address_lsb, request->db_reg_phs_addr_lsb,
-		request->db_reg_phs_addr_msb, ep->name);
-
-	dbg_log_string("ep:%s link TRB addr:%pad db_lsb:%x db_msb:%x\n",
-		ep->name, &trb_dma, request->db_reg_phs_addr_lsb,
-		request->db_reg_phs_addr_msb);
-
-	writel_relaxed(lower_32_bits(trb_dma), gsi_dbl_address_lsb);
-	writel_relaxed(upper_32_bits(trb_dma), gsi_dbl_address_msb);
-
-	iounmap(gsi_dbl_address_lsb);
-	iounmap(gsi_dbl_address_msb);
+	/* GSI latches the complete write pointer on the low word. */
+	writel(upper_32_bits(trb_dma), hw->gsi_db + sizeof(u32));
+	writel(lower_32_bits(trb_dma), hw->gsi_db);
+	return 0;
 }
 
 /**
@@ -2348,6 +2325,7 @@ static void gsi_free_trbs(struct usb_ep *ep, struct usb_gsi_request *req)
 	if (!req || hw->gsi_request != req)
 		return;
 
+	gsi_unmap_db(dep, req);
 	sg_free_table(&req->sgt_trb_xfer_ring);
 	dma_free_coherent(dwc->sysdev, hw->num_trbs * sizeof(*hw->gsi_trbs),
 			  hw->gsi_trbs, hw->gsi_trbs_dma);
@@ -2583,7 +2561,7 @@ int usb_gsi_ep_op(struct usb_ep *ep, void *op_data, enum gsi_ep_op op)
 		break;
 	case GSI_EP_OP_STORE_DBL_INFO:
 		request = (struct usb_gsi_request *)op_data;
-		gsi_store_ringbase_dbl_info(ep, request);
+		ret = gsi_store_ringbase_dbl_info(ep, request);
 		break;
 	case GSI_EP_OP_ENABLE_GSI:
 		if (!dwc->pullups_connected) {
@@ -2603,8 +2581,7 @@ int usb_gsi_ep_op(struct usb_ep *ep, void *op_data, enum gsi_ep_op op)
 			return -ESHUTDOWN;
 		}
 
-		request = (struct usb_gsi_request *)op_data;
-		gsi_ring_db(ep, request);
+		ret = gsi_ring_db(ep);
 		break;
 	case GSI_EP_OP_UPDATEXFER:
 		request = (struct usb_gsi_request *)op_data;
