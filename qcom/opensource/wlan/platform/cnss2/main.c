@@ -162,7 +162,6 @@ enum cnss_user_config_types {
 #ifdef CONFIG_CNSS_SUPPORT_DUAL_DEV
 #define CNSS_MAX_DEV_NUM		2
 static struct cnss_plat_data *plat_env[CNSS_MAX_DEV_NUM];
-static atomic_t plat_env_count;
 #else
 static struct cnss_plat_data *plat_env;
 #endif
@@ -201,42 +200,9 @@ bool cnss_check_driver_loading_allowed(void)
 }
 
 #ifdef CONFIG_CNSS_SUPPORT_DUAL_DEV
-static void cnss_init_plat_env_count(void)
-{
-	atomic_set(&plat_env_count, 0);
-}
-
-static void cnss_inc_plat_env_count(void)
-{
-	atomic_inc(&plat_env_count);
-}
-
-static void cnss_dec_plat_env_count(void)
-{
-	atomic_dec(&plat_env_count);
-}
-
-static int cnss_get_plat_env_count(void)
-{
-	return atomic_read(&plat_env_count);
-}
-
 int cnss_get_max_plat_env_count(void)
 {
 	return CNSS_MAX_DEV_NUM;
-}
-
-static void cnss_set_plat_priv(struct platform_device *plat_dev,
-			       struct cnss_plat_data *plat_priv)
-{
-	int env_count = cnss_get_plat_env_count();
-
-	cnss_pr_dbg("Set plat_priv at %d", env_count);
-	if (plat_priv) {
-		plat_priv->plat_idx = env_count;
-		plat_env[plat_priv->plat_idx] = plat_priv;
-		cnss_inc_plat_env_count();
-	}
 }
 
 struct cnss_plat_data *cnss_get_plat_priv(struct platform_device
@@ -248,8 +214,10 @@ struct cnss_plat_data *cnss_get_plat_priv(struct platform_device
 		return NULL;
 
 	for (i = 0; i < CNSS_MAX_DEV_NUM; i++) {
-		if (plat_env[i] && plat_env[i]->plat_dev == plat_dev)
-			return plat_env[i];
+		struct cnss_plat_data *priv = READ_ONCE(plat_env[i]);
+
+		if (priv && priv->plat_dev == plat_dev)
+			return priv;
 	}
 	return NULL;
 }
@@ -264,18 +232,13 @@ struct cnss_plat_data *cnss_get_first_plat_priv(void)
 	int i;
 
 	for (i = 0; i < CNSS_MAX_DEV_NUM; i++) {
-		if (plat_env[i])
-			return plat_env[i];
+		struct cnss_plat_data *priv = READ_ONCE(plat_env[i]);
+
+		if (priv)
+			return priv;
 	}
 
 	return NULL;
-}
-
-static void cnss_clear_plat_priv(struct cnss_plat_data *plat_priv)
-{
-	cnss_pr_dbg("Clear plat_priv at %d", plat_priv->plat_idx);
-	plat_env[plat_priv->plat_idx] = NULL;
-	cnss_dec_plat_env_count();
 }
 
 static int cnss_set_device_name(struct cnss_plat_data *plat_priv)
@@ -286,21 +249,11 @@ static int cnss_set_device_name(struct cnss_plat_data *plat_priv)
 	return 0;
 }
 
-static int cnss_plat_env_available(void)
-{
-	int ret = 0;
-	int env_count = cnss_get_plat_env_count();
-
-	if (env_count >= CNSS_MAX_DEV_NUM) {
-		cnss_pr_err("ERROR: No space to store plat_priv\n");
-		ret = -ENOMEM;
-	}
-	return ret;
-}
-
 struct cnss_plat_data *cnss_get_plat_env(int index)
 {
-	return plat_env[index];
+	if ((unsigned int)index >= CNSS_MAX_DEV_NUM)
+		return NULL;
+	return READ_ONCE(plat_env[index]);
 }
 
 struct cnss_plat_data *cnss_get_plat_priv_by_rc_num(int rc_num)
@@ -308,8 +261,10 @@ struct cnss_plat_data *cnss_get_plat_priv_by_rc_num(int rc_num)
 	int i;
 
 	for (i = 0; i < CNSS_MAX_DEV_NUM; i++) {
-		if (plat_env[i] && plat_env[i]->rc_num == rc_num)
-			return plat_env[i];
+		struct cnss_plat_data *priv = READ_ONCE(plat_env[i]);
+
+		if (priv && priv->rc_num == rc_num)
+			return priv;
 	}
 	return NULL;
 }
@@ -361,40 +316,20 @@ cnss_get_pld_bus_ops_name(struct cnss_plat_data *plat_priv)
 }
 
 #else
-static void cnss_init_plat_env_count(void)
-{
-}
-
-static void cnss_set_plat_priv(struct platform_device *plat_dev,
-			       struct cnss_plat_data *plat_priv)
-{
-	plat_env = plat_priv;
-}
-
 struct cnss_plat_data *cnss_get_plat_priv(struct platform_device *plat_dev)
 {
-	return plat_env;
+	return READ_ONCE(plat_env);
 }
 
 struct cnss_plat_data *cnss_get_first_plat_priv(void)
 {
-	return plat_env;
-}
-
-static void cnss_clear_plat_priv(struct cnss_plat_data *plat_priv)
-{
-	plat_env = NULL;
+	return READ_ONCE(plat_env);
 }
 
 static int cnss_set_device_name(struct cnss_plat_data *plat_priv)
 {
 	snprintf(plat_priv->device_name, sizeof(plat_priv->device_name),
 		 "wlan");
-	return 0;
-}
-
-static int cnss_plat_env_available(void)
-{
 	return 0;
 }
 
@@ -7096,6 +7031,54 @@ static void cnss_deinitialize_mem_pool(void)
 }
 #endif
 
+static DEFINE_MUTEX(cnss_plat_lock);
+
+static int cnss_set_plat_priv(struct cnss_plat_data *plat_priv)
+{
+	struct cnss_plat_data **slot;
+#ifdef CONFIG_CNSS_SUPPORT_DUAL_DEV
+	int i;
+#endif
+
+	guard(mutex)(&cnss_plat_lock);
+#ifdef CONFIG_CNSS_SUPPORT_DUAL_DEV
+	for (i = 0; i < CNSS_MAX_DEV_NUM; i++)
+		if (!plat_env[i])
+			break;
+	if (i == CNSS_MAX_DEV_NUM)
+		return -ENOSPC;
+	plat_priv->plat_idx = i;
+	slot = &plat_env[i];
+#else
+	if (plat_env)
+		return -EEXIST;
+	slot = &plat_env;
+#endif
+
+	if (!cnss_get_first_plat_priv())
+		cnss_initialize_mem_pool(plat_priv->device_id);
+	WRITE_ONCE(*slot, plat_priv);
+	return 0;
+}
+
+static void cnss_clear_plat_priv(struct cnss_plat_data *plat_priv)
+{
+	struct cnss_plat_data **slot;
+
+	guard(mutex)(&cnss_plat_lock);
+#ifdef CONFIG_CNSS_SUPPORT_DUAL_DEV
+	slot = &plat_env[plat_priv->plat_idx];
+#else
+	slot = &plat_env;
+#endif
+	if (*slot != plat_priv)
+		return;
+
+	WRITE_ONCE(*slot, NULL);
+	if (!cnss_get_first_plat_priv())
+		cnss_deinitialize_mem_pool();
+}
+
 static int cnss_get_wlan_tsf_gpio_info(struct cnss_plat_data *plat_priv)
 {
 	struct device *dev = &plat_priv->plat_dev->dev;
@@ -8248,7 +8231,6 @@ static int cnss_probe(struct platform_device *plat_dev)
 	struct cnss_plat_data *plat_priv;
 	const struct of_device_id *of_id;
 	const struct platform_device_id *device_id;
-	static bool prealloc_initialized;
 
 	of_id = of_match_device(cnss_of_match_table, &plat_dev->dev);
 	if (!of_id || !of_id->data) {
@@ -8270,10 +8252,6 @@ static int cnss_probe(struct platform_device *plat_dev)
 		ret = -EEXIST;
 		goto out;
 	}
-
-	ret = cnss_plat_env_available();
-	if (ret)
-		goto out;
 
 	plat_priv = devm_kzalloc(&plat_dev->dev, sizeof(*plat_priv),
 				 GFP_KERNEL);
@@ -8302,12 +8280,7 @@ static int cnss_probe(struct platform_device *plat_dev)
 	ret = cnss_get_dev_cfg_node(plat_priv);
 	if (ret) {
 		cnss_pr_err("Failed to get device cfg node, err = %d\n", ret);
-		goto reset_plat_dev;
-	}
-
-	if (!prealloc_initialized) {
-		cnss_initialize_mem_pool(plat_priv->device_id);
-		prealloc_initialized = true;
+		goto out;
 	}
 
 	ret = cnss_get_pld_bus_ops_name(plat_priv);
@@ -8325,7 +8298,10 @@ static int cnss_probe(struct platform_device *plat_dev)
 	plat_priv->bus_type = cnss_get_bus_type(plat_priv);
 	plat_priv->use_nv_mac = cnss_use_nv_mac(plat_priv);
 	cnss_get_rc_pm_control_info(plat_priv);
-	cnss_set_plat_priv(plat_dev, plat_priv);
+	ret = cnss_set_plat_priv(plat_priv);
+	if (ret)
+		goto out;
+
 	cnss_set_device_name(plat_priv);
 	platform_set_drvdata(plat_dev, plat_priv);
 	INIT_LIST_HEAD(&plat_priv->vreg_list);
@@ -8467,7 +8443,6 @@ deinit_event_work:
 	cnss_event_work_deinit(plat_priv);
 out_unset_drvdata:
 	platform_set_drvdata(plat_dev, NULL);
-reset_plat_dev:
 	cnss_clear_plat_priv(plat_priv);
 out:
 	#ifdef OPLUS_FEATURE_WIFI_DCS_SWITCH
@@ -8531,7 +8506,6 @@ static void cnss_remove(struct platform_device *plat_dev)
 	cnss_put_resources(plat_priv);
 	cnss_aop_interface_deinit(plat_priv);
 	cnss_host_param_deinit(plat_priv);
-	cnss_deinitialize_mem_pool();
 	platform_set_drvdata(plat_dev, NULL);
 	cnss_clear_plat_priv(plat_priv);
 
@@ -8647,7 +8621,6 @@ static int __init cnss_initialize(void)
 		return -ENODEV;
 
 	cnss_allow_driver_loading = true;
-	cnss_init_plat_env_count();
 	cnss_debug_init();
 	ret = platform_driver_register(&cnss_platform_driver);
 	if (ret)
