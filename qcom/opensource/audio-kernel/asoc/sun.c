@@ -127,8 +127,6 @@ struct msm_asoc_mach_data {
 	bool is_afe_config_done;
 	struct device_node *fsa_handle;
 	struct device_node *wcd_usbss_handle;
-	struct clk *lpass_audio_hw_vote;
-	int core_audio_vote_count;
 	u32 wsa_max_devs;
 	int wcd_disabled;
 	int (*get_dev_num)(struct snd_soc_component *);
@@ -159,9 +157,6 @@ struct msm_asoc_mach_data {
 #endif /* OPLUS_ARCH_EXTENDS */
 };
 
-static bool is_initial_boot;
-static bool codec_reg_done;
-static struct snd_soc_card snd_soc_card_sun_msm;
 static int dmic_0_1_gpio_cnt;
 static int dmic_2_3_gpio_cnt;
 static int dmic_4_5_gpio_cnt;
@@ -1650,122 +1645,59 @@ static struct snd_soc_dai_link msm_tdm_dai_links[] = {
 	},
 };
 
-static struct snd_soc_dai_link msm_sun_dai_links[
-			ARRAY_SIZE(msm_wsa_cdc_dma_be_dai_links) +
-			ARRAY_SIZE(msm_wsa2_cdc_dma_be_dai_links) +
-			ARRAY_SIZE(msm_wsa_wsa2_cdc_dma_be_dai_links) +
-			ARRAY_SIZE(msm_rx_cdc_dma_be_dai_links) +
-			ARRAY_SIZE(msm_tx_cdc_dma_be_dai_links) +
-			ARRAY_SIZE(msm_va_cdc_dma_be_dai_links) +
-			ARRAY_SIZE(msm_cdc_tx_va_dma_be_dai_links) +
-			ARRAY_SIZE(msm_cdc_qmp_dma_be_dai_links) +
-			ARRAY_SIZE(ext_disp_be_dai_link) +
-			ARRAY_SIZE(ext_hdmi_be_dai_link) +
-			ARRAY_SIZE(msm_common_be_dai_links) +
-			ARRAY_SIZE(msm_wcn_be_dai_links) +
-			ARRAY_SIZE(msm_swr_haptics_be_dai_links) +
-			ARRAY_SIZE(msm_mi2s_dai_links) +
-			ARRAY_SIZE(msm_tdm_dai_links)];
-
-
-static int msm_populate_dai_link_component_of_node(
-					struct snd_soc_card *card)
+static void sun_put_codec_node(void *data)
 {
-	int i, j, index, ret = 0;
-	struct device *cdev = card->dev;
-	struct snd_soc_dai_link *dai_link = card->dai_link;
-	struct device_node *np = NULL;
-	int codecs_enabled = 0;
-	struct snd_soc_dai_link_component *codecs_comp = NULL;
+	of_node_put(data);
+}
 
-	if (!cdev) {
-		dev_err_ratelimited(cdev, "%s: Sound card device memory NULL\n", __func__);
-		return -ENODEV;
-	}
+static int msm_populate_dai_link_component_of_node(struct snd_soc_card *card)
+{
+	struct device *dev = card->dev;
+	int i;
 
 	for (i = 0; i < card->num_links; i++) {
-		if (dai_link[i].init == NULL)
-			dai_link[i].init = &msm_common_dai_link_init;
+		struct snd_soc_dai_link *link = &card->dai_link[i];
+		struct snd_soc_dai_link_component *codecs;
+		unsigned int j, used = 0;
 
-		/* populate codec_of_node for snd card dai links */
-		if (dai_link[i].num_codecs > 0) {
-			for (j = 0; j < dai_link[i].num_codecs; j++) {
-				if (dai_link[i].codecs[j].of_node ||
-						!dai_link[i].codecs[j].name)
-					continue;
+		if (!link->init)
+			link->init = msm_common_dai_link_init;
+		if (!link->num_codecs)
+			continue;
 
-				index = of_property_match_string(cdev->of_node,
-						"asoc-codec-names",
-						dai_link[i].codecs[j].name);
-				if (index < 0)
-					continue;
-				np = of_parse_phandle(cdev->of_node,
-						      "asoc-codec",
-						      index);
-				if (!np) {
-					dev_err_ratelimited(cdev,
-						"%s: retrieving phandle for codec %s failed\n",
-						__func__,
-						dai_link[i].codecs[j].name);
-					ret = -ENODEV;
-					goto err;
+		/* DAI templates and extension components may be shared between links. */
+		codecs = devm_kcalloc(dev, link->num_codecs, sizeof(*codecs), GFP_KERNEL);
+		if (!codecs)
+			return -ENOMEM;
+		for (j = 0; j < link->num_codecs; j++) {
+			struct snd_soc_dai_link_component codec = link->codecs[j];
+			int index, ret;
+
+			if (!codec.of_node && codec.name) {
+				index = of_property_match_string(dev->of_node, "asoc-codec-names",
+								 codec.name);
+				if (index >= 0) {
+					codec.of_node = of_parse_phandle(dev->of_node, "asoc-codec",
+									 index);
+					if (!codec.of_node)
+						return -ENODEV;
+					ret = devm_add_action_or_reset(dev, sun_put_codec_node,
+								       codec.of_node);
+					if (ret)
+						return ret;
+					codec.name = NULL;
 				}
-				dai_link[i].codecs[j].of_node = np;
-				dai_link[i].codecs[j].name = NULL;
 			}
+			if (codec.of_node && !of_device_is_available(codec.of_node))
+				continue;
+			codecs[used++] = codec;
 		}
+		if (!used)
+			return dev_err_probe(dev, -ENODEV, "No enabled codec for %s\n", link->name);
+		link->codecs = codecs;
+		link->num_codecs = used;
 	}
-
-	/* In multi-codec scenario, check if codecs are enabled for this platform */
-	for (i = 0; i < card->num_links; i++) {
-		codecs_enabled = 0;
-		if (dai_link[i].num_codecs > 1) {
-			for (j = 0; j < dai_link[i].num_codecs; j++) {
-				if (!dai_link[i].codecs[j].of_node)
-					continue;
-
-				np = dai_link[i].codecs[j].of_node;
-				if (!of_device_is_available(np)) {
-				    dev_err_ratelimited(cdev, "%s: codec is disabled: %s\n",
-								__func__,
-								np->full_name);
-							dai_link[i].codecs[j].of_node = NULL;
-							continue;
-				}
-
-				codecs_enabled++;
-			}
-			if (codecs_enabled > 0 &&
-				    codecs_enabled < dai_link[i].num_codecs) {
-				codecs_comp = devm_kzalloc(cdev,
-				    sizeof(struct snd_soc_dai_link_component)
-				    * codecs_enabled, GFP_KERNEL);
-				if (!codecs_comp) {
-					dev_err_ratelimited(cdev,
-						"%s: %s dailink codec component alloc failed\n",
-						__func__, dai_link[i].name);
-					ret = -ENOMEM;
-					goto err;
-				}
-				index = 0;
-				for (j = 0; j < dai_link[i].num_codecs; j++) {
-					if(dai_link[i].codecs[j].of_node) {
-						codecs_comp[index].of_node =
-						  dai_link[i].codecs[j].of_node;
-						codecs_comp[index].dai_name =
-						  dai_link[i].codecs[j].dai_name;
-						codecs_comp[index].name = NULL;
-						index++;
-					}
-				}
-				dai_link[i].codecs = codecs_comp;
-				dai_link[i].num_codecs = codecs_enabled;
-			}
-		}
-	}
-
-err:
-	return ret;
+	return 0;
 }
 
 static int msm_audrx_stub_init(struct snd_soc_pcm_runtime *rtd)
@@ -1781,10 +1713,6 @@ static int msm_snd_stub_hw_params(struct snd_pcm_substream *substream,
 
 static struct snd_soc_ops msm_stub_be_ops = {
 	.hw_params = msm_snd_stub_hw_params,
-};
-
-struct snd_soc_card snd_soc_card_stub_msm = {
-	.name		= "sun-stub-snd-card",
 };
 
 static struct snd_soc_dai_link msm_stub_be_dai_links[] = {
@@ -1808,9 +1736,6 @@ static struct snd_soc_dai_link msm_stub_be_dai_links[] = {
 		SND_SOC_DAILINK_REG(auxpcm_tx),
 	},
 };
-
-static struct snd_soc_dai_link msm_stub_dai_links[
-			 ARRAY_SIZE(msm_stub_be_dai_links)];
 
 static const struct of_device_id sun_asoc_machine_of_match[]  = {
 	{ .compatible = "qcom,sun-asoc-snd",
@@ -1887,228 +1812,77 @@ err_hs_detect:
 	return ret;
 }
 
-static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev, int wsa_max_devs)
+static bool sun_feature(struct device_node *np, const char *key)
 {
-	struct snd_soc_card *card = NULL;
-	struct snd_soc_dai_link *dailink = NULL;
-	int total_links = 0;
-	int rc = 0;
-	u32 val = 0;
-	const struct of_device_id *match;
+	u32 value;
 
-	match = of_match_node(sun_asoc_machine_of_match, dev->of_node);
-	if (!match) {
-		dev_err_ratelimited(dev, "%s: No DT match found for sound card\n",
-			__func__);
-		return NULL;
-	}
-
-	if (!strcmp(match->data, "codec")) {
-		card = &snd_soc_card_sun_msm;
-
-		/* late probe uses dai link at index '0' to get wcd component */
-		memcpy(msm_sun_dai_links + total_links,
-		       msm_rx_cdc_dma_be_dai_links,
-		       sizeof(msm_rx_cdc_dma_be_dai_links));
-		total_links +=
-			ARRAY_SIZE(msm_rx_cdc_dma_be_dai_links);
-
-		switch (wsa_max_devs) {
-		case MONO_SPEAKER:
-		case STEREO_SPEAKER:
-			memcpy(msm_sun_dai_links + total_links,
-			       msm_wsa_cdc_dma_be_dai_links,
-			       sizeof(msm_wsa_cdc_dma_be_dai_links));
-			total_links += ARRAY_SIZE(msm_wsa_cdc_dma_be_dai_links);
-			break;
-		case QUAD_SPEAKER:
-			if (of_find_property(dev->of_node,
-					"qcom,dedicated-wsa2", NULL)) {
-				memcpy(msm_sun_dai_links + total_links,
-					msm_wsa_cdc_dma_be_dai_links,
-					sizeof(msm_wsa_cdc_dma_be_dai_links));
-				total_links += ARRAY_SIZE(msm_wsa_cdc_dma_be_dai_links);
-
-				memcpy(msm_sun_dai_links + total_links,
-					msm_wsa2_cdc_dma_be_dai_links,
-					sizeof(msm_wsa2_cdc_dma_be_dai_links));
-				total_links += ARRAY_SIZE(msm_wsa2_cdc_dma_be_dai_links);
-			} else {
-				memcpy(msm_sun_dai_links + total_links,
-					msm_wsa2_cdc_dma_be_dai_links,
-					sizeof(msm_wsa2_cdc_dma_be_dai_links));
-				total_links += ARRAY_SIZE(msm_wsa2_cdc_dma_be_dai_links);
-
-				memcpy(msm_sun_dai_links + total_links,
-					msm_wsa_wsa2_cdc_dma_be_dai_links,
-					sizeof(msm_wsa_wsa2_cdc_dma_be_dai_links));
-				total_links += ARRAY_SIZE(msm_wsa_wsa2_cdc_dma_be_dai_links);
-			}
-			break;
-		default:
-			dev_dbg(dev,
-				"%s: Unexpected number of WSAs, wsa_max_devs: %d\n",
-				__func__, wsa_max_devs);
-			break;
-		}
-
-		memcpy(msm_sun_dai_links + total_links,
-		       msm_common_be_dai_links,
-		       sizeof(msm_common_be_dai_links));
-		total_links += ARRAY_SIZE(msm_common_be_dai_links);
-
-		rc = of_property_read_u32(dev->of_node,
-				"qcom,mi2s-audio-intf", &val);
-		if (!rc && val) {
-			#if IS_ENABLED(CONFIG_AUDIO_EXTEND_DRV)
-			/*Add for oplus extend audio*/
-			extend_codec_i2s_be_dailinks(dev, msm_mi2s_dai_links, ARRAY_SIZE(msm_mi2s_dai_links));
-			pr_info("exchanged mi2s\n");
-			#endif /* CONFIG_AUDIO_EXTEND_DRV */
-			memcpy(msm_sun_dai_links + total_links,
-					msm_mi2s_dai_links,
-					sizeof(msm_mi2s_dai_links));
-			total_links += ARRAY_SIZE(msm_mi2s_dai_links);
-		}
-
-		rc = of_property_read_u32(dev->of_node,
-				"qcom,tdm-audio-intf", &val);
-		if (!rc && val) {
-			#if IS_ENABLED(CONFIG_AUDIO_EXTEND_DRV)
-			/*Add for oplus extend audio*/
-			extend_codec_i2s_be_dailinks(dev, msm_tdm_dai_links, ARRAY_SIZE(msm_tdm_dai_links));
-			pr_info("exchanged tdm\n");
-			#endif /* CONFIG_AUDIO_EXTEND_DRV */
-			memcpy(msm_sun_dai_links + total_links,
-					msm_tdm_dai_links,
-					sizeof(msm_tdm_dai_links));
-			total_links += ARRAY_SIZE(msm_tdm_dai_links);
-		}
-
-		rc = of_property_read_u32(dev->of_node,
-					   "qcom,ext-disp-audio-rx", &val);
-		if (!rc && val) {
-			if (!socinfo_get_part_info(PART_DISPLAY)) {
-				dev_dbg(dev, "%s(): ext disp audio support present\n",
-					__func__);
-				memcpy(msm_sun_dai_links + total_links,
-					ext_disp_be_dai_link,
-						sizeof(ext_disp_be_dai_link));
-				total_links += ARRAY_SIZE(ext_disp_be_dai_link);
-			}
-		}
-
-		rc = of_property_read_u32(dev->of_node,
-					   "qcom,ext-hdmi-audio-rx", &val);
-		if (!rc && val) {
-			if (!socinfo_get_part_info(PART_DISPLAY)) {
-				dev_dbg(dev, "%s(): ext hdmi audio support present\n",
-					__func__);
-				memcpy(msm_sun_dai_links + total_links,
-					ext_hdmi_be_dai_link,
-						sizeof(ext_hdmi_be_dai_link));
-				total_links += ARRAY_SIZE(ext_hdmi_be_dai_link);
-			}
-		}
-
-		rc = of_property_read_u32(dev->of_node, "qcom,wcn-bt", &val);
-		if (!rc && val) {
-			dev_dbg(dev, "%s(): WCN BT support present\n",
-				__func__);
-			memcpy(msm_sun_dai_links + total_links,
-			       msm_wcn_be_dai_links,
-			       sizeof(msm_wcn_be_dai_links));
-			total_links += ARRAY_SIZE(msm_wcn_be_dai_links);
-		}
-
-		rc = of_property_read_u32(dev->of_node, "qcom,wcn-bt-ext", &val);
-		if (!rc && val) {
-			dev_dbg(dev, "%s(): WCN BT EXT support present\n",
-				__func__);
-			memcpy(msm_sun_dai_links + total_links,
-			       msm_wcn_be_dai_links_ext,
-			       sizeof(msm_wcn_be_dai_links_ext));
-			total_links += ARRAY_SIZE(msm_wcn_be_dai_links_ext);
-		}
-
-		rc = of_property_read_u32(dev->of_node, "qcom,qmp-mic", &val);
-		if (!rc && val) {
-			dev_dbg(dev, "%s(): QMP MIC support present\n",
-				__func__);
-			memcpy(msm_sun_dai_links + total_links,
-			       msm_cdc_qmp_dma_be_dai_links,
-			       sizeof(msm_cdc_qmp_dma_be_dai_links));
-			total_links += ARRAY_SIZE(msm_cdc_qmp_dma_be_dai_links);
-		} else {
-			memcpy(msm_sun_dai_links + total_links,
-			       msm_cdc_tx_va_dma_be_dai_links,
-			       sizeof(msm_cdc_tx_va_dma_be_dai_links));
-			total_links += ARRAY_SIZE(msm_cdc_tx_va_dma_be_dai_links);
-			memcpy(msm_sun_dai_links + total_links,
-			       msm_tx_cdc_dma_be_dai_links,
-			       sizeof(msm_tx_cdc_dma_be_dai_links));
-			total_links += ARRAY_SIZE(msm_tx_cdc_dma_be_dai_links);
-			memcpy(msm_sun_dai_links + total_links,
-				msm_va_cdc_dma_be_dai_links,
-				sizeof(msm_va_cdc_dma_be_dai_links));
-			total_links += ARRAY_SIZE(msm_va_cdc_dma_be_dai_links);
-		}
-
-		if (of_find_property(dev->of_node, "swr-haptics-unsupported",
-			NULL)) {
-			dev_dbg(dev, "%s(): swr haptics support not present\n", __func__);
-		} else {
-			memcpy(msm_sun_dai_links + total_links,
-					msm_swr_haptics_be_dai_links,
-					sizeof(msm_swr_haptics_be_dai_links));
-			total_links += ARRAY_SIZE(msm_swr_haptics_be_dai_links);
-
-			if (wsa_max_devs != QUAD_SPEAKER) {
-				if (of_find_property(dev->of_node, "qcom,dedicated-wsa2",
-					NULL)) {
-					memcpy(msm_sun_dai_links + total_links,
-					msm_wsa2_cdc_dma_be_dai_links,
-					sizeof(msm_wsa2_cdc_dma_be_dai_links));
-					total_links += ARRAY_SIZE(msm_wsa2_cdc_dma_be_dai_links);
-				} else {
-					dev_err_ratelimited(dev, "%s:Unable to active haptics path\n",
-						__func__);
-				}
-			}
-		}
-
-#ifdef OPLUS_ARCH_EXTENDS
-/* Add for oplus haptics */
-		if (of_find_property(dev->of_node, "oplus-swr-haptics-supported", NULL)) {
-			dev_info(dev, "%s(): oplus swr haptics support\n", __func__);
-			memcpy(msm_sun_dai_links + total_links,
-					msm_wsa2_cdc_dma_be_dai_links,
-					sizeof(msm_wsa2_cdc_dma_be_dai_links));
-			total_links += ARRAY_SIZE(msm_wsa2_cdc_dma_be_dai_links);
-		}
-#endif /* OPLUS_ARCH_EXTENDS */
-
-		dailink = msm_sun_dai_links;
-	} else if(!strcmp(match->data, "stub_codec")) {
-		card = &snd_soc_card_stub_msm;
-
-		memcpy(msm_stub_dai_links,
-		       msm_stub_be_dai_links,
-		       sizeof(msm_stub_be_dai_links));
-
-		dailink = msm_stub_dai_links;
-		total_links = ARRAY_SIZE(msm_stub_be_dai_links);
-	}
-
-	if (card) {
-		card->dai_link = dailink;
-		card->num_links = total_links;
-		if (!strcmp(match->data, "codec"))
-			card->late_probe = msm_snd_card_late_probe;
-	}
-
-	return card;
+	return !of_property_read_u32(np, key, &value) && value;
 }
+
+struct sun_link_group {
+	const struct snd_soc_dai_link *links;
+	size_t count;
+};
+
+#define SUN_LINKS(array, enabled) { array, (enabled) ? ARRAY_SIZE(array) : 0 }
+
+static int sun_populate_links(struct device *dev, struct snd_soc_card *card, int speakers)
+{
+	struct device_node *np = dev->of_node;
+	bool quad = speakers == QUAD_SPEAKER;
+	bool dedicated = of_property_present(np, "qcom,dedicated-wsa2");
+	bool haptics = !of_property_present(np, "swr-haptics-unsupported");
+	bool extra_wsa2 = (haptics && dedicated) || (IS_ENABLED(OPLUS_ARCH_EXTENDS) &&
+			   of_property_present(np, "oplus-swr-haptics-supported"));
+	bool qmp = sun_feature(np, "qcom,qmp-mic");
+	bool display = sun_feature(np, "qcom,ext-disp-audio-rx");
+	bool hdmi = sun_feature(np, "qcom,ext-hdmi-audio-rx");
+	bool has_display = (display || hdmi) && !socinfo_get_part_info(PART_DISPLAY);
+	bool wsa = speakers == MONO_SPEAKER || speakers == STEREO_SPEAKER || (quad && dedicated);
+	size_t i, total = 0;
+
+	const struct sun_link_group groups[] = {
+		SUN_LINKS(msm_rx_cdc_dma_be_dai_links, true),
+		SUN_LINKS(msm_wsa_cdc_dma_be_dai_links, wsa),
+		SUN_LINKS(msm_wsa2_cdc_dma_be_dai_links, quad),
+		SUN_LINKS(msm_wsa_wsa2_cdc_dma_be_dai_links, quad && !dedicated),
+		SUN_LINKS(msm_common_be_dai_links, true),
+		SUN_LINKS(msm_mi2s_dai_links, sun_feature(np, "qcom,mi2s-audio-intf")),
+		SUN_LINKS(msm_tdm_dai_links, sun_feature(np, "qcom,tdm-audio-intf")),
+		SUN_LINKS(ext_disp_be_dai_link, has_display && display),
+		SUN_LINKS(ext_hdmi_be_dai_link, has_display && hdmi),
+		SUN_LINKS(msm_wcn_be_dai_links, sun_feature(np, "qcom,wcn-bt")),
+		SUN_LINKS(msm_wcn_be_dai_links_ext, sun_feature(np, "qcom,wcn-bt-ext")),
+		SUN_LINKS(msm_cdc_qmp_dma_be_dai_links, qmp),
+		SUN_LINKS(msm_cdc_tx_va_dma_be_dai_links, !qmp),
+		SUN_LINKS(msm_tx_cdc_dma_be_dai_links, !qmp),
+		SUN_LINKS(msm_va_cdc_dma_be_dai_links, !qmp),
+		SUN_LINKS(msm_swr_haptics_be_dai_links, haptics),
+		SUN_LINKS(msm_wsa2_cdc_dma_be_dai_links, !quad && extra_wsa2),
+	};
+
+	for (i = 0; i < ARRAY_SIZE(groups); i++)
+		total += groups[i].count;
+	card->dai_link = devm_kcalloc(dev, total, sizeof(*card->dai_link), GFP_KERNEL);
+	if (!card->dai_link)
+		return -ENOMEM;
+	card->late_probe = msm_snd_card_late_probe;
+	for (i = 0; i < ARRAY_SIZE(groups); i++) {
+		struct snd_soc_dai_link *dst = card->dai_link + card->num_links;
+
+		if (!groups[i].count)
+			continue;
+		memcpy(dst, groups[i].links, groups[i].count * sizeof(*dst));
+#if IS_ENABLED(CONFIG_AUDIO_EXTEND_DRV)
+		if (groups[i].links == msm_mi2s_dai_links || groups[i].links == msm_tdm_dai_links)
+			extend_codec_i2s_be_dailinks(dev, dst, groups[i].count);
+#endif
+		card->num_links += groups[i].count;
+	}
+	return 0;
+}
+
+#undef SUN_LINKS
 
 static int msm_int_wsa883x_init(struct snd_soc_pcm_runtime *rtd)
 {
@@ -2676,7 +2450,6 @@ static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime *rtd)
 		return ret;
 	}
 done:
-	codec_reg_done = true;
 	msm_common_dai_link_init(rtd);
 
 	return ret;
@@ -2779,34 +2552,47 @@ static const struct snd_event_ops sun_ssr_ops = {
 
 static int msm_audio_ssr_compare(struct device *dev, void *data)
 {
-	struct device_node *node = data;
-
-	dev_dbg(dev, "%s: dev->of_node = 0x%p, node = 0x%p\n",
-		__func__, dev->of_node, node);
-	return (dev->of_node && dev->of_node == node);
+	return dev->of_node && dev->of_node->phandle == *(u32 *)data;
 }
 
 static int msm_audio_ssr_register(struct device *dev)
 {
-	struct device_node *np = dev->of_node;
-	struct snd_event_clients *ssr_clients = NULL;
-	struct device_node *node = NULL;
-	int ret = 0;
-	int i = 0;
+	const char *key = "qcom,msm_audio_ssr_devs";
+	struct snd_event_clients *clients = NULL;
+	u32 *ids;
+	int count, i, ret;
 
-	for (i = 0; ; i++) {
-		node = of_parse_phandle(np, "qcom,msm_audio_ssr_devs", i);
+	if (!of_property_present(dev->of_node, key))
+		return 0;
+	count = of_property_count_u32_elems(dev->of_node, key);
+	if (count <= 0)
+		return -EINVAL;
+	ids = devm_kcalloc(dev, count, sizeof(*ids), GFP_KERNEL);
+	if (!ids)
+		return -ENOMEM;
+	ret = of_property_read_u32_array(dev->of_node, key, ids, count);
+	if (ret)
+		return ret;
+	for (i = 0; i < count; i++) {
+		struct device_node *node = of_find_node_by_phandle(ids[i]);
+		int j;
+
 		if (!node)
-			break;
-		snd_event_mstr_add_client(&ssr_clients,
-					msm_audio_ssr_compare, node);
+			return -EINVAL;
+		of_node_put(node);
+		for (j = 0; j < i; j++)
+			if (ids[i] == ids[j])
+				return -EINVAL;
 	}
 
-	ret = snd_event_master_register(dev, &sun_ssr_ops,
-					ssr_clients, NULL);
-	if (!ret)
-		snd_event_notify(dev, SND_EVENT_UP);
-
+	for (i = 0; i < count; i++)
+		snd_event_mstr_add_client(&clients, msm_audio_ssr_compare, &ids[i]);
+	ret = snd_event_master_register(dev, &sun_ssr_ops, clients, NULL);
+	if (ret)
+		return ret;
+	ret = snd_event_notify(dev, SND_EVENT_UP);
+	if (ret)
+		snd_event_master_deregister(dev);
 	return ret;
 }
 
@@ -2915,7 +2701,6 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	struct snd_soc_card *card = NULL;
 	struct msm_asoc_mach_data *pdata = NULL;
 	int ret = 0;
-	struct clk *lpass_audio_hw_vote = NULL;
 	const struct of_device_id *match;
 #ifdef CONFIG_SND_SOC_SIPA
 	u32 pvdd_limit_supported = 0;
@@ -2968,19 +2753,24 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	pdata->dedicated_wsa2 = of_find_property(pdev->dev.of_node,
 				"qcom,dedicated-wsa2", NULL);
 
-	card = populate_snd_card_dailinks(&pdev->dev, pdata->wsa_max_devs);
-	if (!card) {
-		dev_err(&pdev->dev, "%s: Card uninitialized\n", __func__);
-		ret = -EINVAL;
-		goto err;
-	}
-
 	match = of_match_node(sun_asoc_machine_of_match, pdev->dev.of_node);
-	if (!match) {
-		dev_err(&pdev->dev, "%s: No DT match found for sound card\n",
-			__func__);
-		ret = -EINVAL;
-		goto err;
+	if (!match)
+		return -EINVAL;
+	card = devm_kzalloc(&pdev->dev, sizeof(*card), GFP_KERNEL);
+	if (!card)
+		return -ENOMEM;
+
+	if (!strcmp(match->data, "codec")) {
+		ret = sun_populate_links(&pdev->dev, card, pdata->wsa_max_devs);
+		if (ret)
+			return ret;
+	} else {
+		card->name = "sun-stub-snd-card";
+		card->dai_link = devm_kmemdup(&pdev->dev, msm_stub_be_dai_links,
+					     sizeof(msm_stub_be_dai_links), GFP_KERNEL);
+		if (!card->dai_link)
+			return -ENOMEM;
+		card->num_links = ARRAY_SIZE(msm_stub_be_dai_links);
 	}
 
 	card->dev = &pdev->dev;
@@ -3004,12 +2794,9 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	}
 
 	ret = msm_populate_dai_link_component_of_node(card);
-	if (ret) {
-		ret = -EPROBE_DEFER;
+	if (ret)
 		goto err;
-	}
 
-	/* parse upd configuration */
 	msm_parse_upd_configuration(pdev, pdata);
 
 
@@ -3049,11 +2836,7 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 		goto err;
 
 	ret = snd_soc_register_card(card);
-	if (ret == -EPROBE_DEFER) {
-		if (codec_reg_done)
-			ret = -EINVAL;
-		goto err;
-	} else if (ret) {
+	if (ret) {
 		dev_err(&pdev->dev, "%s: snd_soc_register_card failed (%d)\n",
 			__func__, ret);
 		goto err;
@@ -3087,24 +2870,15 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	dmic_power_supply_init(pdev, pdata);
 #endif /* OPLUS_ARCH_EXTENDS */
 
-	/* Register LPASS audio hw vote */
-	lpass_audio_hw_vote = devm_clk_get(&pdev->dev, "lpass_audio_hw_vote");
-	if (IS_ERR(lpass_audio_hw_vote)) {
-		ret = PTR_ERR(lpass_audio_hw_vote);
-		dev_dbg(&pdev->dev, "%s: clk get %s failed %d\n",
-			__func__, "lpass_audio_hw_vote", ret);
-		lpass_audio_hw_vote = NULL;
-		ret = 0;
-	}
-	pdata->lpass_audio_hw_vote = lpass_audio_hw_vote;
-	pdata->core_audio_vote_count = 0;
-
 	ret = msm_audio_ssr_register(&pdev->dev);
-	if (ret)
-		pr_err("%s: Registration with SND event FWK failed ret = %d\n",
-			__func__, ret);
-
-	is_initial_boot = true;
+	if (ret) {
+		snd_soc_unregister_card(card);
+#ifdef OPLUS_ARCH_EXTENDS
+		if (pdata->config_dmic_regulator)
+			mutex_destroy(&pdata->dmic_cnt_op_lock);
+#endif
+		goto err;
+	}
 
 #ifdef OPLUS_ARCH_EXTENDS
 	oplus_set_sound_card_init_done();
@@ -3126,6 +2900,10 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 
 	return 0;
 err:
+	of_node_put(pdata->dmic01_gpio_p);
+	of_node_put(pdata->dmic23_gpio_p);
+	of_node_put(pdata->dmic45_gpio_p);
+	of_node_put(pdata->dmic67_gpio_p);
 	of_node_put(pdata->wcd_usbss_handle);
 	of_node_put(pdata->fsa_handle);
 	msm_common_snd_deinit(pdata->common_pdata);
