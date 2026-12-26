@@ -11,7 +11,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/power_supply.h>
-#include <linux/sched/clock.h>
+#include <linux/timekeeping.h>
 #ifndef CONFIG_DISABLE_OPLUS_FUNCTION
 #include <soc/oplus/system/oplus_project.h>
 #endif
@@ -633,17 +633,6 @@ static int oplus_gki_get_ui_soc(struct oplus_gki_device *chip)
 	return ui_soc;
 }
 
-#define OPLUS_NS_TO_MS (1000 * 1000)
-int oplus_chg_get_curr_time_ms(unsigned long *time_ms)
-{
-	u64 ts_nsec;
-
-	ts_nsec = local_clock();
-	*time_ms = ts_nsec / OPLUS_NS_TO_MS;
-
-	return *time_ms;
-}
-
 static int oplus_gki_get_batt_status(struct oplus_gki_device *chip)
 {
 	int oplus_batt_status;
@@ -705,7 +694,6 @@ static int battery_psy_get_prop(struct power_supply *psy,
 	int batt_qmax_1 = 0;
 
 	static int pre_batt_status = 0;
-	unsigned long cur_chg_time = 0;
 
 	if (chip->gauge_topic == NULL)
 		return -ENODEV;
@@ -879,7 +867,7 @@ static int battery_psy_get_prop(struct power_supply *psy,
 		else
 			pval->intval = oplus_wired_get_vbus();
 		if (oplus_is_power_off_charging() &&
-		    oplus_chg_get_curr_time_ms(&cur_chg_time) < FORCE_VBUS_5V_TIME)
+		    ktime_to_ms(ktime_get()) < FORCE_VBUS_5V_TIME)
 			pval->intval = KPOC_FORCE_VBUS_MV;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN:
