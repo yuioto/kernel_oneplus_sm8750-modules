@@ -332,6 +332,10 @@ struct dwc3_hw_ep {
 	struct dwc3_ep		*dep;
 	enum usb_hw_ep_mode	mode;
 	struct dwc3_trb		*ebc_trb_pool;
+	struct dwc3_trb		*gsi_trbs;
+	dma_addr_t		gsi_trbs_dma;
+	struct usb_gsi_request	*gsi_request;
+	size_t			gsi_data_len;
 	u8 dbm_ep_num;
 	int num_trbs;
 
@@ -737,49 +741,6 @@ static inline dma_addr_t dwc3_trb_dma_offset(struct dwc3_ep *dep,
 	u32 offset = (char *) trb - (char *) dep->trb_pool;
 
 	return dep->trb_pool_dma + offset;
-}
-
-static int dwc3_alloc_trb_pool(struct dwc3_ep *dep)
-{
-	struct dwc3		*dwc = dep->dwc;
-
-	if (dep->trb_pool)
-		return 0;
-
-	dep->trb_pool = dma_alloc_coherent(dwc->sysdev,
-			sizeof(struct dwc3_trb) * DWC3_TRB_NUM,
-			&dep->trb_pool_dma, GFP_KERNEL);
-	if (!dep->trb_pool) {
-		dev_err(dep->dwc->dev, "failed to allocate trb pool for %s\n",
-				dep->name);
-		return -ENOMEM;
-	}
-
-	return 0;
-}
-
-static void dwc3_free_trb_pool(struct dwc3_ep *dep)
-{
-	struct dwc3		*dwc = dep->dwc;
-	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
-
-	/*
-	 * Clean up ep ring to avoid getting xferInProgress due to stale trbs
-	 * with HWO bit set from previous composition when update transfer cmd
-	 * is issued.
-	 */
-	if (dep->number > 1 && dep->trb_pool && dep->trb_pool_dma) {
-		memset(&dep->trb_pool[0], 0,
-			sizeof(struct dwc3_trb) * DWC3_TRB_NUM);
-		dbg_event(dep->number, "Clr_TRB", 0);
-		dev_info(dwc->dev, "Clr_TRB ring of %s\n", dep->name);
-
-		dma_free_coherent(dwc->sysdev,
-				sizeof(struct dwc3_trb) * DWC3_TRB_NUM,
-				dep->trb_pool, dep->trb_pool_dma);
-		dep->trb_pool = NULL;
-		dep->trb_pool_dma = 0;
-	}
 }
 
 static enum usb_device_speed dwc3_msm_get_max_speed(struct dwc3_msm *mdwc)
@@ -2042,56 +2003,36 @@ static inline int gsi_get_xfer_index(struct usb_ep *ep)
  * @usb_ep - pointer to usb_ep instance.
  * @ch_info - output parameter with requested channel info
  */
-static void gsi_get_channel_info(struct usb_ep *ep,
+static int gsi_get_channel_info(struct usb_ep *ep,
 			struct gsi_channel_info *ch_info)
 {
 	struct dwc3_ep *dep = to_dwc3_ep(ep);
-	int last_trb_index = 0;
-	struct dwc3	*dwc = dep->dwc;
-	struct usb_gsi_request *request = ch_info->ch_req;
+	struct dwc3 *dwc = dep->dwc;
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
+	struct dwc3_hw_ep *hw = &mdwc->hw_eps[dep->number];
+	struct usb_gsi_request *request = hw->gsi_request;
+	phys_addr_t depcmd, count;
 
-	/* Provide physical USB addresses for DEPCMD and GEVENTCNT registers */
-	ch_info->depcmd_low_addr = (u32)(mdwc->reg_phys +
-				DWC3_DEPCMD(dep->number));
+	if (!request || !ch_info || ch_info->ch_req != request)
+		return -EINVAL;
 
-	ch_info->depcmd_hi_addr = 0;
-
-	ch_info->xfer_ring_base_addr = dwc3_trb_dma_offset(dep,
-							&dep->trb_pool[0]);
-	/* Convert to multipled of 1KB */
-	ch_info->const_buffer_size = request->buf_len/1024;
-
-	/* IN direction */
-	if (dep->direction) {
-		/*
-		 * Multiply by size of each TRB for xfer_ring_len in bytes.
-		 * 2n + 2 TRBs as per GSI h/w requirement. n Xfer TRBs + 1
-		 * extra Xfer TRB followed by n ZLP TRBs + 1 LINK TRB.
-		 */
-		ch_info->xfer_ring_len = (2 * request->num_bufs + 2) * 0x10;
-		last_trb_index = 2 * request->num_bufs + 2;
-	} else { /* OUT direction */
-		/*
-		 * Multiply by size of each TRB for xfer_ring_len in bytes.
-		 * n + 1 TRBs as per GSI h/w requirement. n Xfer TRBs + 1
-		 * LINK TRB.
-		 */
-		ch_info->xfer_ring_len = (request->num_bufs + 2) * 0x10;
-		last_trb_index = request->num_bufs + 2;
-	}
-
-	/* Store last 16 bits of LINK TRB address as per GSI hw requirement */
-	ch_info->last_trb_addr = (dwc3_trb_dma_offset(dep,
-			&dep->trb_pool[last_trb_index - 1]) & 0x0000FFFF);
-	ch_info->gevntcount_low_addr = (u32)(mdwc->reg_phys +
-			DWC3_GEVNTCOUNT(request->ep_intr_num));
-	ch_info->gevntcount_hi_addr = 0;
+	depcmd = mdwc->reg_phys + DWC3_DEPCMD(dep->number);
+	count = mdwc->reg_phys + DWC3_GEVNTCOUNT(request->ep_intr_num);
+	ch_info->depcmd_low_addr = lower_32_bits(depcmd);
+	ch_info->depcmd_hi_addr = upper_32_bits(depcmd);
+	ch_info->gevntcount_low_addr = lower_32_bits(count);
+	ch_info->gevntcount_hi_addr = upper_32_bits(count);
+	ch_info->xfer_ring_base_addr = hw->gsi_trbs_dma;
+	ch_info->const_buffer_size = request->buf_len / 1024;
+	ch_info->xfer_ring_len = hw->num_trbs * sizeof(*hw->gsi_trbs);
+	ch_info->last_trb_addr = (hw->gsi_trbs_dma + ch_info->xfer_ring_len -
+				  sizeof(*hw->gsi_trbs)) & 0xffff;
 
 	dev_dbg(dwc->dev,
 	"depcmd_laddr=%x last_trb_addr=%x gevtcnt_laddr=%x gevtcnt_haddr=%x",
 		ch_info->depcmd_low_addr, ch_info->last_trb_addr,
 		ch_info->gevntcount_low_addr, ch_info->gevntcount_hi_addr);
+	return 0;
 }
 
 /**
@@ -2108,14 +2049,15 @@ static int gsi_startxfer_for_ep(struct usb_ep *ep, struct usb_gsi_request *req)
 	u32				cmd;
 	struct dwc3_ep *dep = to_dwc3_ep(ep);
 	struct dwc3	*dwc = dep->dwc;
+	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
+	dma_addr_t dma = mdwc->hw_eps[dep->number].gsi_trbs_dma;
 
 	memset(&params, 0, sizeof(params));
 	params.param0 = GSI_TRB_ADDR_BIT_53_MASK | GSI_TRB_ADDR_BIT_55_MASK;
-	params.param0 |= upper_32_bits(dwc3_trb_dma_offset(dep,
-						&dep->trb_pool[0])) & 0xffff;
-	params.param0 |= (req->ep_intr_num << 16);
-	params.param1 = lower_32_bits(dwc3_trb_dma_offset(dep,
-						&dep->trb_pool[0]));
+	params.param0 |= upper_32_bits(dma) & 0xffff;
+	params.param0 |= req->ep_intr_num << 16;
+	params.param1 = lower_32_bits(dma);
+
 	cmd = DWC3_DEPCMD_STARTTRANSFER;
 	cmd |= DWC3_DEPCMD_PARAM(0);
 	ret = dwc3_core_send_gadget_ep_cmd(dep, cmd, &params);
@@ -2139,16 +2081,17 @@ static void gsi_store_ringbase_dbl_info(struct usb_ep *ep,
 	struct dwc3_ep *dep = to_dwc3_ep(ep);
 	struct dwc3	*dwc = dep->dwc;
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
+	dma_addr_t dma = mdwc->hw_eps[dep->number].gsi_trbs_dma;
 	int n = request->ep_intr_num - 1;
 
 	dwc3_msm_write_reg(mdwc->base, GSI_RING_BASE_ADDR_L(mdwc->gsi_reg, n),
-		lower_32_bits(dwc3_trb_dma_offset(dep, &dep->trb_pool[0])));
+		lower_32_bits(dma));
 	dwc3_msm_write_reg(mdwc->base, GSI_RING_BASE_ADDR_H(mdwc->gsi_reg, n),
-		upper_32_bits(dwc3_trb_dma_offset(dep, &dep->trb_pool[0])));
+		upper_32_bits(dma));
 
 	dev_dbg(mdwc->dev, "Ring Base Addr %d: %x (LSB) %x (MSB)\n", n,
-		lower_32_bits(dwc3_trb_dma_offset(dep, &dep->trb_pool[0])),
-		upper_32_bits(dwc3_trb_dma_offset(dep, &dep->trb_pool[0])));
+		lower_32_bits(dma),
+		upper_32_bits(dma));
 
 	if (!request->mapped_db_reg_phs_addr_lsb) {
 		request->mapped_db_reg_phs_addr_lsb =
@@ -2197,8 +2140,7 @@ static void gsi_ring_db(struct usb_ep *ep, struct usb_gsi_request *request)
 	struct dwc3_ep *dep = to_dwc3_ep(ep);
 	struct dwc3	*dwc = dep->dwc;
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
-	int num_trbs = (dep->direction) ? (2 * (request->num_bufs) + 2)
-					: (request->num_bufs + 2);
+	struct dwc3_hw_ep *hw = &mdwc->hw_eps[dep->number];
 
 	gsi_dbl_address_lsb = ioremap(request->db_reg_phs_addr_lsb,
 				sizeof(u32));
@@ -2217,14 +2159,14 @@ static void gsi_ring_db(struct usb_ep *ep, struct usb_gsi_request *request)
 		return;
 	}
 
-	trb_dma = dwc3_trb_dma_offset(dep, &dep->trb_pool[num_trbs-1]);
+	trb_dma = hw->gsi_trbs_dma + (hw->num_trbs - 1) * sizeof(*hw->gsi_trbs);
 	dev_dbg(mdwc->dev, "Writing link TRB addr: %pad to %pK (lsb:%x msb:%x) for ep:%s\n",
 		&trb_dma, gsi_dbl_address_lsb, request->db_reg_phs_addr_lsb,
 		request->db_reg_phs_addr_msb, ep->name);
 
-	dbg_log_string("ep:%s link TRB addr:%pad db_lsb:%pad db_msb:%pad\n",
-		ep->name, &trb_dma, &request->db_reg_phs_addr_lsb,
-		&request->db_reg_phs_addr_msb);
+	dbg_log_string("ep:%s link TRB addr:%pad db_lsb:%x db_msb:%x\n",
+		ep->name, &trb_dma, request->db_reg_phs_addr_lsb,
+		request->db_reg_phs_addr_msb);
 
 	writel_relaxed(lower_32_bits(trb_dma), gsi_dbl_address_lsb);
 	writel_relaxed(upper_32_bits(trb_dma), gsi_dbl_address_msb);
@@ -2247,14 +2189,17 @@ static int gsi_updatexfer_for_ep(struct usb_ep *ep,
 	int i;
 	int ret;
 	u32				cmd;
-	int num_trbs = request->num_bufs + 1;
 	struct dwc3_trb *trb;
 	struct dwc3_gadget_ep_cmd_params params;
 	struct dwc3_ep *dep = to_dwc3_ep(ep);
 	struct dwc3 *dwc = dep->dwc;
+	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
+	struct dwc3_hw_ep *hw = &mdwc->hw_eps[dep->number];
 
-	for (i = 0; i < num_trbs - 1; i++) {
-		trb = &dep->trb_pool[i];
+	if (request->num_bufs != (hw->num_trbs - 2) / (dep->direction ? 2 : 1))
+		return -EINVAL;
+	for (i = 0; i < request->num_bufs; i++) {
+		trb = &hw->gsi_trbs[i];
 		trb->ctrl |= DWC3_TRB_CTRL_HWO;
 	}
 
@@ -2277,63 +2222,53 @@ static int gsi_updatexfer_for_ep(struct usb_ep *ep,
  */
 static int gsi_prepare_trbs(struct usb_ep *ep, struct usb_gsi_request *req)
 {
-	int i = 0;
-	size_t len;
-	dma_addr_t buffer_addr;
-	dma_addr_t trb0_dma;
 	struct dwc3_ep *dep = to_dwc3_ep(ep);
-	struct dwc3		*dwc = dep->dwc;
+	struct dwc3 *dwc = dep->dwc;
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
-	struct dwc3_trb *trb;
-	int num_trbs = (dep->direction) ? (2 * (req->num_bufs) + 2)
-					: (req->num_bufs + 2);
-	struct scatterlist *sg;
-	struct sg_table *sgt;
+	struct dwc3_hw_ep *hw = &mdwc->hw_eps[dep->number];
+	struct dwc3_trb *pool, *trb;
+	dma_addr_t buffer_addr, trb0_dma;
+	size_t len, ring_len;
+	int i, num_trbs, ret;
 
-	/* Allocate TRB buffers */
+	if (!req || dep->number <= 1 || hw->mode != USB_EP_GSI ||
+	    !req->ep_intr_num || req->ep_intr_num > mdwc->num_gsi_event_buffers ||
+	    !mdwc->gsi_ev_buff)
+		return -EINVAL;
+	if (hw->gsi_request || req->buf_base_addr)
+		return -EBUSY;
 
+	/* The IPA channel carries a 16-bit byte count and a 5-bit KiB size. */
+	if (!req->num_bufs || !req->buf_len || req->buf_len % 1024 ||
+	    req->buf_len > 31 * 1024 ||
+	    req->num_bufs > (U16_MAX / sizeof(*pool) - 2) / (dep->direction ? 2 : 1))
+		return -EINVAL;
+	num_trbs = req->num_bufs * (dep->direction ? 2 : 1) + 2;
+	ring_len = num_trbs * sizeof(*pool);
 	len = req->buf_len * req->num_bufs;
-	req->buf_base_addr = dma_alloc_coherent(dwc->sysdev, len, &req->dma,
-					GFP_KERNEL);
+
+	req->buf_base_addr = dma_alloc_coherent(dwc->sysdev, len, &req->dma, GFP_KERNEL);
 	if (!req->buf_base_addr)
 		return -ENOMEM;
 
-	dma_get_sgtable(dwc->sysdev, &req->sgt_data_buff, req->buf_base_addr,
-			req->dma, len);
+	ret = dma_get_sgtable(dwc->sysdev, &req->sgt_data_buff, req->buf_base_addr,
+			      req->dma, len);
+	if (ret)
+		goto free_data;
+
+	pool = dma_alloc_coherent(dwc->sysdev, ring_len, &trb0_dma, GFP_KERNEL);
+	if (!pool) {
+		ret = -ENOMEM;
+		goto free_data_sg;
+	}
+	ret = dma_get_sgtable(dwc->sysdev, &req->sgt_trb_xfer_ring, pool, trb0_dma, ring_len);
+	if (ret)
+		goto free_pool;
 
 	buffer_addr = req->dma;
-	dbg_log_string("TRB buffer_addr = %pad buf_len = %zu\n", &buffer_addr,
-				req->buf_len);
-
-	/* Allocate and configure TRBs */
-	dep->trb_pool = dma_alloc_coherent(dwc->sysdev,
-				num_trbs * sizeof(struct dwc3_trb),
-				&dep->trb_pool_dma, GFP_KERNEL);
-
-	if (!dep->trb_pool)
-		goto free_trb_buffer;
-
-	memset(dep->trb_pool, 0, num_trbs * sizeof(struct dwc3_trb));
-
-	trb0_dma = dwc3_trb_dma_offset(dep, &dep->trb_pool[0]);
-
-	mdwc->hw_eps[dep->number].num_trbs = num_trbs;
-	dma_get_sgtable(dwc->sysdev, &req->sgt_trb_xfer_ring, dep->trb_pool,
-		dep->trb_pool_dma, num_trbs * sizeof(struct dwc3_trb));
-
-	sgt = &req->sgt_trb_xfer_ring;
-	dev_dbg(dwc->dev, "%s(): trb_pool:%pK trb_pool_dma:%lx\n",
-		__func__, dep->trb_pool, (unsigned long)dep->trb_pool_dma);
-
-	for_each_sg(sgt->sgl, sg, sgt->nents, i)
-		dev_dbg(dwc->dev,
-			"%i: page_link:%lx offset:%x length:%x address:%lx\n",
-			i, sg->page_link, sg->offset, sg->length,
-			(unsigned long)sg->dma_address);
-
 	/* IN direction */
 	if (dep->direction) {
-		trb = &dep->trb_pool[0];
+		trb = pool;
 		/* Set up first n+1 TRBs for ZLPs */
 		for (i = 0; i < req->num_bufs + 1; i++, trb++)
 			trb->ctrl = DWC3_TRBCTL_NORMAL | DWC3_TRB_CTRL_IOC;
@@ -2353,7 +2288,7 @@ static int gsi_prepare_trbs(struct usb_ep *ep, struct usb_gsi_request *req)
 		trb->ctrl = DWC3_TRBCTL_LINK_TRB | DWC3_TRB_CTRL_HWO;
 	} else { /* OUT direction */
 		/* Start ring with LINK TRB pointing to second entry */
-		trb = &dep->trb_pool[0];
+		trb = pool;
 		trb->bpl = lower_32_bits(trb0_dma + sizeof(*trb));
 		trb->bph = upper_32_bits(trb0_dma + sizeof(*trb));
 		trb->ctrl = DWC3_TRBCTL_LINK_TRB;
@@ -2378,13 +2313,23 @@ static int gsi_prepare_trbs(struct usb_ep *ep, struct usb_gsi_request *req)
 	dev_dbg(dwc->dev, "%s: Initialized TRB Ring for %s\n",
 					__func__, dep->name);
 
+	/* Keep the core gadget's fixed-size ring under its original ownership. */
+	hw->gsi_trbs = pool;
+	hw->gsi_trbs_dma = trb0_dma;
+	hw->num_trbs = num_trbs;
+	hw->gsi_data_len = len;
+	hw->gsi_request = req;
 	return 0;
 
-free_trb_buffer:
+free_pool:
+	dma_free_coherent(dwc->sysdev, ring_len, pool, trb0_dma);
+free_data_sg:
+	sg_free_table(&req->sgt_data_buff);
+free_data:
 	dma_free_coherent(dwc->sysdev, len, req->buf_base_addr, req->dma);
 	req->buf_base_addr = NULL;
-	sg_free_table(&req->sgt_data_buff);
-	return -ENOMEM;
+	req->dma = 0;
+	return ret;
 }
 
 /**
@@ -2398,26 +2343,23 @@ static void gsi_free_trbs(struct usb_ep *ep, struct usb_gsi_request *req)
 	struct dwc3_ep *dep = to_dwc3_ep(ep);
 	struct dwc3 *dwc = dep->dwc;
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
+	struct dwc3_hw_ep *hw = &mdwc->hw_eps[dep->number];
 
-	if (mdwc->hw_eps[dep->number].mode != USB_EP_GSI)
+	if (!req || hw->gsi_request != req)
 		return;
 
-	/*  Free TRBs and TRB pool for EP */
-	if (dep->trb_pool_dma) {
-		dma_free_coherent(dwc->sysdev,
-			mdwc->hw_eps[dep->number].num_trbs * sizeof(struct dwc3_trb),
-			dep->trb_pool,
-			dep->trb_pool_dma);
-		dep->trb_pool = NULL;
-		dep->trb_pool_dma = 0;
-	}
 	sg_free_table(&req->sgt_trb_xfer_ring);
-
-	/* free TRB buffers */
-	dma_free_coherent(dwc->sysdev, req->buf_len * req->num_bufs,
-		req->buf_base_addr, req->dma);
-	req->buf_base_addr = NULL;
+	dma_free_coherent(dwc->sysdev, hw->num_trbs * sizeof(*hw->gsi_trbs),
+			  hw->gsi_trbs, hw->gsi_trbs_dma);
 	sg_free_table(&req->sgt_data_buff);
+	dma_free_coherent(dwc->sysdev, hw->gsi_data_len, req->buf_base_addr, req->dma);
+	req->buf_base_addr = NULL;
+	req->dma = 0;
+	hw->gsi_request = NULL;
+	hw->gsi_trbs = NULL;
+	hw->gsi_trbs_dma = 0;
+	hw->gsi_data_len = 0;
+	hw->num_trbs = 0;
 }
 /**
  * Configures GSI EPs. For GSI EPs we need to set interrupter numbers.
@@ -2574,14 +2516,28 @@ static inline const char *gsi_op_to_string(unsigned int op)
  */
 int usb_gsi_ep_op(struct usb_ep *ep, void *op_data, enum gsi_ep_op op)
 {
-	u32 ret = 0;
-	struct dwc3_ep *dep = to_dwc3_ep(ep);
-	struct dwc3 *dwc = dep->dwc;
-	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
+	struct dwc3_ep *dep;
+	struct dwc3 *dwc;
+	struct dwc3_msm *mdwc;
 	struct usb_gsi_request *request;
 	struct gsi_channel_info *ch_info;
 	bool block_db;
 	unsigned long flags;
+	int ret = 0;
+
+	if (!ep)
+		return -EINVAL;
+	dep = to_dwc3_ep(ep);
+	dwc = dep->dwc;
+	mdwc = dev_get_drvdata(dwc->dev->parent);
+	if (!mdwc->gsi_reg || dep->number <= 1)
+		return -EINVAL;
+
+	if (op == GSI_EP_OP_STARTXFER || op == GSI_EP_OP_STORE_DBL_INFO ||
+	    op == GSI_EP_OP_RING_DB || op == GSI_EP_OP_UPDATEXFER) {
+		if (!op_data || mdwc->hw_eps[dep->number].gsi_request != op_data)
+			return -EINVAL;
+	}
 
 	dbg_log_string("%s(%d):%s", ep->name, dep->number >> 1,
 			gsi_op_to_string(op));
@@ -2593,14 +2549,12 @@ int usb_gsi_ep_op(struct usb_ep *ep, void *op_data, enum gsi_ep_op op)
 			return -ESHUTDOWN;
 		}
 
-		dwc3_free_trb_pool(dep);
 		request = (struct usb_gsi_request *)op_data;
 		ret = gsi_prepare_trbs(ep, request);
 		break;
 	case GSI_EP_OP_FREE_TRBS:
 		request = (struct usb_gsi_request *)op_data;
 		gsi_free_trbs(ep, request);
-		dwc3_alloc_trb_pool(dep);
 		break;
 	case GSI_EP_OP_CONFIG:
 		request = op_data;
@@ -2644,7 +2598,7 @@ int usb_gsi_ep_op(struct usb_ep *ep, void *op_data, enum gsi_ep_op op)
 		break;
 	case GSI_EP_OP_GET_CH_INFO:
 		ch_info = (struct gsi_channel_info *)op_data;
-		gsi_get_channel_info(ep, ch_info);
+		ret = gsi_get_channel_info(ep, ch_info);
 		break;
 	case GSI_EP_OP_RING_DB:
 		if (!dwc->pullups_connected) {
@@ -2667,6 +2621,8 @@ int usb_gsi_ep_op(struct usb_ep *ep, void *op_data, enum gsi_ep_op op)
 		spin_unlock_irqrestore(&dwc->lock, flags);
 		break;
 	case GSI_EP_OP_SET_CLR_BLOCK_DBL:
+		if (!op_data)
+			return -EINVAL;
 		block_db = *((bool *)op_data);
 		gsi_set_clear_dbell(ep, block_db);
 		break;
@@ -2684,7 +2640,7 @@ int usb_gsi_ep_op(struct usb_ep *ep, void *op_data, enum gsi_ep_op op)
 		ret = ep->ops->disable(ep);
 		break;
 	default:
-		dev_err(mdwc->dev, "%s: Invalid opcode GSI EP\n", __func__);
+		return -EINVAL;
 	}
 
 	return ret;
@@ -3071,6 +3027,8 @@ int msm_ep_set_mode(struct usb_ep *ep, enum usb_hw_ep_mode mode)
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
 
 	/* Reset MSM HW ep parameters for subsequent uses */
+	if (mode != USB_EP_GSI && mdwc->hw_eps[dep->number].gsi_request)
+		return -EBUSY;
 	if (mode == USB_EP_NONE)
 		memset(&mdwc->hw_eps[dep->number], 0,
 			sizeof(mdwc->hw_eps[dep->number]));
