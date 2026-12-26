@@ -423,6 +423,7 @@ static const struct of_device_id bt_power_match_table[] = {
 
 static struct platform_pwr_data *pwr_data;
 static DECLARE_RWSEM(btpower_devices);
+static DEFINE_MUTEX(bt_supply_lock);
 static bool previous;
 static struct class *bt_class;
 static int bt_major;
@@ -568,123 +569,83 @@ static irqreturn_t btpower_host_wake_isr(int irq, void *data)
 
 static int vreg_configure(struct vreg_data *vreg, bool retention)
 {
-	int rc = 0;
+	bool voltage = vreg->min_vol && vreg->max_vol;
+	int ret;
 
-	if ((vreg->min_vol != 0) && (vreg->max_vol != 0)) {
-		rc = regulator_set_voltage(vreg->reg,
-					   (retention == false ? vreg->min_vol: 0),
-					   vreg->max_vol);
-		if (rc < 0) {
-			pr_err("%s: regulator_set_voltage(%s) failed rc=%d\n",
-				__func__, vreg->name, rc);
-			return rc;
-		}
+	if (voltage) {
+		ret = regulator_set_voltage(vreg->reg, retention ? 0 : vreg->min_vol,
+					    vreg->max_vol);
+		if (ret)
+			return ret;
 	}
 
-	if (vreg->load_curr >= 0) {
-		rc = regulator_set_load(vreg->reg,
-				(retention == false ? vreg->load_curr: 0));
-		if (rc < 0) {
-			pr_err("%s: regulator_set_load(%s) failed rc=%d\n",
-			__func__, vreg->name, rc);
-			return rc;
-		}
-	}
+	ret = regulator_set_load(vreg->reg, retention ? 0 : vreg->load_curr);
+	if (ret && voltage) {
+		int old = vreg->is_enabled && !vreg->retained ? vreg->min_vol : 0;
 
-	return rc;
+		if (regulator_set_voltage(vreg->reg, old, vreg->max_vol) && !vreg->is_enabled)
+			vreg->pending_cleanup = true;
+	}
+	return ret;
 }
 
 static int vreg_enable(struct vreg_data *vreg)
 {
-	int rc = 0;
+	int ret;
 
-	pr_debug("%s: vreg_en for : %s\n", __func__, vreg->name);
+	if (vreg->is_enabled)
+		return 0;
 
-	if (!vreg->is_enabled) {
-		if (vreg_configure(vreg, false) < 0) {
-			return rc;
-		}
-		rc = regulator_enable(vreg->reg);
-		if (rc < 0) {
-			pr_err("%s: regulator_enable(%s) failed. rc=%d\n",
-					__func__, vreg->name, rc);
-			return rc;
-		}
-		vreg->is_enabled = true;
+	ret = vreg_configure(vreg, false);
+	if (ret)
+		return ret;
+
+	ret = regulator_enable(vreg->reg);
+	if (ret) {
+		vreg->pending_cleanup = !!vreg_configure(vreg, true);
+		return ret;
 	}
 
-	return rc;
+	vreg->is_enabled = true;
+	vreg->pending_cleanup = false;
+	vreg->retained = false;
+	return 0;
 }
 
-static int vreg_disable_retention(struct vreg_data *vreg)
+static int bt_set_retention(struct vreg_data *vreg, bool retain)
 {
-	int rc = 0;
+	int ret;
 
-	if (!vreg)
-		return rc;
+	if (!vreg->is_enabled || !vreg->is_retention_supp || vreg->retained == retain)
+		return 0;
 
-	pr_debug("%s: disable_retention for : %s\n", __func__, vreg->name);
-
-	if ((vreg->is_enabled) && (vreg->is_retention_supp))
-		rc = vreg_configure(vreg, false);
-
-	return rc;
-}
-
-static int vreg_enable_retention(struct vreg_data *vreg)
-{
-	int rc = 0;
-
-	if (!vreg)
-		return rc;
-
-	pr_debug("%s: enable_retention for : %s\n", __func__, vreg->name);
-
-	if ((vreg->is_enabled) && (vreg->is_retention_supp))
-		if ((vreg->min_vol != 0) && (vreg->max_vol != 0))
-			rc = vreg_configure(vreg, true);
-
-	return rc;
+	ret = vreg_configure(vreg, retain);
+	if (!ret)
+		vreg->retained = retain;
+	return ret;
 }
 
 static int vreg_disable(struct vreg_data *vreg)
 {
-	int rc = 0;
+	int ret, err = 0;
 
-	if (!vreg)
-		return rc;
-
-	pr_debug("%s for : %s\n", __func__, vreg->name);
+	if (!vreg || (!vreg->is_enabled && !vreg->pending_cleanup))
+		return 0;
 
 	if (vreg->is_enabled) {
-		rc = regulator_disable(vreg->reg);
-		if (rc < 0) {
-			pr_err("%s, regulator_disable(%s) failed. rc=%d\n",
-					__func__, vreg->name, rc);
-			goto out;
-		}
+		ret = regulator_disable(vreg->reg);
+		if (ret)
+			return ret;
 		vreg->is_enabled = false;
-
-		if ((vreg->min_vol != 0) && (vreg->max_vol != 0)) {
-			/* Set the min voltage to 0 */
-			rc = regulator_set_voltage(vreg->reg, 0,
-					vreg->max_vol);
-			if (rc < 0) {
-				pr_err("%s: regulator_set_voltage(%s) failed rc=%d\n",
-				__func__, vreg->name, rc);
-				goto out;
-			}
-		}
-		if (vreg->load_curr >= 0) {
-			rc = regulator_set_load(vreg->reg, 0);
-			if (rc < 0) {
-				pr_err("%s: regulator_set_load(%s) failed rc=%d\n",
-				__func__, vreg->name, rc);
-			}
-		}
 	}
-out:
-	return rc;
+
+	vreg->retained = false;
+	if (vreg->min_vol && vreg->max_vol)
+		err = regulator_set_voltage(vreg->reg, 0, vreg->max_vol);
+
+	ret = regulator_set_load(vreg->reg, 0);
+	vreg->pending_cleanup = err || ret;
+	return err ?: ret;
 }
 
 static int bt_clk_enable(struct bt_power_clk_data *clk)
@@ -1120,173 +1081,76 @@ static void bt_release_power_gpios(void)
 	pwr_data->reset_held = false;
 }
 
-static int handle_pwr_disable_req(int core, int reg_num, int retenion_state, int fmd_state)
+static int bt_disable_supplies(struct vreg_data *vregs, int count, bool fmd)
 {
-	struct vreg_data *vregs;
-	int rc;
+	int i, ret, err = 0;
 
-	for (int i = 0; i < reg_num; i++) {
-		if (core == BT_CORE)
-			vregs = &pwr_data->bt_vregs[i];
-		else if (core == UWB_CORE)
-			vregs = &pwr_data->uwb_vregs[i];
-		else if (core == PLATFORM_CORE)
-			vregs = &pwr_data->platform_vregs[i];
+	for (i = 0; i < count; i++) {
+		if (fmd && vregs[i].fmd_mode_set)
+			ret = bt_set_retention(&vregs[i], false);
+		else
+			ret = vreg_disable(&vregs[i]);
+		if (!err)
+			err = ret;
+	}
+	return err;
+}
 
-		if (fmd_state && vregs->fmd_mode_set) {
-			if (retenion_state != RETENTION_IDLE) {
-				vreg_disable_retention(vregs);
-				pr_err("%s: Brought %s reg out-of retention for FMD\n",
-					__func__, vregs->name);
-			}
-			pr_err("%s: Keeping %s reg on power-on state for FMD\n",
-				__func__, vregs->name);
+static int bt_change_supplies(struct vreg_data *vregs, int count, int *state,
+			      int mode, bool gpios)
+{
+	bool retain = mode == POWER_RETENTION;
+	unsigned long changed = 0;
+	int i, ret;
+
+	if (count > BITS_PER_LONG)
+		return -EINVAL;
+
+	for (i = 0; i < count; i++) {
+		struct vreg_data *v = &vregs[i];
+
+		if (!v->reg)
+			continue;
+		if (mode == POWER_ENABLE) {
+			if (v->is_enabled)
+				continue;
+
+			state[v->indx.init] = DEFAULT_INVALID_VALUE;
+			ret = vreg_enable(v);
+			if (ret)
+				goto rollback;
+			state[v->indx.init] = regulator_get_voltage(v->reg);
 		} else {
-			rc = vreg_disable(vregs);
+			if (!v->is_enabled || !v->is_retention_supp || v->retained == retain)
+				continue;
+			ret = bt_set_retention(v, retain);
+			if (ret)
+				goto rollback;
 		}
-	}
-	return rc;
-}
-
-static int bt_regulators_pwr(int pwr_state)
-{
-	int i, log_indx, bt_num_vregs, rc = 0;
-	struct vreg_data *bt_vregs = NULL;
-
-	rc = perisec_cnss_bt_hw_disable_check(pwr_data);
-
-	bt_num_vregs =  pwr_data->bt_num_vregs;
-
-	if (!bt_num_vregs) {
-		pr_warn("%s: not avilable to %s\n",
-			__func__, ConvertRegisterModeToString(pwr_state));
-		return 0;
+		changed |= BIT(i);
 	}
 
-	pr_info("%s: %s\n", __func__, ConvertRegisterModeToString(pwr_state));
-
-	if (pwr_state == POWER_ENABLE) {
-		/* Power On */
-		if (pwr_data->bt_sec_hw_disable) {
-			pr_err("%s:secure hw mode on,BT ON not allowed",
-				 __func__);
-			return -EINVAL;
-		}
-
-		for (i = 0; i < bt_num_vregs; i++) {
-			bt_vregs = &pwr_data->bt_vregs[i];
-			log_indx = bt_vregs->indx.init;
-			if (bt_vregs->reg) {
-				power_src.bt_state[log_indx] = DEFAULT_INVALID_VALUE;
-				rc = vreg_enable(bt_vregs);
-				if (rc < 0) {
-					pr_err("%s: bt_power regulators config failed\n",
-						__func__);
-					goto regulator_fail;
-				}
-				if (bt_vregs->is_enabled)
-					power_src.bt_state[log_indx] =
-						regulator_get_voltage(bt_vregs->reg);
-			}
-		}
-
-		if (pwr_data->bt_gpio_sys_rst > 0) {
-			power_src.bt_state[BT_RESET_GPIO] = DEFAULT_INVALID_VALUE;
-			power_src.bt_state[BT_SW_CTRL_GPIO] = DEFAULT_INVALID_VALUE;
-			rc = bt_configure_gpios(POWER_ENABLE);
-			if (rc < 0) {
-				pr_err("%s: bt_power gpio config failed\n",
-					__func__);
-				goto gpio_fail;
-			}
-		}
-	} else if (pwr_state == POWER_DISABLE) {
-		/* Power Off */
-		if (pwr_data->bt_gpio_sys_rst > 0) {
-			if (pwr_data->bt_sec_hw_disable) {
-				pr_err("%s: secure hw mode on, not allowed to access gpio",
-					__func__);
-			}else {
-				if (!get_fmd_mode())
-					bt_configure_gpios(POWER_DISABLE);
-			}
-		}
-gpio_fail:
-		if (!get_fmd_mode()) {
+	if (gpios && mode == POWER_ENABLE) {
+		ret = bt_configure_gpios(POWER_ENABLE);
+		if (ret) {
 			bt_release_power_gpios();
-			if (pwr_data->bt_chip_clk && pwr_data->bt_chip_clk->is_enabled)
-				bt_clk_disable(pwr_data->bt_chip_clk);
+			goto rollback;
 		}
-regulator_fail:
-		rc = handle_pwr_disable_req(BT_CORE,
-			bt_num_vregs,
-			btpower_get_retenion_mode_state(),
-			get_fmd_mode());
-	} else if (pwr_state == POWER_RETENTION) {
-		/* Retention mode */
-		for (i = 0; i < bt_num_vregs; i++) {
-			bt_vregs = &pwr_data->bt_vregs[i];
-			rc = vreg_enable_retention(bt_vregs);
-		}
-	} else {
-		pr_err("%s: Invalid power mode: %d\n", __func__, pwr_state);
-		rc = -1;
 	}
-	return rc;
-}
+	return 0;
 
-static int uwb_regulators_pwr(int pwr_state)
-{
-	int i, log_indx, uwb_num_vregs, rc = 0;
-	struct vreg_data *uwb_vregs = NULL;
-
-	rc = perisec_cnss_bt_hw_disable_check(pwr_data);
-
-	uwb_num_vregs =  pwr_data->uwb_num_vregs;
-
-	if (!uwb_num_vregs) {
-		pr_warn("%s: not avilable to %s\n",
-			__func__, ConvertRegisterModeToString(pwr_state));
-		return 0;
+rollback:
+	while (--i >= 0) {
+		if (!(changed & BIT(i)))
+			continue;
+		if (mode == POWER_ENABLE) {
+			vreg_disable(&vregs[i]);
+			state[vregs[i].indx.init] = DEFAULT_INVALID_VALUE;
+		} else {
+			bt_set_retention(&vregs[i], !retain);
+		}
 	}
-
-	pr_info("%s: %s\n", __func__, ConvertRegisterModeToString(pwr_state));
-
-	switch (pwr_state) {
-	case POWER_ENABLE:
-		for (i = 0; i < uwb_num_vregs; i++) {
-			uwb_vregs = &pwr_data->uwb_vregs[i];
-			log_indx = uwb_vregs->indx.init;
-			if (uwb_vregs->reg) {
-				power_src.uwb_state[log_indx] = DEFAULT_INVALID_VALUE;
-				rc = vreg_enable(uwb_vregs);
-				if (rc < 0) {
-					pr_err("%s: UWB regulators config failed\n",
-						__func__);
-					goto regulator_failed;
-				}
-				if (uwb_vregs->is_enabled) {
-					power_src.uwb_state[log_indx] =
-						regulator_get_voltage(uwb_vregs->reg);
-				}
-			}
-		}
-		break;
-	case POWER_DISABLE:
-regulator_failed:
-		for (i = 0; i < uwb_num_vregs; i++) {
-			uwb_vregs = &pwr_data->uwb_vregs[i];
-			rc = vreg_disable(uwb_vregs);
-		}
-		break;
-	case POWER_RETENTION:
-		for (i = 0; i < uwb_num_vregs; i++) {
-			uwb_vregs = &pwr_data->uwb_vregs[i];
-			rc = vreg_enable_retention(uwb_vregs);
-		}
-		break;
-	}
-	return rc;
+	return ret;
 }
 
 static bool is_wlan_mx_buck(struct vreg_data *reg)
@@ -1303,6 +1167,7 @@ static int vote_wlan_reg_for_fmd(void)
 	int log_indx;
 	struct vreg_data *vregs = pwr_data->wlan_vregs;
 
+	guard(mutex)(&bt_supply_lock);
 	if ((vregs == NULL) || (!is_wlan_mx_buck(vregs))) {
 		pr_err("%s: Regulator qcom,bt-vdd-wlan-aon is not avilable\n", __func__);
 		return -1;
@@ -1329,117 +1194,62 @@ static int vote_wlan_reg_for_fmd(void)
 	return 0;
 }
 
-static int platform_regulators_pwr(int pwr_state)
-{
-	int i, log_indx, platform_num_vregs, rc = 0;
-	struct vreg_data *platform_vregs = NULL;
-
-	rc = perisec_cnss_bt_hw_disable_check(pwr_data);
-
-	platform_num_vregs =  pwr_data->platform_num_vregs;
-
-	if (!platform_num_vregs) {
-		pr_warn("%s: not avilable to %s\n",
-			__func__, ConvertRegisterModeToString(pwr_state));
-		return 0;
-	}
-
-	pr_info("%s: %s\n", __func__, ConvertRegisterModeToString(pwr_state));
-
-	switch (pwr_state) {
-	case POWER_ENABLE:
-		for (i = 0; i < platform_num_vregs; i++) {
-			platform_vregs = &pwr_data->platform_vregs[i];
-			log_indx = platform_vregs->indx.init;
-			if (platform_vregs->reg) {
-				power_src.platform_state[log_indx] = DEFAULT_INVALID_VALUE;
-				rc = vreg_enable(platform_vregs);
-				if (rc < 0) {
-					pr_err("%s: Platform regulators config failed\n",
-						__func__);
-					goto regulator_failed;
-				}
-				if (platform_vregs->is_enabled)
-					power_src.platform_state[log_indx] =
-						regulator_get_voltage(platform_vregs->reg);
-			}
-		}
-		rc = bt_configure_gpios(POWER_ENABLE);
-		if (rc < 0) {
-			pr_err("%s: bt_power gpio config failed\n",
-				__func__);
-			goto gpio_failed;
-		}
-		break;
-	case POWER_DISABLE:
-		if (!get_fmd_mode()) {
-			rc = bt_configure_gpios(POWER_DISABLE);
-			if (rc < 0) {
-				pr_err("%s: bt_power gpio config failed\n",
-					__func__);
-			}
-		}
-gpio_failed:
-		if (!get_fmd_mode())
-			bt_release_power_gpios();
-regulator_failed:
-		rc = handle_pwr_disable_req(PLATFORM_CORE,
-			platform_num_vregs,
-			btpower_get_retenion_mode_state(),
-			get_fmd_mode());
-		break;
-	case POWER_RETENTION:
-		for (i = 0; i < platform_num_vregs; i++) {
-			platform_vregs = &pwr_data->platform_vregs[i];
-			rc = vreg_enable_retention(platform_vregs);
-		}
-		break;
-	case POWER_DISABLE_RETENTION:
-		for (i = 0; i < platform_num_vregs; i++) {
-			platform_vregs = &pwr_data->platform_vregs[i];
-			rc = vreg_disable_retention(platform_vregs);
-		}
-		break;
-	}
-	return rc;
-}
-
 static int power_regulators(int core_type, int mode)
 {
-	int ret = 0;
+	struct vreg_data *rails;
+	bool gpios, fmd;
+	int count, *state;
+	int ret, err = 0;
 
-	if ((mode != POWER_DISABLE) && (mode != POWER_ENABLE) &&
-		(mode != POWER_RETENTION)) {
-		pr_err("%s: Received wrong Mode to do regulator operation\n",
-			__func__);
-		return -1;
-	}
+	if (mode < POWER_DISABLE || mode > POWER_DISABLE_RETENTION)
+		return -EINVAL;
 
+	guard(mutex)(&bt_supply_lock);
 	switch (core_type) {
 	case BT_CORE:
-		ret = bt_regulators_pwr(mode);
-		if (ret)
-			pr_err("%s: Failed to configure BT regulators to mode(%d)\n",
-			__func__, mode);
+		rails = pwr_data->bt_vregs;
+		count = pwr_data->bt_num_vregs;
+		state = power_src.bt_state;
+		gpios = gpio_is_valid(pwr_data->bt_gpio_sys_rst);
 		break;
 	case UWB_CORE:
-		ret = uwb_regulators_pwr(mode);
-		if (ret)
-			pr_err("%s: Failed to configure UWB regulators to mode(%d)\n",
-			__func__, mode);
+		rails = pwr_data->uwb_vregs;
+		count = pwr_data->uwb_num_vregs;
+		state = power_src.uwb_state;
+		gpios = false;
 		break;
 	case PLATFORM_CORE:
-		ret = platform_regulators_pwr(mode);
-		if (ret)
-			pr_err("%s: Failed to configure platform regulators to mode(%d)\n",
-			__func__, mode);
+		rails = pwr_data->platform_vregs;
+		count = pwr_data->platform_num_vregs;
+		state = power_src.platform_state;
+		gpios = true;
 		break;
 	default:
-		pr_err("%s: Received wrong Core Type to do regulator operation\n",
-			__func__);
-		return -1;
+		return -EINVAL;
 	}
-	return ret;
+
+	if (!count)
+		return 0;
+
+	ret = perisec_cnss_bt_hw_disable_check(pwr_data);
+	if (mode == POWER_ENABLE && (ret || pwr_data->bt_sec_hw_disable))
+		return -EACCES;
+
+	if (mode != POWER_DISABLE)
+		return bt_change_supplies(rails, count, state, mode, gpios);
+
+	fmd = core_type != UWB_CORE && get_fmd_mode();
+	if (gpios && !fmd) {
+		if (!pwr_data->bt_sec_hw_disable)
+			err = bt_configure_gpios(POWER_DISABLE);
+		bt_release_power_gpios();
+		if (core_type == BT_CORE && pwr_data->bt_chip_clk &&
+		    pwr_data->bt_chip_clk->is_enabled)
+			bt_clk_disable(pwr_data->bt_chip_clk);
+	}
+
+	ret = bt_disable_supplies(rails, count, fmd);
+	return err ?: ret;
 }
 
 static int btpower_toggle_radio(void *data, bool blocked)
@@ -1995,6 +1805,10 @@ static void bt_power_remove(struct platform_device *pdev)
 	bt_release_power_gpios();
 	if (pwr_data->bt_chip_clk && pwr_data->bt_chip_clk->is_enabled)
 		bt_clk_disable(pwr_data->bt_chip_clk);
+	bt_disable_supplies(pwr_data->bt_vregs, pwr_data->bt_num_vregs, false);
+	bt_disable_supplies(pwr_data->uwb_vregs, pwr_data->uwb_num_vregs, false);
+	bt_disable_supplies(pwr_data->platform_vregs, pwr_data->platform_num_vregs, false);
+	vreg_disable(pwr_data->wlan_vregs);
 	btpower_set_client(pwr_data, BLUETOOTH, NULL);
 	btpower_set_client(pwr_data, UWB, NULL);
 	qmp_put(pwr_data->qmp);
@@ -2383,7 +2197,7 @@ int btpower_on(enum plt_pwr_state client)
 
 	if (retention_mode_state == UWB_IN_RETENTION ||
 	    retention_mode_state == BT_IN_RETENTION) {
-		ret = platform_regulators_pwr(POWER_DISABLE_RETENTION);
+		ret = power_regulators(PLATFORM_CORE, POWER_DISABLE_RETENTION);
 		if (ret < 0)
 			return ret;
 		if (retention_mode_state == BT_IN_RETENTION) 

@@ -598,6 +598,8 @@ struct vreg_data {
 	bool is_retention_supp; /* does this regulator support retention mode */
 	struct log_index indx;  /* Index for reg. w.r.t init & crash */
 	bool fmd_mode_set;
+	bool retained;
+	bool pending_cleanup;
 };
 
 struct pwr_data {
