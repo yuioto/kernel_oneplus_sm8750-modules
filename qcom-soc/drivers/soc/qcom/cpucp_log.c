@@ -8,7 +8,6 @@
 #include <linux/mailbox_client.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
-#include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/io.h>
@@ -22,8 +21,6 @@
 #define MAX_PRINT_SIZE		1024
 #define MAX_BUF_NUM		4
 #define MAX_RESIDUAL_SIZE	MAX_PRINT_SIZE
-#define SIZE_ADJUST		4
-#define SRC_OFFSET		4
 #define CREATE_TRACE_POINTS
 #include "trace_cpucp.h"
 #if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
@@ -86,9 +83,7 @@ struct cpucp_log_info {
 	enum cpucp_log_type type;
 	u32 enabled;
 	void __iomem *base;
-	unsigned int rmem_idx;
 	unsigned int num_bufs;
-	unsigned int total_buf_size;
 	char *rem_buf;
 	char *glb_buf;
 	int  rem_len;
@@ -371,17 +366,18 @@ static void cpucp_log_work(struct work_struct *work)
 			print_size = (buf_size >= MAX_PRINT_SIZE) ?
 						MAX_PRINT_SIZE : buf_size;
 			ret = get_last_newline(src, print_size, &cnt);
-			if (cnt == print_size) {
-				if (!ret && buf_size < MAX_PRINT_SIZE) {
+			if (!ret) {
+				if (buf_size < MAX_PRINT_SIZE) {
 					info->rem_len = buf_size;
 					memcpy(info->rem_buf, src, buf_size);
 					goto out;
-				} else {
-					snprintf(tmp_buf, print_size + 1, "%s", src);
-					print_to_trace(info->type, tmp_buf);
 				}
-			} else
+				memcpy(tmp_buf, src, cnt);
+				tmp_buf[cnt] = '\0';
+				print_to_trace(info->type, tmp_buf);
+			} else {
 				print_to_trace(info->type, src);
+			}
 
 			buf_start += cnt;
 			buf_size -= cnt;
@@ -418,68 +414,56 @@ static void cpucp_log_rx(struct mbox_client *client, void *msg)
 	struct cpucp_log_info *info = dev_get_drvdata(client->dev);
 	struct device *dev = info->dev;
 	struct cpucp_buf *buf_node;
-	struct remote_mem *rmem;
+	const struct remote_mem *rmem = info->rmem;
 	void __iomem *src;
-	u32 marker;
-	u32 rmem_size;
 	unsigned long flags;
-	int src_offset = 0;
-	int size_adj = 0;
-	u64 *data = (u64 *)msg;
-	u32 buf_start;
-	u32 cap_size;
-	int i;
-
-	buf_node = get_free_buffer(info);
-	if (!buf_node) {
-		dev_err(dev, "global buffer full dropping buffers\n");
-		return;
-	}
+	u32 marker, rmem_size;
+	u32 data, buf_start, cap_size;
+	unsigned int i;
 
 	switch (info->type) {
 	case CPUCP:
-		marker = *(u32 *)(info->rmem)->start;
-		if (marker <= info->rmem->size) {
-			info->rmem_idx = 0;
-			rmem_size = marker;
-		} else if (marker <= info->total_buf_size) {
-			info->rmem_idx = 1;
-			rmem_size = marker - info->rmem->size;
+		/* The first word is a byte offset across both log banks. */
+		marker = readl(rmem->start);
+		if (marker <= rmem->size) {
+			if (marker <= sizeof(marker))
+				return;
+			src = rmem->start + sizeof(marker);
+			rmem_size = marker - sizeof(marker);
 		} else {
-			pr_err("%s: Log marker incorrect: %u\n", __func__, marker);
-			return;
+			rmem_size = marker - rmem->size;
+			if (info->num_bufs < 2 || rmem_size > rmem[1].size) {
+				dev_err_ratelimited(dev, "invalid log marker %u\n", marker);
+				return;
+			}
+			src = rmem[1].start;
 		}
-
-		if (info->rmem_idx == 0) {
-			size_adj = SIZE_ADJUST;
-			src_offset = SRC_OFFSET;
-		}
-		rmem = info->rmem + info->rmem_idx;
-		rmem_size -= size_adj;
-		src = rmem->start + src_offset;
 		break;
 	case PDP0:
 	case PDP1:
-		if (!data) {
-			dev_err(dev, "pdp_log error: mbox data is NULL\n");
+		if (!msg)
 			return;
-		}
-		*data >>= 32;
-		buf_start = FIELD_GET(GENMASK(23, 0), *data) << 8;
-		cap_size = (FIELD_GET(GENMASK(31, 24), *data) + 1) << 8;
-		for (i = 0; i < info->num_bufs; i++)  {
-			if (buf_start == info->rmem[i].phys_addr)
+		data = upper_32_bits(*(u64 *)msg);
+		buf_start = FIELD_GET(GENMASK(23, 0), data) << 8;
+		cap_size = (FIELD_GET(GENMASK(31, 24), data) + 1) << 8;
+		for (i = 0; i < info->num_bufs; i++)
+			if (buf_start == rmem[i].phys_addr)
 				break;
-		}
-		if (i >= info->num_bufs) {
-			dev_err(dev, "pdp_log error: couldn't match buf_start addr\n");
+		if (i == info->num_bufs) {
+			dev_err_ratelimited(dev, "unknown PDP log bank\n");
 			return;
 		}
 
-		src = info->rmem[i].start;
-		rmem_size = min(cap_size, info->rmem->size);
+		src = rmem[i].start;
+		rmem_size = min(cap_size, rmem[i].size);
 		break;
 	default:
+		return;
+	}
+
+	buf_node = get_free_buffer(info);
+	if (!buf_node) {
+		dev_err_ratelimited(dev, "all log buffers busy\n");
 		return;
 	}
 
@@ -498,13 +482,15 @@ static int populate_free_buffers(struct platform_device *pdev,
 {
 	struct device *dev = &pdev->dev;
 	struct cpucp_buf *buf_nodes;
-	int i = 0, prev_size = 0;
+	unsigned int i, prev_size = 0;
 	struct remote_mem *rmem;
 	void __iomem *mem_base;
 	struct resource *res;
 
-	rmem = kcalloc(pdev->num_resources, sizeof(struct remote_mem),
-			GFP_KERNEL);
+	if (!pdev->num_resources)
+		return -EINVAL;
+
+	rmem = kcalloc(pdev->num_resources, sizeof(*rmem), GFP_KERNEL);
 	if (!rmem)
 		return -ENOMEM;
 
@@ -520,6 +506,9 @@ static int populate_free_buffers(struct platform_device *pdev,
 			return -ENODEV;
 		}
 
+		if (resource_size(res) < sizeof(u32) ||
+		    resource_size(res) > INT_MAX - MAX_PRINT_SIZE)
+			return -EINVAL;
 		mem_base = devm_ioremap(&pdev->dev, res->start,
 					resource_size(res));
 		if (!mem_base) {
@@ -534,12 +523,10 @@ static int populate_free_buffers(struct platform_device *pdev,
 		else if (!prev_size)
 			prev_size = rmem->size;
 
-		info->total_buf_size += rmem->size;
 		info->num_bufs++;
 	}
-	info->glb_buf = devm_kzalloc(dev, MAX_BUF_NUM *
-					(rmem->size + MAX_PRINT_SIZE),
-					GFP_KERNEL);
+	info->glb_buf = devm_kcalloc(dev, MAX_BUF_NUM, rmem->size + MAX_PRINT_SIZE,
+				     GFP_KERNEL);
 	if (!info->glb_buf)
 		return -ENOMEM;
 
@@ -557,7 +544,7 @@ static int populate_free_buffers(struct platform_device *pdev,
 		return -ENOMEM;
 
 	for (i = 0; i < MAX_BUF_NUM; i++) {
-		buf_nodes[i].buf = &info->glb_buf[i * (rmem->size + MAX_PRINT_SIZE)];
+		buf_nodes[i].buf = &info->glb_buf[(size_t)i * (rmem->size + MAX_PRINT_SIZE)];
 		buf_nodes[i].size = rmem->size;
 		buf_nodes[i].cpy_idx = MAX_PRINT_SIZE;
 		list_add_tail(&buf_nodes[i].node, &info->free_buffers_list);
