@@ -62,7 +62,7 @@ int cam_ext_sensor_write_continuous(struct cam_sensor_ctrl_t *s_ctrl)
 	int current_addrtype = DataTypeWord;//2
 	int current_datatype = DataTypeByte;//1
 	struct cam_sensor_i2c_reg_array *i2c_write_setting_gl = NULL;
-	struct cam_sensor_i2c_reg_setting i2c_write;
+	struct cam_sensor_i2c_reg_setting i2c_write = {};
 	int opreation_type = CCI_WRITE;
 	int addrtype = DataTypeWord;//2
 	int datatype = DataTypeByte;//1
@@ -141,6 +141,8 @@ int cam_ext_sensor_write_continuous(struct cam_sensor_ctrl_t *s_ctrl)
 					&i2c_write, current_opreation);
 				trace_end();
 			}
+			if (rc < 0)
+				break;
 			current_opreation = opreation_type;
 			current_addrtype = addrtype;
 			current_datatype = datatype;
@@ -155,7 +157,7 @@ int cam_ext_sensor_write_continuous(struct cam_sensor_ctrl_t *s_ctrl)
 	return rc;
 }
 
-int cam_ext_sensor_start_thread(void *arg)
+static int cam_ext_sensor_start_thread(void *arg)
 {
 	struct cam_sensor_ctrl_t *s_ctrl = (struct cam_sensor_ctrl_t *)arg;
 	int rc = 0;
@@ -168,8 +170,12 @@ int cam_ext_sensor_start_thread(void *arg)
 	trace_begin("%s sensor_start_AdPower_thread", s_ctrl->sensor_name);
 
 
-	mutex_lock(&(s_ctrl->cam_sensor_mutex));
-	//power up for sensor
+	mutex_lock(&s_ctrl->cam_sensor_mutex);
+	if (s_ctrl->sensor_open_thread != current) {
+		mutex_unlock(&s_ctrl->cam_sensor_mutex);
+		trace_end();
+		return -ECANCELED;
+	}
 	rc = cam_sensor_power_up(s_ctrl);
 
 	if (!rc) {
@@ -183,8 +189,8 @@ int cam_ext_sensor_start_thread(void *arg)
 	if (rc == 0)
 	{
 		mutex_lock(&(s_ctrl->sensor_initsetting_mutex));
-		if(s_ctrl->sensor_initsetting_state == CAM_SENSOR_SETTING_WRITE_INVALID)
-		{
+		if (s_ctrl->sensor_init_setting.size &&
+		    s_ctrl->sensor_initsetting_state == CAM_SENSOR_SETTING_WRITE_INVALID) {
 			trace_begin("initsettings size:%u", s_ctrl->sensor_init_setting.size);
 			CAM_EXT_ERR(CAM_EXT_SENSOR, "Enter CAM_SENSOR_SETTING_WRITE_INVALID!");
 			if (s_ctrl->is_surpport_wr_continuous == TRUE)
@@ -239,138 +245,126 @@ int cam_ext_sensor_start_thread(void *arg)
 		mutex_unlock(&(s_ctrl->sensor_initsetting_mutex));
 	}
 
-	if (s_ctrl->sensor_init_setting.reg_setting != NULL)
-	{
-		kfree(s_ctrl->sensor_init_setting.reg_setting);
-		s_ctrl->sensor_init_setting.reg_setting = NULL;
-	}
-	mutex_unlock(&(s_ctrl->cam_sensor_mutex));
+	kvfree(s_ctrl->sensor_init_setting.reg_setting);
+	s_ctrl->sensor_init_setting.reg_setting = NULL;
+	s_ctrl->sensor_init_setting.size = 0;
+	s_ctrl->sensor_open_thread = NULL;
+	mutex_unlock(&s_ctrl->cam_sensor_mutex);
 	trace_end();
-
 	return rc;
+}
+
+static int cam_ext_get_settings(const struct cam_control *cmd,
+				struct cam_sensor_i2c_reg_setting *out, bool *continuous)
+{
+	struct cam_oem_initsettings *input;
+	struct cam_sensor_i2c_reg_array *regs;
+	int i;
+
+	if (!cmd || cmd->size < offsetofend(struct cam_oem_initsettings, data_type) ||
+	    cmd->size > sizeof(*input))
+		return -EINVAL;
+
+	input = vmemdup_user(u64_to_user_ptr(cmd->handle), cmd->size);
+	if (IS_ERR(input))
+		return PTR_ERR(input);
+	if (input->size < 0 || input->size > ARRAY_SIZE(input->reg_setting)) {
+		kvfree(input);
+		return -EINVAL;
+	}
+
+	regs = kvcalloc(input->size, sizeof(*regs), GFP_KERNEL);
+	if (!regs) {
+		kvfree(input);
+		return -ENOMEM;
+	}
+
+	for (i = 0; i < input->size; i++) {
+		regs[i].reg_addr = input->reg_setting[i].reg_addr;
+		regs[i].addr_type = input->reg_setting[i].addr_type;
+		regs[i].reg_data = input->reg_setting[i].reg_data;
+		regs[i].data_type = input->reg_setting[i].data_type;
+		regs[i].delay = input->reg_setting[i].delay;
+		regs[i].operation = input->reg_setting[i].operation;
+		if (continuous && (regs[i].operation == CCI_WRITE_BURST ||
+				   regs[i].operation == CCI_WRITE_SEQUENTIAL))
+			*continuous = true;
+	}
+	out->addr_type = input->addr_type;
+	out->data_type = input->data_type;
+	out->size = input->size;
+	out->reg_setting = regs;
+	kvfree(input);
+	return 0;
 }
 
 int cam_ext_sensor_start(struct cam_sensor_ctrl_t *s_ctrl, void *arg)
 {
-	int rc = 0;
-	int i = 0;
-	struct cam_control *cmd = (struct cam_control *)arg;
-	struct cam_sensor_i2c_reg_array *reg_setting = NULL;
-	struct cam_oem_initsettings *initsettings = vzalloc(sizeof(struct cam_oem_initsettings));
-	bool m_support_continuous = FALSE;
-	if (initsettings == NULL) {
-		CAM_EXT_ERR(CAM_EXT_SENSOR, "failed to allocate memory!!!!");
+	struct cam_sensor_i2c_reg_setting setting = {};
+	struct task_struct *task;
+	bool continuous = false;
+	int rc;
+
+	if (!s_ctrl)
+		return -EINVAL;
+
+	lockdep_assert_held(&s_ctrl->cam_sensor_mutex);
+	if (s_ctrl->sensor_open_thread)
+		return 0;
+
+	mutex_lock(&s_ctrl->sensor_power_state_mutex);
+	if (s_ctrl->sensor_power_state != CAM_SENSOR_POWER_OFF) {
+		mutex_unlock(&s_ctrl->sensor_power_state_mutex);
+		return 0;
+	}
+	mutex_unlock(&s_ctrl->sensor_power_state_mutex);
+
+	rc = cam_ext_get_settings(arg, &setting, &continuous);
+	if (rc)
 		return rc;
-	}
-	if (!s_ctrl || !cmd)
-	{
-		CAM_EXT_ERR(CAM_EXT_SENSOR, "cam_sensor_start s_ctrl or arg is null ");
-		return -1;
-	}
-	memset(initsettings, 0, sizeof(struct cam_oem_initsettings));
 
-	if (copy_from_user(initsettings, u64_to_user_ptr(cmd->handle), cmd->size))
-	{
-		CAM_EXT_ERR(CAM_EXT_SENSOR, "initsettings copy_to_user failed ");
+	task = kthread_create(cam_ext_sensor_start_thread, s_ctrl, "%s", s_ctrl->device_name);
+	if (IS_ERR(task)) {
+		kvfree(setting.reg_setting);
+		return PTR_ERR(task);
 	}
-
-	reg_setting = (struct cam_sensor_i2c_reg_array *)kmalloc(
-		(sizeof(struct cam_sensor_i2c_reg_array) * initsettings->size), GFP_KERNEL);
-	if (reg_setting == NULL)
-	{
-		CAM_EXT_ERR(CAM_EXT_SENSOR, "failed to allocate initsettings memory!!!!");
-		if (initsettings != NULL)
-		{
-			vfree(initsettings);
-			initsettings = NULL;
-		}
-		return rc;
-	}
-
-	for (i = 0; i < initsettings->size; i++)
-	{
-		reg_setting[i].reg_addr = initsettings->reg_setting[i].reg_addr;
-		reg_setting[i].addr_type = initsettings->reg_setting[i].addr_type;
-		reg_setting[i].reg_data = initsettings->reg_setting[i].reg_data;
-		reg_setting[i].data_type = initsettings->reg_setting[i].data_type;
-		reg_setting[i].delay = initsettings->reg_setting[i].delay;
-		reg_setting[i].data_mask = 0x00;
-		reg_setting[i].operation = initsettings->reg_setting[i].operation;
-
-		if ((reg_setting[i].operation == CCI_WRITE_BURST || reg_setting[i].operation == CCI_WRITE_SEQUENTIAL)
-			&& m_support_continuous == FALSE)
-		{
-			m_support_continuous = TRUE;
-		}
-	}
-	s_ctrl->sensor_init_setting.addr_type = initsettings->addr_type;
-	s_ctrl->sensor_init_setting.data_type = initsettings->data_type;
-	s_ctrl->sensor_init_setting.size = initsettings->size;
-	s_ctrl->is_surpport_wr_continuous = m_support_continuous;
-
-	if (initsettings != NULL)
-	{
-		vfree(initsettings);
-		initsettings = NULL;
-	}
-	s_ctrl->sensor_init_setting.reg_setting = reg_setting;
-
-	mutex_lock(&(s_ctrl->sensor_power_state_mutex));
-	if(s_ctrl->sensor_power_state == CAM_SENSOR_POWER_OFF)
-	{
-		s_ctrl->sensor_open_thread = kthread_run(
-			cam_ext_sensor_start_thread, s_ctrl, s_ctrl->device_name);
-		if (!s_ctrl->sensor_open_thread)
-		{
-			CAM_EXT_ERR(CAM_EXT_SENSOR, "create sensor start thread failed");
-			if (reg_setting != NULL)
-			{
-				kfree(reg_setting);
-				reg_setting = NULL;
-			}
-			rc = -1;
-		}
-		else
-		{
-			CAM_EXT_INFO(CAM_EXT_SENSOR, "create sensor start thread success");
-		}
-	}
-	else
-	{
-		CAM_EXT_INFO(CAM_EXT_SENSOR, "sensor have power up");
-	}
-
-	mutex_unlock(&(s_ctrl->sensor_power_state_mutex));
-
-	return rc;
+	s_ctrl->sensor_init_setting = setting;
+	s_ctrl->is_surpport_wr_continuous = continuous;
+	s_ctrl->sensor_open_thread = task;
+	wake_up_process(task);
+	return 0;
 }
 
 int cam_ext_sensor_stop(struct cam_sensor_ctrl_t *s_ctrl)
 {
+	struct task_struct *task;
+	bool powered;
 	int rc = 0;
-	CAM_EXT_INFO(CAM_EXT_SENSOR, "sensor do stop,sensor_name %s",s_ctrl->sensor_name);
-	mutex_lock(&(s_ctrl->cam_sensor_mutex));
-	mutex_lock(&(s_ctrl->sensor_power_state_mutex));
-	if (s_ctrl->sensor_power_state == CAM_SENSOR_POWER_ON) {
-	} else {
-		CAM_EXT_INFO(CAM_EXT_SENSOR, "sensor had power down, return");
-		mutex_unlock(&(s_ctrl->sensor_power_state_mutex));
-		mutex_unlock(&(s_ctrl->cam_sensor_mutex));
-		return rc;
-	}
-	mutex_unlock(&(s_ctrl->sensor_power_state_mutex));
 
-	if (s_ctrl->sensor_state == CAM_SENSOR_INIT) {
-		//power off for sensor, if sensor had power up and had not acquire device.
-                CAM_EXT_INFO(CAM_EXT_SENSOR, "sensor power down in advance %s ",s_ctrl->sensor_name);
-		oplus_cam_monitor_state(s_ctrl,
-				s_ctrl->v4l2_dev_str.ent_function,
-				CAM_SENSOR_NORMAL_POWER_UP_TYPE,
-				false);
+	mutex_lock(&s_ctrl->cam_sensor_mutex);
+	/* A worker already past the start check holds cam_sensor_mutex until completion. */
+	task = s_ctrl->sensor_open_thread;
+	if (task) {
+		get_task_struct(task);
+		s_ctrl->sensor_open_thread = NULL;
+		kvfree(s_ctrl->sensor_init_setting.reg_setting);
+		s_ctrl->sensor_init_setting.reg_setting = NULL;
+		s_ctrl->sensor_init_setting.size = 0;
+	}
+
+	mutex_lock(&s_ctrl->sensor_power_state_mutex);
+	powered = s_ctrl->sensor_power_state == CAM_SENSOR_POWER_ON;
+	mutex_unlock(&s_ctrl->sensor_power_state_mutex);
+
+	if (powered && s_ctrl->sensor_state == CAM_SENSOR_INIT) {
+		oplus_cam_monitor_state(s_ctrl, s_ctrl->v4l2_dev_str.ent_function,
+					CAM_SENSOR_NORMAL_POWER_UP_TYPE, false);
 		rc = cam_sensor_power_down(s_ctrl);
 	}
+	mutex_unlock(&s_ctrl->cam_sensor_mutex);
 
-	mutex_unlock(&(s_ctrl->cam_sensor_mutex));
+	if (task)
+		kthread_stop_put(task);
 	return rc;
 }
 
@@ -606,7 +600,7 @@ bool cam_ext_ftm_if_do(void)
 	return is_ftm_current_test;
 }
 
-int32_t oplus_cam_handle_mem_ptr_for_compatibleinfo(
+static int32_t oplus_cam_handle_mem_ptr_for_compatibleinfo(
 	uint64_t handle,
 	uint32_t cmd,
 	struct cam_sensor_ctrl_t *s_ctrl,
@@ -722,7 +716,7 @@ end:
 	return rc;
 }
 
-void oplus_cam_sensor_match_id_pre(
+static void oplus_cam_sensor_match_id_pre(
 	struct cam_sensor_ctrl_t *s_ctrl)
 {
 	uint32_t probe_intent = 0;
@@ -742,7 +736,7 @@ void oplus_cam_sensor_match_id_pre(
 	}
 }
 
-void oplus_cam_sensor_match_id_post(
+static void oplus_cam_sensor_match_id_post(
 	uint64_t handle,
 	uint32_t cmd,
 	struct cam_sensor_ctrl_t *s_ctrl,
@@ -826,71 +820,38 @@ int32_t cam_ext_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 			break;
 		}
 		case CAM_OEM_IO_CMD : {
-			cam_ext_sensor_start(s_ctrl, arg);
+			rc = cam_ext_sensor_start(s_ctrl, arg);
 			break;
 		}
-		case CAM_WRITE_VSYNC_DATA : {
-			bool is_vsync_enable = FALSE;
-			bool m_support_continuous = FALSE;
-			struct cam_oem_initsettings *vsyncsettings = vzalloc(sizeof(struct cam_oem_initsettings));
-			memset(vsyncsettings, 0, sizeof(struct cam_oem_initsettings));
-			if (copy_from_user(vsyncsettings, u64_to_user_ptr(cmd->handle), cmd->size))
-			{
-				CAM_EXT_ERR(CAM_EXT_SENSOR, "vsyncsettings copy_to_user failed");
-			}
-			struct cam_sensor_i2c_reg_array *reg_setting;
-			reg_setting = (struct cam_sensor_i2c_reg_array *)kmalloc((sizeof(struct cam_sensor_i2c_reg_array) * vsyncsettings->size), GFP_KERNEL);
-			if (reg_setting == NULL)
-		  	{
-		  		CAM_EXT_ERR(CAM_EXT_SENSOR, "failed to allocate vsyncsettings memory!!!!");
-		  		if (vsyncsettings != NULL)
-  				{
-  					vfree(vsyncsettings);
-  					vsyncsettings = NULL;
-  				}
-  				return rc;
-  			}
-			for(int i = 0; i < vsyncsettings->size; i++){
-				if(vsyncsettings->reg_setting[i].reg_data == s_ctrl->vsync_info.vsync_enable){
-					is_vsync_enable = TRUE;
-				}
-				reg_setting[i].reg_addr  = vsyncsettings->reg_setting[i].reg_addr;
-				reg_setting[i].reg_data  = vsyncsettings->reg_setting[i].reg_data;
-				reg_setting[i].delay     = vsyncsettings->reg_setting[i].delay;
-				reg_setting[i].data_mask = 0x00;
-				reg_setting[i].operation = vsyncsettings->reg_setting[i].operation;
-				CAM_EXT_INFO(CAM_EXT_SENSOR, "sensor is %s, reg_addr is 0x%x, reg_data is 0x%x, delay is %d, operation is %d",s_ctrl->io_master_info.sensor_name,reg_setting[i].reg_addr,reg_setting[i].reg_data,reg_setting[i].delay,reg_setting[i].operation);
-				if ((reg_setting[i].operation == CCI_WRITE_BURST || reg_setting[i].operation == CCI_WRITE_SEQUENTIAL) && m_support_continuous == FALSE){
-					m_support_continuous = TRUE;
-				}
-			}
-			struct cam_sensor_i2c_reg_setting write_setting;
-			write_setting.addr_type = vsyncsettings->addr_type;
-	  		write_setting.data_type = vsyncsettings->data_type;
-		  	write_setting.size = vsyncsettings->size;
-			s_ctrl->is_surpport_wr_continuous = m_support_continuous;
+		case CAM_WRITE_VSYNC_DATA: {
+			struct cam_sensor_i2c_reg_setting setting = {};
+			bool enable = false;
+			unsigned int i;
 
-			if (vsyncsettings != NULL)
-		  	{
-		  		vfree(vsyncsettings);
-		  		vsyncsettings = NULL;
-		  	}
-		  	write_setting.reg_setting = reg_setting;
-			CAM_EXT_INFO(CAM_EXT_SENSOR,"is_in_high_level is %d,is_vsync_enable is %d",s_ctrl->is_in_high_level,is_vsync_enable);
-			if(s_ctrl->is_in_high_level == TRUE && is_vsync_enable == TRUE)
-			{
-				CAM_EXT_ERR(CAM_SENSOR,"Blocks the operation of enabling vsync during the high level period.");
+			rc = cam_ext_get_settings(cmd, &setting, NULL);
+			if (rc)
 				break;
+			for (i = 0; i < setting.size; i++) {
+				if (setting.reg_setting[i].reg_data == s_ctrl->vsync_info.vsync_enable) {
+					enable = true;
+					break;
+				}
 			}
-			camera_io_dev_write(&(s_ctrl->io_master_info), &write_setting);
+			if (setting.size && !(s_ctrl->is_in_high_level && enable))
+				rc = camera_io_dev_write(&s_ctrl->io_master_info, &setting);
+			kvfree(setting.reg_setting);
 			break;
 		}
 		case CAM_SET_VSYNC_SIGNAL: {
-			if (copy_from_user(&s_ctrl->is_in_high_level, u64_to_user_ptr(cmd->handle), cmd->size))
-			{
-				CAM_EXT_ERR(CAM_EXT_SENSOR, "is_in_high_level copy_to_user failed");
-			}
-			CAM_EXT_INFO(CAM_EXT_SENSOR,"is_in_high_level is %d",s_ctrl->is_in_high_level);
+			u32 level = 0;
+
+			if (cmd->size != sizeof(u8) && cmd->size != sizeof(u16) &&
+			    cmd->size != sizeof(level))
+				rc = -EINVAL;
+			else if (copy_from_user(&level, u64_to_user_ptr(cmd->handle), cmd->size))
+				rc = -EFAULT;
+			else
+				s_ctrl->is_in_high_level = !!level;
 			break;
 		}
 		case CAM_SENSOR_PROBE_CMD: {
@@ -1197,7 +1158,7 @@ qcom_process:
 	return rc;
 }
 
-void cam_ext_sensor_driver_get_dt_data(struct cam_sensor_ctrl_t *s_ctrl)
+static void cam_ext_sensor_driver_get_dt_data(struct cam_sensor_ctrl_t *s_ctrl)
 {
 	int32_t rc = 0;
 	struct device_node *of_node = s_ctrl->of_node;
@@ -1418,7 +1379,9 @@ static long cam_ext_sensor_subdev_ioctl(struct v4l2_subdev *sd,
 		}
 		case VIDIOC_CAM_SENSOR_STATR:
 		{
+			mutex_lock(&s_ctrl->cam_sensor_mutex);
 			rc = cam_ext_sensor_start(s_ctrl, arg);
+			mutex_unlock(&s_ctrl->cam_sensor_mutex);
 			break;
 		}
 		case VIDIOC_CAM_SENSOR_STOP:
