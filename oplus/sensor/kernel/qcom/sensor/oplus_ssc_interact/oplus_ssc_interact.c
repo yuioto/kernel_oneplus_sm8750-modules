@@ -730,92 +730,38 @@ static void ssc_regiseter_lcd_notify_work(struct work_struct *work)
 }
 #endif
 
-static void parse_br_level_info_dts(struct ssc_interactive *ssc_cxt,
-	struct device_node *ch_node)
+static void parse_br_level_info_dts(struct ssc_interactive *ssc, struct device_node *node)
 {
-	int rc = 0;
-	uint32_t value = 0;
-	uint32_t brl_num = 0;
+	struct br_level_info *info = &ssc->brl_info;
+	u32 *threshold, *length, *limit;
+	u32 n, i, l2h = 0;
 
-	if (0 == strncmp(ch_node->name, "primary_lb_brl_info", 19)) {
-		rc = of_property_read_u32(ch_node, "brl_thrd_num", &value);
-		if (!rc) {
-			brl_num = value;
-			ssc_cxt->brl_info.pri_brl_num = brl_num;
-		} else {
-			ssc_cxt->brl_info.pri_brl_num = 0;
-		}
-
-		if (0 == ssc_cxt->brl_info.pri_brl_num) {
-			pr_err("ERROR! can not parse the pri_brl_thrd_num(%u)\n", ssc_cxt->brl_info.pri_brl_num);
-			return;
-		}
-
-		if (brl_num > 0 && brl_num <= BRL_MAX_LEN) {
-			rc = of_property_read_u32_array(ch_node, "brl_thrd",
-					&ssc_cxt->brl_info.pri_brl_thrd[0], brl_num);
-
-			if (!rc) {
-				/*uint32_t cnt = 0;
-				for (cnt = 0; cnt < brl_num; cnt++) {
-					pr_info("primary pri_brl_%u: %u\n", cnt, ssc_cxt->brl_info.pri_brl_thrd[cnt]);
-				}*/
-			}
-		}
-
-		value = 0;
-		rc = of_property_read_u32(ch_node, "brl_l2h_thrd", &value);
-		if (!rc) {
-			ssc_cxt->brl_info.pri_brl_l2h_thrd = value;
-
-			if (0 != value && (brl_num <= BRL_MAX_LEN) &&
-				ssc_cxt->brl_info.pri_brl_l2h_thrd != ssc_cxt->brl_info.pri_brl_thrd[brl_num - 1]) {
-				pr_err("pri_panel brl_l2h(%u) is not match the pri_brl_max(%u)\n",
-					ssc_cxt->brl_info.pri_brl_l2h_thrd, ssc_cxt->brl_info.pri_brl_thrd[brl_num - 1]);
-
-				ssc_cxt->brl_info.pri_brl_l2h_thrd = ssc_cxt->brl_info.pri_brl_thrd[brl_num - 1];
-			}
-		}
-	} else if ((ssc_cxt->is_fold_dev) &&
-			(0 == strncmp(ch_node->name, "secondary_lb_brl_info", 21))) {
-		/* parse the secondary brl info if support folding device */
-		rc = of_property_read_u32(ch_node, "brl_thrd_num", &value);
-		if (!rc) {
-			brl_num = value;
-			ssc_cxt->brl_info.secd_brl_num = brl_num;
-		} else {
-			ssc_cxt->brl_info.secd_brl_num = 0;
-		}
-
-		if (0 == ssc_cxt->brl_info.secd_brl_num) {
-			pr_err("ERROR! can not parse the secd_brl_thrd_num(%u)\n", ssc_cxt->brl_info.secd_brl_num);
-			return;
-		}
-
-		if (brl_num > 0 && brl_num <= BRL_MAX_LEN) {
-			rc = of_property_read_u32_array(ch_node, "brl_thrd",
-					&ssc_cxt->brl_info.secd_brl_thrd[0], brl_num);
-
-			if (!rc) {
-				/*uint32_t cnt = 0;
-				for (cnt = 0; cnt < brl_num; cnt++) {
-					pr_info("secd_brl_%u: %u\n", cnt, ssc_cxt->brl_info.secd_brl_thrd[cnt]);
-				}*/
-			}
-		}
-
-		value = 0;
-		rc = of_property_read_u32(ch_node, "brl_l2h_thrd", &value);
-		if (!rc) {
-			ssc_cxt->brl_info.secd_brl_l2h_thrd = value;
-			if (0 != value && (brl_num <= BRL_MAX_LEN) &&
-				ssc_cxt->brl_info.secd_brl_l2h_thrd != ssc_cxt->brl_info.secd_brl_thrd[brl_num-1]) {
-				pr_err("secd_panel brl_l2h(%u) is not match the secd_brl_max(%u)\n",
-					ssc_cxt->brl_info.secd_brl_l2h_thrd, ssc_cxt->brl_info.secd_brl_thrd[brl_num-1]);
-				ssc_cxt->brl_info.secd_brl_l2h_thrd = ssc_cxt->brl_info.secd_brl_thrd[brl_num-1];
-			}
-		}
+	if (of_node_name_eq(node, "primary_lb_brl_info")) {
+		threshold = info->pri_brl_thrd;
+		length = &info->pri_brl_num;
+		limit = &info->pri_brl_l2h_thrd;
+	} else if (ssc->is_fold_dev && of_node_name_eq(node, "secondary_lb_brl_info")) {
+		threshold = info->secd_brl_thrd;
+		length = &info->secd_brl_num;
+		limit = &info->secd_brl_l2h_thrd;
+	} else {
+		return;
 	}
+
+	*length = 0;
+	if (of_property_read_u32(node, "brl_thrd_num", &n) ||
+	    !n || n > BRL_MAX_LEN ||
+	    of_property_read_u32_array(node, "brl_thrd", threshold, n))
+		return;
+
+	for (i = 0; i < n; i++) {
+		if (!threshold[i] || threshold[i] >= U16_MAX ||
+		    (i && threshold[i] <= threshold[i - 1]))
+			return;
+	}
+	of_property_read_u32(node, "brl_l2h_thrd", &l2h);
+	*limit = l2h ? threshold[n - 1] : 0;
+	*length = n;
 }
 
 static int __init ssc_interactive_init(void)
