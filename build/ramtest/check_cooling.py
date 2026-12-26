@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run the board cooling modules against a diskless ARM64 virt test tree."""
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE.parent))
+import gki_signing
+from ramtest import android_cc, check_image
+
+DRIVERS = ("qti_userspace_cdev", "cpu_hotplug")
+OOT_NOTICE = ("qti_userspace_cdev: module verification failed: signature and/or required key missing "
+              "- tainting kernel")
+MACHINE = "virt,gic-version=3,highmem=off,mte=on"
+QEMU = ["qemu-system-aarch64", "-nodefaults", "-no-user-config", "-cpu", "max", "-accel", "tcg",
+        "-nic", "none", "-display", "none", "-monitor", "none", "-smp", "4", "-m", "1024"]
+
+
+def overlay(handles):
+    if len(set(handles)) != 4 or len(handles) != 4 or any(n <= 0 or n >= 0xffffffff for n in handles):
+        raise ValueError("expected four distinct CPU phandles")
+    hotplug = "\n".join(f"""
+        cpu{i}-hotplug {{
+            qcom,cpu = <{handles[i]}>;
+            qcom,cdev-alias = "cpu-hotplug{i}";
+            #cooling-cells = <2>;
+        }};""" for i in (1, 2))
+    return f"""/dts-v1/;
+/plugin/;
+&{{/}} {{
+    qcom,userspace-cdev {{
+        compatible = "qcom,userspace-cooling-devices";
+        display-fps {{
+            qcom,max-level = <16>;
+            #cooling-cells = <2>;
+        }};
+    }};
+    qcom,cpu-hotplug {{
+        compatible = "qcom,cpu-hotplug";
+        {hotplug}
+    }};
+}};
+"""
+
+
+def make_dtb(work, kout):
+    tools = kout / "scripts/dtc"
+    subprocess.run([*QEMU, "-machine", MACHINE + ",dumpdtb=virt.dtb"], cwd=work,
+                   timeout=20, check=True)
+    handles = [int(subprocess.check_output(["fdtget", "-tu", "virt.dtb", f"/cpus/cpu@{i}",
+                                            "phandle"], cwd=work)) for i in range(4)]
+    subprocess.run([tools / "dtc", "-I", "dts", "-O", "dtb", "-o", "cooling.dtbo", "-"],
+                   cwd=work, text=True, input=overlay(handles), check=True)
+    subprocess.run([tools / "fdtoverlay", "-i", "virt.dtb", "-o", "test.dtb", "cooling.dtbo"],
+                   cwd=work, check=True)
+
+
+def make_ramdisk(work, kout, modules, ndk):
+    android_cc.build(BASE / "virt_cooling.c", work / "init", ndk=ndk)
+    entries = ["file /init init 755 0 0", "dir /dev 755 0 0", "dir /sys 755 0 0",
+               "nod /dev/console 600 0 0 c 5 1"]
+    for name in DRIVERS:
+        filename = name + ".ko"
+        module = (modules / filename).resolve(strict=True)
+        if module.read_bytes().endswith(gki_signing.MARKER):
+            raise ValueError(f"expected unsigned out-of-tree input: {module}")
+        (work / filename).symlink_to(module)
+        entries.append(f"file /{filename} {filename} 600 0 0")
+    (work / "initramfs.list").write_text("\n".join(entries) + "\n")
+    subprocess.run([check_image.cpio_tool(kout), "-t", "0", "-o", "init.cpio", "initramfs.list"],
+                   cwd=work, check=True)
+
+
+def check_result(console, release):
+    # Only these unsigned vendor modules are present. GKI tests reject any signature notice.
+    if "KernelAddressSanitizer initialized (hw-tags, mode=sync," not in console:
+        raise ValueError("expected synchronous hardware KASAN")
+    if console.count(OOT_NOTICE) != 1:
+        raise ValueError("expected the first unsigned vendor module notice")
+    lines = check_image.guest_lines(console.replace(OOT_NOTICE, "", 1))
+    expected = {"PKR110_COOLING_PASS": 1, f"PKR110_VM cooling={release}": 1,
+                "PKR110_VM display=17": 2, "PKR110_VM hotplug=owned": 2}
+    for line, count in expected.items():
+        if lines.count(line) != count:
+            raise ValueError(f"expected {count} occurrences of {line!r}")
+    for failure in ("WARNING:", "KASAN:", "UBSAN:", "soft lockup", "hung task",
+                    "refcount_t:", "unbalanced enable", "Unable to handle kernel"):
+        if failure in console:
+            raise ValueError(f"kernel diagnostic: {failure}")
+
+
+def main():
+    os.umask(0o022)
+    root = BASE.parents[2]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kout", type=Path, default=root / "out/ack-7.3")
+    parser.add_argument("--modules", type=Path, default=root / "out/modules/qcom-soc")
+    parser.add_argument("--ndk", type=Path, help="Android NDK, defaults to ANDROID_NDK_HOME")
+    args = parser.parse_args()
+    kout = args.kout.resolve()
+    release = (kout / "include/config/kernel.release").read_text().strip()
+    with tempfile.TemporaryDirectory(prefix="hummer-cooling-") as tmp:
+        work = Path(tmp)
+        make_dtb(work, kout)
+        make_ramdisk(work, kout, args.modules, args.ndk)
+        result = subprocess.run([*QEMU, "-machine", MACHINE, "-no-reboot", "-serial", "stdio",
+                                 "-kernel", kout / "arch/arm64/boot/Image", "-initrd", "init.cpio",
+                                 "-dtb", "test.dtb", "-append",
+                                 "console=ttyAMA0 panic=-1 loglevel=7 kasan=on kasan.mode=sync"],
+                                check=False, cwd=work, timeout=120, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+        print(result.stdout)
+        result.check_returncode()
+        check_result(result.stdout, release)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(f"cooling test failed: {error}")
