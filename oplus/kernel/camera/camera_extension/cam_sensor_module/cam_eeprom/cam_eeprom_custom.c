@@ -16,7 +16,6 @@
 #define         CMD_IO_DAT_ACCESS       0xD000              // IO Read Access
 #define         CMD_IO_WR_ACCESS        0x5000              // IO Write Access
 #define         CMD_IO_WRDAT_ACCESS     0x5001              // IO Read Access
-#define         SEMCO_EEPROM_PACK_SIZE  128
 #define         SEMCO_EEPROM_TOTAL_SIZE 1792
 #define         WRITE_SEM1217_EEPROM_MAX_LENGTH  64
 #define         WRITE_SEM1217_EEPROM_BASE_ADDRESS  0xC000
@@ -206,421 +205,206 @@ int oplus_cam_eeprom_read_memory(struct cam_eeprom_ctrl_t *e_ctrl,
 	return rc;
 }
 
-#define WRITE_EEPROM_MAX_LENGTH    64
-int32_t EEPROM_Fm24c256eWrite(struct cam_eeprom_ctrl_t *e_ctrl,
-	struct cam_write_eeprom_t *cam_write_eeprom)
+#define WRITE_EEPROM_MAX_LENGTH 64
+
+enum eeprom_transfer {
+	EEPROM_COMMON,
+	EEPROM_FM24,
+	EEPROM_SEM1217,
+};
+
+static int eeprom_write_pages(struct cam_sensor_cci_client *client,
+			      const struct cam_write_eeprom_t *request,
+			      enum eeprom_transfer mode)
 {
-	uint32_t    i;
-	int32_t     rc;
-	uint8_t     j;
-	uint32_t    star_addr = 0x0000;
-	struct cam_sensor_i2c_reg_setting  i2c_reg_settings;
-	uint32_t    m_eeprom_size = 0;
-	struct cam_sensor_i2c_reg_array    *i2c_reg_arrays
-		= (struct cam_sensor_i2c_reg_array *)kmalloc((sizeof(struct cam_sensor_i2c_reg_array) * SEMCO_EEPROM_PACK_SIZE),
-			GFP_KERNEL);
-	if ( i2c_reg_arrays == NULL ) {
-		CAM_EXT_ERR(CAM_EXT_EEPROM,"failed to allocate memory!!!!");
-		rc = -ENOMEM;
+	struct cam_sensor_i2c_reg_array regs[WRITE_EEPROM_MAX_LENGTH] = {};
+	struct cam_sensor_i2c_reg_setting tx = {
+		.reg_setting = regs,
+		.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD,
+		.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE,
+		.delay = mode == EEPROM_COMMON ? WRITE_DATA_DELAY : 10,
+	};
+	u32 size = request->calibDataSize;
+	u32 base = request->baseAddr;
+	u32 offset = 0;
+	int rc;
+
+	if (mode == EEPROM_SEM1217) {
+		base += WRITE_SEM1217_EEPROM_BASE_ADDRESS;
+		size = round_up(size, WRITE_SEM1217_EEPROM_MAX_LENGTH);
+	}
+
+	while (offset < size) {
+		u32 addr = base + offset;
+		u32 count = min_t(u32, size - offset, ARRAY_SIZE(regs));
+		u32 j;
+
+		if (mode == EEPROM_COMMON) {
+			u32 page = request->writelen ?: WRITE_EEPROM_MAX_LENGTH;
+
+			count = min(count, page - addr % page);
+		}
+
+		for (j = 0; j < count; j++) {
+			regs[j].reg_addr = mode == EEPROM_COMMON ? addr + j : addr;
+			regs[j].reg_data = offset + j < request->calibDataSize ?
+				request->calibData[offset + j] : 0xff;
+		}
+		tx.size = count;
+		rc = cam_ext_cci_i2c_write_continuous_table(client, &tx, 1);
+		if (rc)
+			return rc;
+		offset += count;
+		if (mode == EEPROM_COMMON)
+			msleep(10);
+	}
+
+	return 0;
+}
+
+static int fm24_write_protect(struct cam_sensor_cci_client *client, bool enable,
+			      bool *restore_needed)
+{
+	struct cam_sensor_i2c_reg_setting tx = {
+		.reg_setting = fm24pc256e_write_cc_enable_setting,
+		.size = 1,
+		.addr_type = CAMERA_SENSOR_I2C_TYPE_BYTE,
+		.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE,
+		.delay = enable ? 10 : 0,
+	};
+	int rc;
+
+	client->sid = 0xB2 >> 1;
+	rc = cam_ext_cci_i2c_write_continuous_table(client, &tx, 1);
+	if (rc)
 		return rc;
-	}
 
-	if (e_ctrl == NULL) {
-		CAM_EXT_ERR(CAM_EXT_EEPROM,"Invalid Args");
-		kfree(i2c_reg_arrays);
-		i2c_reg_arrays = NULL;
-		return -EINVAL;
-	}
-
-	e_ctrl->io_master_info.cci_client->sid = 0xB2 >> 1;
-	i2c_reg_settings.reg_setting = fm24pc256e_write_cc_enable_setting;
-	i2c_reg_settings.size = 1;
-	i2c_reg_settings.addr_type = CAMERA_SENSOR_I2C_TYPE_BYTE;
-	i2c_reg_settings.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE;
-	i2c_reg_settings.delay = 0x00;
-	rc = cam_ext_cci_i2c_write_continuous_table(e_ctrl->io_master_info.cci_client,
-		&i2c_reg_settings, 1);
 	msleep(50);
+	if (!enable)
+		*restore_needed = true;
+	tx.reg_setting = enable ? fm24pc256e_wp_enable_setting :
+				  fm24pc256e_wp_disable_setting;
+	tx.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD;
+	return cam_ext_cci_i2c_write_continuous_table(client, &tx, 1);
+}
 
-	i2c_reg_settings.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD;
+int32_t EEPROM_Fm24c256eWrite(struct cam_eeprom_ctrl_t *e_ctrl,
+			     struct cam_write_eeprom_t *request)
+{
+	struct cam_sensor_cci_client *client = e_ctrl->io_master_info.cci_client;
+	u16 original_sid = client->sid;
+	bool restore_needed = false;
+	int rc, restore;
 
-	if ( rc < 0 ) {
-		CAM_EXT_ERR(CAM_EXT_EEPROM,"EEPROM fm24pc256e write cc enable failed, fallback to operate gt24p128c2csli");
-	} else {
-		i2c_reg_settings.reg_setting = fm24pc256e_wp_disable_setting;
-		rc = cam_ext_cci_i2c_write_continuous_table(e_ctrl->io_master_info.cci_client,
-			&i2c_reg_settings, 1);
-		if ( rc < 0 ) {
-			CAM_EXT_ERR(CAM_EXT_EEPROM,"EEPROM fm24pc256e write wp disable failed");
-		}
+	rc = fm24_write_protect(client, false, &restore_needed);
+	if (!rc) {
 		msleep(15);
+		client->sid = 0xA2 >> 1;
+		rc = eeprom_write_pages(client, request, EEPROM_FM24);
+	}
+	restore = restore_needed ? fm24_write_protect(client, true, NULL) : 0;
+	client->sid = original_sid;
+	if (restore)
+		CAM_EXT_ERR(CAM_EXT_EEPROM, "FM24 protection restore failed: %d", restore);
+	return rc ?: restore;
+}
 
-		m_eeprom_size = cam_write_eeprom->calibDataSize;
-		e_ctrl->io_master_info.cci_client->sid = 0xA2 >> 1;
-		CAM_EXT_INFO(CAM_EXT_EEPROM,
-			"EEPROM fm24pc256e write success, calibDataSize:%d, m_eeprom_size:%d, base_addr: 0x%x",
-			cam_write_eeprom->calibDataSize,
-			m_eeprom_size,
-			cam_write_eeprom->baseAddr);
+static int eeprom_set_protection(struct cam_sensor_cci_client *client,
+				 const struct cam_write_eeprom_t *request,
+				 bool sem1217, bool enable, bool *restore_needed)
+{
+	struct cam_sensor_i2c_reg_array reg = {};
+	struct cam_sensor_i2c_reg_setting tx = {
+		.reg_setting = &reg,
+		.size = 1,
+		.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD,
+		.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE,
+		.delay = sem1217 ? 0 : WRITE_DATA_DELAY,
+	};
+	u32 value;
+	int rc;
 
-		for (i = 0; i < m_eeprom_size;) {
-			i2c_reg_settings.size = 0;
-			star_addr = (cam_write_eeprom->baseAddr + i);
-			for (j = 0; j < WRITE_EEPROM_MAX_LENGTH && i < m_eeprom_size; j++) {
-				i2c_reg_arrays[j].reg_addr = star_addr;
-				i2c_reg_arrays[j].reg_data = cam_write_eeprom->calibData[i];
-				i2c_reg_arrays[j].delay = 0;
-				i2c_reg_settings.size++;
-				i++;
-			}
-			i2c_reg_settings.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE;
-			i2c_reg_settings.reg_setting = i2c_reg_arrays;
-			i2c_reg_settings.delay = 10;
-			rc = cam_ext_cci_i2c_write_continuous_table(e_ctrl->io_master_info.cci_client, &i2c_reg_settings, 1);
-			if (rc) {
-				CAM_EXT_ERR(CAM_EXT_EEPROM,"eeprom write failed rc %d", rc);
-				return rc;
-			}
-		}
-
-		e_ctrl->io_master_info.cci_client->sid = 0xB2 >> 1;
-		i2c_reg_settings.reg_setting = fm24pc256e_write_cc_enable_setting;
-		i2c_reg_settings.size = 1;
-		i2c_reg_settings.addr_type = CAMERA_SENSOR_I2C_TYPE_BYTE;
-		rc = cam_ext_cci_i2c_write_continuous_table(e_ctrl->io_master_info.cci_client,
-			&i2c_reg_settings, 1);
-		if ( rc < 0 ) {
-			CAM_EXT_ERR(CAM_EXT_EEPROM,"EEPROM fm24pc256e write cc enable failed");
-		}
-		msleep(50);
-
-		i2c_reg_settings.reg_setting = fm24pc256e_wp_enable_setting;
-		i2c_reg_settings.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD;
-		rc = cam_ext_cci_i2c_write_continuous_table(e_ctrl->io_master_info.cci_client,
-			&i2c_reg_settings, 1);
-		if ( rc < 0 ) {
-			CAM_EXT_ERR(CAM_EXT_EEPROM,"EEPROM fm24pc256e write wp enable failed");
-		}
-
-		e_ctrl->io_master_info.cci_client->sid = 0xA2 >> 1;
+	if (sem1217) {
+		reg.reg_addr = 0x4E04;
+		reg.reg_data = enable ? 0 : 0x23016745;
+		tx.data_type = CAMERA_SENSOR_I2C_TYPE_DWORD;
+	} else {
+		reg.reg_addr = request->WRPaddr;
+		reg.reg_data = enable ? request->OpenWRP : request->CloseWRP;
 	}
 
-	CAM_EXT_INFO(CAM_EXT_EEPROM,"calibDataSize exit!!!, rc: %d", rc);
-	if (i2c_reg_arrays != NULL ) {
-		kfree(i2c_reg_arrays);
-		i2c_reg_arrays = NULL;
-	}
+	rc = cam_ext_io_dev_read(client, reg.reg_addr, &value, tx.addr_type,
+				  tx.data_type, false);
+	if (rc)
+		return rc;
+	if (!enable)
+		*restore_needed = true;
+	if (value == reg.reg_data)
+		return 0;
+	rc = cam_ext_io_dev_write(client, &tx);
+	if (!rc && !enable)
+		msleep(30);
+	return rc;
+}
 
-	return( 0 );
+static int eeprom_program(struct cam_sensor_cci_client *client,
+			  const struct cam_write_eeprom_t *request,
+			  enum eeprom_transfer mode)
+{
+	bool sem1217 = mode == EEPROM_SEM1217;
+	bool restore_needed = false;
+	int rc, restore;
+
+	if (request->isWRP != 1)
+		return eeprom_write_pages(client, request, mode);
+
+	rc = eeprom_set_protection(client, request, sem1217, false, &restore_needed);
+	if (!restore_needed)
+		return rc;
+	if (!rc)
+		rc = eeprom_write_pages(client, request, mode);
+	restore = eeprom_set_protection(client, request, sem1217, true, NULL);
+	if (restore)
+		CAM_EXT_ERR(CAM_EXT_EEPROM, "EEPROM protection restore failed: %d", restore);
+	return rc ?: restore;
 }
 
 static int32_t EEPROM_Sem1217sWrite(struct cam_eeprom_ctrl_t *e_ctrl,
-	struct cam_write_eeprom_t *cam_write_eeprom) {
-	int i = 0;
-	int j = 0;
-	uint32_t readcalibData;
-	int32_t  rc = 0;
-	uint32_t  star_addr = 0x0000;
-	int32_t  m_eeprom_size;
-	struct cam_sensor_i2c_reg_setting  i2c_reg_settings;
-	struct cam_sensor_i2c_reg_array    i2c_reg_arrays[WRITE_SEM1217_EEPROM_MAX_LENGTH];
-	struct cam_sensor_i2c_reg_array    i2c_reg_array;
+				    struct cam_write_eeprom_t *request)
+{
+	struct cam_sensor_cci_client *client = e_ctrl->io_master_info.cci_client;
+	struct cam_sensor_i2c_reg_array reg = {};
+	struct cam_sensor_i2c_reg_setting tx = {
+		.reg_setting = &reg,
+		.size = 1,
+		.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD,
+		.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE,
+	};
+	u32 length = round_up(request->calibDataSize, WRITE_SEM1217_EEPROM_MAX_LENGTH);
+	int rc;
 
-	CAM_EXT_INFO(CAM_EXT_EEPROM,"entry write eeprom");
+	if (request->baseAddr > U16_MAX - WRITE_SEM1217_EEPROM_BASE_ADDRESS - (length - 1))
+		return -EINVAL;
 
-	//disable write protection
-	if (cam_write_eeprom->isWRP == 0x01) {
-		//ois off
-		i2c_reg_settings.size = 1;
-		i2c_reg_array.reg_addr = 0x0000;
-		i2c_reg_array.reg_data = 0x0;
-		i2c_reg_array.delay = 0;
-		i2c_reg_settings.reg_setting = &i2c_reg_array;
-		i2c_reg_settings.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD;
-		i2c_reg_settings.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE;
-		rc = cam_ext_io_dev_write(e_ctrl->io_master_info.cci_client, &i2c_reg_settings);
-		if (rc) {
-			CAM_EXT_ERR(CAM_EXT_EEPROM,"write ois off failed rc %d",rc);
+	if (request->isWRP == 1) {
+		rc = cam_ext_io_dev_write(client, &tx);
+		if (rc)
 			return rc;
-		}
-		//af off
-		i2c_reg_settings.size = 1;
-		i2c_reg_array.reg_addr = 0x0200;
-		i2c_reg_array.reg_data = 0x0;
-		i2c_reg_array.delay = 0;
-		i2c_reg_settings.reg_setting = &i2c_reg_array;
-		i2c_reg_settings.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD;
-		i2c_reg_settings.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE;
-		rc = cam_ext_io_dev_write(e_ctrl->io_master_info.cci_client, &i2c_reg_settings);
-		if (rc) {
-			CAM_EXT_ERR(CAM_EXT_EEPROM,"write af off failed rc %d",rc);
+		reg.reg_addr = 0x0200;
+		rc = cam_ext_io_dev_write(client, &tx);
+		if (rc)
 			return rc;
-		}
-		//disable write protection
-		i2c_reg_settings.size = 1;
-		i2c_reg_array.reg_addr = 0x4E04;
-		i2c_reg_array.reg_data = 0x23016745;
-		i2c_reg_array.delay = 0;
-		i2c_reg_settings.reg_setting = &i2c_reg_array;
-		i2c_reg_settings.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD;
-		i2c_reg_settings.data_type = CAMERA_SENSOR_I2C_TYPE_DWORD;
-
-		rc = cam_ext_io_dev_read(e_ctrl->io_master_info.cci_client,
-			i2c_reg_array.reg_addr, &readcalibData,
-			CAMERA_SENSOR_I2C_TYPE_WORD,
-			CAMERA_SENSOR_I2C_TYPE_DWORD,
-			false);
-		CAM_EXT_INFO(CAM_EXT_EEPROM,"cam_write_eeprom->eepromName :%s  set reg_data:0x%x cam reg_addr:0x%x, WRPaddr: 0x%x",
-			cam_write_eeprom->eepromName,i2c_reg_array.reg_data,i2c_reg_array.reg_addr,readcalibData);
-		if (rc) {
-			CAM_EXT_ERR(CAM_EXT_EEPROM,"read WRPaddr failed rc %d",rc);
-			return rc;
-		}
-
-		if (readcalibData != i2c_reg_array.reg_data) {
-			rc = cam_ext_io_dev_write(e_ctrl->io_master_info.cci_client, &i2c_reg_settings);
-			if (rc) {
-				CAM_EXT_ERR(CAM_EXT_EEPROM,"write WRPaddr failed rc %d",rc);
-				return rc;
-			}
-			CAM_EXT_INFO(CAM_EXT_EEPROM,"write!cam: WRPaddr: 0x%x", readcalibData);
-			msleep(30);
-		}
 	}
-	CAM_EXT_ERR(CAM_EXT_EEPROM,"write start, cam: ID: 0x%x, reg_addr: 0x%x, val: %d",
-		cam_write_eeprom->cam_id,
-		cam_write_eeprom->baseAddr,
-		cam_write_eeprom->calibData[0]);
-
-	m_eeprom_size = (cam_write_eeprom->calibDataSize / WRITE_SEM1217_EEPROM_MAX_LENGTH + 1) * WRITE_SEM1217_EEPROM_MAX_LENGTH;
-	for(i = cam_write_eeprom->calibDataSize; i < m_eeprom_size; i++) {
-		cam_write_eeprom->calibData[i] = 0xFF;
-	}
-
-	for (i = 0; i < m_eeprom_size;) {
-		i2c_reg_settings.size = 0;
-		star_addr = (cam_write_eeprom->baseAddr + i);
-		for (j = 0; j < WRITE_SEM1217_EEPROM_MAX_LENGTH && i < m_eeprom_size; j++) {
-			i2c_reg_arrays[j].reg_addr = star_addr + WRITE_SEM1217_EEPROM_BASE_ADDRESS;
-			i2c_reg_arrays[j].reg_data = cam_write_eeprom->calibData[i];
-			i2c_reg_arrays[j].delay = 0;
-			i2c_reg_settings.size++;
-			i++;
-		}
-		i2c_reg_settings.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD;
-		i2c_reg_settings.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE;
-		i2c_reg_settings.reg_setting = i2c_reg_arrays;
-		i2c_reg_settings.delay = 10;
-		rc = cam_ext_cci_i2c_write_continuous_table(e_ctrl->io_master_info.cci_client, &i2c_reg_settings, 1);
-		if (rc) {
-			CAM_EXT_ERR(CAM_EXT_EEPROM,"eeprom write failed rc %d", rc);
-			return rc;
-		}
-	}
-
-	if (cam_write_eeprom->isWRP == 0x01) {
-		i2c_reg_settings.size = 1;
-		i2c_reg_array.reg_addr = 0x4E04;
-		i2c_reg_array.reg_data = 0x00000000;
-		i2c_reg_array.delay = 0;
-		i2c_reg_settings.reg_setting = &i2c_reg_array;
-		i2c_reg_settings.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD;
-		i2c_reg_settings.data_type = CAMERA_SENSOR_I2C_TYPE_DWORD;
-
-		rc = cam_ext_io_dev_read(e_ctrl->io_master_info.cci_client,
-		i2c_reg_array.reg_addr, &readcalibData,
-			CAMERA_SENSOR_I2C_TYPE_WORD,
-			CAMERA_SENSOR_I2C_TYPE_DWORD,
-			false);
-		CAM_EXT_INFO(CAM_EXT_EEPROM,"cam_write_eeprom->eepromName :%s  set reg_data:0x%x cam reg_addr:0x%x, WRPaddr: 0x%x",
-			cam_write_eeprom->eepromName,i2c_reg_array.reg_data,i2c_reg_array.reg_addr,readcalibData);
-		if (rc) {
-			CAM_EXT_ERR(CAM_EXT_EEPROM,"read WRPaddr failed rc %d",rc);
-			return rc;
-		}
-		if(readcalibData != i2c_reg_array.reg_data) {
-		rc = cam_ext_io_dev_write(e_ctrl->io_master_info.cci_client, &i2c_reg_settings);
-		if (rc) {
-			CAM_EXT_ERR(CAM_EXT_EEPROM,"write WRPaddr failed rc %d",rc);
-			return rc;
-		}
-		CAM_EXT_INFO(CAM_EXT_EEPROM,"write!cam: WRPaddr: 0x%x", readcalibData);
-		}
-	}
-	CAM_EXT_INFO(CAM_EXT_EEPROM,"exit write eeprom !!!");
-
-	return rc;
+	return eeprom_program(client, request, EEPROM_SEM1217);
 }
 
-
-static uint32_t get_align_addr(uint32_t data_base,int32_t data_writelen) {
-	uint32_t multiple = 0;
-	uint32_t surplus = 0;
-	uint32_t addr_align = 0;
-
-	multiple = data_base / data_writelen;
-	surplus = data_base % data_writelen;
-	if(surplus) {
-		addr_align = (multiple + 1) * data_writelen;
-	} else {
-		addr_align = multiple * data_writelen;
-	}
-	return addr_align;
-}
-
-#define WRITE_EEPROM_MAX_LENGTH 64
 int32_t EEPROM_CommonWrite(struct cam_eeprom_ctrl_t *e_ctrl,
-	struct cam_write_eeprom_t *cam_write_eeprom) {
-	int j = 0;
-	uint32_t readcalibData;
-	int32_t  rc = 0;
-	uint32_t    star_addr = 0x0000;
-	int32_t  m_eeprom_size;
-	uint32_t addr_align = 0;
-	uint32_t part1_length = 0;
-	uint32_t part2_length = 0;
-	struct cam_sensor_i2c_reg_setting  i2c_reg_settings;
-	struct cam_sensor_i2c_reg_array    i2c_reg_arrays[WRITE_EEPROM_MAX_LENGTH];
-	struct cam_sensor_i2c_reg_array    i2c_reg_array;
+			   struct cam_write_eeprom_t *request)
+{
+	if (request->isWRP == 1 && request->WRPaddr > U16_MAX)
+		return -EINVAL;
 
-	i2c_reg_settings.addr_type = CAMERA_SENSOR_I2C_TYPE_WORD;
-	i2c_reg_settings.data_type = CAMERA_SENSOR_I2C_TYPE_BYTE;
-	i2c_reg_settings.delay = WRITE_DATA_DELAY;
-
-	CAM_EXT_INFO(CAM_EXT_EEPROM,"entry write eeprom");
-
-	//disable write protection
-	if (cam_write_eeprom->isWRP == 0x01) {
-		i2c_reg_settings.size = 1;
-	//new add WRPaddr and data in xml
-		i2c_reg_array.reg_addr = cam_write_eeprom->WRPaddr;
-		i2c_reg_array.reg_data = cam_write_eeprom->CloseWRP;
-
-		i2c_reg_array.delay = 0;
-		i2c_reg_settings.reg_setting = &i2c_reg_array;
-
-		rc = cam_ext_io_dev_read(e_ctrl->io_master_info.cci_client,
-			 i2c_reg_array.reg_addr, &readcalibData,
-			 CAMERA_SENSOR_I2C_TYPE_WORD,
-			 CAMERA_SENSOR_I2C_TYPE_BYTE, false);
-			 CAM_EXT_INFO(CAM_EXT_EEPROM,"cam_write_eeprom->eepromName :%s  set reg_data:0x%x cam reg_addr:0x%x, WRPaddr: 0x%x",  cam_write_eeprom->eepromName,i2c_reg_array.reg_data,i2c_reg_array.reg_addr,readcalibData);
-		if (rc) {
-			CAM_EXT_ERR(CAM_EXT_EEPROM,"read WRPaddr failed rc %d",rc);
-			return rc;
-		}
-
-		if (readcalibData != i2c_reg_array.reg_data) {
-			rc = cam_ext_io_dev_write(e_ctrl->io_master_info.cci_client, &i2c_reg_settings);
-			if (rc) {
-				CAM_EXT_ERR(CAM_EXT_EEPROM,"write WRPaddr failed rc %d",rc);
-				return rc;
-			}
-
-			CAM_EXT_INFO(CAM_EXT_EEPROM,"write!cam: WRPaddr: 0x%x", readcalibData);
-			msleep(30);
-		}
-	}
-	CAM_EXT_INFO(CAM_EXT_EEPROM,"write start, cam: ID: 0x%x, reg_addr: 0x%x, val: %d",
-				cam_write_eeprom->cam_id,
-				cam_write_eeprom->baseAddr,
-				cam_write_eeprom->calibData[0]);
-
-	m_eeprom_size = cam_write_eeprom->calibDataSize;
-	if (!cam_write_eeprom->writelen) {
-	    cam_write_eeprom->writelen = 64;
-	}
-	addr_align = get_align_addr(cam_write_eeprom->baseAddr,cam_write_eeprom->writelen);
-	part1_length = addr_align - cam_write_eeprom->baseAddr;
-	if (part1_length > cam_write_eeprom->writelen) {
-	    part1_length = cam_write_eeprom->writelen;
-	}
-	if (part1_length < 0) {
-	    part1_length = 0;
-	}
-	if (part1_length > m_eeprom_size) {
-	    part1_length = m_eeprom_size;
-	}
-	part2_length = m_eeprom_size - part1_length;
-	if (part1_length > 0) {
-        uint32_t bytes_remaining = part1_length;
-        uint32_t current_offset = 0;
-        while (bytes_remaining > 0) {
-               i2c_reg_settings.size = 0;
-               uint32_t chunk_size = min_t(u32, bytes_remaining, cam_write_eeprom->writelen);
-               star_addr = cam_write_eeprom->baseAddr + current_offset;
-               for (j = 0; j < chunk_size; j++) {
-                    i2c_reg_arrays[j].reg_addr = star_addr + j;
-                    i2c_reg_arrays[j].reg_data = cam_write_eeprom->calibData[current_offset + j];
-                    i2c_reg_arrays[j].delay = 0;
-                    i2c_reg_settings.size++;
-                }
-                CAM_EXT_INFO(CAM_EXT_EEPROM, "Writing part1: addr 0x%x, size %d", star_addr, chunk_size);
-                i2c_reg_settings.reg_setting = i2c_reg_arrays;
-                rc = cam_ext_cci_i2c_write_continuous_table(e_ctrl->io_master_info.cci_client,&i2c_reg_settings, 1);
-                if (rc) {
-                    CAM_EXT_INFO(CAM_EXT_EEPROM, "eeprom write part1 failed rc %d, size: %d",rc, i2c_reg_settings.size);
-                    return rc;
-                }
-                current_offset += chunk_size;
-                bytes_remaining -= chunk_size;
-                msleep(10);
-        }
-    }
-    if (part2_length > 0) {
-        uint32_t bytes_remaining = part2_length;
-        uint32_t current_offset = part1_length;
-        while (bytes_remaining > 0) {
-               i2c_reg_settings.size = 0;
-               uint32_t chunk_size = min_t(u32, bytes_remaining, cam_write_eeprom->writelen);
-               star_addr = addr_align + (current_offset - part1_length);
-               for (j = 0; j < chunk_size; j++) {
-                    i2c_reg_arrays[j].reg_addr = star_addr + j;
-                    i2c_reg_arrays[j].reg_data = cam_write_eeprom->calibData[current_offset + j];
-                    i2c_reg_arrays[j].delay = 0;
-                    i2c_reg_settings.size++;
-                }
-                CAM_EXT_INFO(CAM_EXT_EEPROM, "Writing part2: addr 0x%x, size %d", star_addr, chunk_size);
-                i2c_reg_settings.reg_setting = i2c_reg_arrays;
-                rc = cam_ext_cci_i2c_write_continuous_table(e_ctrl->io_master_info.cci_client, &i2c_reg_settings, 1);
-                if (rc) {
-                    CAM_EXT_ERR(CAM_EXT_EEPROM, "eeprom write part2 failed rc %d, size: %d", rc, i2c_reg_settings.size);
-                    return rc;
-                }
-                current_offset += chunk_size;
-                bytes_remaining -= chunk_size;
-                msleep(10);
-        }
-    }
-	if (cam_write_eeprom->isWRP == 0x01) {
-		i2c_reg_settings.size = 1;
-	//new add WRPaddr and data in xml
-		i2c_reg_array.reg_addr = cam_write_eeprom->WRPaddr;
-		i2c_reg_array.reg_data = cam_write_eeprom->OpenWRP;
-
-		i2c_reg_array.delay = 0;
-		i2c_reg_settings.reg_setting = &i2c_reg_array;
-
-		rc = cam_ext_io_dev_read(e_ctrl->io_master_info.cci_client,
-			 i2c_reg_array.reg_addr, &readcalibData,
-			 CAMERA_SENSOR_I2C_TYPE_WORD,
-			 CAMERA_SENSOR_I2C_TYPE_BYTE, false);
-		if (rc) {
-			CAM_EXT_ERR(CAM_EXT_EEPROM,"read WRPaddr failed rc %d",rc);
-			return rc;
-		}
-
-		if(readcalibData != i2c_reg_array.reg_data) {
-			rc = cam_ext_io_dev_write(e_ctrl->io_master_info.cci_client, &i2c_reg_settings);
-			if (rc) {
-				CAM_EXT_ERR(CAM_EXT_EEPROM,"write WRPaddr failed rc %d",rc);
-				return rc;
-			}
-			CAM_EXT_INFO(CAM_EXT_EEPROM,"write!cam: WRPaddr: 0x%x", readcalibData);
-		}
-	}
-	CAM_EXT_INFO(CAM_EXT_EEPROM,"exit write eeprom !!!");
-
-	return rc;
+	return eeprom_program(e_ctrl->io_master_info.cci_client, request, EEPROM_COMMON);
 }
 
 static int32_t cam_eeprom_write_data(struct cam_eeprom_ctrl_t *e_ctrl,
