@@ -407,6 +407,70 @@ int main(void) {
 }
 """)
 
+    def test_qos_state(self):
+        cpu = (BASE / "qti_cpufreq_cdev.c").read_text()
+        gpu = (BASE / "qti_devfreq_cdev.c").read_text()
+        exercise(r"""
+#define pr_debug(...)
+#define dev_dbg(...)
+#define pr_err(...)
+#define dev_err(...)
+#define freq_qos_request_active(p) (*(p))
+#define freq_qos_update_request(p,freq) vote(freq)
+#define dev_pm_qos_update_request(p,freq) vote(freq)
+static int error,calls;
+static unsigned long last;
+static int vote(unsigned long freq) {
+    calls++;
+    if (error<0) return error;
+    last=freq;
+    return error;
+}
+struct cpufreq_cdev_device {
+    unsigned int *freq_table;
+    unsigned long cur_state, max_state;
+    bool qos_max_freq_req;
+};
+struct devfreq_cdev_device {
+    unsigned long *freq_table;
+    int cur_state,max_state;
+};
+""", functions(cpu, "state_to_cpufreq", "cpufreq_cdev_set_state",
+              "cpufreq_cdev_get_state", "cpufreq_cdev_get_max_state"),
+                 functions(gpu, "devfreq_cdev_set_state", "devfreq_cdev_get_state",
+                           "devfreq_cdev_get_max_state"), r"""
+typedef int (*setter)(struct thermal_cooling_device *,unsigned long);
+typedef int (*getter)(struct thermal_cooling_device *,unsigned long *);
+static void check(struct thermal_cooling_device *c, setter set, getter get, getter max) {
+    unsigned long state,limit;
+    assert(!max(c,&limit) && limit==2);
+    assert(!get(c,&state) && !state);
+    int before=calls;
+    assert(!set(c,0) && set(c,3)==-EINVAL && set(c,ULONG_MAX)==-EINVAL && calls==before);
+    for (int i=1;i<4097;i++) {
+        error=-EIO;
+        assert(set(c,i%3)==-EIO);
+        assert(!get(c,&state) && state==(i-1)%3);
+        error=i%2;
+        assert(!set(c,i%3) && last==3000000-(i%3)*1000000);
+        assert(!get(c,&state) && state==i%3);
+        assert(!set(c,state) && calls==before+i*2);
+    }
+}
+int main(void) {
+    unsigned int cf[]={3000000,2000000,1000000};
+    unsigned long df[]={3000000,2000000,1000000};
+    struct cpufreq_cdev_device cpu={.freq_table=cf,.max_state=2};
+    struct devfreq_cdev_device gpu={.freq_table=df,.max_state=2};
+    struct thermal_cooling_device c={.devdata=&cpu};
+    assert(cpufreq_cdev_set_state(&c,1)==-ENODEV && !calls);
+    cpu.qos_max_freq_req=true;
+    check(&c,cpufreq_cdev_set_state,cpufreq_cdev_get_state,cpufreq_cdev_get_max_state);
+    c.devdata=&gpu;
+    check(&c,devfreq_cdev_set_state,devfreq_cdev_get_state,devfreq_cdev_get_max_state);
+}
+""")
+
 
 if __name__ == "__main__":
     unittest.main()

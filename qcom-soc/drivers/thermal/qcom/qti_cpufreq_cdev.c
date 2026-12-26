@@ -63,7 +63,7 @@ static int cpufreq_cdev_set_state(struct thermal_cooling_device *cdev,
 			freq, cdev->type, ret);
 		return ret;
 	}
-	cdev_data->cur_state = state;
+	WRITE_ONCE(cdev_data->cur_state, state);
 
 	return 0;
 }
@@ -73,7 +73,7 @@ static int cpufreq_cdev_get_state(struct thermal_cooling_device *cdev,
 {
 	struct cpufreq_cdev_device *cdev_data = cdev->devdata;
 
-	*state = cdev_data->cur_state;
+	*state = READ_ONCE(cdev_data->cur_state);
 	return 0;
 }
 
@@ -86,7 +86,7 @@ static int cpufreq_cdev_get_max_state(struct thermal_cooling_device *cdev,
 	return 0;
 }
 
-static struct thermal_cooling_device_ops cpufreq_cdev_ops = {
+static const struct thermal_cooling_device_ops cpufreq_cdev_ops = {
 	.set_cur_state = cpufreq_cdev_set_state,
 	.get_cur_state = cpufreq_cdev_get_state,
 	.get_max_state = cpufreq_cdev_get_max_state,
@@ -283,9 +283,10 @@ static int cpufreq_cdev_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id cpufreq_cdev_match[] = {
-	{.compatible = "qcom,cpufreq-cdev"},
+	{ .compatible = "qcom,cpufreq-cdev" },
 	{}
 };
+MODULE_DEVICE_TABLE(of, cpufreq_cdev_match);
 
 static struct platform_driver cpufreq_cdev_driver = {
 	.probe          = cpufreq_cdev_probe,
