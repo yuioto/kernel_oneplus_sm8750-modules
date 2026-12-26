@@ -313,7 +313,7 @@ int32_t EEPROM_Fm24c256eWrite(struct cam_eeprom_ctrl_t *e_ctrl,
 	return( 0 );
 }
 
-int32_t EEPROM_Sem1217sWrite(struct cam_eeprom_ctrl_t *e_ctrl,
+static int32_t EEPROM_Sem1217sWrite(struct cam_eeprom_ctrl_t *e_ctrl,
 	struct cam_write_eeprom_t *cam_write_eeprom) {
 	int i = 0;
 	int j = 0;
@@ -468,7 +468,6 @@ static uint32_t get_align_addr(uint32_t data_base,int32_t data_writelen) {
 }
 
 #define WRITE_EEPROM_MAX_LENGTH 64
-#define MIN(a,b)((a) < (b) ? (a) : (b))
 int32_t EEPROM_CommonWrite(struct cam_eeprom_ctrl_t *e_ctrl,
 	struct cam_write_eeprom_t *cam_write_eeprom) {
 	int j = 0;
@@ -546,7 +545,7 @@ int32_t EEPROM_CommonWrite(struct cam_eeprom_ctrl_t *e_ctrl,
         uint32_t current_offset = 0;
         while (bytes_remaining > 0) {
                i2c_reg_settings.size = 0;
-               uint32_t chunk_size = MIN(bytes_remaining, cam_write_eeprom->writelen);
+               uint32_t chunk_size = min_t(u32, bytes_remaining, cam_write_eeprom->writelen);
                star_addr = cam_write_eeprom->baseAddr + current_offset;
                for (j = 0; j < chunk_size; j++) {
                     i2c_reg_arrays[j].reg_addr = star_addr + j;
@@ -571,7 +570,7 @@ int32_t EEPROM_CommonWrite(struct cam_eeprom_ctrl_t *e_ctrl,
         uint32_t current_offset = part1_length;
         while (bytes_remaining > 0) {
                i2c_reg_settings.size = 0;
-               uint32_t chunk_size = MIN(bytes_remaining, cam_write_eeprom->writelen);
+               uint32_t chunk_size = min_t(u32, bytes_remaining, cam_write_eeprom->writelen);
                star_addr = addr_align + (current_offset - part1_length);
                for (j = 0; j < chunk_size; j++) {
                     i2c_reg_arrays[j].reg_addr = star_addr + j;

@@ -466,8 +466,8 @@ ssize_t monitor_format_oneline(
 	char * buf)
 {
 	char format_str[EXTENSION_LINE_MAX_LENGTH];
-	char str_power_up[72];
-	char str_power_dn[72];
+	char str_power_up[72] = {};
+	char str_power_dn[72] = {};
 	struct tm ts;
 	int len = 0, i = 0, len_power_info = 0;
 
@@ -537,7 +537,8 @@ ssize_t monitor_format_oneline(
 	}
 
 	if (buf) {
-		return scnprintf(buf, sizeof(format_str), format_str);
+		memcpy(buf, format_str, len + 1);
+		return len;
 	} else {
 		CAM_EXT_INFO(CAM_EXT_UTIL, "%s", format_str);
 		return 0;
