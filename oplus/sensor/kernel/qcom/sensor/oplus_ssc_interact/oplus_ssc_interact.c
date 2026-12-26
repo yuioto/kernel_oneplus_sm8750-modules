@@ -542,16 +542,13 @@ DEVICE_ATTR(brightness, 0644, brightness_show, brightness_store);
 DEVICE_ATTR(dc_mode, 0644, dc_mode_show, dc_mode_store);
 
 
-static struct attribute *ssc_interactive_attributes[] = {
+static struct attribute *ssc_interactive_attrs[] = {
 	&dev_attr_brightness.attr,
 	&dev_attr_dc_mode.attr,
 	NULL
 };
 
-
-static struct attribute_group ssc_interactive_attribute_group = {
-	.attrs = ssc_interactive_attributes
-};
+ATTRIBUTE_GROUPS(ssc_interactive);
 
 #if IS_ENABLED(CONFIG_OPLUS_SENSOR_DRM_PANEL_NOTIFY)
 static void lcdinfo_callback(enum panel_event_notifier_tag panel_tag,
@@ -829,7 +826,8 @@ static int __init ssc_interactive_init(void)
 	struct device_node *node = NULL;
 	struct ssc_interactive *ssc_cxt = kzalloc(sizeof(*ssc_cxt), GFP_KERNEL);
 
-	g_ssc_cxt = ssc_cxt;
+	if (!ssc_cxt)
+		return -ENOMEM;
 
 	node = of_find_node_by_name(NULL, "ssc_interactive");
 	if (!node) {
@@ -883,6 +881,7 @@ static int __init ssc_interactive_init(void)
 			lb_check = of_find_node_with_property(NULL, "use_lb_algo");
 			if (NULL != lb_check) {
 				rc = of_property_read_u32(lb_check, "use_lb_algo", &lb_value);
+				of_node_put(lb_check);
 				if (0 == rc && 1 == lb_value) {
 					ssc_cxt->need_lb_algo = false;
 				} else {
@@ -899,47 +898,37 @@ static int __init ssc_interactive_init(void)
 		}
 	}
 
-	if (ssc_cxt == NULL) {
-		pr_err("kzalloc ssc_cxt failed\n");
-		err = -ENOMEM;
-		goto alloc_ssc_cxt_failed;
-	}
+	of_node_put(node);
 	err = kfifo_alloc(&ssc_cxt->fifo, FIFO_SIZE, GFP_KERNEL);
-	if (err) {
-		pr_err("kzalloc kfifo failed\n");
-		err = -ENOMEM;
+	if (err)
 		goto alloc_fifo_failed;
-	}
 
 	spin_lock_init(&ssc_cxt->fifo_lock);
 	spin_lock_init(&ssc_cxt->rw_lock);
 
 	init_waitqueue_head(&ssc_cxt->wq);
 
-	memset(&ssc_cxt->mdev, 0 , sizeof(struct miscdevice));
 	ssc_cxt->mdev.minor = MISC_DYNAMIC_MINOR;
 	ssc_cxt->mdev.name = "ssc_interactive";
 	ssc_cxt->mdev.fops = &under_mdevice_fops;
-	if (misc_register(&ssc_cxt->mdev) != 0) {
-		pr_err("misc_register  mdev failed\n");
-		err = -ENODEV;
+	ssc_cxt->mdev.groups = ssc_interactive_groups;
+	g_ssc_cxt = ssc_cxt;
+	err = misc_register(&ssc_cxt->mdev);
+	if (err)
 		goto register_mdevice_failed;
-	}
 
 #if IS_ENABLED(CONFIG_OPLUS_SENSOR_USE_SCREENSHOT_INFO)
-	memset(&ssc_cxt->screenshot_info_dev, 0 , sizeof(struct miscdevice));
-	ssc_cxt->screenshot_info_dev.minor = MISC_DYNAMIC_MINOR;
-	ssc_cxt->screenshot_info_dev.name = "ssc_screenshot_info";
-	ssc_cxt->screenshot_info_dev.fops = &screenshot_info_device_fops;
-
 	if (ssc_cxt->receive_screenshot_info) {
-		if (misc_register(&ssc_cxt->screenshot_info_dev) != 0) {
-			pr_err("misc_register  screenshot_info failed\n");
-			err = -ENODEV;
-			goto register_screenshot_info_device_failed;
+		ssc_cxt->screenshot_info_dev.minor = MISC_DYNAMIC_MINOR;
+		ssc_cxt->screenshot_info_dev.name = "ssc_screenshot_info";
+		ssc_cxt->screenshot_info_dev.fops = &screenshot_info_device_fops;
+		err = misc_register(&ssc_cxt->screenshot_info_dev);
+		if (err) {
+			misc_deregister(&ssc_cxt->mdev);
+			goto register_mdevice_failed;
 		}
 	}
-#endif /* CONFIG_OPLUS_SENSOR_USE_SCREENSHOT_INFO */
+#endif
 
 	if (ssc_cxt->need_lb_algo || ssc_cxt->sup_power_fb) {
 #if IS_ENABLED(CONFIG_OPLUS_SENSOR_DRM_PANEL_NOTIFY)
@@ -954,47 +943,39 @@ static int __init ssc_interactive_init(void)
 #endif
 	}
 
-	err = sysfs_create_group(&ssc_cxt->mdev.this_device->kobj, &ssc_interactive_attribute_group);
-	if (err < 0) {
-		pr_err("unable to create ssc_interactive_attribute_group file err=%d\n", err);
-		goto sysfs_create_failed;
-	}
-
-	pr_info("ssc_interactive_init success!\n");
-
 	return 0;
-sysfs_create_failed:
-	misc_deregister(&ssc_cxt->mdev);
-#if IS_ENABLED(CONFIG_OPLUS_SENSOR_USE_SCREENSHOT_INFO)
-register_screenshot_info_device_failed:
-	if (ssc_cxt->receive_screenshot_info) {
-		misc_deregister(&ssc_cxt->screenshot_info_dev);
-	}
-#endif /* CONFIG_OPLUS_SENSOR_USE_SCREENSHOT_INFO */
+
 register_mdevice_failed:
+	g_ssc_cxt = NULL;
 	kfifo_free(&ssc_cxt->fifo);
 alloc_fifo_failed:
 	kfree(ssc_cxt);
-alloc_ssc_cxt_failed:
 	return err;
 }
 
 static void __exit ssc_interactive_exit(void)
 {
 	struct ssc_interactive *ssc_cxt = g_ssc_cxt;
-	sysfs_remove_group(&ssc_cxt->mdev.this_device->kobj, &ssc_interactive_attribute_group);
+
+	if (ssc_cxt->need_lb_algo || ssc_cxt->sup_power_fb) {
 #if IS_ENABLED(CONFIG_OPLUS_SENSOR_DRM_PANEL_NOTIFY)
-	if (ssc_cxt->active_panel && ssc_cxt->notifier_cookie) {
-		panel_event_notifier_unregister(ssc_cxt->notifier_cookie);
-	}
+		cancel_delayed_work_sync(&ssc_cxt->regiseter_lcd_notify_work);
+		if (ssc_cxt->notifier_cookie_second)
+			panel_event_notifier_unregister(ssc_cxt->notifier_cookie_second);
+		if (ssc_cxt->notifier_cookie)
+			panel_event_notifier_unregister(ssc_cxt->notifier_cookie);
 #else
-	unregister_lcdinfo_notifier(&ssc_cxt->nb);
+		unregister_lcdinfo_notifier(&ssc_cxt->nb);
+#endif
+	}
+#if IS_ENABLED(CONFIG_OPLUS_SENSOR_USE_SCREENSHOT_INFO)
+	if (ssc_cxt->receive_screenshot_info)
+		misc_deregister(&ssc_cxt->screenshot_info_dev);
 #endif
 	misc_deregister(&ssc_cxt->mdev);
+	g_ssc_cxt = NULL;
 	kfifo_free(&ssc_cxt->fifo);
 	kfree(ssc_cxt);
-	ssc_cxt = NULL;
-	g_ssc_cxt = NULL;
 }
 
 module_init(ssc_interactive_init);
