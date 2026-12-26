@@ -4232,15 +4232,21 @@ out:
 
 int cnss_wlfw_server_arrive(struct cnss_plat_data *plat_priv, void *data)
 {
-	int ret = 0;
+	struct cnss_qmi_event_server_arrive_data *event_data = data;
+	int ret;
 
-	if (!plat_priv)
-		return -ENODEV;
-
-	if (test_bit(CNSS_QMI_WLFW_CONNECTED, &plat_priv->driver_state)) {
-		cnss_pr_err("Unexpected WLFW server arrive\n");
-		CNSS_ASSERT(0);
+	if (!plat_priv || !event_data) {
+		kfree(data);
 		return -EINVAL;
+	}
+
+	guard(mutex)(&plat_priv->wlfw_lock);
+	if (!plat_priv->wlfw_active ||
+	    event_data->generation != plat_priv->wlfw_generation ||
+	    test_bit(CNSS_QMI_DEL_SERVER, &plat_priv->driver_state) ||
+	    test_bit(CNSS_QMI_WLFW_CONNECTED, &plat_priv->driver_state)) {
+		kfree(data);
+		return -ENODEV;
 	}
 
 	cnss_ignore_qmi_failure(false);
@@ -4266,29 +4272,32 @@ out:
 	return ret;
 }
 
+static int cnss_wlfw_open(struct cnss_plat_data *plat_priv);
+
+static void cnss_wlfw_close(struct cnss_plat_data *plat_priv)
+{
+	if (!plat_priv->wlfw_active)
+		return;
+
+	/* Releasing the QMI handle may itself invoke wlfw_del_server(). */
+	set_bit(CNSS_QMI_DEL_SERVER, &plat_priv->driver_state);
+	clear_bit(CNSS_QMI_WLFW_CONNECTED, &plat_priv->driver_state);
+	qmi_handle_release(&plat_priv->qmi_wlfw);
+	plat_priv->wlfw_active = false;
+}
+
 int cnss_wlfw_server_exit(struct cnss_plat_data *plat_priv)
 {
-	int ret;
-
-	if (!plat_priv ||
-	    !test_bit(CNSS_QMI_WLFW_CONNECTED, &plat_priv->driver_state))
+	if (!plat_priv)
 		return -ENODEV;
 
-	clear_bit(CNSS_QMI_WLFW_CONNECTED, &plat_priv->driver_state);
+	guard(mutex)(&plat_priv->wlfw_lock);
+	if (!plat_priv->wlfw_active ||
+	    !test_bit(CNSS_QMI_DEL_SERVER, &plat_priv->driver_state))
+		return 0;
 
-	cnss_pr_info("QMI WLFW service disconnected, state: 0x%lx\n",
-		     plat_priv->driver_state);
-
-	cnss_qmi_deinit(plat_priv);
-
-	clear_bit(CNSS_QMI_DEL_SERVER, &plat_priv->driver_state);
-
-	ret = cnss_qmi_init(plat_priv);
-	if (ret < 0) {
-		cnss_pr_err("QMI WLFW service registraton failed, ret\n", ret);
-		CNSS_ASSERT(0);
-	}
-	return 0;
+	cnss_wlfw_close(plat_priv);
+	return cnss_wlfw_open(plat_priv);
 }
 
 static int wlfw_new_server(struct qmi_handle *qmi_wlfw,
@@ -4297,8 +4306,9 @@ static int wlfw_new_server(struct qmi_handle *qmi_wlfw,
 	struct cnss_plat_data *plat_priv =
 		container_of(qmi_wlfw, struct cnss_plat_data, qmi_wlfw);
 	struct cnss_qmi_event_server_arrive_data *event_data;
+	int ret;
 
-	if (plat_priv && test_bit(CNSS_QMI_DEL_SERVER, &plat_priv->driver_state)) {
+	if (test_bit(CNSS_QMI_DEL_SERVER, &plat_priv->driver_state)) {
 		cnss_pr_info("WLFW server delete in progress, Ignore server arrive, state: 0x%lx\n",
 			     plat_priv->driver_state);
 		return 0;
@@ -4311,13 +4321,15 @@ static int wlfw_new_server(struct qmi_handle *qmi_wlfw,
 	if (!event_data)
 		return -ENOMEM;
 
+	event_data->generation = plat_priv->wlfw_generation;
 	event_data->node = service->node;
 	event_data->port = service->port;
 
-	cnss_driver_event_post(plat_priv, CNSS_DRIVER_EVENT_SERVER_ARRIVE,
-			       0, event_data);
-
-	return 0;
+	ret = cnss_driver_event_post(plat_priv, CNSS_DRIVER_EVENT_SERVER_ARRIVE,
+				     0, event_data);
+	if (ret)
+		kfree(event_data);
+	return ret;
 }
 
 static void wlfw_del_server(struct qmi_handle *qmi_wlfw,
@@ -4326,21 +4338,15 @@ static void wlfw_del_server(struct qmi_handle *qmi_wlfw,
 	struct cnss_plat_data *plat_priv =
 		container_of(qmi_wlfw, struct cnss_plat_data, qmi_wlfw);
 
-	if (plat_priv && test_bit(CNSS_QMI_DEL_SERVER, &plat_priv->driver_state)) {
-		cnss_pr_info("WLFW server delete in progress, Ignore server delete, state: 0x%lx\n",
-			     plat_priv->driver_state);
+	if (test_and_set_bit(CNSS_QMI_DEL_SERVER, &plat_priv->driver_state))
 		return;
+
+	cnss_ignore_qmi_failure(true);
+	if (cnss_driver_event_post(plat_priv, CNSS_DRIVER_EVENT_SERVER_EXIT,
+				   0, NULL)) {
+		clear_bit(CNSS_QMI_WLFW_CONNECTED, &plat_priv->driver_state);
+		clear_bit(CNSS_QMI_DEL_SERVER, &plat_priv->driver_state);
 	}
-
-	cnss_pr_dbg("WLFW server exiting\n");
-
-	if (plat_priv) {
-		cnss_ignore_qmi_failure(true);
-		set_bit(CNSS_QMI_DEL_SERVER, &plat_priv->driver_state);
-	}
-
-	cnss_driver_event_post(plat_priv, CNSS_DRIVER_EVENT_SERVER_EXIT,
-			       0, NULL);
 }
 
 static struct qmi_ops qmi_wlfw_ops = {
@@ -4363,10 +4369,15 @@ static int cnss_qmi_add_lookup(struct cnss_plat_data *plat_priv)
 			      WLFW_SERVICE_VERS_V01, id);
 }
 
-int cnss_qmi_init(struct cnss_plat_data *plat_priv)
+static int cnss_wlfw_open(struct cnss_plat_data *plat_priv)
 {
-	int ret = 0;
+	int ret;
+
+	if (plat_priv->wlfw_active)
+		return -EALREADY;
+
 	cnss_get_qrtr_info(plat_priv);
+	plat_priv->wlfw_generation++;
 
 	ret = qmi_handle_init(&plat_priv->qmi_wlfw,
 			      QMI_WLFW_MAX_RECV_BUF_SIZE,
@@ -4377,17 +4388,27 @@ int cnss_qmi_init(struct cnss_plat_data *plat_priv)
 		goto out;
 	}
 
+	plat_priv->wlfw_active = true;
+	clear_bit(CNSS_QMI_DEL_SERVER, &plat_priv->driver_state);
 	ret = cnss_qmi_add_lookup(plat_priv);
-	if (ret < 0)
+	if (ret < 0) {
 		cnss_pr_err("Failed to add WLFW QMI lookup, err: %d\n", ret);
-
+		cnss_wlfw_close(plat_priv);
+	}
 out:
 	return ret;
 }
 
+int cnss_qmi_init(struct cnss_plat_data *plat_priv)
+{
+	guard(mutex)(&plat_priv->wlfw_lock);
+	return cnss_wlfw_open(plat_priv);
+}
+
 void cnss_qmi_deinit(struct cnss_plat_data *plat_priv)
 {
-	qmi_handle_release(&plat_priv->qmi_wlfw);
+	guard(mutex)(&plat_priv->wlfw_lock);
+	cnss_wlfw_close(plat_priv);
 }
 
 #ifdef OPLUS_FEATURE_WIFI_MAC

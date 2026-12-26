@@ -13,6 +13,7 @@
 struct cnss_plat_data;
 
 struct cnss_qmi_event_server_arrive_data {
+	u32 generation;
 	unsigned int node;
 	unsigned int port;
 };

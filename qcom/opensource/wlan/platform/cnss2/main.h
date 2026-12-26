@@ -859,6 +859,9 @@ struct cnss_plat_data {
 	bool dms_active;
 	bool coex_active;
 	bool ims_active;
+	struct mutex wlfw_lock;
+	u32 wlfw_generation;
+	bool wlfw_active;
 };
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))

@@ -6900,6 +6900,7 @@ static void cnss_remove_sysfs(struct cnss_plat_data *plat_priv)
 static int cnss_event_work_init(struct cnss_plat_data *plat_priv)
 {
 	spin_lock_init(&plat_priv->event_lock);
+	mutex_init(&plat_priv->wlfw_lock);
 	plat_priv->event_wq = alloc_workqueue("cnss_driver_event",
 					      WQ_UNBOUND, 1);
 	if (!plat_priv->event_wq) {
@@ -8524,7 +8525,6 @@ static void cnss_remove(struct platform_device *plat_dev)
 	cnss_debugfs_destroy(plat_priv);
 	cnss_cancel_dms_work(plat_priv);
 	cnss_dms_deinit(plat_priv);
-	cnss_qmi_deinit(plat_priv);
 	cnss_event_work_deinit(plat_priv);
 	cnss_remove_sysfs(plat_priv);
 	cnss_unregister_bus_scale(plat_priv);

@@ -8835,10 +8835,6 @@ static int cnss_pci_register_mhi(struct cnss_pci_data *pci_priv)
 	const struct mhi_controller_config *cnss_mhi_config =
 						&cnss_mhi_config_default;
 
-	ret = cnss_qmi_init(plat_priv);
-	if (ret)
-		return -EINVAL;
-
 	if (pci_priv->device_id == QCA6174_DEVICE_ID)
 		return 0;
 
@@ -8943,6 +8939,7 @@ free_mhi_irq:
 	kfree(mhi_ctrl->irq);
 free_mhi_ctrl:
 	mhi_free_controller(mhi_ctrl);
+	pci_priv->mhi_ctrl = NULL;
 
 	return ret;
 }
@@ -9483,9 +9480,13 @@ static int cnss_pci_probe(struct pci_dev *pci_dev,
 	if (ret)
 		goto disable_bus;
 
-	ret = cnss_pci_register_mhi(pci_priv);
+	ret = cnss_qmi_init(plat_priv);
 	if (ret)
 		goto disable_msi;
+
+	ret = cnss_pci_register_mhi(pci_priv);
+	if (ret)
+		goto deinit_qmi;
 
 	switch (pci_dev->device) {
 	case QCA6174_DEVICE_ID:
@@ -9543,6 +9544,8 @@ probe_done:
 
 unreg_mhi:
 	cnss_pci_unregister_mhi(pci_priv);
+deinit_qmi:
+	cnss_qmi_deinit(plat_priv);
 disable_msi:
 	cnss_pci_disable_msi(pci_priv);
 disable_bus:
@@ -9572,6 +9575,7 @@ static void cnss_pci_remove(struct pci_dev *pci_dev)
 	clear_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state);
 	cnss_stop_reg_work(plat_priv);
 	cnss_pci_unregister_driver_hdlr(pci_priv);
+	cnss_qmi_deinit(plat_priv);
 	cnss_pci_free_aux_mem(pci_priv);
 	cnss_pci_free_tme_lite_mem(pci_priv);
 	cnss_pci_free_tme_opt_file_mem(pci_priv);
