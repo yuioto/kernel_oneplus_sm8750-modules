@@ -3054,6 +3054,8 @@ cnss_get_plat_priv_when_unregister_driver(struct cnss_wlan_driver *driver_ops)
 		if (!plat_env)
 			continue;
 
+		if (READ_ONCE(plat_env->driver_ops) == driver_ops)
+			return plat_env;
 		pci_priv = plat_env->bus_priv;
 		if (!pci_priv) {
 			cnss_pr_dbg("pci_priv is NULL for plat_env %d\n", i);
@@ -4665,26 +4667,16 @@ void cnss_wlan_reg_driver_work(struct work_struct *work)
 		cnss_rearm_reg_work(plat_priv);
 }
 
-int cnss_wlan_register_driver(struct cnss_wlan_driver *driver_ops)
+int cnss_wlan_register_driver_locked(struct cnss_plat_data *plat_priv,
+				     struct cnss_wlan_driver *driver_ops)
 {
-	int ret = 0;
-	struct cnss_plat_data *plat_priv;
-	struct cnss_pci_data *pci_priv;
 	const struct pci_device_id *id_table = driver_ops->id_table;
+	struct cnss_pci_data *pci_priv = plat_priv->bus_priv;
+	int ret;
 
-	if (!cnss_check_driver_loading_allowed()) {
-		cnss_pr_info("No cnss2 dtsi entry present");
-		return -ENODEV;
-	}
-
-	plat_priv = cnss_get_plat_priv_when_register_driver(driver_ops);
-
-	if (!plat_priv) {
-		cnss_pr_buf("plat_priv is not ready for register driver\n");
-		return -EAGAIN;
-	}
-
-	pci_priv = plat_priv->bus_priv;
+	lockdep_assert_held(&plat_priv->driver_ops_lock);
+	if (plat_priv->driver_ops && plat_priv->driver_ops != driver_ops)
+		return -EEXIST;
 	if (test_bit(CNSS_WLAN_HW_DISABLED, &plat_priv->driver_state)) {
 		while (id_table && id_table->device) {
 			if (plat_priv->device_id == id_table->device) {
@@ -4705,7 +4697,7 @@ int cnss_wlan_register_driver(struct cnss_wlan_driver *driver_ops)
 				}
 				cnss_pr_info("WLAN register driver deferred for device ID: 0x%x due to HW disable\n",
 					     id_table->device);
-				plat_priv->driver_ops = driver_ops;
+				WRITE_ONCE(plat_priv->driver_ops, driver_ops);
 				return 0;
 			}
 			id_table++;
@@ -4713,7 +4705,7 @@ int cnss_wlan_register_driver(struct cnss_wlan_driver *driver_ops)
 		return -ENODEV;
 	}
 
-	if (!test_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state)) {
+	if (!test_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state) || !pci_priv) {
 		cnss_pr_info("pci probe not yet done for register driver\n");
 		return -EAGAIN;
 	}
@@ -4783,13 +4775,40 @@ register_driver:
 		clear_bit(CNSS_DRIVER_REGISTER, &plat_priv->driver_state);
 	return ret;
 }
+
+int cnss_wlan_register_driver(struct cnss_wlan_driver *driver_ops)
+{
+	struct cnss_plat_data *plat_priv;
+
+	if (!driver_ops)
+		return -EINVAL;
+
+	if (!cnss_check_driver_loading_allowed()) {
+		cnss_pr_info("No cnss2 dtsi entry present");
+		return -ENODEV;
+	}
+
+	plat_priv = cnss_get_plat_priv_when_register_driver(driver_ops);
+
+	if (!plat_priv) {
+		cnss_pr_buf("plat_priv is not ready for register driver\n");
+		return -EAGAIN;
+	}
+
+	guard(mutex)(&plat_priv->driver_ops_lock);
+	return cnss_wlan_register_driver_locked(plat_priv, driver_ops);
+}
 EXPORT_SYMBOL(cnss_wlan_register_driver);
 
 void cnss_wlan_unregister_driver(struct cnss_wlan_driver *driver_ops)
 {
 	struct cnss_plat_data *plat_priv;
+	struct cnss_pci_data *pci_priv;
 	int ret = 0;
 	unsigned int timeout;
+
+	if (!driver_ops)
+		return;
 
 	plat_priv = cnss_get_plat_priv_when_unregister_driver(driver_ops);
 	if (!plat_priv) {
@@ -4797,13 +4816,16 @@ void cnss_wlan_unregister_driver(struct cnss_wlan_driver *driver_ops)
 		return;
 	}
 
-	mutex_lock(&plat_priv->driver_ops_lock);
-	if (cnss_stop_reg_work(plat_priv)) {
-		struct cnss_pci_data *pci_priv = plat_priv->bus_priv;
+	guard(mutex)(&plat_priv->driver_ops_lock);
+	if (plat_priv->driver_ops == driver_ops)
+		WRITE_ONCE(plat_priv->driver_ops, NULL);
 
-		if (pci_priv)
-			pci_priv->driver_ops = NULL;
-		mutex_unlock(&plat_priv->driver_ops_lock);
+	pci_priv = plat_priv->bus_priv;
+	if (!pci_priv || pci_priv->driver_ops != driver_ops)
+		return;
+
+	if (cnss_stop_reg_work(plat_priv)) {
+		pci_priv->driver_ops = NULL;
 		return;
 	}
 
@@ -4839,8 +4861,6 @@ skip_wait_recovery:
 	cnss_driver_event_post(plat_priv,
 			       CNSS_DRIVER_EVENT_UNREGISTER_DRIVER,
 			       CNSS_EVENT_SYNC_UNKILLABLE, NULL);
-
-	mutex_unlock(&plat_priv->driver_ops_lock);
 }
 EXPORT_SYMBOL(cnss_wlan_unregister_driver);
 

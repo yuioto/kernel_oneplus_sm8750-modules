@@ -7284,7 +7284,6 @@ static int cnss_misc_init(struct cnss_plat_data *plat_priv)
 	init_completion(&plat_priv->recovery_complete);
 	init_completion(&plat_priv->daemon_connected);
 	mutex_init(&plat_priv->dev_lock);
-	mutex_init(&plat_priv->driver_ops_lock);
 
 	plat_priv->reboot_nb.notifier_call = cnss_reboot_notifier;
 	ret = register_reboot_notifier(&plat_priv->reboot_nb);
@@ -7756,6 +7755,7 @@ int cnss_wlan_hw_enable(void)
 	if (!plat_priv)
 		return -ENODEV;
 
+	guard(mutex)(&plat_priv->driver_ops_lock);
 	clear_bit(CNSS_WLAN_HW_DISABLED, &plat_priv->driver_state);
 
 	if (test_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state))
@@ -7773,7 +7773,9 @@ request_cal:
 		/* The deferred registration worker retries a failed start request. */
 		if (ret)
 			cnss_pr_err("Cannot queue calibration: %d\n", ret);
-		ret = cnss_wlan_register_driver(plat_priv->driver_ops);
+		ret = cnss_wlan_register_driver_locked(plat_priv, plat_priv->driver_ops);
+		if (!ret && !test_bit(CNSS_WLAN_HW_DISABLED, &plat_priv->driver_state))
+			WRITE_ONCE(plat_priv->driver_ops, NULL);
 	}
 
 	return ret;
@@ -8276,6 +8278,7 @@ static int cnss_probe(struct platform_device *plat_dev)
 	plat_priv->bus_type = cnss_get_bus_type(plat_priv);
 	plat_priv->use_nv_mac = cnss_use_nv_mac(plat_priv);
 	cnss_get_rc_pm_control_info(plat_priv);
+	mutex_init(&plat_priv->driver_ops_lock);
 	ret = cnss_set_plat_priv(plat_priv);
 	if (ret)
 		goto out;

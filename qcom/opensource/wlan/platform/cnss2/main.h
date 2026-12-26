@@ -941,6 +941,8 @@ void cnss_get_sleep_clk_supported(struct cnss_plat_data *plat_priv);
 void cnss_get_bwscal_info(struct cnss_plat_data *plat_priv);
 void cnss_get_caldb_rddm_reuse_info(struct cnss_plat_data *plat_priv);
 bool cnss_is_dual_wlan_enabled(void);
+int cnss_wlan_register_driver_locked(struct cnss_plat_data *plat_priv,
+				     struct cnss_wlan_driver *driver_ops);
 int cnss_request_boot_cal(struct cnss_plat_data *plat_priv);
 int cnss_post_cal_done(struct cnss_plat_data *plat_priv, enum cnss_cal_status status);
 void cnss_rearm_reg_work(struct cnss_plat_data *plat_priv);
