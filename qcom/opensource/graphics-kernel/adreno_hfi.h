@@ -399,7 +399,7 @@ struct hfi_queue_header {
 #define HFI_V1_MSG_ACK 2/* V1 only */
 
 #define MSG_HDR_SET_SIZE(hdr, size) \
-	(((size & 0xFF) << 8) | hdr)
+	((((size) & 0xFF) << 8) | ((hdr) & ~GENMASK(15, 8)))
 
 #define CREATE_MSG_HDR(id, type) \
 	(((type) << 16) | ((id) & 0xFF))
@@ -430,14 +430,15 @@ struct hfi_queue_table {
 #define MSG_HDR_GET_TYPE(hdr) (((hdr) >> 16) & 0xF)
 #define MSG_HDR_GET_SEQNUM(hdr) (((hdr) >> 20) & 0xFFF)
 
-/* Clear the HFI_MSG_RECORD bit from both headers since some acks may have it set, and some not. */
-#define CMP_HFI_ACK_HDR(sent, rcvd) ((sent &= ~HFI_MSG_RECORD) == (rcvd &= ~HFI_MSG_RECORD))
+/* Ignore the optional record bit without modifying either packet. */
+#define CMP_HFI_ACK_HDR(sent, rcvd) (!(((sent) ^ (rcvd)) & ~HFI_MSG_RECORD))
 
 #define MSG_HDR_SET_SEQNUM(hdr, num) \
 	(((hdr) & 0xFFFFF) | ((num) << 20))
 
 #define MSG_HDR_SET_SEQNUM_SIZE(hdr, seqnum, sizedwords) \
-	(FIELD_PREP(GENMASK(31, 20), seqnum) | FIELD_PREP(GENMASK(15, 8), sizedwords) | hdr)
+	(FIELD_PREP(GENMASK(31, 20), seqnum) | FIELD_PREP(GENMASK(15, 8), sizedwords) | \
+	 ((hdr) & (GENMASK(19, 16) | GENMASK(7, 0))))
 
 #define MSG_HDR_SET_TYPE(hdr, type) \
 	(((hdr) & 0xFFFFF) | ((type) << 16))
@@ -1090,6 +1091,30 @@ struct pending_cmd {
 	/** @node: to add it to the list of hfi packets waiting for ack */
 	struct list_head node;
 };
+
+#define HFI_FENCE_SEQ_COUNT BIT(12)
+
+struct hfi_fence_acks {
+	struct pending_cmd sync;
+	DECLARE_BITMAP(pending, HFI_FENCE_SEQ_COUNT);
+	u32 next;
+};
+
+/* The caller holds hw_fence.lock across selection and queue insertion. */
+static inline int hfi_next_fence_seqnum(struct hfi_fence_acks *acks)
+{
+	u32 i;
+
+	for (i = 0; i < HFI_FENCE_SEQ_COUNT; i++) {
+		u32 seq = ++acks->next & (HFI_FENCE_SEQ_COUNT - 1);
+
+		if (!test_bit(seq, acks->pending) &&
+		    (!acks->sync.sent_hdr || MSG_HDR_GET_SEQNUM(acks->sync.sent_hdr) != seq))
+			return seq;
+	}
+
+	return -EBUSY;
+}
 
 static inline int _CMD_MSG_HDR(u32 *hdr, int id, size_t size)
 {

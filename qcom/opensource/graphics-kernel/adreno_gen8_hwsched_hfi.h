@@ -7,6 +7,8 @@
 #ifndef _ADRENO_GEN8_HWSCHED_HFI_H_
 #define _ADRENO_GEN8_HWSCHED_HFI_H_
 
+#include "adreno_hfi.h"
+
 /* Maximum number of IBs in a submission */
 #define HWSCHED_MAX_NUMIBS \
 	((HFI_MAX_MSG_SIZE - offsetof(struct hfi_issue_cmd_cmd, ibs)) \
@@ -84,8 +86,8 @@ struct gen8_hwsched_hfi {
 		 * @flags: Flags to control the creation of new hardware fences
 		 */
 		unsigned long flags;
-		/** @seqnum: Sequence number for hardware fence packet header */
-		atomic_t seqnum;
+		/** @acks: Synchronous waiter and outstanding asynchronous packets */
+		struct hfi_fence_acks acks;
 		/** @soccp_rproc: rproc handle for soccp */
 		struct rproc *soccp_rproc;
 	} hw_fence;

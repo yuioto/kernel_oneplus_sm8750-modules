@@ -1526,6 +1526,7 @@ int gen7_hwsched_reset_replay(struct adreno_device *adreno_dev)
 
 	/* Reset the unack count back to zero as we start afresh */
 	hfi->hw_fence.unack_count = 0;
+	bitmap_zero(hfi->hw_fence.acks.pending, HFI_FENCE_SEQ_COUNT);
 
 	spin_unlock(&hfi->hw_fence.lock);
 

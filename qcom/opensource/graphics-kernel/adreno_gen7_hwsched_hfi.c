@@ -57,8 +57,6 @@ static struct dq_info {
 	{ 1, 13, }, /* RB LPAC */
 };
 
-struct pending_cmd hw_fence_ack;
-
 struct gen7_hwsched_hfi *to_gen7_hwsched_hfi(
 	struct adreno_device *adreno_dev)
 {
@@ -1018,16 +1016,21 @@ static int _send_hw_fence_no_ack(struct adreno_device *adreno_dev,
 	struct adreno_hw_fence_entry *entry)
 {
 	struct gen7_hwsched_hfi *hfi = to_gen7_hwsched_hfi(adreno_dev);
-	u32 seqnum;
+	int seqnum;
 	int ret;
 
 
-	seqnum = atomic_inc_return(&hfi->hw_fence.seqnum);
+	seqnum = hfi_next_fence_seqnum(&hfi->hw_fence.acks);
+	if (seqnum < 0)
+		return seqnum;
+
 	entry->cmd.hdr = MSG_HDR_SET_SEQNUM_SIZE(entry->cmd.hdr, seqnum, sizeof(entry->cmd) >> 2);
 
 	ret = gen7_hfi_cmdq_write(adreno_dev, (u32 *)&entry->cmd, sizeof(entry->cmd));
-	if (!ret)
+	if (!ret) {
+		__set_bit(seqnum, hfi->hw_fence.acks.pending);
 		_increment_hw_fence_unack_count(adreno_dev);
+	}
 
 	return ret;
 }
@@ -1183,24 +1186,22 @@ unlock:
 static void process_hw_fence_ack(struct adreno_device *adreno_dev, u32 received_hdr)
 {
 	struct gen7_hwsched_hfi *hfi = to_gen7_hwsched_hfi(adreno_dev);
-	struct adreno_context *drawctxt = NULL;
+	struct hfi_fence_acks *acks = &hfi->hw_fence.acks;
+	struct adreno_context *drawctxt;
+	u32 seq = MSG_HDR_GET_SEQNUM(received_hdr);
 
 	spin_lock(&hfi->hw_fence.lock);
-
-	/* If this ack is being waited on, we don't need to touch the unack count */
-	if (hw_fence_ack.sent_hdr && CMP_HFI_ACK_HDR(hw_fence_ack.sent_hdr, received_hdr)) {
+	if (acks->sync.sent_hdr && CMP_HFI_ACK_HDR(acks->sync.sent_hdr, received_hdr)) {
+		complete(&acks->sync.complete);
 		spin_unlock(&hfi->hw_fence.lock);
-		complete(&hw_fence_ack.complete);
 		return;
 	}
 
+	if (!__test_and_clear_bit(seq, acks->pending)) {
+		spin_unlock(&hfi->hw_fence.lock);
+		return;
+	}
 	hfi->hw_fence.unack_count--;
-
-	/* The unack count should never be greater than MAX_HW_FENCE_UNACK_COUNT */
-	if (hfi->hw_fence.unack_count > MAX_HW_FENCE_UNACK_COUNT)
-		dev_err(GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev)),
-			"unexpected hardware fence unack count:%d\n",
-			hfi->hw_fence.unack_count);
 
 	if (!test_bit(GEN7_HWSCHED_HW_FENCE_MAX_BIT, &hfi->hw_fence.flags) ||
 		(hfi->hw_fence.unack_count != MIN_HW_FENCE_UNACK_COUNT)) {
@@ -1220,7 +1221,6 @@ static void process_hw_fence_ack(struct adreno_device *adreno_dev, u32 received_
 	 * deferred context
 	 */
 	if (drawctxt) {
-		kthread_init_work(&hfi->defer_hw_fence_work, gen7_defer_hw_fence_work);
 		kthread_queue_work(adreno_dev->scheduler_worker, &hfi->defer_hw_fence_work);
 		return;
 	}
@@ -2719,6 +2719,10 @@ int gen7_hwsched_hfi_probe(struct adreno_device *adreno_dev)
 	init_waitqueue_head(&hw_hfi->hw_fence.unack_wq);
 
 	spin_lock_init(&hw_hfi->hw_fence.lock);
+	hw_hfi->hw_fence.unack_count = 0;
+	bitmap_zero(hw_hfi->hw_fence.acks.pending, HFI_FENCE_SEQ_COUNT);
+	init_completion(&hw_hfi->hw_fence.acks.sync.complete);
+	kthread_init_work(&hw_hfi->defer_hw_fence_work, gen7_defer_hw_fence_work);
 
 	mutex_init(&hw_hfi->msgq_mutex);
 
@@ -3194,7 +3198,7 @@ int gen7_send_hw_fence_hfi_wait_ack(struct adreno_device *adreno_dev,
 {
 	struct gen7_hwsched_hfi *hfi = to_gen7_hwsched_hfi(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	u32 seqnum;
+	int seqnum;
 	int ret = 0;
 
 	/* Device mutex is necessary to ensure only one hardware fence ack is being waited for */
@@ -3203,13 +3207,17 @@ int gen7_send_hw_fence_hfi_wait_ack(struct adreno_device *adreno_dev,
 
 	spin_lock(&hfi->hw_fence.lock);
 
-	init_completion(&hw_fence_ack.complete);
+	seqnum = hfi_next_fence_seqnum(&hfi->hw_fence.acks);
+	if (seqnum < 0) {
+		spin_unlock(&hfi->hw_fence.lock);
+		return seqnum;
+	}
 
+	reinit_completion(&hfi->hw_fence.acks.sync.complete);
 	entry->cmd.flags |= flags;
-	seqnum = atomic_inc_return(&hfi->hw_fence.seqnum);
 	entry->cmd.hdr = MSG_HDR_SET_SEQNUM_SIZE(entry->cmd.hdr, seqnum, sizeof(entry->cmd) >> 2);
 
-	hw_fence_ack.sent_hdr = entry->cmd.hdr;
+	hfi->hw_fence.acks.sync.sent_hdr = entry->cmd.hdr;
 
 	/*
 	 * We don't need to increment the unack count here as we are waiting for the ack for
@@ -3221,10 +3229,13 @@ int gen7_send_hw_fence_hfi_wait_ack(struct adreno_device *adreno_dev,
 
 	if (!ret)
 		ret = adreno_hwsched_wait_ack_completion(adreno_dev,
-				GMU_PDEV_DEV(device), &hw_fence_ack,
+				GMU_PDEV_DEV(device), &hfi->hw_fence.acks.sync,
 				gen7_hwsched_process_msgq);
 
-	memset(&hw_fence_ack, 0x0, sizeof(hw_fence_ack));
+	spin_lock(&hfi->hw_fence.lock);
+	hfi->hw_fence.acks.sync.sent_hdr = 0;
+	spin_unlock(&hfi->hw_fence.lock);
+
 	return ret;
 }
 
