@@ -129,7 +129,7 @@ static ssize_t qcom_rproc_shutdown_request_store(struct kobject *kobj, struct ko
 	if (ret)
 		return ret;
 
-	qcom_device_shutdown_in_progress = val;
+	WRITE_ONCE(qcom_device_shutdown_in_progress, val);
 	pr_info("qcom rproc: Device shutdown requested: %s\n", val ? "true" : "false");
 	return count;
 }
@@ -389,47 +389,57 @@ static int glink_early_ssr_notifier_event(struct notifier_block *this,
 	return NOTIFY_DONE;
 }
 
-static int glink_subdev_start(struct rproc_subdev *subdev)
+static void glink_subdev_release_edge(struct qcom_rproc_glink *glink)
 {
-	struct qcom_rproc_glink *glink = to_glink_subdev(subdev);
-
-	trace_rproc_qcom_event(dev_name(glink->dev->parent), GLINK_SUBDEV_NAME, "start");
-
-	glink->edge = qcom_glink_smem_register(glink->dev, glink->node);
-	if (IS_ERR(glink->edge)) {
-		dev_err(glink->dev, "Failed to register glink smem\n");
-		return PTR_ERR_OR_ZERO(glink->edge);
-	}
-
-	glink->nb.notifier_call = glink_early_ssr_notifier_event;
-
-	glink->notifier_handle = qcom_register_early_ssr_notifier(glink->ssr_name, &glink->nb);
-	if (IS_ERR(glink->notifier_handle)) {
-		dev_err(glink->dev, "Failed to register for SSR notifier\n");
+	if (glink->notifier_handle) {
+		qcom_unregister_early_ssr_notifier(glink->notifier_handle, &glink->nb);
 		glink->notifier_handle = NULL;
 	}
 
-	return qcom_glink_smem_start(glink->edge);
+	qcom_glink_smem_unregister(glink->edge);
+	glink->edge = NULL;
+}
+
+static int glink_subdev_start(struct rproc_subdev *subdev)
+{
+	struct qcom_rproc_glink *glink = to_glink_subdev(subdev);
+	struct qcom_glink_smem *edge;
+	void *handle;
+	int ret;
+
+	trace_rproc_qcom_event(dev_name(glink->dev->parent), GLINK_SUBDEV_NAME, "start");
+
+	edge = qcom_glink_smem_register(glink->dev, glink->node);
+	if (IS_ERR_OR_NULL(edge))
+		return edge ? PTR_ERR(edge) : -ENODEV;
+
+	glink->edge = edge;
+	glink->nb.notifier_call = glink_early_ssr_notifier_event;
+	handle = qcom_register_early_ssr_notifier(glink->ssr_name, &glink->nb);
+	if (IS_ERR_OR_NULL(handle)) {
+		ret = handle ? PTR_ERR(handle) : -ENODEV;
+		goto release_edge;
+	}
+	glink->notifier_handle = handle;
+
+	ret = qcom_glink_smem_start(edge);
+	if (!ret)
+		return 0;
+
+release_edge:
+	glink_subdev_release_edge(glink);
+	return ret;
 }
 
 static void glink_subdev_stop(struct rproc_subdev *subdev, bool crashed)
 {
 	struct qcom_rproc_glink *glink = to_glink_subdev(subdev);
-	int ret;
 
 	if (!glink->edge)
 		return;
-
 	trace_rproc_qcom_event(dev_name(glink->dev->parent), GLINK_SUBDEV_NAME,
 			       crashed ? "crash stop" : "stop");
-
-	ret = qcom_unregister_early_ssr_notifier(glink->notifier_handle, &glink->nb);
-	if (ret)
-		dev_err(glink->dev, "Error in unregistering notifier\n");
-	glink->notifier_handle = NULL;
-
-	qcom_glink_smem_unregister(glink->edge);
-	glink->edge = NULL;
+	glink_subdev_release_edge(glink);
 }
 
 static void glink_subdev_unprepare(struct rproc_subdev *subdev)
@@ -483,6 +493,8 @@ void qcom_remove_glink_subdev(struct rproc *rproc, struct qcom_rproc_glink *glin
 		return;
 
 	rproc_remove_subdev(rproc, &glink->subdev);
+	if (glink->edge)
+		glink_subdev_release_edge(glink);
 	kfree_const(glink->ssr_name);
 	glink->ssr_name = NULL;
 	of_node_put(glink->node);
@@ -591,6 +603,9 @@ struct qcom_ssr_subsystem *qcom_ssr_get_subsys(const char *name)
 {
 	struct qcom_ssr_subsystem *info;
 
+	if (!name || !*name)
+		return ERR_PTR(-EINVAL);
+
 	mutex_lock(&qcom_ssr_subsys_lock);
 	/* Match in the global qcom_ssr_subsystem_list with name */
 	list_for_each_entry(info, &qcom_ssr_subsystem_list, list)
@@ -603,6 +618,11 @@ struct qcom_ssr_subsystem *qcom_ssr_get_subsys(const char *name)
 		goto out;
 	}
 	info->name = kstrdup_const(name, GFP_KERNEL);
+	if (!info->name) {
+		kfree(info);
+		info = ERR_PTR(-ENOMEM);
+		goto out;
+	}
 	srcu_init_notifier_head(&info->notifier_list);
 	srcu_init_notifier_head(&info->early_notifier_list);
 
@@ -618,12 +638,18 @@ EXPORT_SYMBOL_GPL(qcom_ssr_get_subsys);
 void *qcom_register_early_ssr_notifier(const char *name, struct notifier_block *nb)
 {
 	struct qcom_ssr_subsystem *info;
+	int ret;
+
+	if (!nb || !nb->notifier_call)
+		return ERR_PTR(-EINVAL);
 
 	info = qcom_ssr_get_subsys(name);
 	if (IS_ERR(info))
 		return info;
 
-	srcu_notifier_chain_register(&info->early_notifier_list, nb);
+	ret = srcu_notifier_chain_register(&info->early_notifier_list, nb);
+	if (ret)
+		return ERR_PTR(ret);
 
 	return &info->early_notifier_list;
 }
@@ -631,6 +657,9 @@ EXPORT_SYMBOL(qcom_register_early_ssr_notifier);
 
 int qcom_unregister_early_ssr_notifier(void *notify, struct notifier_block *nb)
 {
+	if (IS_ERR_OR_NULL(notify) || !nb)
+		return -EINVAL;
+
 	return srcu_notifier_chain_unregister(notify, nb);
 }
 EXPORT_SYMBOL(qcom_unregister_early_ssr_notifier);
@@ -658,12 +687,18 @@ EXPORT_SYMBOL(qcom_notify_early_ssr_clients);
 void *qcom_register_ssr_notifier(const char *name, struct notifier_block *nb)
 {
 	struct qcom_ssr_subsystem *info;
+	int ret;
+
+	if (!nb || !nb->notifier_call)
+		return ERR_PTR(-EINVAL);
 
 	info = qcom_ssr_get_subsys(name);
 	if (IS_ERR(info))
 		return info;
 
-	srcu_notifier_chain_register(&info->notifier_list, nb);
+	ret = srcu_notifier_chain_register(&info->notifier_list, nb);
+	if (ret)
+		return ERR_PTR(ret);
 
 	return &info->notifier_list;
 }
@@ -677,7 +712,7 @@ static void ssr_notif_timeout_handler(struct timer_list *t)
 	    system_state != SYSTEM_RESTART &&
 	    system_state != SYSTEM_POWER_OFF &&
 	    system_state != SYSTEM_HALT &&
-	    !qcom_device_shutdown_in_progress)
+	    !READ_ONCE(qcom_device_shutdown_in_progress))
 		panic(ssr_timeout_msg, ssr->info->name, subdevice_state_string[ssr->notification]);
 	else
 		WARN(1, ssr_timeout_msg, ssr->info->name,
@@ -697,6 +732,9 @@ static void ssr_notif_timeout_handler(struct timer_list *t)
  */
 int qcom_unregister_ssr_notifier(void *notify, struct notifier_block *nb)
 {
+	if (IS_ERR_OR_NULL(notify) || !nb)
+		return -EINVAL;
+
 	return srcu_notifier_chain_unregister(notify, nb);
 }
 EXPORT_SYMBOL_GPL(qcom_unregister_ssr_notifier);
@@ -704,12 +742,7 @@ EXPORT_SYMBOL_GPL(qcom_unregister_ssr_notifier);
 int qcom_notify_ssr_clients(struct qcom_ssr_subsystem *info, int state,
 			struct qcom_ssr_notify_data *data)
 {
-	struct qcom_ssr_subsystem *subsys = info;
-
-	if (!subsys)
-		return -EINVAL;
-
-	if (state < 0)
+	if (IS_ERR_OR_NULL(info) || state < 0 || state > QCOM_SSR_AFTER_SHUTDOWN)
 		return -EINVAL;
 
 	return srcu_notifier_call_chain(&info->notifier_list, state, data);
@@ -918,9 +951,11 @@ EXPORT_SYMBOL_GPL(qcom_remove_pdm_subdev);
 
 static void qcom_check_ssr_status(void *data, struct rproc *rproc)
 {
-	if (!atomic_read(&rproc->power) ||
-	    rproc->state == RPROC_RUNNING ||
-	    qcom_device_shutdown_in_progress ||
+	int state = READ_ONCE(rproc->state);
+
+	if (!atomic_read(&rproc->power) || READ_ONCE(rproc->deleting) ||
+	    state == RPROC_RUNNING || state == RPROC_ATTACHED ||
+	    READ_ONCE(qcom_device_shutdown_in_progress) ||
 	    system_state == SYSTEM_RESTART ||
 	    system_state == SYSTEM_POWER_OFF ||
 	    system_state == SYSTEM_HALT)
@@ -943,7 +978,7 @@ static void rproc_recovery_notifier(void *data, struct rproc *rproc)
 	rcu_read_unlock();
 }
 
-int qcom_common_init(void)
+static int __init qcom_common_init(void)
 {
 	int ret = 0;
 
@@ -994,7 +1029,20 @@ remove_kobject:
 }
 module_init(qcom_common_init);
 
-void qcom_common_exit(void)
+static void qcom_ssr_destroy_subsystems(void)
+{
+	struct qcom_ssr_subsystem *info, *tmp;
+
+	list_for_each_entry_safe(info, tmp, &qcom_ssr_subsystem_list, list) {
+		list_del(&info->list);
+		srcu_cleanup_notifier_head(&info->early_notifier_list);
+		srcu_cleanup_notifier_head(&info->notifier_list);
+		kfree_const(info->name);
+		kfree(info);
+	}
+}
+
+static void __exit qcom_common_exit(void)
 {
 	sysfs_remove_file(sysfs_kobject, &both_coredumps_attr.attr);
 	sysfs_remove_file(sysfs_kobject, &shutdown_requested_attr.attr);
@@ -1002,6 +1050,7 @@ void qcom_common_exit(void)
 	unregister_trace_android_vh_rproc_recovery_set(rproc_recovery_notifier, NULL);
 	unregister_trace_android_vh_rproc_recovery(qcom_check_ssr_status, NULL);
 	tracepoint_synchronize_unregister();
+	qcom_ssr_destroy_subsystems();
 }
 module_exit(qcom_common_exit);
 

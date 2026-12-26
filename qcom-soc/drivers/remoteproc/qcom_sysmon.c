@@ -502,7 +502,7 @@ static void sysmon_notif_timeout_handler(struct timer_list *t)
 	    system_state != SYSTEM_RESTART &&
 	    system_state != SYSTEM_POWER_OFF &&
 	    system_state != SYSTEM_HALT &&
-	    !qcom_device_shutdown_in_progress)
+	    !READ_ONCE(qcom_device_shutdown_in_progress))
 		panic(notif_timeout_msg, sysmon->name, td->dest->name,
 		      subdevice_state_string[sysmon->state]);
 	else
