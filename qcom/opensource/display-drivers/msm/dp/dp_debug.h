@@ -7,6 +7,7 @@
 #ifndef _DP_DEBUG_H_
 #define _DP_DEBUG_H_
 
+#include <drm/drm_print.h>
 #include "dp_panel.h"
 #include "dp_ctrl.h"
 #include "dp_link.h"

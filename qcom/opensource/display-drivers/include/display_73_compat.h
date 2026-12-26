@@ -6,8 +6,6 @@
 #ifndef __DISPLAY_73_COMPAT_H__
 #define __DISPLAY_73_COMPAT_H__
 
-#include <linux/vmalloc.h>
-#include <drm/drm_print.h>
 #include <soc/oplus/oplus_trackpoint_report.h>
 
 #ifndef EXCEPTION_TRACKPOINT_REPORT

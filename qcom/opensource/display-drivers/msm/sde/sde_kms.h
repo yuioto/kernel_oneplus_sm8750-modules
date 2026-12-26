@@ -20,6 +20,7 @@
 #ifndef __SDE_KMS_H__
 #define __SDE_KMS_H__
 
+#include <drm/drm_print.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_qos.h>
 #include <drm/drm_framebuffer.h>

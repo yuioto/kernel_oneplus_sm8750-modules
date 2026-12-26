@@ -6,6 +6,7 @@
 #ifndef _SDE_HW_COLOR_PROC_COMMON_V4_H_
 #define _SDE_HW_COLOR_PROC_COMMON_V4_H_
 
+#include <drm/drm_print.h>
 #include "sde_hw_mdss.h"
 #include "sde_dbg.h"
 

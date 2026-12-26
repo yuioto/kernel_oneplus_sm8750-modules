@@ -6,6 +6,7 @@
 
 #define pr_fmt(fmt)	"sde_dbg:[%s] " fmt, __func__
 
+#include <linux/vmalloc.h>
 #include <linux/delay.h>
 #include <linux/spinlock.h>
 #include <linux/ktime.h>

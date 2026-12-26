@@ -29,6 +29,8 @@
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
+/* Keep vm_struct visible to gendwarfksyms for the display exports. */
+#include <linux/vmalloc.h>
 #include <linux/list.h>
 #include <linux/iommu.h>
 #include <linux/types.h>
@@ -44,6 +46,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_plane_helper.h>
+#include <drm/drm_print.h>
 #include <drm/drm_fb_helper.h>
 #include <drm/msm_drm.h>
 #include <drm/sde_drm.h>

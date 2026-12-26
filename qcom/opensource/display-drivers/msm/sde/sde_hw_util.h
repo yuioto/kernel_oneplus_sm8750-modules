@@ -7,6 +7,7 @@
 #ifndef _SDE_HW_UTIL_H
 #define _SDE_HW_UTIL_H
 
+#include <drm/drm_print.h>
 #include <linux/io.h>
 #include <linux/slab.h>
 #include <drm/drm_drv.h>
