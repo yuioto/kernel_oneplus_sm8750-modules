@@ -41,7 +41,6 @@ static int qcom_scmi_set_param(const struct scmi_protocol_handle *ph, void *buf,
 static int qcom_scmi_get_param(const struct scmi_protocol_handle *ph, void *buf, u64 algo_str,
 	u32 param_id, size_t tx_size, size_t rx_size)
 {
-
 	int ret = -EINVAL;
 	struct scmi_xfer *t;
 	uint32_t *msg;
@@ -63,9 +62,10 @@ static int qcom_scmi_get_param(const struct scmi_protocol_handle *ph, void *buf,
 		if (t->rx.len > rx_size) {
 			pr_err("SCMI received buffer size %lu is more than expected size %lu\n",
 				t->rx.len, rx_size);
-			return -EMSGSIZE;
+			ret = -EMSGSIZE;
+		} else {
+			memcpy(buf, t->rx.buf, t->rx.len);
 		}
-		memcpy(buf, t->rx.buf, t->rx.len);
 	}
 	ph->xops->xfer_put(ph, t);
 
