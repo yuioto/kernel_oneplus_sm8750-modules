@@ -240,7 +240,7 @@ static struct of_device_id { struct tsens_plat_data *data; } match={&data_8960};
 #define devm_kzalloc(dev,size,flag) (allocs++,fail==1 ? NULL : &bank)
 #define platform_set_drvdata(p,d) ((p)->data=d)
 #define dev_err(...)
-#define dev_err_probe(d,rc,...) (rc)
+#define dev_err_probe(d,rc,...) ((void)(rc))
 static int tsens_register(struct tsens_priv *p) { return fail==4 ? -EIO : 0; }
 static void tsens_debug_init(struct platform_device *p) { assert(enabled); ready=1; }
 """
@@ -269,6 +269,21 @@ int main(void) {
             }
         }
     }
+    data_8960.hw_ids=NULL;
+    for (int rep=0;rep<128;rep++) {
+        for (int n=1;n<=16;n++) {
+            np.count=n;
+            for (fail=0;fail<=4;fail++) {
+                enabled=disabled=ready=allocs=0;
+                int rc=tsens_probe_common(&p);
+                int errors[]={0,-ENOMEM,-EIO,-517,-EIO};
+                assert(rc==errors[fail]);
+                assert(ready==!fail && enabled==!fail && disabled==(fail>=3));
+                if (!fail) tsens_disable(p.data);
+                assert(!enabled && disabled==(fail==0 || fail>=3));
+            }
+        }
+    }
     return 0;
 }
 """
@@ -285,7 +300,7 @@ class TsensTests(unittest.TestCase):
             subprocess.run([binary], cwd=folder, timeout=10, check=True)
 
     def test_probe(self):
-        self.exercise(PROBE, functions(CODE, "tsens_probe_common"), PROBE_MAIN)
+        self.exercise(PROBE, functions(CODE, "tsens_disable", "tsens_probe_common"), PROBE_MAIN)
 
     def test_parent_resources(self):
         self.exercise(PARENT, functions(CODE, "tsens_release_resources", "tsens_probe"),
