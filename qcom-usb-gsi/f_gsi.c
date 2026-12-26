@@ -1583,29 +1583,42 @@ err_cdev_alloc:
 	return ret;
 }
 
-static struct net_device *gsi_rndis_get_netdev(const char *netname)
-{
-	struct net_device *net_dev;
-
-	net_dev = dev_get_by_name(&init_net, netname);
-	if (!net_dev)
-		return ERR_PTR(-EINVAL);
-
-	/*
-	 * Decrement net_dev refcount as it was incremented in
-	 * dev_get_by_name().
-	 */
-	dev_put(net_dev);
-	return net_dev;
-}
-
-static void gsi_rndis_open(struct f_gsi *gsi)
+static int gsi_rndis_open(struct f_gsi *gsi)
 {
 	struct usb_composite_dev *cdev = gsi->function.config->cdev;
+	struct net_device *net;
+	int ret;
 
+	if (!gsi->params->dev) {
+		net = dev_get_by_name(&init_net, "rndis0");
+		if (!net)
+			return -ENODEV;
+		ret = rndis_set_param_dev(gsi->params, net, &gsi->d_port.cdc_filter);
+		if (ret) {
+			dev_put(net);
+			return ret;
+		}
+	}
+
+	gsi->d_port.cdc_filter = 0;
 	rndis_set_param_medium(gsi->params, RNDIS_MEDIUM_802_3,
-				gsi_xfer_bitrate(cdev->gadget) / 100);
+			       gsi_xfer_bitrate(cdev->gadget) / 100);
 	rndis_signal_connect(gsi->params);
+	return 0;
+}
+
+static void gsi_rndis_close(struct f_gsi *gsi)
+{
+	struct net_device *net;
+
+	if (!gsi->params)
+		return;
+	net = gsi->params->dev;
+	rndis_uninit(gsi->params);
+	rndis_deregister(gsi->params);
+	gsi->params = NULL;
+	if (net)
+		dev_put(net);
 }
 
 static void gsi_rndis_ipa_reset_trigger(struct gsi_data_port *d_port)
@@ -2187,7 +2200,6 @@ static int gsi_set_alt(struct usb_function *f, unsigned int intf,
 {
 	struct f_gsi	 *gsi = func_to_gsi(f);
 	struct usb_composite_dev *cdev = f->config->cdev;
-	struct net_device	*net;
 	int ret = 0;
 
 	log_event_dbg("intf=%u, alt=%u", intf, alt);
@@ -2260,17 +2272,8 @@ static int gsi_set_alt(struct usb_function *f, unsigned int intf,
 			gsi->d_port.gadget = cdev->gadget;
 			gsi->d_port.cdev = cdev;
 
-			if (gsi->prot_id == IPA_USB_RNDIS) {
-				gsi_rndis_open(gsi);
-				net = gsi_rndis_get_netdev("rndis0");
-				if (IS_ERR(net))
-					goto notify_ep_disable;
-
-				log_event_dbg("RNDIS RX/TX early activation");
-				gsi->d_port.cdc_filter = 0;
-				rndis_set_param_dev(gsi->params, net,
-						&gsi->d_port.cdc_filter);
-			}
+			if (gsi->prot_id == IPA_USB_RNDIS && gsi_rndis_open(gsi))
+				goto notify_ep_disable;
 
 			if (gsi->prot_id == IPA_USB_ECM)
 				gsi->d_port.cdc_filter = DEFAULT_FILTER;
@@ -2517,6 +2520,33 @@ static int gsi_assign_string_ids(struct f_gsi *gsi,
 	return 0;
 }
 
+static void gsi_release_endpoints(struct f_gsi *gsi)
+{
+	struct gsi_ctrl_port *ctrl = &gsi->c_port;
+	struct gsi_data_port *port = &gsi->d_port;
+
+	if (ctrl->notify_req) {
+		kfree(ctrl->notify_req->buf);
+		usb_ep_free_request(ctrl->notify, ctrl->notify_req);
+		ctrl->notify_req = NULL;
+	}
+	if (ctrl->notify) {
+		usb_ep_autoconfig_release(ctrl->notify);
+		ctrl->notify = NULL;
+	}
+	if (port->out_ep) {
+		msm_ep_set_mode(port->out_ep, USB_EP_NONE);
+		usb_ep_autoconfig_release(port->out_ep);
+		port->out_ep = NULL;
+	}
+	if (port->in_ep) {
+		msm_ep_set_mode(port->in_ep, USB_EP_NONE);
+		usb_ep_autoconfig_release(port->in_ep);
+		port->in_ep = NULL;
+	}
+	usb_free_all_descriptors(&gsi->function);
+}
+
 static int gsi_update_function_bind_params(struct f_gsi *gsi,
 	struct usb_composite_dev *cdev,
 	struct gsi_function_bind_info *info)
@@ -2534,7 +2564,7 @@ static int gsi_update_function_bind_params(struct f_gsi *gsi,
 	if (info->fs_in_desc) {
 		ep = usb_ep_autoconfig(cdev->gadget, info->fs_in_desc);
 		if (!ep)
-			goto fail;
+			return -ENODEV;
 		gsi->d_port.in_ep = ep;
 		msm_ep_set_mode(gsi->d_port.in_ep, USB_EP_GSI);
 		ep->driver_data = cdev;	/* claim */
@@ -2543,7 +2573,7 @@ static int gsi_update_function_bind_params(struct f_gsi *gsi,
 	if (info->fs_out_desc) {
 		ep = usb_ep_autoconfig(cdev->gadget, info->fs_out_desc);
 		if (!ep)
-			goto fail;
+			return -ENODEV;
 		gsi->d_port.out_ep = ep;
 		msm_ep_set_mode(gsi->d_port.out_ep, USB_EP_GSI);
 		ep->driver_data = cdev;	/* claim */
@@ -2552,19 +2582,19 @@ static int gsi_update_function_bind_params(struct f_gsi *gsi,
 	if (info->fs_notify_desc) {
 		ep = usb_ep_autoconfig(cdev->gadget, info->fs_notify_desc);
 		if (!ep)
-			goto fail;
+			return -ENODEV;
 		gsi->c_port.notify = ep;
 		ep->driver_data = cdev;	/* claim */
 
 		/* allocate notification request and buffer */
 		gsi->c_port.notify_req = usb_ep_alloc_request(ep, GFP_KERNEL);
 		if (!gsi->c_port.notify_req)
-			goto fail;
+			return -ENOMEM;
 
 		gsi->c_port.notify_req->buf =
-			kmalloc(info->notify_buf_len, GFP_KERNEL);
+			kzalloc(info->notify_buf_len, GFP_KERNEL);
 		if (!gsi->c_port.notify_req->buf)
-			goto free_req;
+			return -ENOMEM;
 
 		gsi->c_port.notify_req->length = info->notify_buf_len;
 		gsi->c_port.notify_req->context = gsi;
@@ -2614,33 +2644,8 @@ static int gsi_update_function_bind_params(struct f_gsi *gsi,
 			info->fs_notify_desc->bEndpointAddress;
 	}
 
-	status = usb_assign_descriptors(f, info->fs_desc_hdr, info->hs_desc_hdr,
-					info->ss_desc_hdr, info->ss_desc_hdr);
-	if (status)
-		goto free_req_buf;
-
-	return 0;
-
-free_req_buf:
-	if (gsi->c_port.notify_req && gsi->c_port.notify_req->buf)
-		kfree(gsi->c_port.notify_req->buf);
-free_req:
-	if (gsi->c_port.notify_req)
-		usb_ep_free_request(gsi->c_port.notify, gsi->c_port.notify_req);
-fail:
-	/* we might as well release our claims on endpoints */
-	if (gsi->c_port.notify)
-		gsi->c_port.notify->driver_data = NULL;
-	if (gsi->d_port.out_ep && gsi->d_port.out_ep->desc) {
-		msm_ep_set_mode(gsi->d_port.out_ep, USB_EP_NONE);
-		gsi->d_port.out_ep->driver_data = NULL;
-	}
-	if (gsi->d_port.in_ep && gsi->d_port.in_ep->desc) {
-		msm_ep_set_mode(gsi->d_port.in_ep, USB_EP_NONE);
-		gsi->d_port.in_ep->driver_data = NULL;
-	}
-	log_event_err("%s: bind failed for %s", __func__, f->name);
-	return -ENOMEM;
+	return usb_assign_descriptors(f, info->fs_desc_hdr, info->hs_desc_hdr,
+				      info->ss_desc_hdr, info->ss_desc_hdr);
 }
 
 void ipa_ready_callback(void *ops)
@@ -2669,7 +2674,8 @@ static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 	__u8  subclass;
 	__u8  proto;
 
-
+	if (gsi->d_port.in_channel_handle >= 0)
+		return -EBUSY;
 	if (gsi->prot_id == IPA_USB_RMNET ||
 		gsi->prot_id == IPA_USB_DIAG)
 		gsi->ctrl_id = -ENODEV;
@@ -2717,7 +2723,7 @@ static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 
 		params = rndis_register(gsi_rndis_response_available, gsi);
 		if (IS_ERR(params))
-			goto fail;
+			return PTR_ERR(params);
 
 		gsi->params = params;
 
@@ -2733,10 +2739,12 @@ static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 				ETH_ALEN);
 		rndis_set_host_mac(gsi->params, gsi->ethaddr);
 
-		if (gsi->manufacturer && gsi->vendorID &&
-			rndis_set_param_vendor(gsi->params, gsi->vendorID,
-				gsi->manufacturer))
-			goto dereg_rndis;
+		if (gsi->manufacturer && gsi->vendorID) {
+			status = rndis_set_param_vendor(gsi->params, gsi->vendorID,
+							gsi->manufacturer);
+			if (status)
+				goto dereg_rndis;
+		}
 
 		/* Windows7/Windows10 automatically loads RNDIS drivers for
 		 * class drivers which represents MISC_ACTIVE_SYNC,
@@ -2999,7 +3007,8 @@ static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 	return 0;
 
 dereg_rndis:
-	rndis_deregister(gsi->params);
+	gsi_release_endpoints(gsi);
+	gsi_rndis_close(gsi);
 fail:
 	return status;
 }
@@ -3029,6 +3038,12 @@ static void gsi_unbind(struct usb_configuration *c, struct usb_function *f)
 	drain_workqueue(gsi->d_port.ipa_usb_wq);
 	log_event_dbg("%s:id:%d: dwq end", __func__, gsi->prot_id);
 
+	if (gsi->d_port.in_channel_handle >= 0 ||
+	    gsi->d_port.sm_state == STATE_DISCONNECTED)
+		gsi_stop_port(&gsi->d_port, false);
+	gsi->d_port.sm_state = STATE_UNINITIALIZED;
+	/* IPA unregisters rndis0 while deinitializing its protocol. */
+	gsi_rndis_close(gsi);
 	gsi->d_port.ipa_ops->deinit_teth_prot(gsi->prot_id);
 
 	/* Reset string ids */
@@ -3038,22 +3053,13 @@ static void gsi_unbind(struct usb_configuration *c, struct usb_function *f)
 	mbim_gsi_string_defs[0].id  = 0;
 	qdss_gsi_string_defs[0].id  = 0;
 
-	if (gsi->prot_id == IPA_USB_RNDIS) {
-		gsi->d_port.sm_state = STATE_UNINITIALIZED;
-		rndis_deregister(gsi->params);
-	}
-
 	if (gsi->prot_id == IPA_USB_MBIM)
 		mbim_gsi_ext_config_desc.function.subCompatibleID[0] = 0;
 
-	usb_free_all_descriptors(f);
-
-	if (gsi->c_port.notify) {
-		kfree(gsi->c_port.notify_req->buf);
-		usb_ep_free_request(gsi->c_port.notify, gsi->c_port.notify_req);
-	}
+	gsi_release_endpoints(gsi);
+	gsi->d_port.gadget = NULL;
+	gsi->d_port.cdev = NULL;
 }
-
 
 static void gsi_free_func(struct usb_function *f)
 { }
