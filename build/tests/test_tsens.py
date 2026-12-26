@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run the TSENS C callbacks against a scripted register bank."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from test_lpm import functions
+
+BASE = Path(__file__).resolve().parents[2] / "qcom-soc/drivers/thermal/qcom"
+CODE = (BASE / "tsens.c").read_text()
+HEADER = (BASE / "tsens.h").read_text()
+
+
+def declaration(name):
+    start = HEADER.index(name + " {")
+    return HEADER[start:HEADER.index("\n};", start) + 3]
+
+
+REGISTERS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint32_t u32;
+#define BIT(n) (1U << (n))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define TSENS_DBG(...)
+#define TSENS_DBG_1(...)
+#define dev_dbg(...)
+#define dev_err(...)
+#define dev_err_ratelimited(...)
+#define SLOPE_FACTOR 1000
+static int sign_extend32(u32 data, unsigned bit) {
+    u32 sign=BIT(bit);
+    assert(bit==11 || bit==15);
+    return (int)(data^sign)-(int)sign;
+}
+""" + "\n".join(declaration(key) for key in (
+    "enum tsens_ver", "enum tsens_irq_type", "enum regfield_ids",
+    "struct tsens_features", "struct tsens_irq_data",
+)) + r"""
+struct regmap_field { int id; };
+struct tsens_sensor {
+    struct tsens_priv *priv;
+    int hw_id, slope, offset;
+    void *tzd;
+    struct tsens_irq_data irq_d;
+};
+struct tsens_priv {
+    struct tsens_features *feat;
+    struct regmap_field *rf[MAX_REGFIELDS];
+    struct tsens_sensor sensor[16];
+    int num_sensors;
+};
+static struct tsens_priv ctrl;
+static struct regmap_field fields[MAX_REGFIELDS];
+static struct tsens_features v2 = {.ver_major=VER_2_X, .valid_bit=BIT(21),
+    .last_temp_mask=0xfff, .last_temp_resolution=11, .crit_int=1};
+static u32 samples[3], values[MAX_REGFIELDS];
+static int calls, fault, fail_idx=-1;
+static int regmap_field_read(struct regmap_field *f, u32 *value) {
+    assert(f && f->id>=0 && f->id<MAX_REGFIELDS);
+    if (f->id==fail_idx) return -EIO;
+    if (f->id>=LAST_TEMP_0 && f->id<=LAST_TEMP_15) {
+        assert(calls>=0 && calls<3);
+        if (++calls==fault) return -EIO;
+        *value=samples[calls-1];
+    } else {
+        *value=values[f->id];
+    }
+    return 0;
+}
+static void setup(void) {
+    ctrl.feat=&v2;
+    for (int i=0;i<MAX_REGFIELDS;i++) {
+        fields[i].id=i;
+        ctrl.rf[i]=&fields[i];
+    }
+    ctrl.num_sensors=16;
+    for (int i=0;i<16;i++) {
+        ctrl.sensor[i].hw_id=i;
+        ctrl.sensor[i].priv=&ctrl;
+        ctrl.sensor[i].tzd=&ctrl.sensor[i];
+    }
+}
+"""
+
+READINGS = r"""
+static void sample(int i, int at, u32 a, u32 b, u32 c, int err, int expected, int n) {
+    int temp=0x112233;
+    samples[0]=a; samples[1]=b; samples[2]=c;
+    fault=at; calls=0;
+    assert(get_temp_tsens_valid(&ctrl.sensor[i],&temp)==err);
+    assert(temp==(err ? 0x112233 : expected));
+    assert(calls==n);
+}
+int main(void) {
+    setup();
+    u32 valid=BIT(21);
+    for (int i=0;i<16;i++) {
+        for (int t=-2048;t<=2047;t++) {
+            u32 raw=t & 4095;
+            sample(i,0,valid|raw|BIT(19),0,0,0,t*100,1);
+            sample(i,0,1,valid|raw,0,0,t*100,2);
+            sample(i,0,2,2,valid|raw,0,t*100,3);
+            sample(i,0,raw,raw,raw^1,0,t*100,3);
+            sample(i,0,raw^1,raw,raw,0,t*100,3);
+        }
+        for (int f=1;f<=3;f++) sample(i,f,101,102,103,-EIO,0,f);
+        sample(i,0,101,102,103,-EAGAIN,0,3);
+        sample(i,0,102,103,102,-EAGAIN,0,3);
+        sample(i,0,0,0,0,0,0,3);
+    }
+    struct tsens_features adc={.ver_major=VER_1_X, .adc=1, .valid_bit=BIT(14),
+        .last_temp_mask=0x3ff, .last_temp_resolution=9};
+    ctrl.feat=&adc;
+    ctrl.sensor[0].slope=1000;
+    ctrl.sensor[0].offset=200000;
+    for (int t=0;t<1024;t++) sample(0,0,BIT(14)|t|BIT(11),0,0,0,(t-200)*1000,1);
+    return 0;
+}
+"""
+
+
+class TsensTests(unittest.TestCase):
+    def exercise(self, *parts):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = Path(folder) / "tsens"
+            subprocess.run([os.environ.get("HOSTCC", "clang"), "-O1", "-g", "-Werror",
+                            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                            "-x", "c", "-", "-o", binary],
+                           input="\n".join(parts), text=True, timeout=30, check=True)
+            subprocess.run([binary], cwd=folder, timeout=10, check=True)
+
+    def test_samples(self):
+        self.exercise(REGISTERS, functions(CODE, "tsens_version", "code_to_degc",
+                                          "tsens_hw_to_mC", "get_temp_tsens_valid"), READINGS)
+
+
+if __name__ == "__main__":
+    unittest.main()

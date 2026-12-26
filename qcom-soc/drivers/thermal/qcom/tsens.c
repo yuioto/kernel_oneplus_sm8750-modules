@@ -289,72 +289,43 @@ static inline enum tsens_ver tsens_version(struct tsens_priv *priv)
 	return priv->feat->ver_major;
 }
 
-/**
- * tsens_hw_to_mC - Return sign-extended temperature in mCelsius.
- * @s:     Pointer to sensor struct
- * @field: Index into regmap_field array pointing to temperature data
- *
- * This function handles temperature returned in ADC code or deciCelsius
- * depending on IP version.
- *
- * Return: Temperature in milliCelsius on success, a negative errno will
- * be returned in error cases
- */
-static int tsens_hw_to_mC(const struct tsens_sensor *s, int field)
+static int tsens_hw_to_mC(const struct tsens_sensor *s, int field, int *temp)
 {
 	struct tsens_priv *priv = s->priv;
-	u32 resolution;
-	u32 temp = 0, temp1 = 0, temp2 = 0, temp3 = 0;
-	unsigned int status = 0;
-	int ret = 0;
+	const struct tsens_features *feat = priv->feat;
+	u32 sample[3], raw;
+	int ret, i;
 
-	resolution = priv->feat->last_temp_resolution;
-	ret = regmap_field_read(priv->rf[field], &status);
-	if (ret)
-		return ret;
-
-	/* VER_0 doesn't have VALID bit */
-	if (tsens_version(priv) == VER_0) {
-		temp = status;
-		goto convert;
+	if (field < LAST_TEMP_0 || field > LAST_TEMP_15 || tsens_version(priv) == VER_0) {
+		ret = regmap_field_read(priv->rf[field], &raw);
+		if (ret)
+			return ret;
 	} else {
-		temp1 = status & priv->feat->last_temp_mask;
-		if (status & priv->feat->valid_bit) {
-			temp = temp1;
-			goto convert;
+		for (i = 0; i < ARRAY_SIZE(sample); i++) {
+			ret = regmap_field_read(priv->rf[field], &raw);
+			if (ret)
+				return ret;
+			sample[i] = raw & feat->last_temp_mask;
+			if (raw & feat->valid_bit)
+				break;
 		}
-		ret = regmap_field_read(priv->rf[field], &status);
-		if (ret)
-			return ret;
 
-		temp2 = status & priv->feat->last_temp_mask;
-		if (status & priv->feat->valid_bit) {
-			temp = temp2;
-			goto convert;
-		}
-		ret = regmap_field_read(priv->rf[field], &status);
-		if (ret)
-			return ret;
-
-		temp3 = status & priv->feat->last_temp_mask;
-		if (status & priv->feat->valid_bit) {
-			temp = temp3;
-			goto convert;
-		}
+		/* Prefer VALID, otherwise require two consecutive matching samples. */
+		/* https://android.googlesource.com/kernel/common/+/android15-6.6/drivers/thermal/qcom/tsens.c */
+		if (i < ARRAY_SIZE(sample))
+			raw = sample[i];
+		else if (sample[0] == sample[1] || sample[1] == sample[2])
+			raw = sample[1];
+		else
+			return -EAGAIN;
 	}
 
-	if (temp1 == temp2)
-		temp = temp2;
-	else if (temp2 == temp3)
-		temp = temp3;
+	if (feat->adc)
+		*temp = code_to_degc(raw, s) * 1000;
+	else
+		*temp = sign_extend32(raw, feat->last_temp_resolution) * 100;
 
-convert:
-	/* Convert temperature from ADC code to milliCelsius */
-	if (priv->feat->adc)
-		return code_to_degc(temp, s) * 1000;
-
-	/* deciCelsius -> milliCelsius along with sign extension */
-	return sign_extend32(temp, resolution) * 100;
+	return 0;
 }
 
 /**
@@ -516,7 +487,9 @@ static int tsens_read_irq_state(struct tsens_priv *priv, u32 hw_id,
 		if (ret)
 			return ret;
 
-		d->crit_thresh = tsens_hw_to_mC(s, CRIT_THRESH_0 + hw_id);
+		ret = tsens_hw_to_mC(s, CRIT_THRESH_0 + hw_id, &d->crit_thresh);
+		if (ret)
+			return ret;
 	} else {
 		/* No mask register on older TSENS */
 		d->up_irq_mask = 0;
@@ -526,8 +499,12 @@ static int tsens_read_irq_state(struct tsens_priv *priv, u32 hw_id,
 		d->crit_thresh = 0;
 	}
 
-	d->up_thresh  = tsens_hw_to_mC(s, UP_THRESH_0 + hw_id);
-	d->low_thresh = tsens_hw_to_mC(s, LOW_THRESH_0 + hw_id);
+	ret = tsens_hw_to_mC(s, UP_THRESH_0 + hw_id, &d->up_thresh);
+	if (ret)
+		return ret;
+	ret = tsens_hw_to_mC(s, LOW_THRESH_0 + hw_id, &d->low_thresh);
+	if (ret)
+		return ret;
 
 	dev_dbg(priv->dev, "[%u] %s%s: thresh: (%d:%d:%d)\n", hw_id, __func__,
 		(d->up_viol || d->low_viol || d->crit_viol) ? "(V)" : "",
@@ -803,9 +780,11 @@ int get_temp_tsens_valid(const struct tsens_sensor *s, int *temp)
 {
 	struct tsens_priv *priv = s->priv;
 	int hw_id = s->hw_id;
-	u32 temp_idx = LAST_TEMP_0 + hw_id;
+	int ret;
 
-	*temp = tsens_hw_to_mC(s, temp_idx);
+	ret = tsens_hw_to_mC(s, LAST_TEMP_0 + hw_id, temp);
+	if (ret)
+		return ret;
 
 	if (s->tzd)
 		TSENS_DBG(priv, "Sensor:%s temp: %d", s->tzd->type, *temp);

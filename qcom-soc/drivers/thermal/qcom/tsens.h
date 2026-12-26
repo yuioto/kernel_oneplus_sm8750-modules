@@ -84,7 +84,7 @@ struct tsens_irq_data {
 	u32 low_irq_mask;
 	u32 low_irq_clear;
 	u32 crit_viol;
-	u32 crit_thresh;
+	int crit_thresh;
 	u32 crit_irq_mask;
 	u32 crit_irq_clear;
 };
