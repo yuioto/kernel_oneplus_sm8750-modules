@@ -667,107 +667,69 @@ static int lcdinfo_callback(struct notifier_block *nb, unsigned long event,
 #endif
 
 #if IS_ENABLED(CONFIG_OPLUS_SENSOR_DRM_PANEL_NOTIFY)
-static void ssc_regiseter_lcd_notify_work(struct work_struct *work)
+static void ssc_register_backlight(struct ssc_interactive *ssc, struct device_node *np,
+				   bool secondary)
 {
-	int rc = 0;
-	int i;
-	int count;
-	int count_sec;
-	struct device_node *np = NULL;
-	struct device_node *node = NULL;
-	struct drm_panel *panel = NULL;
-	struct device_node *node_sec = NULL;
-	struct drm_panel *panel_sec = NULL;
-	void *cookie = NULL;
-	void *data = NULL;
+	const char *prop = secondary ? "oplus,dsi-panel-secondary" : "oplus,dsi-panel-primary";
+	struct drm_panel *active = NULL, *panel;
+	struct device_node *node;
+	void *cookie;
+	int count, i;
 
-	np = of_find_node_by_name(NULL, "oplus,dsi-display-dev");
-	if (!np) {
-		pr_err("display-dev dts info missing.\n");
-		return;
-	} else {
-		pr_err("display-dev dts info found.\n");
-	}
-
-	/* for furture mliti-panel extend, need to add code for other panel parse and register */
-	count = of_count_phandle_with_args(np, "oplus,dsi-panel-primary", NULL);
-	if (count <= 0) {
-		pr_err("oplus,dsi-panel-primary not found\n");
-		return;
-	}
-
+	count = of_count_phandle_with_args(np, prop, NULL);
 	for (i = 0; i < count; i++) {
-		node = of_parse_phandle(np, "oplus,dsi-panel-primary", i);
+		node = of_parse_phandle(np, prop, i);
+		if (!node)
+			continue;
 		panel = of_drm_find_panel(node);
 		of_node_put(node);
-		if (!IS_ERR(panel)) {
-			g_ssc_cxt->active_panel = panel;
-			pr_err("Found active panel.\n");
-		}
+		if (!IS_ERR_OR_NULL(panel))
+			active = panel;
 	}
+	if (!active)
+		return;
 
-	if (g_ssc_cxt->active_panel) {
-		cookie = panel_event_notifier_register(
-			PANEL_EVENT_NOTIFICATION_PRIMARY,
-			PANEL_EVENT_NOTIFIER_CLIENT_PRIMARY_BACKLIGHT,
-			g_ssc_cxt->active_panel, &lcdinfo_callback,
-			data);
+	cookie = panel_event_notifier_register(
+		secondary ? PANEL_EVENT_NOTIFICATION_SECONDARY : PANEL_EVENT_NOTIFICATION_PRIMARY,
+		secondary ? PANEL_EVENT_NOTIFIER_CLIENT_SECONDARY_BACKLIGHT :
+			    PANEL_EVENT_NOTIFIER_CLIENT_PRIMARY_BACKLIGHT,
+		active, lcdinfo_callback, NULL);
+	if (IS_ERR_OR_NULL(cookie))
+		return;
 
-		if (!cookie) {
-			pr_err("Unable to register sensor_primary_panel_notifier\n");
-		} else {
-			pr_err("success register sensor_primary_panel_notifier\n");
-			g_ssc_cxt->notify_work_regiseted = true;
-			g_ssc_cxt->notifier_cookie = cookie;
-		}
+	if (secondary) {
+		ssc->active_panel_second = active;
+		ssc->notifier_cookie_second = cookie;
+		ssc->notify_work_regiseted_second = true;
 	} else {
-		pr_err("can't find active primary panel, rc=%d\n", rc);
+		ssc->active_panel = active;
+		ssc->notifier_cookie = cookie;
+		ssc->notify_work_regiseted = true;
 	}
+}
 
-	/* for furture folding phone*/
-	if (g_ssc_cxt->is_fold_dev) {
-		count_sec = of_count_phandle_with_args(np, "oplus,dsi-panel-secondary", NULL);
+static void ssc_regiseter_lcd_notify_work(struct work_struct *work)
+{
+	struct ssc_interactive *ssc = container_of(to_delayed_work(work),
+						 struct ssc_interactive, regiseter_lcd_notify_work);
+	struct device_node *np;
 
-		if (count_sec <= 0) {
-			pr_err("oplus,dsi-panel-secondary not found\n");
-			return;
-		}
+	np = of_find_node_by_name(NULL, "oplus,dsi-display-dev");
+	if (!np)
+		return;
+	if (!ssc->notify_work_regiseted)
+		ssc_register_backlight(ssc, np, false);
+	if (ssc->is_fold_dev && !ssc->notify_work_regiseted_second)
+		ssc_register_backlight(ssc, np, true);
+	of_node_put(np);
 
-		for (i = 0; i < count_sec; i++) {
-			node_sec = of_parse_phandle(np, "oplus,dsi-panel-secondary", i);
-			panel_sec = of_drm_find_panel(node_sec);
-			of_node_put(node_sec);
-			if (!IS_ERR(panel_sec)) {
-				g_ssc_cxt->active_panel_second = panel_sec;
-				pr_err("Found active secondary panel.\n");
-			}
-		}
-
-		if (g_ssc_cxt->active_panel_second) {
-			cookie = panel_event_notifier_register(
-				PANEL_EVENT_NOTIFICATION_SECONDARY,
-				PANEL_EVENT_NOTIFIER_CLIENT_SECONDARY_BACKLIGHT,
-				g_ssc_cxt->active_panel_second, &lcdinfo_callback,
-				data);
-
-			if (!cookie) {
-				pr_err("Unable to register sensor_sec_panel_notifier\n");
-			} else {
-				pr_err("success register sensor_sec_panel_notifier\n");
-				g_ssc_cxt->notify_work_regiseted_second = true;
-				g_ssc_cxt->notifier_cookie_second = cookie;
-			}
-		} else {
-			pr_err("can't find active panel, rc=%d\n", rc);
-		}
+	if (ssc->notify_work_regiseted &&
+	    (!ssc->is_fold_dev || ssc->notify_work_regiseted_second))
+		return;
+	if (ssc->notify_work_retry > 0) {
+		ssc->notify_work_retry--;
+		schedule_delayed_work(&ssc->regiseter_lcd_notify_work, msecs_to_jiffies(1000));
 	}
-
-	if ((!g_ssc_cxt->notify_work_regiseted || !g_ssc_cxt->notify_work_regiseted_second)
-		&& g_ssc_cxt->notify_work_retry > 0) {
-		g_ssc_cxt->notify_work_retry--;
-		schedule_delayed_work(&g_ssc_cxt->regiseter_lcd_notify_work, msecs_to_jiffies(1000));
-	}
-	return;
 }
 #endif
 
@@ -983,7 +945,7 @@ static int __init ssc_interactive_init(void)
 #if IS_ENABLED(CONFIG_OPLUS_SENSOR_DRM_PANEL_NOTIFY)
 		ssc_cxt->notify_work_retry = 10;
 		ssc_cxt->notify_work_regiseted = false;
-		g_ssc_cxt->notify_work_regiseted_second = false;
+		ssc_cxt->notify_work_regiseted_second = false;
 		INIT_DELAYED_WORK(&ssc_cxt->regiseter_lcd_notify_work, ssc_regiseter_lcd_notify_work);
 		schedule_delayed_work(&ssc_cxt->regiseter_lcd_notify_work, msecs_to_jiffies(2500));
 #else
