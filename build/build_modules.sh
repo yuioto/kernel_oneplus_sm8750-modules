@@ -7,16 +7,8 @@ umask 022
 
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/common.sh"
 
-mkdir -p "$CCACHE_DIR" \
-  "$MOUT/qcom-gki-compat" "$MOUT/qcom-soc" "$MOUT/oplus" "$MOUT/drm-display-helper" \
-  "$MOUT/securemsm-kernel" "$MOUT/dsp-kernel" "$MOUT/spu-kernel" \
-  "$MOUT/mm-hw-fence" "$MOUT/mm-sync-fence" "$MOUT/mm-ext-display" "$MOUT/mmrm-driver" "$MOUT/synx-kernel" \
-  "$MOUT/graphics-kernel" "$MOUT/display-drivers" "$MOUT/oplus-charger/generated" \
-  "$MOUT/datarmnet-ext-mem" "$MOUT/dataipa" "$MOUT/qcom-usb-gsi" "$MOUT/datarmnet" "$MOUT/datarmnet-ext" \
-  "$MOUT/smem-mailbox" "$MOUT/wlan-platform" "$MOUT/qcacld-3.0-peach-v2" \
-  "$MOUT/audio-kernel" "$MOUT/bt-kernel" "$MOUT/nxp-nfc" "$MOUT/qcom-fingerprint" "$MOUT/oplus-uff-fp" \
-  "$MOUT/video-driver" "$MOUT/eva-kernel" \
-  "$MOUT/camera-kernel" "$MOUT/oplus-camera"
+mapfile -t OOT_STAGES < "$BUILD_DIR/modules.stages"
+mkdir -p "$CCACHE_DIR" "$MOUT/oplus-charger/generated"
 
 run_kbuild() {
   local idx="$1"
@@ -25,7 +17,12 @@ run_kbuild() {
   local out="$4"
   local extra_syms="$5"
   shift 5
-  echo "==> [$idx/32] Building $label"
+  if [[ "$out" != "$MOUT/${OOT_STAGES[idx-1]}" ]]; then
+    echo "ERROR: stage $idx does not match modules.stages: $out" >&2
+    return 1
+  fi
+  mkdir -p "$out"
+  echo "==> [$idx/${#OOT_STAGES[@]}] Building $label"
   local args=(
     -j"$JOBS" -C "$KSRC" O="$KOUT"
     M="$src" MO="$out"
@@ -217,4 +214,9 @@ run_kbuild 32 "oplus-camera (camera_extension)" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/oplus/Module.symvers $MOUT/camera-kernel/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT"
 
-echo "==> Built OOT modules: $(find "$MOUT" -name '*.ko' | wc -l)"
+count=0
+for stage in "${OOT_STAGES[@]}"; do
+  [[ -s "$MOUT/$stage/modules.order" ]] || { echo "Missing $stage/modules.order" >&2; exit 1; }
+  count=$((count + $(wc -l < "$MOUT/$stage/modules.order")))
+done
+echo "==> Built OOT modules: $count"

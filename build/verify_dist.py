@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Check the actual arm64 ELF modules, GKI exports and Android load lists."""
+import argparse
+import hashlib
+import json
+import mmap
+import struct
+import sys
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+PARTS = ("vendor_boot", "system_dlkm", "vendor_dlkm")
+MOUNTS = dict(zip(PARTS, ("/lib/modules/", "/system/lib/modules/", "/vendor/lib/modules/")))
+ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
+SECTION = struct.Struct("<IIQQQQIIQQ")
+SYMBOL = struct.Struct("<IBBHQQ")
+BASIC = struct.Struct("<Q56s")
+CRC = struct.Struct("<I")
+IMAGE_LIMIT = 39 * 1024 * 1024
+CHECKSUMS = "SHA256SUMS"
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def image_size(path):
+    with path.open("rb") as f:
+        header = f.read(64)
+    require(len(header) == 64 and header[56:60] == b"ARMd", f"{path}: invalid arm64 Image")
+    size, flags = struct.unpack_from("<QQ", header, 16)
+    require(flags & 7 == 2, f"{path}: expected little-endian 4K pages, flags={flags:#x}")
+    require(1024 * 1024 <= path.stat().st_size <= size < IMAGE_LIMIT,
+            f"{path}: invalid image_size={size}, file={path.stat().st_size}, ceiling={IMAGE_LIMIT}")
+    return size
+
+
+def cstring(blob, offset):
+    return blob[offset:blob.index(b"\0", offset)].decode("ascii")
+
+
+def module_name(name):
+    return name.replace("-", "_")
+
+
+@dataclass
+class Module:
+    name: str
+    vermagic: str
+    requires: set
+    weak: set
+    imports: dict
+    exports: dict
+    depends: set
+    softdeps: list
+
+
+def read_module(path):
+    """Resolve kcrctab entries by export-table position, not ELF symbol order."""
+    try:
+        return parse_module(path.read_bytes())
+    except (ValueError, struct.error, KeyError, IndexError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
+def parse_module(data):
+    hdr = ELF_HEADER.unpack_from(data)
+    require(hdr[0][:7] == b"\177ELF\2\1\1" and hdr[1:3] == (1, 183),
+            "expected arm64 little-endian ELF64 relocatable")
+    require(hdr[11] == SECTION.size and 0 < hdr[13] < hdr[12], "bad section table")
+    sections = [SECTION.unpack_from(data, hdr[6] + i * SECTION.size) for i in range(hdr[12])]
+
+    def contents(index):
+        offset, size = sections[index][4:6]
+        require(offset + size <= len(data), f"truncated section {index}")
+        return data[offset:offset + size]
+
+    strings = contents(hdr[13])
+    names = [cstring(strings, sec[0]) for sec in sections]
+    indexes = {name: i for i, name in enumerate(names)}
+
+    def section(name):
+        return contents(indexes[name])
+
+    symtab = sections[indexes[".symtab"]]
+    require(symtab[9] == SYMBOL.size, "unexpected ELF symbol width")
+    strings = contents(symtab[6])
+    required, weak, table = set(), set(), defaultdict(list)
+    for name, info, _, idx, value, _ in SYMBOL.iter_unpack(section(".symtab")):
+        if not idx and name and info >> 4 in (1, 2):
+            (weak if info >> 4 == 2 else required).add(cstring(strings, name))
+        elif idx < len(names) and names[idx] in ("__ksymtab", "__ksymtab_gpl"):
+            sym = cstring(strings, name)
+            if sym.startswith("__ksymtab_"):
+                table[idx].append((value, sym[len("__ksymtab_"):]))
+
+    exports = {}
+    for suffix in ("", "_gpl"):
+        key = "__ksymtab" + suffix
+        if key not in indexes:
+            continue
+        idx = indexes[key]
+        entries = sorted(table[idx])
+        crc_table = section("__kcrctab" + suffix)
+        require(len(entries) * CRC.size == len(crc_table) and
+                len(entries) * 12 == sections[idx][5], f"incomplete {key} or CRCs")
+        for i, ((offset, sym), (crc,)) in enumerate(zip(entries, CRC.iter_unpack(crc_table))):
+            require(offset == i * 12 and sym not in exports, f"bad export entry {sym}")
+            exports[sym] = crc
+
+    imports = {}
+    if "__versions" in indexes:
+        for crc, raw in BASIC.iter_unpack(section("__versions")):
+            sym = cstring(raw, 0)
+            require(sym and sym not in imports, f"duplicate or empty __versions entry {sym}")
+            imports[sym] = crc
+    if "__version_ext_names" in indexes or "__version_ext_crcs" in indexes:
+        raw = section("__version_ext_names")
+        names = raw.rstrip(b"\0").split(b"\0") if raw else []
+        crcs = section("__version_ext_crcs")
+        require(len(names) * CRC.size == len(crcs), "extended CRC count mismatch")
+        extended = {}
+        for name, (crc,) in zip(names, CRC.iter_unpack(crcs)):
+            sym = name.decode("ascii")
+            require(sym and sym not in extended, f"duplicate extended version {sym}")
+            extended[sym] = crc
+        for sym, crc in imports.items():
+            require(extended.get(sym) == crc, f"basic/extended version mismatch for {sym}")
+        imports = extended
+
+    info = defaultdict(list)
+    for row in section(".modinfo").split(b"\0"):
+        if b"=" in row:
+            key, value = row.split(b"=", 1)
+            if key in (b"name", b"vermagic", b"depends", b"softdep"):
+                info[key].append(value.decode("ascii"))
+    require(len(info[b"name"]) == len(info[b"vermagic"]) == 1, "missing or duplicate module identity")
+    depends = {module_name(d) for line in info[b"depends"] for d in line.split(",") if d}
+    return Module(info[b"name"][0], info[b"vermagic"][0], required, weak,
+                  imports, exports, depends, info[b"softdep"])
+
+
+def kernel_exports(path):
+    result = {}
+    for line in path.read_text().splitlines():
+        crc, name, owner, *_ = line.split()
+        if owner == "vmlinux":
+            require(name not in result, f"{path}: duplicate vmlinux export {name}")
+            result[name] = int(crc, 16)
+    require("module_layout" in result, f"{path}: missing vmlinux module_layout")
+    return result
+
+
+def read_modules(paths):
+    modules = {}
+    for path in paths:
+        mod = read_module(path)
+        require(module_name(path.stem) == mod.name, f"{path}: ELF name {mod.name} does not match filename")
+        require(mod.name not in modules, f"{path}: duplicate module {mod.name}")
+        modules[mod.name] = mod
+    return modules
+
+
+def abi_report(kernel, modules, release, check=None):
+    """Compare the full dependency graph or the selected consumers of that graph."""
+    providers = {name: ("vmlinux", crc) for name, crc in kernel.items()}
+    errors = Counter()
+    affected = defaultdict(set)
+    samples = defaultdict(list)
+
+    def record(kind, mod, detail):
+        errors[kind] += 1
+        affected[kind].add(mod)
+        if len(samples[kind]) < 6:
+            samples[kind].append(f"{mod}: {detail}")
+
+    for name, mod in modules.items():
+        for symbol, crc in mod.exports.items():
+            if symbol in providers:
+                record("duplicate_export", name, f"{symbol} already in {providers[symbol][0]}")
+            else:
+                providers[symbol] = name, crc
+
+    if check is None:
+        check = sorted(modules)
+    count, compared, optional = 0, 0, 0
+    for name in check:
+        count += 1
+        mod = modules[name]
+        if mod.vermagic.split()[0] != release:
+            record("kernel_release", name, mod.vermagic)
+        deps = set()
+        for symbol in sorted(mod.requires | mod.imports.keys() | {"module_layout"}):
+            crc = mod.imports.get(symbol)
+            if symbol not in providers:
+                if symbol in mod.weak and symbol not in mod.requires:
+                    optional += 1
+                else:
+                    record("unresolved", name, symbol)
+                continue
+            owner, expected = providers[symbol]
+            if owner != "vmlinux" and owner != name:
+                deps.add(owner)
+            if crc is None:
+                record("unversioned", name, symbol)
+            elif crc != expected:
+                record("wrong_crc", name, f"{symbol} requests {crc:#010x}, {owner} has {expected:#010x}")
+            else:
+                compared += 1
+
+        if deps != mod.depends:
+            record("dependency_mismatch", name, sorted(mod.depends ^ deps))
+
+    return {
+        "modules": count,
+        "verified_imports": compared,
+        "absent_optional_weak": optional,
+        "kernel_exports": len(kernel),
+        "module_exports": len(providers) - len(kernel),
+        "errors": dict(errors),
+        "affected_modules": {kind: len(group) for kind, group in affected.items()},
+        "examples": dict(samples),
+    }
+
+
+def check_abi(dist, modules, release):
+    kernel = kernel_exports(dist / "Module.symvers")
+    result = abi_report(kernel, modules, release)
+    require(not result["errors"], json.dumps(result, indent=2))
+    versions = {m.vermagic for m in modules.values()}
+    require(len(versions) == 1 and "modversions" in next(iter(versions)).split(), f"mixed module vermagic: {sorted(versions)}")
+    result["vermagic"] = versions.pop()
+    result["vm_event_states"] = f'{kernel["vm_event_states"]:#010x}'
+    return result
+
+
+def lines(path):
+    return [s for line in path.read_text().splitlines()
+            if (s := line.split("#", 1)[0].strip())]
+
+
+def stock_comparison(root, dist, release):
+    """Report stock module compatibility separately from a self-contained 7.3 build."""
+    kernel = kernel_exports(dist / "Module.symvers")
+    boot = root / "vendor_initrd/lib/modules"
+    recovery = root / "recovery_initrd/vendor/lib/modules"
+    vendor = root / "vendor_dlkm/lib/modules"
+    system = dist / "system_dlkm/lib/modules"
+    require((root / "recovery/kernel").stat().st_size == 0, "expected a shared recovery kernel")
+    pools = [read_modules(sorted(d.glob("*.ko"))) for d in (boot, recovery, vendor, system)]
+    require(all(pools), "expected extracted vendor_boot, recovery, vendor_dlkm and built system_dlkm")
+    early, extra, late, common = pools
+    recovery_list = lines(boot / "modules.load.recovery")
+    require(len(recovery_list) == 511, "unexpected PKR110 recovery module list")
+    target = sorted({module_name(Path(x).stem) for x in recovery_list})
+    require(set(target) <= early.keys(), "missing recovery module file(s)")
+    report = {
+        "counts": dict(zip(("vendor_boot", "recovery", "vendor_dlkm", "built_system_dlkm"),
+                           map(len, pools))),
+        "recovery_entries": len(recovery_list),
+        "recovery_repeated": {k: v for k, v in Counter(recovery_list).items() if v > 1},
+        "recovery_kernel_size": 0,
+        "release": release,
+        "scenarios": {},
+    }
+    # Keep ramdisk and vendor copies separate when they have different builds.
+    for name, primary, secondary, include_system, consumers in (
+            ("recovery_load", early, extra, False, target),
+            ("recovery_ramdisk", extra, early, True, None),
+            ("vendor_boot", early, late, True, None),
+            ("vendor_dlkm", late, early, True, None)):
+        visible = dict(common) if include_system else {}
+        shadowed = set(visible) & (primary.keys() | secondary.keys())
+        visible.update(secondary)
+        visible.update(primary)
+        summary = abi_report(kernel, visible, release, consumers or sorted(primary))
+        summary["shadowed_system_modules"] = sorted(shadowed)
+        report["scenarios"][name] = summary
+    return report
+
+
+def dependencies(modules):
+    """Hard dependencies plus soft ordering constraints for drivers present on this board."""
+    graph = {name: mod.depends.copy() for name, mod in modules.items()}
+    for name, mod in modules.items():
+        for line in mod.softdeps:
+            pre = True
+            for token in line.replace(":", ": ").split():
+                if token in ("pre:", "post:"):
+                    pre = token == "pre:"
+                else:
+                    other = module_name(token)
+                    if other in modules:
+                        before, after = (other, name) if pre else (name, other)
+                        graph[after].add(before)
+    return graph
+
+
+def closure(modules, name):
+    deps = set()
+    todo = list(modules[name].depends)
+    while todo:
+        dep = todo.pop()
+        if dep not in deps:
+            require(dep in modules, f"{name}: missing dependency {dep}")
+            deps.add(dep)
+            todo.extend(modules[dep].depends)
+    return deps
+
+
+def check_load_lists(dist, modules):
+    graph = dependencies(modules)
+    paths, owners, loaded = {}, {}, {}
+    counts = {}
+    for part in PARTS:
+        directory = dist / part / "lib/modules"
+        files = {p.name for p in directory.glob("*.ko")}
+        order = lines(directory / "modules.order")
+        require(files and len(files) == len(order) and files == set(order),
+                f"{part}: modules.order and installed files differ")
+        for filename in order:
+            name = module_name(Path(filename).stem)
+            paths[name] = MOUNTS[part] + filename
+            owners[name] = part
+        blocked = set()
+        for line in lines(directory / "modules.blocklist"):
+            command, name = line.split()
+            require(command == "blocklist", f"{part}: bad blocklist line {line}")
+            blocked.add(module_name(name))
+        load = lines(directory / "modules.load")
+        require(load == lines(dist / part / "modules.load"), f"{part}: inconsistent load list copies")
+        require(load == [f for f in order if module_name(Path(f).stem) not in blocked],
+                f"{part}: load list differs from unblocked module order")
+        for filename in load:
+            name = module_name(Path(filename).stem)
+            missing = graph[name] - loaded.keys()
+            require(not missing, f"{part}/{filename}: loaded before {sorted(missing)}")
+            loaded[name] = len(loaded)
+        counts[part] = {"installed": len(order), "load": len(load)}
+
+    require(loaded.get("qcom_gki_compat") == 0, "qcom-gki-compat must be first")
+    require(owners.get("gpio_shared_proxy") == "vendor_boot", "shared GPIO proxy required at stage 1")
+    for consumer in ("msm_drm", "oplus_bsp_synaptics_tcm2", "oplus_chg_v2"):
+        require(owners.get(consumer) == "vendor_boot" and
+                loaded.get("gpio_shared_proxy", len(loaded)) < loaded.get(consumer, -1),
+                f"load gpio-shared-proxy before {consumer} in vendor_boot")
+    for governor in ("governor_msm_adreno_tz", "governor_gpubw_mon"):
+        require(loaded.get(governor, len(loaded)) < loaded.get("msm_kgsl", -1),
+                f"missing or late GPU governor {governor}")
+
+    for part in PARTS:
+        directory = dist / part / "lib/modules"
+        own = {name for name, owner in owners.items() if owner == part}
+        seen = set()
+        for line in lines(directory / "modules.dep"):
+            path, rest = line.split(":", 1)
+            name = module_name(Path(path).stem)
+            require(name in own and paths[name] == path and name not in seen,
+                    f"{part}: bad modules.dep entry {path}")
+            seen.add(name)
+            expected = {paths[dep] for dep in closure(modules, name)}
+            require(set(rest.split()) == expected, f"{part}: bad dependency paths for {name}")
+        require(own == seen, f"{part}: missing modules.dep entries {sorted(own - seen)}")
+        for filename in ("modules.alias", "modules.softdep"):
+            for line in lines(directory / filename):
+                tokens = line.split()
+                name = module_name(tokens[-1] if filename == "modules.alias" else tokens[1])
+                require(name in own, f"{part}: foreign {filename} entry {name}")
+    return counts
+
+
+def checksums(dist):
+    rows = []
+    for path in sorted(dist.rglob("*")):
+        require(not path.is_symlink(), f"unexpected symlink {path}")
+        if not path.is_file() or path == dist / CHECKSUMS:
+            continue
+        digest = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+        rows.append(f"{digest.hexdigest()}  {path.relative_to(dist)}\n")
+    return "".join(rows)
+
+
+def check_dt_images(dist):
+    def read_fdt(name):
+        blob = (dist / "dtbs" / name).read_bytes()
+        require(len(blob) >= 40 and struct.unpack_from(">II", blob) == (0xd00dfeed, len(blob)),
+                f"bad FDT size or magic: {name}")
+        return blob
+
+    bases = read_fdt("sun-soc.dtb") + read_fdt("sun-v2-soc.dtb")
+    require((dist / "dtb.img").read_bytes() == bases, "dtb.img does not match both SoC DTBs")
+    dtbo = (dist / "dtbo.img").read_bytes()
+    require(len(dtbo) >= 96 and struct.unpack_from(">8I", dtbo) ==
+            (0xd7b7ab1e, len(dtbo), 32, 32, 2, 32, 4096, 0),
+            "expected Android DTBO v0 table with two 4K entries")
+    cursor = 96
+    for index, board in enumerate(("T0", "evb")):
+        size, start = struct.unpack_from(">II", dtbo, 32 + index * 32)
+        blob = read_fdt(f"hummer-24811-{board}.dtbo")
+        require(start == cursor and size == len(blob) and dtbo[start:start + size] == blob,
+                f"dtbo.img does not match {board} overlay")
+        cursor += size
+    require(cursor == len(dtbo), "unexpected trailing DTBO data")
+
+
+def verify(dist):
+    size = image_size(dist / "Image")
+    check_dt_images(dist)
+    release = (dist / "kernel.release").read_text().strip()
+    require(release.startswith("7.3."), f"unexpected release {release}")
+    with (dist / "Image").open("rb") as image, mmap.mmap(image.fileno(), 0, access=mmap.ACCESS_READ) as rom:
+        require(rom.find(f"Linux version {release} ".encode()) >= 0,
+                f"Image banner does not match {release}")
+    modules = read_modules(sorted(dist.glob("*/lib/modules/*.ko")))
+    report = check_abi(dist, modules, release)
+    report["image_size"] = size
+    report["partitions"] = check_load_lists(dist, modules)
+    require(checksums(dist) == (dist / CHECKSUMS).read_text(), "dist file checksums changed")
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dist", type=Path)
+    parser.add_argument("--stock-root", type=Path, help="also compare an extracted PKR110 OTA")
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args()
+    report = verify(args.dist)
+    success = True
+    if args.stock_root:
+        release = (args.dist / "kernel.release").read_text().strip()
+        stock = stock_comparison(args.stock_root, args.dist, release)
+        report["stock"] = stock
+        success = all(not (s["errors"] or s["shadowed_system_modules"])
+                      for s in stock["scenarios"].values())
+    result = json.dumps(report, indent=2, sort_keys=True)
+    if args.report:
+        args.report.write_text(result + "\n")
+    print(result)
+    if not success:
+        sys.exit("Incompatible stock modules: do not mix this kernel with stock partitions")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, IndexError) as exc:
+        sys.exit(f"Module check failed: {exc}")

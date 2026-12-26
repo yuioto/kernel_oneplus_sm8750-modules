@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Host regressions. Set TEST_DIST to run the real-image and ELF cases."""
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import pack_dist as pack
+import verify_dist as check
+
+
+def mod(name, depends=(), soft=()):
+    return check.Module(name, "7.3.test SMP modversions aarch64", set(), set(),
+                        {"module_layout": 1}, {}, set(depends), list(soft))
+
+
+class DistTests(unittest.TestCase):
+    def test_abi_failures(self):
+        a, b = mod("a"), mod("b", ["a"])
+        a.exports["driver"] = 42
+        b.imports["driver"] = 42
+        b.requires.add("driver")
+        kernel = {"module_layout": 1}
+
+        def result():
+            return check.abi_report(kernel, {"a": a, "b": b}, "7.3.test")["errors"]
+
+        self.assertFalse(result())
+        b.imports["driver"] = 13
+        self.assertEqual(result(), {"wrong_crc": 1})
+        del b.imports["driver"]
+        self.assertEqual(result(), {"unversioned": 1})
+        del a.exports["driver"]
+        self.assertEqual(result(), {"unresolved": 1, "dependency_mismatch": 1})
+        b.vermagic = "6.6"
+        a.exports["module_layout"] = 1
+        self.assertEqual(result()["kernel_release"], 1)
+        self.assertEqual(result()["duplicate_export"], 1)
+
+    def test_load_order(self):
+        items = [mod("qcom_gki_compat"), mod("gpio_shared_proxy"), mod("x", ["bus"]),
+                 mod("bus"), mod("gov"), mod("gpu", ["bus"], ["pre:gov missing post: end"]), mod("end")]
+        modules = {m.name: m for m in items}
+        sources = {m.name: Path(m.name + ".ko") for m in items}
+        seeds = ["qcom_gki_compat.ko", "gpio_shared_proxy.ko", "x.ko"]
+
+        def order():
+            return pack.partition(sources, {"gpio_shared_proxy"}, modules, seeds)
+
+        groups = order()
+        self.assertEqual(groups["vendor_boot"], ["qcom_gki_compat", "gpio_shared_proxy", "bus", "x"])
+        self.assertEqual(groups["vendor_dlkm"], ["gov", "gpu", "end"])
+        seeds.append("stale.ko")
+        with self.assertRaisesRegex(ValueError, "missing vendor_boot"):
+            order()
+        seeds[-1] = "x.ko"
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            order()
+        seeds.pop()
+        modules["bus"].depends.add("x")
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            order()
+
+    def test_exact_kbuild_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "stale.ko").touch()
+            path = root / "modules.order"
+            path.write_text("part/foo.o\nbar.ko\n")
+            self.assertEqual(list(pack.module_paths(root)), [root / "part/foo.ko", root / "bar.ko"])
+            for text in ("", "../foo.o", "/foo.o", "foo.c"):
+                path.write_text(text)
+                with self.assertRaises(ValueError):
+                    list(pack.module_paths(root))
+
+    def test_guard_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "notes").write_text("keep")
+            with self.assertRaisesRegex(ValueError, "unrelated"):
+                pack.check_destination(root)
+            self.assertEqual((root / "notes").read_text(), "keep")
+            link = root / "link"
+            link.symlink_to(root)
+            with self.assertRaisesRegex(ValueError, "unsafe"):
+                pack.check_destination(link)
+
+    def test_abl_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Image"
+            for size, flags, ok in ((check.IMAGE_LIMIT - 1, 2, True),
+                                    (check.IMAGE_LIMIT, 2, False), (0, 2, False),
+                                    (check.IMAGE_LIMIT - 1, 4, False),
+                                    (check.IMAGE_LIMIT - 1, 3, False)):
+                hdr = bytearray(64)
+                hdr[56:60] = b"ARMd"
+                struct.pack_into("<QQ", hdr, 16, size, flags)
+                with path.open("wb") as f:
+                    f.write(hdr)
+                    f.truncate(1024 * 1024)
+                if ok:
+                    self.assertEqual(check.image_size(path), size)
+                else:
+                    with self.assertRaises(ValueError):
+                        check.image_size(path)
+
+
+@unittest.skipUnless(os.environ.get("TEST_DIST"), "requires an assembled 7.3 distribution")
+class PayloadTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dist = Path(os.environ["TEST_DIST"])
+
+    def test_complete_dist(self):
+        self.assertFalse(check.verify(self.dist)["errors"])
+
+    def test_elf_versions(self):
+        path = self.dist / "vendor_boot/lib/modules/qcom-gki-compat.ko"
+        data = bytearray(path.read_bytes())
+        module = check.parse_module(bytes(data))
+        self.assertIn("module_layout", module.imports)
+        hdr = check.ELF_HEADER.unpack_from(data)
+        sections = [check.SECTION.unpack_from(data, hdr[6] + i * check.SECTION.size)
+                    for i in range(hdr[12])]
+        names = sections[hdr[13]][4]
+        crc = next(row for row in sections if check.cstring(data, names + row[0]) == "__version_ext_crcs")
+        data[crc[4]] ^= 1
+        with self.assertRaisesRegex(ValueError, "version mismatch"):
+            check.parse_module(bytes(data))
+
+    def test_metadata_and_dtb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for part in check.PARTS:
+                shutil.copytree(self.dist / part, root / part, ignore=shutil.ignore_patterns("*.ko"))
+                for module in (self.dist / part / "lib/modules").glob("*.ko"):
+                    (root / part / "lib/modules" / module.name).touch()
+            modules = check.read_modules(sorted(self.dist.glob("*/lib/modules/*.ko")))
+            check.check_load_lists(root, modules)
+            index = root / "vendor_boot/lib/modules/modules.dep"
+            index.write_text(index.read_text().replace("/lib/modules/", "/wrong/", 1))
+            with self.assertRaisesRegex(ValueError, "bad modules.dep"):
+                check.check_load_lists(root, modules)
+            shutil.copytree(self.dist / "dtbs", root / "dtbs")
+            for filename in ("dtb.img", "dtbo.img"):
+                shutil.copy2(self.dist / filename, root)
+            check.check_dt_images(root)
+            with (root / "dtbo.img").open("r+b") as f:
+                f.truncate(64)
+            with self.assertRaisesRegex(ValueError, "DTBO"):
+                check.check_dt_images(root)
+
+
+if __name__ == "__main__":
+    unittest.main()

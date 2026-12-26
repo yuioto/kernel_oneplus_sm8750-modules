@@ -136,6 +136,9 @@ cdt_integrity.ko
 oplus_boot_mode.ko
 oplus_project.ko
 
+# Load the shared GPIO provider before its first-stage consumers.
+gpio-shared-proxy.ko
+
 # Recovery display, touchscreen, and off-mode charging (transitive deps auto-promoted)
 panel_event_notifier.ko
 drm_display_helper.ko

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Unified Strict GKI build & dist entry point for OnePlus Ace 5 Pro (PKR110 / hummer / SM8750)
-# targeting unmodified Google ACK android18-7.3 (Linux 7.3.1).
+# targeting unmodified Google ACK android18-7.3 (Linux 7.3.x).
 #
 # Usage:
 #   ./build/build.sh             # Build modules + DTBs + pack out/dist (assumes core Image exists, or builds it if missing)
-#   ./build/build.sh --all       # Rebuild core ACK Image + all 31 module stages + DTBs + out/dist
+#   ./build/build.sh --all       # Rebuild core ACK Image + all 32 module stages + DTBs + out/dist
 #   ./build/build.sh --kernel    # Rebuild core ACK Image only
-#   ./build/build.sh --modules   # Rebuild all 31 OOT module stages only
+#   ./build/build.sh --modules   # Rebuild all 32 OOT module stages only
 #   ./build/build.sh --dtbs      # Rebuild sun/sun-v2 DTBs & hummer-24811 DTBOs only
 #   ./build/build.sh --dist      # Repack out/dist only
 set -euo pipefail
