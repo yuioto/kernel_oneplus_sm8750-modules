@@ -32,13 +32,18 @@ static void __attribute__((noreturn)) fail(const char *what)
 	poweroff();
 }
 
-static void load(const char *path)
+static void load_args(const char *path, const char *args)
 {
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
 
-	if (fd < 0 || syscall(SYS_finit_module, fd, "", 0))
+	if (fd < 0 || syscall(SYS_finit_module, fd, args, 0))
 		fail(path);
 	close(fd);
+}
+
+static void load(const char *path)
+{
+	load_args(path, "");
 }
 
 static void unload(const char *name)
@@ -267,6 +272,68 @@ static void check_pause(void)
 	puts("PKR110_VM pause=overlap");
 }
 
+#define PEER "/sys/module/virt_peer/parameters/"
+#define SENSOR THERMAL "thermal_zone0/"
+
+static void check_qmi(bool first)
+{
+	char state[320], buf[80];
+	int fd;
+
+	/* This platform logger has no module_exit and lives until poweroff. */
+	if (first)
+		load("/qcom_ipc_logging.ko");
+	load("/qrtr.ko");
+	load("/qmi_helpers.ko");
+	load("/qti_qmi_cdev.ko");
+	load("/qti_qmi_sensor_v2.ko");
+	find_cdev("cdsp-sw", NULL, NULL);
+	load("/virt_peer.ko");
+	expect(PEER "high", "70000", true);
+	expect(PEER "level", "0", true);
+	expect(SENSOR "type", "sdr0_pa", false);
+	expect(SENSOR "temp", "33750", false);
+	expect(PEER "samples", "2", false);
+	change(SENSOR "trip_point_0_temp", "62000", 0);
+	expect(PEER "high", "62000", true);
+	find_cdev("cdsp-sw", "12", state);
+	change(state, "9", 0);
+	expect(PEER "level", "9", false);
+	expect(state, "9", false);
+
+	unload("virt_peer");
+	usleep(50000);
+	fd = open(SENSOR "temp", O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || read(fd, buf, sizeof(buf)) != -1 || errno != ENODATA)
+		fail("offline thermal sample");
+	close(fd);
+	change(state, "4", 0);
+	expect(state, "9", false);
+
+	load_args("/virt_peer.ko", "temperature=-250");
+	expect(PEER "high", "62000", true);
+	expect(PEER "level", "4", true);
+	expect(state, "4", true);
+	expect(SENSOR "temp", "-250", false);
+	unload("virt_peer");
+	load_args("/virt_peer.ko", "temperature=73000");
+	/* thermal_zone_handle_trips() triggers strictly below the hysteresis floor. */
+	expect(PEER "low", "60999", true);
+	expect(PEER "high", "2147483647", true);
+	expect(PEER "level", "4", true);
+	expect(SENSOR "temp", "73000", false);
+	expect(PEER "samples", "2", false);
+	unload("qti_qmi_sensor_v2");
+	unload("qti_qmi_cdev");
+	find_cdev("cdsp-sw", NULL, NULL);
+	if (!access(SENSOR "temp", F_OK) || errno != ENOENT)
+		fail("thermal zone removal");
+	unload("virt_peer");
+	unload("qmi_helpers");
+	unload("qrtr");
+	puts("PKR110_VM qmi=restored");
+}
+
 int main(void)
 {
 	static const char virt[] = "linux,dummy-virt";
@@ -293,6 +360,7 @@ int main(void)
 		check_display();
 		check_hotplug();
 		check_pause();
+		check_qmi(n == 0);
 	}
 	puts("PKR110_COOLING_PASS");
 	poweroff();

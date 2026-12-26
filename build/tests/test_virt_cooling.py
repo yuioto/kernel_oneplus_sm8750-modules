@@ -15,14 +15,22 @@ class VirtCoolingTests(unittest.TestCase):
             with self.subTest(handles=handles), self.assertRaises(ValueError):
                 vm.overlay(handles)
 
+    def test_disposable_peer(self):
+        overlay = vm.overlay([11, 12, 13, 14])
+        self.assertIn("pkr110-thermal-test;", overlay)
+        self.assertIn("thermal-sensors = <&qmi_ts 72>", overlay)
+        self.assertNotIn("virt_peer", vm.DRIVERS)
+        self.assertTrue({"qti_qmi_cdev", "qti_qmi_sensor_v2", "qmi_helpers", "qrtr"} <= set(vm.DRIVERS))
+
     def test_fail_closed(self):
         init = "KernelAddressSanitizer initialized (hw-tags, mode=sync, vmalloc=on)"
         log = "\n".join([init, vm.OOT_NOTICE, "PKR110_VM cooling=release",
-                         *(["PKR110_VM display=17", "PKR110_VM hotplug=owned", "PKR110_VM pause=overlap"] * 2),
+                         *(["PKR110_VM display=17", "PKR110_VM hotplug=owned", "PKR110_VM pause=overlap",
+                            "PKR110_VM qmi=restored"] * 2),
                          "PKR110_COOLING_PASS"])
         vm.check_result(log, "release")
         for more in (vm.OOT_NOTICE, "GKI: module verification failed", "WARNING:", "BUG: KASAN:",
-                     "UBSAN:", "PKR110_VM_FAIL", "Oops:", "PKR110_COOLING_PASS"):
+                     "enqueued on deprecated workqueue", "UBSAN:", "PKR110_VM_FAIL", "Oops:", "PKR110_COOLING_PASS"):
             with self.subTest(more=more), self.assertRaises(ValueError):
                 vm.check_result(log + "\n" + more, "release")
         for line in log.splitlines():

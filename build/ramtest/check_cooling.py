@@ -13,7 +13,8 @@ sys.path.insert(0, str(BASE.parent))
 import gki_signing
 from ramtest import android_cc, check_image
 
-DRIVERS = ("qti_userspace_cdev", "cpu_hotplug", "thermal_pause")
+DRIVERS = ("qti_userspace_cdev", "cpu_hotplug", "thermal_pause", "qcom_ipc_logging", "qrtr",
+           "qmi_helpers", "qti_qmi_cdev", "qti_qmi_sensor_v2")
 OOT_NOTICE = ("qti_userspace_cdev: module verification failed: signature and/or required key missing "
               "- tainting kernel")
 MACHINE = "virt,gic-version=3,highmem=off,mte=on"
@@ -33,6 +34,39 @@ def overlay(handles):
     return f"""/dts-v1/;
 /plugin/;
 &{{/}} {{
+    pkr110-thermal-test;
+    qcom,qmi-cooling-devices {{
+        compatible = "qcom,qmi-cooling-devices";
+        dsp {{
+            qcom,instance-id = <0>;
+            cdsp-sw {{
+                qcom,qmi-dev-name = "cdsp_sw";
+                #cooling-cells = <2>;
+            }};
+        }};
+    }};
+    qmi_ts: qmi-ts-sensors {{
+        compatible = "qcom,qmi-sensors";
+        #thermal-sensor-cells = <1>;
+        modem {{
+            qcom,instance-id = <0>;
+            qcom,qmi-sensor-names = "sdr0_pa";
+        }};
+    }};
+    thermal-zones {{
+        sdr0_pa {{
+            polling-delay = <0>;
+            polling-delay-passive = <0>;
+            thermal-sensors = <&qmi_ts 72>;
+            trips {{
+                passive {{
+                    temperature = <70000>;
+                    hysteresis = <1000>;
+                    type = "passive";
+                }};
+            }};
+        }};
+    }};
     qcom,userspace-cdev {{
         compatible = "qcom,userspace-cooling-devices";
         display-fps {{
@@ -72,10 +106,34 @@ def make_dtb(work, kout):
                    cwd=work, check=True)
 
 
+def build_peer(work, kout, modules):
+    # Build only inside this disposable VM staging directory, outside the shipping module tree.
+    src = BASE.parents[1] / "qcom-soc/drivers/thermal/qcom"
+    objects = ["virt_thermal_peer"]
+    (work / "virt_thermal_peer.c").symlink_to(BASE / "virt_thermal_peer.c")
+    for stem in ("thermal_mitigation_device_service_v01", "thermal_sensor_service_v02"):
+        objects.append(stem)
+        for ext in (".h", ".c"):
+            (work / (stem + ext)).symlink_to(src / (stem + ext))
+    (work / "Kbuild").write_text("obj-m := virt_peer.o\nvirt_peer-y := " +
+                                 " ".join(stem + ".o" for stem in objects) + "\n")
+    subprocess.run(["bash", "-euc", """
+umask 022
+source "$1"
+make -j2 -C "$2" M="$PWD" ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="$CLANG" \
+    KBUILD_EXTRA_SYMBOLS="$3" modules
+""", "thermal-peer", BASE.parent / "common.sh", kout, modules.resolve() / "Module.symvers"],
+                   cwd=work, timeout=90, check=True)
+    if (work / "virt_peer.ko").read_bytes().endswith(gki_signing.MARKER):
+        raise ValueError("expected unsigned disposable thermal peer")
+
+
 def make_ramdisk(work, kout, modules, ndk):
     android_cc.build(BASE / "virt_cooling.c", work / "init", ndk=ndk)
     entries = ["file /init init 755 0 0", "dir /dev 755 0 0", "dir /sys 755 0 0", "dir /proc 755 0 0",
                "nod /dev/console 600 0 0 c 5 1"]
+    build_peer(work, kout, modules)
+    entries.append("file /virt_peer.ko virt_peer.ko 600 0 0")
     for name in DRIVERS:
         filename = name + ".ko"
         module = (modules / filename).resolve(strict=True)
@@ -97,12 +155,13 @@ def check_result(console, release):
     lines = check_image.guest_lines(console.replace(OOT_NOTICE, "", 1))
     expected = {"PKR110_COOLING_PASS": 1, f"PKR110_VM cooling={release}": 1,
                 "PKR110_VM display=17": 2, "PKR110_VM hotplug=owned": 2,
-                "PKR110_VM pause=overlap": 2}
+                "PKR110_VM pause=overlap": 2, "PKR110_VM qmi=restored": 2}
     for line, count in expected.items():
         if lines.count(line) != count:
             raise ValueError(f"expected {count} occurrences of {line!r}")
     for failure in ("WARNING:", "KASAN:", "UBSAN:", "soft lockup", "hung task",
-                    "refcount_t:", "unbalanced enable", "Unable to handle kernel"):
+                    "refcount_t:", "enqueued on deprecated workqueue", "unbalanced enable",
+                    "Unable to handle kernel"):
         if failure in console:
             raise ValueError(f"kernel diagnostic: {failure}")
 
