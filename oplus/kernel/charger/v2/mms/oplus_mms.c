@@ -8,6 +8,8 @@
 #define pr_fmt(fmt) "[MMS]([%s][%d]): " fmt, __func__, __LINE__
 
 #include <linux/module.h>
+#include <linux/completion.h>
+#include <linux/refcount.h>
 #include <linux/types.h>
 #include <linux/init.h>
 #include <linux/slab.h>
@@ -393,22 +395,42 @@ struct mms_msg *oplus_mms_alloc_str_msg(enum mms_msg_type type,
 	return msg;
 }
 
+/* Keep the exported mms_subscribe layout unchanged. */
+struct mms_subscription {
+	struct mms_subscribe subs;
+	refcount_t refs;
+	struct completion idle;
+};
+
+static struct mms_subscription *oplus_mms_subscription(struct mms_subscribe *subs)
+{
+	return container_of(subs, struct mms_subscription, subs);
+}
+
+static void oplus_mms_callback_done(struct mms_subscribe *subs)
+{
+	struct mms_subscription *entry = oplus_mms_subscription(subs);
+
+	if (refcount_dec_and_test(&entry->refs))
+		complete(&entry->idle);
+}
+
 static void oplus_mms_notify_caller(struct oplus_mms *mms, struct mms_msg *msg)
 {
 	struct mms_subscribe *subs, *tmp;
 	LIST_HEAD(callback_list);
 	bool sync = msg->sync;
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(subs, &mms->subscribe_list, list) {
-		if (!subs->callback)
-			continue;
+	/* One asynchronous worker and one serialized synchronous publisher per topic. */
+	spin_lock(&mms->subscribe_lock);
+	list_for_each_entry(subs, &mms->subscribe_list, list) {
+		refcount_inc(&oplus_mms_subscription(subs)->refs);
 		if (sync)
 			list_add_tail(&subs->callback_list_sync, &callback_list);
 		else
 			list_add_tail(&subs->callback_list, &callback_list);
 	}
-	rcu_read_unlock();
+	spin_unlock(&mms->subscribe_lock);
 
 	/*
 	 * For messages with payload, you need to ensure that the
@@ -418,21 +440,18 @@ static void oplus_mms_notify_caller(struct oplus_mms *mms, struct mms_msg *msg)
 	if (msg->payload != MSG_LOAD_NULL)
 		oplus_mms_item_update_by_msg(mms, msg->item_id, msg);
 
-	/*
-	* The callback function needs to be called outside
-	* the RCU critical section.
-	*/
+	/* Subscriber callbacks may sleep or publish another message. */
 	if (sync) {
 		list_for_each_entry_safe(subs, tmp, &callback_list, callback_list_sync) {
-			if (subs->callback)
-				subs->callback(subs, msg->type, msg->item_id, true);
+			subs->callback(subs, msg->type, msg->item_id, true);
 			list_del_init(&subs->callback_list_sync);
+			oplus_mms_callback_done(subs);
 		}
 	} else {
 		list_for_each_entry_safe(subs, tmp, &callback_list, callback_list) {
-			if (subs->callback)
-				subs->callback(subs, msg->type, msg->item_id, false);
+			subs->callback(subs, msg->type, msg->item_id, false);
 			list_del_init(&subs->callback_list);
+			oplus_mms_callback_done(subs);
 		}
 	}
 }
@@ -736,9 +755,9 @@ struct mms_subscribe *oplus_mms_subscribe(
 	void (*callback)(struct mms_subscribe *, enum mms_msg_type, u32, bool),
 	const char *format, ...)
 {
-	struct mms_subscribe *subs, *subs_temp;
+	struct mms_subscription *entry;
+	struct mms_subscribe *subs, *other;
 	va_list args;
-	char name[TOPIC_NAME_MAX] = {0};
 
 	if (mms == NULL) {
 		chg_err("mms is NULL\n");
@@ -753,25 +772,16 @@ struct mms_subscribe *oplus_mms_subscribe(
 		return ERR_PTR(-EINVAL);
 	}
 
-	va_start(args, format);
-	(void)vsnprintf(name, TOPIC_NAME_MAX, format, args);
-	va_end(args);
-	spin_lock(&mms->subscribe_lock);
-	list_for_each_entry_rcu(subs_temp, &mms->subscribe_list, list) {
-		if (!strcmp(name, subs_temp->name)) {
-			spin_unlock(&mms->subscribe_lock);
-			chg_info("There are the same name(%s)\n", subs_temp->name);
-			return subs_temp;
-		}
-	}
-	spin_unlock(&mms->subscribe_lock);
-
-	subs = kzalloc(sizeof(struct mms_subscribe), GFP_KERNEL);
-	if (subs == NULL) {
-		chg_err("alloc subs memory error\n");
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry)
 		return ERR_PTR(-ENOMEM);
-	}
-	snprintf(subs->name, TOPIC_NAME_MAX, "%s", name);
+
+	refcount_set(&entry->refs, 1);
+	init_completion(&entry->idle);
+	subs = &entry->subs;
+	va_start(args, format);
+	vsnprintf(subs->name, sizeof(subs->name), format, args);
+	va_end(args);
 	subs->priv_data = priv_data;
 	subs->callback = callback;
 	subs->mms = mms;
@@ -779,110 +789,85 @@ struct mms_subscribe *oplus_mms_subscribe(
 	INIT_LIST_HEAD(&subs->callback_list_sync);
 
 	spin_lock(&mms->subscribe_lock);
-	list_add_tail_rcu(&subs->list, &mms->subscribe_list);
-	spin_unlock(&mms->subscribe_lock);
+	if (READ_ONCE(mms->removing)) {
+		spin_unlock(&mms->subscribe_lock);
+		kfree(entry);
+		return ERR_PTR(-ENODEV);
+	}
+	list_for_each_entry(other, &mms->subscribe_list, list) {
+		if (other->priv_data == priv_data && other->callback == callback &&
+		    !strcmp(other->name, subs->name)) {
+			spin_unlock(&mms->subscribe_lock);
+			kfree(entry);
+			return other;
+		}
+	}
+	get_device(&mms->dev);
 	atomic_inc(&mms->use_cnt);
+	list_add_tail(&subs->list, &mms->subscribe_list);
+	spin_unlock(&mms->subscribe_lock);
 
 	return subs;
 }
 
 int oplus_mms_unsubscribe(struct mms_subscribe *subs)
 {
+	struct mms_subscription *entry;
 	struct oplus_mms *mms;
 
-	if (subs == NULL) {
-		chg_err("subs is NULL");
+	if (IS_ERR_OR_NULL(subs))
 		return -ENODEV;
-	}
+
 	mms = subs->mms;
+	entry = oplus_mms_subscription(subs);
+	spin_lock(&mms->subscribe_lock);
+	list_del(&subs->list);
+	spin_unlock(&mms->subscribe_lock);
+
+	if (!refcount_dec_and_test(&entry->refs))
+		wait_for_completion(&entry->idle);
+	atomic_dec(&mms->use_cnt);
+	put_device(&mms->dev);
+	kfree(entry);
+	return 0;
+}
+
+static int oplus_mms_move_subscriber(struct mms_subscribe *subs, bool first)
+{
+	struct mms_subscribe *other;
+	struct oplus_mms *mms;
+	int rc = -EINVAL;
+
+	if (IS_ERR_OR_NULL(subs))
+		return -EINVAL;
+	mms = subs->mms;
+	if (!mms)
+		return -ENODEV;
 
 	spin_lock(&mms->subscribe_lock);
-	list_del_rcu(&subs->list);
+	list_for_each_entry(other, &mms->subscribe_list, list) {
+		if (other != subs)
+			continue;
+		if (first)
+			list_move(&subs->list, &mms->subscribe_list);
+		else
+			list_move_tail(&subs->list, &mms->subscribe_list);
+		rc = 0;
+		break;
+	}
 	spin_unlock(&mms->subscribe_lock);
-	atomic_dec(&mms->use_cnt);
-	synchronize_rcu();
-	kfree(subs);
-
-	return 0;
+	return rc;
 }
 
 int oplus_mms_subs_move_to_top(struct mms_subscribe *subs)
 {
-	struct mms_subscribe *subs_temp;
-	struct oplus_mms *mms;
-	bool find = false;
-
-	if (subs == NULL) {
-		chg_err("subs is NULL");
-		return -EINVAL;
-	}
-	mms = subs->mms;
-	if (mms == NULL) {
-		chg_err("mms is NULL");
-		return -ENODEV;
-	}
-
-	spin_lock(&mms->subscribe_lock);
-	list_for_each_entry_rcu(subs_temp, &mms->subscribe_list, list) {
-		if (subs_temp == subs) {
-			find = true;
-			break;
-		}
-	}
-	if (find) {
-		list_del_rcu(&subs->list);
-		list_add_rcu(&subs->list, &mms->subscribe_list);
-	}
-	spin_unlock(&mms->subscribe_lock);
-
-	if (find) {
-		synchronize_rcu();
-	} else {
-		chg_err("%s topic not find %s subs\n", mms->desc->name, subs->name);
-		return -EINVAL;
-	}
-
-	return 0;
+	return oplus_mms_move_subscriber(subs, true);
 }
 EXPORT_SYMBOL(oplus_mms_subs_move_to_top);
 
 int oplus_mms_subs_move_to_down(struct mms_subscribe *subs)
 {
-	struct mms_subscribe *subs_temp;
-	struct oplus_mms *mms;
-	bool find = false;
-
-	if (subs == NULL) {
-		chg_err("subs is NULL");
-		return -EINVAL;
-	}
-	mms = subs->mms;
-	if (mms == NULL) {
-		chg_err("mms is NULL");
-		return -ENODEV;
-	}
-
-	spin_lock(&mms->subscribe_lock);
-	list_for_each_entry_rcu(subs_temp, &mms->subscribe_list, list) {
-		if (subs_temp == subs) {
-			find = true;
-			break;
-		}
-	}
-	if (find) {
-		list_del_rcu(&subs->list);
-		list_add_tail_rcu(&subs->list, &mms->subscribe_list);
-	}
-	spin_unlock(&mms->subscribe_lock);
-
-	if (find) {
-		synchronize_rcu();
-	} else {
-		chg_err("%s topic not find %s subs\n", mms->desc->name, subs->name);
-		return -EINVAL;
-	}
-
-	return 0;
+	return oplus_mms_move_subscriber(subs, false);
 }
 EXPORT_SYMBOL(oplus_mms_subs_move_to_down);
 
@@ -1000,10 +985,10 @@ static ssize_t subscribe_show(struct device *dev, struct device_attribute *attr,
 	struct mms_subscribe *subs;
 	ssize_t len = 0;
 
-	rcu_read_lock();
-	list_for_each_entry_rcu(subs, &mms->subscribe_list, list)
-		len += sprintf(buf + len, "%s\n", subs->name);
-	rcu_read_unlock();
+	spin_lock(&mms->subscribe_lock);
+	list_for_each_entry(subs, &mms->subscribe_list, list)
+		len += sysfs_emit_at(buf, len, "%s\n", subs->name);
+	spin_unlock(&mms->subscribe_lock);
 
 	return len;
 }
@@ -1311,7 +1296,7 @@ static void oplus_mms_stop_messages(struct oplus_mms *mms)
 	mutex_lock(&mms->sync_msg_lock);
 	mutex_lock(&mms->msg_lock);
 	spin_lock_irq(&mms->changed_lock);
-	mms->removing = true;
+	WRITE_ONCE(mms->removing, true);
 	spin_unlock_irq(&mms->changed_lock);
 	mutex_unlock(&mms->msg_lock);
 	mutex_unlock(&mms->sync_msg_lock);
