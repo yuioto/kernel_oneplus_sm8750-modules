@@ -591,7 +591,7 @@ struct dwc3_msm {
 	struct dev_pm_ops	*xhci_pm_ops;
 
 	u32			num_gsi_event_buffers;
-	struct dwc3_event_buffer **gsi_ev_buff;
+	struct dwc3_event_buffer *gsi_ev_buff;
 	int pm_qos_latency;
 	struct pm_qos_request pm_qos_req_dma;
 	struct delayed_work perf_vote_work;
@@ -601,12 +601,11 @@ struct dwc3_msm {
 	enum usb_device_speed override_usb_speed;
 	enum usb_device_speed	max_hw_supp_speed;
 	u32			*gsi_reg;
-	int			gsi_reg_offset_cnt;
 
 	struct notifier_block	dpdm_nb;
 	struct regulator	*dpdm_reg;
 
-	u64			dummy_gsi_db;
+	u64			*dummy_gsi_db;
 	dma_addr_t		dummy_gsi_db_dma;
 
 	struct usb_role_switch *role_switch;
@@ -2443,7 +2442,7 @@ static void gsi_configure_ep(struct usb_ep *ep, struct usb_gsi_request *request)
 	dwc3_msm_write_reg(mdwc->base, GSI_DBL_ADDR_L(mdwc->gsi_reg, n),
 			lower_32_bits(mdwc->dummy_gsi_db_dma));
 	dev_dbg(mdwc->dev, "Dummy DB Addr %pK: %llx\n",
-		&mdwc->dummy_gsi_db, mdwc->dummy_gsi_db_dma);
+		mdwc->dummy_gsi_db, mdwc->dummy_gsi_db_dma);
 
 	memset(&params, 0x00, sizeof(params));
 
@@ -2604,12 +2603,15 @@ int usb_gsi_ep_op(struct usb_ep *ep, void *op_data, enum gsi_ep_op op)
 		dwc3_alloc_trb_pool(dep);
 		break;
 	case GSI_EP_OP_CONFIG:
+		request = op_data;
+		if (!mdwc->gsi_ev_buff || !request || !request->ep_intr_num ||
+		    request->ep_intr_num > mdwc->num_gsi_event_buffers)
+			return -EINVAL;
 		if (!dwc->pullups_connected) {
 			dbg_log_string("No Pullup\n");
 			return -ESHUTDOWN;
 		}
 
-		request = (struct usb_gsi_request *)op_data;
 		spin_lock_irqsave(&dwc->lock, flags);
 		gsi_configure_ep(ep, request);
 		spin_unlock_irqrestore(&dwc->lock, flags);
@@ -3233,53 +3235,54 @@ static int dwc3_msm_link_clk_reset(struct dwc3_msm *mdwc, bool assert)
 	return ret;
 }
 
+static void free_gsi_events(struct dwc3 *dwc, struct dwc3_event_buffer *events,
+			    unsigned int count)
+{
+	while (count--) {
+		struct dwc3_event_buffer *evt = &events[count];
+
+		dma_free_coherent(dwc->sysdev, evt->length, evt->buf, evt->dma);
+	}
+	kfree(events);
+}
+
 static void dwc3_gsi_event_buf_alloc(struct dwc3 *dwc)
 {
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
-	struct dwc3_event_buffer *evt;
-	int i;
+	struct dwc3_event_buffer *events;
+	unsigned int i;
 
-	if (!mdwc->num_gsi_event_buffers)
+	if (!mdwc->num_gsi_event_buffers || mdwc->gsi_ev_buff)
 		return;
 
-	mdwc->gsi_ev_buff = devm_kzalloc(dwc->dev,
-		sizeof(*dwc->ev_buf) * mdwc->num_gsi_event_buffers,
-		GFP_KERNEL);
-	if (!mdwc->gsi_ev_buff) {
-		dev_err(dwc->dev, "can't allocate gsi_ev_buff\n");
+	events = kcalloc(mdwc->num_gsi_event_buffers, sizeof(*events), GFP_KERNEL);
+	if (!events) {
+		dev_err(dwc->dev, "can't allocate GSI event array\n");
 		return;
 	}
 
 	for (i = 0; i < mdwc->num_gsi_event_buffers; i++) {
+		struct dwc3_event_buffer *evt = &events[i];
 
-		evt = devm_kzalloc(dwc->dev, sizeof(*evt), GFP_KERNEL);
-		if (!evt)
-			return;
-		evt->dwc	= dwc;
-		evt->length	= DWC3_EVENT_BUFFERS_SIZE;
-		evt->buf	= dma_alloc_coherent(dwc->sysdev,
-					DWC3_EVENT_BUFFERS_SIZE,
-					&evt->dma, GFP_KERNEL);
-		if (!evt->buf) {
-			dev_err(dwc->dev,
-				"can't allocate gsi_evt_buf(%d)\n", i);
-			return;
-		}
-		mdwc->gsi_ev_buff[i] = evt;
+		evt->dwc = dwc;
+		evt->length = DWC3_EVENT_BUFFERS_SIZE;
+		evt->buf = dma_alloc_coherent(dwc->sysdev, evt->length,
+					      &evt->dma, GFP_KERNEL);
+		if (!evt->buf)
+			goto fail;
 	}
-	/*
-	 * Set-up dummy buffer to use as doorbell while IPA GSI
-	 * connection is in progress.
-	 */
-	mdwc->dummy_gsi_db_dma = dma_map_single(dwc->sysdev,
-					&mdwc->dummy_gsi_db,
-					sizeof(mdwc->dummy_gsi_db),
-					DMA_FROM_DEVICE);
 
-	if (dma_mapping_error(dwc->sysdev, mdwc->dummy_gsi_db_dma)) {
-		dev_err(dwc->dev, "failed to map dummy doorbell buffer\n");
-		mdwc->dummy_gsi_db_dma = (dma_addr_t)NULL;
-	}
+	/* Keep the temporary doorbell DMA target off CPU-owned cache lines. */
+	mdwc->dummy_gsi_db = dma_alloc_coherent(dwc->sysdev, sizeof(*mdwc->dummy_gsi_db),
+						&mdwc->dummy_gsi_db_dma, GFP_KERNEL);
+	if (!mdwc->dummy_gsi_db)
+		goto fail;
+
+	mdwc->gsi_ev_buff = events;
+	return;
+fail:
+	dev_err(dwc->dev, "GSI DMA allocation failed after %u event buffers\n", i);
+	free_gsi_events(dwc, events, i);
 }
 
 static void dwc3_msm_switch_utmi(struct dwc3_msm *mdwc, int enable)
@@ -3431,9 +3434,7 @@ static void handle_gsi_buffer_setup_event(struct dwc3 *dwc)
 		return;
 
 	for (i = 0; i < mdwc->num_gsi_event_buffers; i++) {
-		evt = mdwc->gsi_ev_buff[i];
-		if (!evt)
-			break;
+		evt = &mdwc->gsi_ev_buff[i];
 
 		dev_dbg(mdwc->dev, "Evt buf %pK dma %08llx length %d\n",
 			evt->buf, (unsigned long long) evt->dma,
@@ -3471,7 +3472,7 @@ static void handle_gsi_buffer_cleanup_event(struct dwc3 *dwc)
 		return;
 
 	for (i = 0; i < mdwc->num_gsi_event_buffers; i++) {
-		evt = mdwc->gsi_ev_buff[i];
+		evt = &mdwc->gsi_ev_buff[i];
 		evt->lpos = 0;
 		/*
 		 * Primary event buffer is programmed with registers
@@ -3484,8 +3485,7 @@ static void handle_gsi_buffer_cleanup_event(struct dwc3 *dwc)
 		dwc3_msm_write_reg(mdwc->base,
 				DWC3_GEVNTADRHI((i+1)), 0);
 		dwc3_msm_write_reg(mdwc->base, DWC3_GEVNTSIZ((i+1)),
-				DWC3_GEVNTSIZ_INTMASK |
-				DWC3_GEVNTSIZ_SIZE((i+1)));
+				DWC3_GEVNTSIZ_INTMASK);
 		dwc3_msm_write_reg(mdwc->base,
 				DWC3_GEVNTCOUNT((i+1)), 0);
 	}
@@ -3494,24 +3494,17 @@ static void handle_gsi_buffer_cleanup_event(struct dwc3 *dwc)
 static void handle_gsi_buffer_free_event(struct dwc3 *dwc)
 {
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
-	struct dwc3_event_buffer *evt;
-	int i;
+	struct dwc3_event_buffer *events = mdwc->gsi_ev_buff;
 
-	if (!mdwc->gsi_ev_buff)
+	if (!events)
 		return;
 
-	for (i = 0; i < mdwc->num_gsi_event_buffers; i++) {
-		evt = mdwc->gsi_ev_buff[i];
-		if (evt)
-			dma_free_coherent(dwc->sysdev, evt->length,
-						evt->buf, evt->dma);
-	}
-	if (mdwc->dummy_gsi_db_dma) {
-		dma_unmap_single(dwc->sysdev, mdwc->dummy_gsi_db_dma,
-				 sizeof(mdwc->dummy_gsi_db),
-				 DMA_FROM_DEVICE);
-		mdwc->dummy_gsi_db_dma = (dma_addr_t)NULL;
-	}
+	mdwc->gsi_ev_buff = NULL;
+	dma_free_coherent(dwc->sysdev, sizeof(*mdwc->dummy_gsi_db),
+			  mdwc->dummy_gsi_db, mdwc->dummy_gsi_db_dma);
+	mdwc->dummy_gsi_db = NULL;
+	mdwc->dummy_gsi_db_dma = 0;
+	free_gsi_events(dwc, events, mdwc->num_gsi_event_buffers);
 }
 
 static void handle_gsi_buffer_clear_event(struct dwc3 *dwc)
@@ -3519,6 +3512,9 @@ static void handle_gsi_buffer_clear_event(struct dwc3 *dwc)
 	struct dwc3_msm *mdwc = dev_get_drvdata(dwc->dev->parent);
 	u32 reg;
 	int i;
+
+	if (!mdwc->gsi_ev_buff)
+		return;
 
 	for (i = 0; i < mdwc->num_gsi_event_buffers; i++) {
 		reg = dwc3_msm_read_reg(mdwc->base,
@@ -6345,7 +6341,7 @@ static int dwc3_msm_parse_params(struct platform_device *pdev, struct device_nod
 	struct dwc3_msm	*mdwc = platform_get_drvdata(pdev);
 	struct device	*dev = mdwc->dev;
 	struct resource *res;
-	int ret = 0, size = 0, i;
+	int ret = 0, i;
 	u32 val;
 
 	/* redriver may not probe, check it at start here */
@@ -6485,26 +6481,23 @@ static int dwc3_msm_parse_params(struct platform_device *pdev, struct device_nod
 				&mdwc->num_gsi_event_buffers);
 
 	if (mdwc->num_gsi_event_buffers) {
-		of_get_property(node, "qcom,gsi-reg-offset", &size);
-		if (size) {
-			mdwc->gsi_reg = devm_kzalloc(dev, size, GFP_KERNEL);
-			if (!mdwc->gsi_reg)
-				return -ENOMEM;
-
-			mdwc->gsi_reg_offset_cnt =
-					(size / sizeof(*mdwc->gsi_reg));
-			if (mdwc->gsi_reg_offset_cnt != GSI_REG_MAX) {
-				dev_err(dev, "invalid reg offset count\n");
-				return -EINVAL;
-			}
-
-			of_property_read_u32_array(dev->of_node,
-				"qcom,gsi-reg-offset", mdwc->gsi_reg,
-				mdwc->gsi_reg_offset_cnt);
-		} else {
-			dev_err(dev, "err provide qcom,gsi-reg-offset\n");
-			return -EINVAL;
+		if (of_property_count_u32_elems(node, "qcom,gsi-reg-offset") != GSI_REG_MAX) {
+			dev_err(dev, "invalid GSI register offset count\n");
+			ret = -EINVAL;
+			goto err;
 		}
+
+		mdwc->gsi_reg = devm_kcalloc(dev, GSI_REG_MAX, sizeof(*mdwc->gsi_reg),
+					     GFP_KERNEL);
+		if (!mdwc->gsi_reg) {
+			ret = -ENOMEM;
+			goto err;
+		}
+
+		ret = of_property_read_u32_array(node, "qcom,gsi-reg-offset",
+						 mdwc->gsi_reg, GSI_REG_MAX);
+		if (ret)
+			goto err;
 	}
 
 	mdwc->use_pdc_interrupts = of_property_read_bool(node,
