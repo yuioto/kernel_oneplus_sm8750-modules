@@ -94,7 +94,9 @@ static irqreturn_t qcom_cpucp_v2_mbox_rx_interrupt(int irq, void *p)
 		if (status & ((u64)1 << i)) {
 			data = readq(cpucp_ipc->rx_irq_base + desc->rx_reg +
 						(i * desc->chan_stride));
-			writeq(status, cpucp_ipc->rx_irq_base + desc->clear_reg);
+			/* Acknowledge only the channel whose payload we consumed. */
+			/* https://android.googlesource.com/kernel/common/+/android16-6.12/drivers/mailbox/qcom-cpucp-mbox.c */
+			writeq(BIT(i), cpucp_ipc->rx_irq_base + desc->clear_reg);
 			/* Make sure reg write is complete before proceeding */
 			mb();
 			spin_lock_irqsave(&cpucp_ipc->chans_locks[i], flags);
