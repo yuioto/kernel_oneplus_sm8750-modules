@@ -183,42 +183,39 @@ static void gsi_rw_timer_func(struct timer_list *t)
 
 	if (!atomic_read(&gsi->connected)) {
 		log_event_dbg("%s: gsi not connected.. bail-out\n", __func__);
-		gsi->debugfs_rw_timer_enable = 0;
+		WRITE_ONCE(gsi->debugfs_rw_timer_enable, false);
 		return;
 	}
 
 	log_event_dbg("%s: calling gsi_wakeup_host\n", __func__);
 	gsi_wakeup_host(gsi);
 
-	if (gsi->debugfs_rw_timer_enable) {
+	if (READ_ONCE(gsi->debugfs_rw_timer_enable)) {
 		log_event_dbg("%s: re-arm the timer\n", __func__);
 		mod_timer(&gsi->gsi_rw_timer,
-			jiffies + msecs_to_jiffies(gsi->gsi_rw_timer_interval));
+			jiffies + msecs_to_jiffies(READ_ONCE(gsi->gsi_rw_timer_interval)));
 	}
 }
 
 static struct f_gsi *get_connected_gsi(void)
 {
-	struct f_gsi *connected_gsi;
-	bool gsi_connected = false;
 	int i;
 
 	for (i = 0; i < IPA_USB_MAX_TETH_PROT_SIZE; i++) {
-		if (inst_status[i].opts)
-			connected_gsi = inst_status[i].opts->gsi;
-		else
-			continue;
+		struct gsi_inst_status *inst = &inst_status[i];
 
-		if (connected_gsi && atomic_read(&connected_gsi->connected)) {
-			gsi_connected = true;
-			break;
-		}
+		mutex_lock(&inst->gsi_lock);
+		if (inst->inst_exist && inst->opts && atomic_read(&inst->opts->gsi->connected))
+			return inst->opts->gsi;
+		mutex_unlock(&inst->gsi_lock);
 	}
+	return NULL;
+}
 
-	if (!gsi_connected)
-		connected_gsi = NULL;
-
-	return connected_gsi;
+static void put_connected_gsi(struct f_gsi *gsi)
+{
+	if (gsi)
+		mutex_unlock(&inst_status[gsi->prot_id].gsi_lock);
 }
 
 #define DEFAULT_RW_TIMER_INTERVAL 500 /* in ms */
@@ -246,7 +243,7 @@ static ssize_t usb_gsi_rw_write(struct file *file,
 		goto err;
 	}
 
-	if (gsi->debugfs_rw_timer_enable == !!input) {
+	if (READ_ONCE(gsi->debugfs_rw_timer_enable) == !!input) {
 		if (!!input)
 			log_event_dbg("%s: RW already enabled\n", __func__);
 		else
@@ -254,11 +251,11 @@ static ssize_t usb_gsi_rw_write(struct file *file,
 		goto err;
 	}
 
-	gsi->debugfs_rw_timer_enable = !!input;
+	WRITE_ONCE(gsi->debugfs_rw_timer_enable, !!input);
 
-	if (gsi->debugfs_rw_timer_enable) {
+	if (READ_ONCE(gsi->debugfs_rw_timer_enable)) {
 		mod_timer(&gsi->gsi_rw_timer, jiffies +
-			  msecs_to_jiffies(gsi->gsi_rw_timer_interval));
+			  msecs_to_jiffies(READ_ONCE(gsi->gsi_rw_timer_interval)));
 		log_event_dbg("%s: timer initialized\n", __func__);
 	} else {
 		timer_delete_sync(&gsi->gsi_rw_timer);
@@ -266,6 +263,7 @@ static ssize_t usb_gsi_rw_write(struct file *file,
 	}
 
 err:
+	put_connected_gsi(gsi);
 	return count;
 }
 
@@ -280,8 +278,8 @@ static int usb_gsi_rw_show(struct seq_file *s, void *unused)
 		return 0;
 	}
 
-	seq_printf(s, "%d\n", gsi->debugfs_rw_timer_enable);
-
+	seq_printf(s, "%d\n", READ_ONCE(gsi->debugfs_rw_timer_enable));
+	put_connected_gsi(gsi);
 	return 0;
 }
 
@@ -296,7 +294,7 @@ static const struct file_operations fops_usb_gsi_rw = {
 	.write = usb_gsi_rw_write,
 	.owner = THIS_MODULE,
 	.llseek = seq_lseek,
-	.release = seq_release,
+	.release = single_release,
 };
 
 static ssize_t usb_gsi_rw_timer_write(struct file *file,
@@ -328,8 +326,9 @@ static ssize_t usb_gsi_rw_timer_write(struct file *file,
 		goto err;
 	}
 
-	gsi->gsi_rw_timer_interval = timer_val;
+	WRITE_ONCE(gsi->gsi_rw_timer_interval, timer_val);
 err:
+	put_connected_gsi(gsi);
 	return count;
 }
 
@@ -344,7 +343,7 @@ static int usb_gsi_rw_timer_show(struct seq_file *s, void *unused)
 	}
 
 	seq_printf(s, "%ums\n", gsi->gsi_rw_timer_interval);
-
+	put_connected_gsi(gsi);
 	return 0;
 }
 
@@ -359,7 +358,7 @@ static const struct file_operations fops_usb_gsi_rw_timer = {
 	.write = usb_gsi_rw_timer_write,
 	.owner = THIS_MODULE,
 	.llseek = seq_lseek,
-	.release = seq_release,
+	.release = single_release,
 };
 
 static int usb_gsi_debugfs_init(void)
@@ -3055,6 +3054,10 @@ static void gsi_unbind(struct usb_configuration *c, struct usb_function *f)
 
 	if (atomic_read(&gsi->connected))
 		gsi_disable(f);
+	mutex_lock(&inst_status[gsi->prot_id].gsi_lock);
+	WRITE_ONCE(gsi->debugfs_rw_timer_enable, false);
+	timer_delete_sync(&gsi->gsi_rw_timer);
+	mutex_unlock(&inst_status[gsi->prot_id].gsi_lock);
 
 	/*
 	 * Use drain_workqueue to accomplish below conditions:
@@ -3474,6 +3477,7 @@ static void gsi_free_inst(struct usb_function_instance *f)
 	prot_id = opts->gsi->prot_id;
 	gsi = opts->gsi;
 	mutex_lock(&inst_status[prot_id].gsi_lock);
+	timer_shutdown_sync(&gsi->gsi_rw_timer);
 	if (opts->gsi->c_port.is_open) {
 		/* Mark instance exist as false */
 		inst_status[prot_id].inst_exist = false;
