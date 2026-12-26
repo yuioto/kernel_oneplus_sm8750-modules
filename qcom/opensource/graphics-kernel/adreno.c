@@ -213,7 +213,7 @@ static void adreno_input_work(struct work_struct *work)
 
 	mutex_lock(&device->mutex);
 
-	device->pwrctrl.wake_on_touch = true;
+	WRITE_ONCE(device->pwrctrl.wake_on_touch, true);
 
 	ops->touch_wakeup(adreno_dev);
 
@@ -230,7 +230,7 @@ void adreno_touch_wake(struct kgsl_device *device)
 	 * here before
 	 */
 
-	if (device->pwrctrl.wake_on_touch)
+	if (!smp_load_acquire(&device->pdev_loaded) || READ_ONCE(device->pwrctrl.wake_on_touch))
 		return;
 
 	if (device->state == KGSL_STATE_SLUMBER)
@@ -1583,8 +1583,8 @@ static int adreno_bind(struct device *dev)
 	if (!ret) {
 		struct kgsl_device *device = dev_get_drvdata(dev);
 
-		device->pdev_loaded = true;
 		srcu_init_notifier_head(&device->nh);
+		smp_store_release(&device->pdev_loaded, true);
 	} else {
 		/*
 		 * Handle resource clean up through unbind, instead of a
@@ -1601,6 +1601,7 @@ static void adreno_unbind(struct device *dev)
 	struct adreno_device *adreno_dev;
 	struct kgsl_device *device;
 	const struct adreno_gpudev *gpudev;
+	bool loaded;
 
 	device = dev_get_drvdata(dev);
 	if (!device)
@@ -1610,11 +1611,8 @@ static void adreno_unbind(struct device *dev)
 	if (!device->pdev)
 		return;
 
-	if (device->pdev_loaded) {
-		srcu_cleanup_notifier_head(&device->nh);
-		device->pdev_loaded = false;
-	}
-
+	loaded = device->pdev_loaded;
+	WRITE_ONCE(device->pdev_loaded, false);
 	adreno_dev = ADRENO_DEVICE(device);
 	gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 
@@ -1623,15 +1621,31 @@ static void adreno_unbind(struct device *dev)
 		adreno_dev->pm_nb.notifier_call = NULL;
 	}
 
-	trace_array_put(device->fence_trace_array);
-
-	if (gpudev->remove != NULL)
-		gpudev->remove(adreno_dev);
-
+	adreno_sysfs_close(adreno_dev);
 #ifdef CONFIG_INPUT
-	if (adreno_input_handler.private)
+	if (adreno_input_handler.private == device) {
 		input_unregister_handler(&adreno_input_handler);
+		adreno_input_handler.private = NULL;
+	}
 #endif
+	disable_work_sync(&adreno_dev->input_work);
+	if (loaded) {
+		timer_shutdown_sync(&device->idle_timer);
+		disable_work_sync(&device->idle_check_ws);
+
+		/* A touch may have woken the GPU after the last file was closed. */
+		if (adreno_dev->hwsched_enabled) {
+			const struct adreno_power_ops *ops = ADRENO_POWER_OPS(adreno_dev);
+
+			mutex_lock(&device->mutex);
+			if (!device->open_count && !atomic_read(&device->active_cnt))
+				ops->last_close(adreno_dev);
+			mutex_unlock(&device->mutex);
+		}
+	}
+
+	if (gpudev->remove)
+		gpudev->remove(adreno_dev);
 
 	kgsl_qcom_va_md_unregister(device);
 	adreno_coresight_remove(adreno_dev);
@@ -1649,8 +1663,11 @@ static void adreno_unbind(struct device *dev)
 	if (adreno_dev->dispatch_ops && adreno_dev->dispatch_ops->close)
 		adreno_dev->dispatch_ops->close(adreno_dev);
 
-	kgsl_device_platform_remove(device);
+	trace_array_put(device->fence_trace_array);
+	if (loaded)
+		srcu_cleanup_notifier_head(&device->nh);
 
+	kgsl_device_platform_remove(device);
 	component_unbind_all(dev, NULL);
 
 	kgsl_bus_close(device);
@@ -1896,7 +1913,7 @@ static int adreno_first_open(struct kgsl_device *device)
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	const struct adreno_power_ops *ops = ADRENO_POWER_OPS(adreno_dev);
 
-	if (!device->pdev_loaded)
+	if (!smp_load_acquire(&device->pdev_loaded))
 		return -ENODEV;
 
 	return ops->first_open(adreno_dev);
@@ -3274,7 +3291,7 @@ int adreno_verify_cmdobj(struct kgsl_device_private *dev_priv,
 			 * been submitted since the last time we set it.
 			 * But only clear it when we have rendering commands.
 			 */
-			device->pwrctrl.wake_on_touch = false;
+			WRITE_ONCE(device->pwrctrl.wake_on_touch, false);
 		}
 	}
 

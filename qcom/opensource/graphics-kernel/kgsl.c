@@ -5372,7 +5372,8 @@ error:
 
 void kgsl_device_platform_remove(struct kgsl_device *device)
 {
-	timer_delete(&device->work_period_timer);
+	timer_shutdown_sync(&device->work_period_timer);
+	disable_work_sync(&device->work_period_ws);
 
 	kthread_destroy_worker(device->events_worker);
 

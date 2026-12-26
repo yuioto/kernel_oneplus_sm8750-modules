@@ -649,3 +649,10 @@ int adreno_sysfs_init(struct adreno_device *adreno_dev)
 	return ret;
 }
 
+void adreno_sysfs_close(struct adreno_device *adreno_dev)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+
+	sysfs_remove_files(&device->dev->kobj, _attr_list);
+	sysfs_remove_file(&device->gpu_sysfs_kobj, &gpu_sysfs_attr_gpu_model.attr);
+}

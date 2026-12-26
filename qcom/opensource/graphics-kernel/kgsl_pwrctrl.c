@@ -2585,7 +2585,7 @@ void kgsl_pwrctrl_set_state(struct kgsl_device *device,
 	device->requested_state = KGSL_STATE_NONE;
 
 	if (state == KGSL_STATE_SLUMBER)
-		device->pwrctrl.wake_on_touch = false;
+		WRITE_ONCE(device->pwrctrl.wake_on_touch, false);
 
 	spin_lock(&device->submit_lock);
 	if (state == KGSL_STATE_ACTIVE)
