@@ -2180,41 +2180,42 @@ static int gen7_gmu_aop_mailbox_init(struct adreno_device *adreno_dev,
 }
 
 static void gen7_gmu_acd_probe(struct kgsl_device *device,
-		struct gen7_gmu_device *gmu, struct device_node *node)
+		struct gen7_gmu_device *gmu)
 {
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-	struct kgsl_pwrlevel *pwrlevel =
-			&pwr->pwrlevels[pwr->num_pwrlevels - 1];
 	struct hfi_acd_table_cmd *cmd = &gmu->hfi.acd_table;
-	int ret, i, cmd_idx = 0;
+	u32 i;
+	int ret;
 
-	if (!ADRENO_FEATURE(adreno_dev, ADRENO_ACD))
+	if (!ADRENO_FEATURE(adreno_dev, ADRENO_ACD) ||
+	    pwr->num_pwrlevels > ARRAY_SIZE(pwr->pwrlevels))
 		return;
 
+	memset(cmd, 0, sizeof(*cmd));
 	cmd->hdr = CREATE_MSG_HDR(H2F_MSG_ACD_TBL, HFI_MSG_CMD);
 
 	cmd->version = 1;
 	cmd->stride = 1;
-	cmd->enable_by_level = 0;
 
-	/*
-	 * Iterate through each gpu power level and generate a mask for GMU
-	 * firmware for ACD enabled levels and store the corresponding control
-	 * register configurations to the acd_table structure.
-	 */
 	for (i = 0; i < pwr->num_pwrlevels; i++) {
-		if (pwrlevel->acd_level) {
-			cmd->enable_by_level |= (1 << (i + 1));
-			cmd->data[cmd_idx++] = pwrlevel->acd_level;
+		u32 level = pwr->pwrlevels[pwr->num_pwrlevels - i - 1].acd_level;
+
+		if (!level)
+			continue;
+
+		/* Firmware reserves bit zero for the off level. */
+		if (i + 1 >= 32 || cmd->num_levels >= ARRAY_SIZE(cmd->data)) {
+			dev_warn(GMU_PDEV_DEV(device), "ACD level table exceeds GMU limits\n");
+			memset(cmd, 0, sizeof(*cmd));
+			return;
 		}
-		pwrlevel--;
+		cmd->enable_by_level |= BIT(i + 1);
+		cmd->data[cmd->num_levels++] = level;
 	}
 
 	if (!cmd->enable_by_level)
 		return;
-
-	cmd->num_levels = cmd_idx;
 
 	ret = gen7_gmu_aop_mailbox_init(adreno_dev, gmu);
 	if (ret)
@@ -2444,7 +2445,7 @@ int gen7_gmu_probe(struct kgsl_device *device,
 		gmu->idle_level = GPU_HW_ACTIVE;
 	}
 
-	gen7_gmu_acd_probe(device, gmu, pdev->dev.of_node);
+	gen7_gmu_acd_probe(device, gmu);
 
 	set_bit(GMU_ENABLED, &device->gmu_core.flags);
 
