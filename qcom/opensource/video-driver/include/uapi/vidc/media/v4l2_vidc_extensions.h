@@ -9,10 +9,12 @@
 
 #include <linux/types.h>
 #include <linux/v4l2-controls.h>
+#include <linux/videodev2.h>
 
-/* AV1 */
+/* Qualcomm Codec2 uses AV10 even where videodev2 defines AV01. */
+#define V4L2_PIX_FMT_VIDC_AV1                   v4l2_fourcc('A', 'V', '1', '0')
 #ifndef V4L2_PIX_FMT_AV1
-#define V4L2_PIX_FMT_AV1                        v4l2_fourcc('A', 'V', '1', '0')
+#define V4L2_PIX_FMT_AV1                        V4L2_PIX_FMT_VIDC_AV1
 #endif
 
 /* HEIC encoder and decoder */

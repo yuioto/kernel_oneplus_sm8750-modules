@@ -72,6 +72,12 @@ static struct codec_info codec_data_sun[] = {
 		.pixfmt_name = "VP9",
 	},
 	{
+		/* Keep the vendor FourCC first for the reverse lookup. */
+		.v4l2_codec  = V4L2_PIX_FMT_VIDC_AV1,
+		.vidc_codec  = MSM_VIDC_AV1,
+		.pixfmt_name = "AV1",
+	},
+	{
 		.v4l2_codec  = V4L2_PIX_FMT_AV1,
 		.vidc_codec  = MSM_VIDC_AV1,
 		.pixfmt_name = "AV1",

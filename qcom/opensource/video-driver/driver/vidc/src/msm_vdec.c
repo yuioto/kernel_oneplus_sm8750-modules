@@ -6,6 +6,7 @@
 
 #include "msm_media_info.h"
 #include <linux/v4l2-common.h>
+#include <media/v4l2_vidc_extensions.h>
 
 #include "msm_vdec.h"
 #include "msm_vidc_core.h"
@@ -44,25 +45,25 @@ struct msm_vdec_prop_type_handle {
 static int msm_vdec_codec_change(struct msm_vidc_inst *inst, u32 v4l2_codec)
 {
 	int rc = 0;
-	bool session_init = false;
+	bool session_init = !inst->codec;
+	enum msm_vidc_codec_type codec;
 
-	if (!inst->codec)
-		session_init = true;
+	codec = v4l2_codec_to_driver(inst, v4l2_codec, __func__);
+	if (!codec) {
+		i_vpr_e(inst, "%s: invalid codec %#x\n", __func__, v4l2_codec);
+		return -EINVAL;
+	}
 
-	if (inst->codec && inst->fmts[INPUT_PORT].fmt.pix_mp.pixelformat == v4l2_codec)
+	if (inst->codec == codec) {
+		inst->fmts[INPUT_PORT].fmt.pix_mp.pixelformat = v4l2_codec;
 		return 0;
+	}
 
 	i_vpr_h(inst, "%s: codec changed from %s to %s\n",
 		__func__, v4l2_pixelfmt_name(inst, inst->fmts[INPUT_PORT].fmt.pix_mp.pixelformat),
 		v4l2_pixelfmt_name(inst, v4l2_codec));
 
-	inst->codec = v4l2_codec_to_driver(inst, v4l2_codec, __func__);
-	if (!inst->codec) {
-		i_vpr_e(inst, "%s: invalid codec %#x\n", __func__, v4l2_codec);
-		rc = -EINVAL;
-		goto exit;
-	}
-
+	inst->codec = codec;
 	inst->fmts[INPUT_PORT].fmt.pix_mp.pixelformat = v4l2_codec;
 	rc = msm_vidc_update_debug_str(inst);
 	if (rc)
@@ -2255,7 +2256,9 @@ int msm_vdec_s_fmt(struct msm_vidc_inst *inst, struct v4l2_format *f)
 	enum msm_vidc_colorformat_type colorformat;
 
 	core = inst->core;
-	msm_vdec_try_fmt(inst, f);
+	rc = msm_vdec_try_fmt(inst, f);
+	if (rc)
+		return rc;
 
 	if (f->type == INPUT_MPLANE) {
 		if (inst->fmts[INPUT_PORT].fmt.pix_mp.pixelformat !=
@@ -2551,10 +2554,19 @@ int msm_vdec_enum_fmt(struct msm_vidc_inst *inst, struct v4l2_fmtdesc *f)
 				idx++;
 			}
 		}
-		if (!array[f->index])
+		if (f->index < idx) {
+			f->pixelformat = v4l2_codec_from_driver(inst, array[f->index], __func__);
+		} else if (f->index == idx && (codecs & MSM_VIDC_AV1)) {
+			u32 native = v4l2_codec_from_driver(inst, MSM_VIDC_AV1, __func__);
+
+			/* Append AV01 without shifting any vendor codec index. */
+			if (native != V4L2_PIX_FMT_VIDC_AV1 || native == V4L2_PIX_FMT_AV1 ||
+			    v4l2_codec_to_driver(inst, V4L2_PIX_FMT_AV1, __func__) != MSM_VIDC_AV1)
+				return -EINVAL;
+			f->pixelformat = V4L2_PIX_FMT_AV1;
+		} else {
 			return -EINVAL;
-		f->pixelformat = v4l2_codec_from_driver(inst, array[f->index],
-				__func__);
+		}
 		if (!f->pixelformat)
 			return -EINVAL;
 		f->flags = V4L2_FMT_FLAG_COMPRESSED;
@@ -2589,6 +2601,8 @@ int msm_vdec_enum_fmt(struct msm_vidc_inst *inst, struct v4l2_fmtdesc *f)
 		} else {
 			return -EINVAL;
 		}
+	} else {
+		return -EINVAL;
 	}
 	memset(f->reserved, 0, sizeof(f->reserved));
 
