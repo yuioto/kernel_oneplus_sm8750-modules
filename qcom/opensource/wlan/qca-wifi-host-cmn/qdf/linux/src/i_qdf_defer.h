@@ -180,7 +180,7 @@ static inline __qdf_workqueue_t *__qdf_create_singlethread_workqueue(char *name)
 static inline
 __qdf_workqueue_t *__qdf_alloc_high_prior_ordered_workqueue(char *name)
 {
-	return  alloc_ordered_workqueue(name, WQ_HIGHPRI);
+	return alloc_ordered_workqueue("%s", WQ_HIGHPRI, name);
 }
 
 /**
@@ -191,7 +191,7 @@ __qdf_workqueue_t *__qdf_alloc_high_prior_ordered_workqueue(char *name)
  */
 static inline __qdf_workqueue_t *__qdf_alloc_unbound_workqueue(char *name)
 {
-	return alloc_workqueue(name, WQ_UNBOUND, 0);
+	return alloc_workqueue("%s", WQ_UNBOUND, 0, name);
 }
 
 /**

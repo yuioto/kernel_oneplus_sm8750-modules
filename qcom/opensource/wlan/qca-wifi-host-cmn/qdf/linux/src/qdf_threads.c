@@ -157,7 +157,7 @@ qdf_thread_t *qdf_create_thread(int (*thread_handler)(void *data), void *data,
 {
 	struct task_struct *task;
 
-	task = kthread_create(thread_handler, data, thread_name);
+	task = kthread_create(thread_handler, data, "%s", thread_name);
 
 	if (IS_ERR(task))
 		return NULL;
