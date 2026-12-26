@@ -17,11 +17,7 @@
 #include <linux/soc/qcom/smem.h>
 #include <linux/rpmsg/qcom_glink.h>
 
-#include "qcom_glink_native.h"
-
-#define FIFO_FULL_RESERVE 8
-#define FIFO_ALIGNMENT 8
-#define TX_BLOCKED_CMD_RESERVE 8 /* size of struct read_notif_request */
+#include "qcom_glink_fifo.h"
 
 #define SMEM_GLINK_NATIVE_XPRT_DESCRIPTOR	478
 #define SPSS_TX_FIFO_SIZE SZ_2K
@@ -74,126 +70,53 @@ static void glink_spss_reset(struct glink_spss_pipe *np)
 static size_t glink_spss_rx_avail(struct qcom_glink_pipe *np)
 {
 	struct glink_spss_pipe *pipe = to_spss_pipe(np);
-	u32 head;
-	u32 tail;
 
-	head = le32_to_cpu(*pipe->head);
-	tail = le32_to_cpu(*pipe->tail);
-
-	if (head < tail)
-		return pipe->native.length - tail + head;
-	else
-		return head - tail;
+	return glink_fifo_avail(np->length, le32_to_cpu(READ_ONCE(*pipe->head)),
+				le32_to_cpu(READ_ONCE(*pipe->tail)), false);
 }
 
-static void glink_spss_rx_peek(struct qcom_glink_pipe *np,
-			       void *data, unsigned int offset, size_t count)
+static void glink_spss_rx_peek(struct qcom_glink_pipe *np, void *data,
+			       unsigned int offset, size_t count)
 {
 	struct glink_spss_pipe *pipe = to_spss_pipe(np);
-	size_t len;
-	u32 tail;
 
-	tail = le32_to_cpu(*pipe->tail);
-	tail += offset;
-	if (tail >= pipe->native.length)
-		tail -= pipe->native.length;
-
-	len = min_t(size_t, count, pipe->native.length - tail);
-	if (len)
-		memcpy_fromio(data, pipe->fifo + tail, len);
-
-	if (len != count)
-		memcpy_fromio(data + len, pipe->fifo, count - len);
+	glink_fifo_peek(pipe->fifo, np->length, le32_to_cpu(READ_ONCE(*pipe->tail)),
+			data, offset, count);
 }
 
-static void glink_spss_rx_advance(struct qcom_glink_pipe *np,
-				  size_t count)
+static void glink_spss_rx_advance(struct qcom_glink_pipe *np, size_t count)
 {
 	struct glink_spss_pipe *pipe = to_spss_pipe(np);
-	u32 tail;
 
-	tail = le32_to_cpu(*pipe->tail);
-
-	tail += count;
-	if (tail >= pipe->native.length)
-		tail -= pipe->native.length;
-
-	*pipe->tail = cpu_to_le32(tail);
+	glink_fifo_advance(pipe->tail, np->length, count);
 }
 
 static size_t glink_spss_tx_avail(struct qcom_glink_pipe *np)
 {
 	struct glink_spss_pipe *pipe = to_spss_pipe(np);
-	u32 head;
-	u32 tail;
-	u32 avail;
 
-	head = le32_to_cpu(*pipe->head);
-	tail = le32_to_cpu(*pipe->tail);
-
-	if (tail <= head)
-		avail = pipe->native.length - head + tail;
-	else
-		avail = tail - head;
-
-	if (avail < (FIFO_FULL_RESERVE + TX_BLOCKED_CMD_RESERVE))
-		avail = 0;
-	else
-		avail -= FIFO_FULL_RESERVE + TX_BLOCKED_CMD_RESERVE;
-
-	return avail;
+	return glink_fifo_avail(np->length, le32_to_cpu(READ_ONCE(*pipe->head)),
+				le32_to_cpu(READ_ONCE(*pipe->tail)), true);
 }
 
-static unsigned int glink_spss_tx_write_one(struct glink_spss_pipe *pipe,
-					    unsigned int head,
-					    const void *data, size_t count)
-{
-	size_t len;
-
-	len = min_t(size_t, count, pipe->native.length - head);
-	if (len)
-		memcpy(pipe->fifo + head, data, len);
-
-	if (len != count)
-		memcpy(pipe->fifo, data + len, count - len);
-
-	head += count;
-	if (head >= pipe->native.length)
-		head -= pipe->native.length;
-
-	return head;
-}
-
-static void glink_spss_tx_write(struct qcom_glink_pipe *glink_pipe,
-				const void *hdr, size_t hlen,
+static void glink_spss_tx_write(struct qcom_glink_pipe *np, const void *hdr, size_t hlen,
 				const void *data, size_t dlen)
 {
-	struct glink_spss_pipe *pipe = to_spss_pipe(glink_pipe);
-	unsigned int head;
+	struct glink_spss_pipe *pipe = to_spss_pipe(np);
 
-	head = le32_to_cpu(*pipe->head);
-
-	head = glink_spss_tx_write_one(pipe, head, hdr, hlen);
-	head = glink_spss_tx_write_one(pipe, head, data, dlen);
-
-	/* Ensure head is always aligned to 8 bytes */
-	head = ALIGN(head, 8);
-	if (head >= pipe->native.length)
-		head -= pipe->native.length;
-
-	/* Ensure ordering of fifo and head update */
-	wmb();
-
-	*pipe->head = cpu_to_le32(head);
+	glink_fifo_write(pipe->fifo, np->length, pipe->head, pipe->tail, hdr, hlen, data, dlen);
 }
 
-static void glink_spss_tx_kick(struct qcom_glink_pipe *glink_pipe)
+static void glink_spss_tx_kick(struct qcom_glink_pipe *np)
 {
-	struct glink_spss_pipe *pipe = to_spss_pipe(glink_pipe);
-	struct qcom_glink_spss *spss = pipe->spss;
+	struct qcom_glink_spss *spss = to_spss_pipe(np)->spss;
+	int ret;
 
-	mbox_send_message(spss->mbox_chan, NULL);
-	mbox_client_txdone(spss->mbox_chan, 0);
+	ret = mbox_send_message(spss->mbox_chan, NULL);
+	if (ret < 0)
+		dev_err_ratelimited(&spss->dev, "failed to notify remote: %d\n", ret);
+	else
+		mbox_client_txdone(spss->mbox_chan, 0);
 }
 
 static irqreturn_t qcom_glink_spss_intr(int irq, void *data)

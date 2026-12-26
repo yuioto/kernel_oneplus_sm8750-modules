@@ -22,15 +22,10 @@
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
 #include <linux/list.h>
-#include <linux/ipc_logging.h>
 
 #include <linux/rpmsg/qcom_glink.h>
 
-#include "qcom_glink_native.h"
-
-#define FIFO_FULL_RESERVE 8
-#define FIFO_ALIGNMENT 8
-#define TX_BLOCKED_CMD_RESERVE 8 /* size of struct read_notif_request */
+#include "qcom_glink_fifo.h"
 
 #define SMEM_GLINK_NATIVE_XPRT_DESCRIPTOR	478
 #define SMEM_GLINK_NATIVE_XPRT_FIFO_0		479
@@ -48,12 +43,6 @@ struct qcom_glink_smem {
 
 	u32 remote_pid;
 };
-/* Define IPC Logging Macros */
-#define GLINK_SMEM_IPC_LOG_PAGE_CNT 32
-static void *glink_ilctxt;
-
-#define GLINK_SMEM_INFO(x, ...)						\
-ipc_log_string(glink_ilctxt, "[%s]: "x, __func__, ##__VA_ARGS__)
 
 struct glink_smem_pipe {
 	struct qcom_glink_pipe native;
@@ -71,175 +60,68 @@ struct glink_smem_pipe {
 static size_t glink_smem_rx_avail(struct qcom_glink_pipe *np)
 {
 	struct glink_smem_pipe *pipe = to_smem_pipe(np);
-	struct qcom_glink_smem *smem = pipe->smem;
-	size_t len;
-	void *fifo;
-	u32 head;
-	u32 tail;
 
 	if (!pipe->fifo) {
-		fifo = qcom_smem_get(smem->remote_pid,
-				     SMEM_GLINK_NATIVE_XPRT_FIFO_1, &len);
-		if (IS_ERR(fifo)) {
-			pr_err("failed to acquire RX fifo handle: %ld\n",
-			       PTR_ERR(fifo));
+		struct qcom_glink_smem *smem = pipe->smem;
+		size_t len;
+		void *fifo;
+
+		fifo = qcom_smem_get(smem->remote_pid, SMEM_GLINK_NATIVE_XPRT_FIFO_1, &len);
+		if (IS_ERR_OR_NULL(fifo) || !glink_fifo_valid(len)) {
+			dev_err_ratelimited(&smem->dev, "RX FIFO unavailable or invalid\n");
 			return 0;
 		}
 
-		pipe->fifo = fifo;
 		pipe->native.length = len;
+		pipe->fifo = fifo;
 	}
 
-	head = le32_to_cpu(*pipe->head);
-	tail = le32_to_cpu(*pipe->tail);
-
-	if (head < tail)
-		len = pipe->native.length - tail + head;
-	else
-		len = head - tail;
-
-	if (WARN_ON_ONCE(len > pipe->native.length))
-		len = 0;
-
-	return len;
+	return glink_fifo_avail(np->length, le32_to_cpu(READ_ONCE(*pipe->head)),
+				le32_to_cpu(READ_ONCE(*pipe->tail)), false);
 }
 
-static void glink_smem_rx_peek(struct qcom_glink_pipe *np,
-			       void *data, unsigned int offset, size_t count)
+static void glink_smem_rx_peek(struct qcom_glink_pipe *np, void *data,
+			       unsigned int offset, size_t count)
 {
 	struct glink_smem_pipe *pipe = to_smem_pipe(np);
-	unsigned char *bytedata = (unsigned char *)data;
-	struct qcom_glink_smem *smem = pipe->smem;
-	size_t len;
-	u32 tail;
 
-	tail = le32_to_cpu(*pipe->tail);
-
-	if (WARN_ON_ONCE(tail > pipe->native.length))
-		return;
-
-	tail += offset;
-	if (tail >= pipe->native.length)
-		tail -= pipe->native.length;
-
-	/* Update the tail pointer and add a memory barrier to ensure
-	 * consistent read/write between the APPS and the remote.
-	 * This prevents the APPS from reading stale data from the FIFO.
-	 */
-	mb();
-
-	len = min_t(size_t, count, pipe->native.length - tail);
-	if (len)
-		memcpy_fromio(data, pipe->fifo + tail, len);
-
-	if (len != count)
-		memcpy_fromio(data + len, pipe->fifo, (count - len));
-
-	if (count == 1)
-		GLINK_SMEM_INFO("RX: remote-pid=%d, head=0x%x, tail=0x%x, [%02x]\n",
-			smem->remote_pid, le32_to_cpu(*pipe->head), tail, bytedata[0]);
-	if (count > 1)
-		GLINK_SMEM_INFO("RX: remote-pid=%d, head=0x%x, tail=0x%x, [%02x %02x]\n",
-			smem->remote_pid, le32_to_cpu(*pipe->head), tail, bytedata[1], bytedata[0]);
+	glink_fifo_peek(pipe->fifo, np->length, le32_to_cpu(READ_ONCE(*pipe->tail)),
+			data, offset, count);
 }
 
-static void glink_smem_rx_advance(struct qcom_glink_pipe *np,
-				  size_t count)
+static void glink_smem_rx_advance(struct qcom_glink_pipe *np, size_t count)
 {
 	struct glink_smem_pipe *pipe = to_smem_pipe(np);
-	u32 tail;
 
-	tail = le32_to_cpu(*pipe->tail);
-
-	tail += count;
-	if (tail >= pipe->native.length)
-		tail %= pipe->native.length;
-
-	*pipe->tail = cpu_to_le32(tail);
+	glink_fifo_advance(pipe->tail, np->length, count);
 }
 
 static size_t glink_smem_tx_avail(struct qcom_glink_pipe *np)
 {
 	struct glink_smem_pipe *pipe = to_smem_pipe(np);
-	u32 head;
-	u32 tail;
-	u32 avail;
 
-	head = le32_to_cpu(*pipe->head);
-	tail = le32_to_cpu(*pipe->tail);
-
-	if (tail <= head)
-		avail = pipe->native.length - head + tail;
-	else
-		avail = tail - head;
-
-	if (avail < (FIFO_FULL_RESERVE + TX_BLOCKED_CMD_RESERVE))
-		avail = 0;
-	else
-		avail -= FIFO_FULL_RESERVE + TX_BLOCKED_CMD_RESERVE;
-
-	if (WARN_ON_ONCE(avail > pipe->native.length))
-		avail = 0;
-
-	return avail;
+	return glink_fifo_avail(np->length, le32_to_cpu(READ_ONCE(*pipe->head)),
+				le32_to_cpu(READ_ONCE(*pipe->tail)), true);
 }
 
-static unsigned int glink_smem_tx_write_one(struct glink_smem_pipe *pipe,
-					    unsigned int head,
-					    const void *data, size_t count)
-{
-	size_t len;
-
-	if (WARN_ON_ONCE(head > pipe->native.length))
-		return head;
-
-	len = min_t(size_t, count, pipe->native.length - head);
-	if (len)
-		memcpy(pipe->fifo + head, data, len);
-
-	if (len != count)
-		memcpy(pipe->fifo, data + len, count - len);
-
-	head += count;
-	if (head >= pipe->native.length)
-		head -= pipe->native.length;
-
-	return head;
-}
-
-static void glink_smem_tx_write(struct qcom_glink_pipe *glink_pipe,
-				const void *hdr, size_t hlen,
+static void glink_smem_tx_write(struct qcom_glink_pipe *np, const void *hdr, size_t hlen,
 				const void *data, size_t dlen)
 {
-	struct glink_smem_pipe *pipe = to_smem_pipe(glink_pipe);
-	struct qcom_glink_smem *smem = pipe->smem;
-	unsigned int head;
+	struct glink_smem_pipe *pipe = to_smem_pipe(np);
 
-	head = le32_to_cpu(*pipe->head);
-
-	head = glink_smem_tx_write_one(pipe, head, hdr, hlen);
-	head = glink_smem_tx_write_one(pipe, head, data, dlen);
-
-	/* Ensure head is always aligned to 8 bytes */
-	head = ALIGN(head, 8);
-	if (head >= pipe->native.length)
-		head -= pipe->native.length;
-
-	/* Ensure ordering of fifo and head update */
-	wmb();
-
-	GLINK_SMEM_INFO("TX: remote-pid=%d, head=0x%x, tail=0x%x\n",
-			 smem->remote_pid, head, le32_to_cpu(*pipe->tail));
-	*pipe->head = cpu_to_le32(head);
+	glink_fifo_write(pipe->fifo, np->length, pipe->head, pipe->tail, hdr, hlen, data, dlen);
 }
 
-static void glink_smem_tx_kick(struct qcom_glink_pipe *glink_pipe)
+static void glink_smem_tx_kick(struct qcom_glink_pipe *np)
 {
-	struct glink_smem_pipe *pipe = to_smem_pipe(glink_pipe);
-	struct qcom_glink_smem *smem = pipe->smem;
+	struct qcom_glink_smem *smem = to_smem_pipe(np)->smem;
+	int ret;
 
-	mbox_send_message(smem->mbox_chan, NULL);
-	mbox_client_txdone(smem->mbox_chan, 0);
+	ret = mbox_send_message(smem->mbox_chan, NULL);
+	if (ret < 0)
+		dev_err_ratelimited(&smem->dev, "failed to notify remote: %d\n", ret);
+	else
+		mbox_client_txdone(smem->mbox_chan, 0);
 }
 
 static irqreturn_t qcom_glink_smem_intr(int irq, void *data)
@@ -341,9 +223,12 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 
 	tx_pipe->fifo = qcom_smem_get(remote_pid, SMEM_GLINK_NATIVE_XPRT_FIFO_0,
 				      &tx_pipe->native.length);
-	if (IS_ERR(tx_pipe->fifo)) {
-		dev_err(dev, "failed to acquire TX fifo\n");
-		ret = PTR_ERR(tx_pipe->fifo);
+	if (IS_ERR_OR_NULL(tx_pipe->fifo)) {
+		ret = tx_pipe->fifo ? PTR_ERR(tx_pipe->fifo) : -ENODEV;
+		goto err_put_dev;
+	}
+	if (!glink_fifo_valid(tx_pipe->native.length)) {
+		ret = -EINVAL;
 		goto err_put_dev;
 	}
 
@@ -392,9 +277,6 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 		goto err_free_mbox;
 	}
 
-	if (!glink_ilctxt)
-		glink_ilctxt = ipc_log_context_create(GLINK_SMEM_IPC_LOG_PAGE_CNT,
-								"glink_smem", 0);
 	smem->glink = glink;
 
 	enable_irq(smem->irq);

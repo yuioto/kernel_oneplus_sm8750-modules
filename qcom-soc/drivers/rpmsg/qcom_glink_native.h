@@ -15,6 +15,10 @@
 #define GLINK_FEATURE_ZERO_COPY		BIT(3)
 #define GLINK_FEATURE_ZERO_COPY_POOLS	BIT(4)
 
+#define GLINK_ALIGNMENT		8
+/* Keep the FIFO distinguishable from empty and leave room for READ_NOTIF. */
+#define GLINK_TX_RESERVE	(2 * GLINK_ALIGNMENT)
+
 /**
  * rpmsg rx callback return definitions
  * @RPMSG_HANDLED: rpmsg user is done processing data, framework can free the
