@@ -174,7 +174,7 @@ static inline int oplus_mms_update_interval(struct oplus_mms *mms)
 {
 	if (!mms)
 		return 0;
-	return mms->normal_update_interval;
+	return READ_ONCE(mms->normal_update_interval);
 }
 
 bool oplus_mms_item_is_str(struct oplus_mms *mms, u32 id);

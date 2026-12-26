@@ -888,36 +888,60 @@ EXPORT_SYMBOL(oplus_mms_subs_move_to_down);
 
 int oplus_mms_set_publish_interval(struct oplus_mms *mms, int time_ms)
 {
+	unsigned long flags;
+
 	if (mms == NULL) {
 		chg_err("mms is NULL");
 		return -ENODEV;
 	}
-	mms->normal_update_interval = time_ms;
+	spin_lock_irqsave(&mms->changed_lock, flags);
+	if (mms->removing) {
+		spin_unlock_irqrestore(&mms->changed_lock, flags);
+		return -ENODEV;
+	}
+	WRITE_ONCE(mms->normal_update_interval, time_ms);
+	spin_unlock_irqrestore(&mms->changed_lock, flags);
 
 	return 0;
 }
 
 int oplus_mms_stop_publish(struct oplus_mms *mms)
 {
+	unsigned long flags;
+
 	if (mms == NULL) {
 		chg_err("mms is NULL");
 		return -ENODEV;
 	}
-	mms->normal_update_interval = 0;
+	spin_lock_irqsave(&mms->changed_lock, flags);
+	if (mms->removing) {
+		spin_unlock_irqrestore(&mms->changed_lock, flags);
+		return -ENODEV;
+	}
+	WRITE_ONCE(mms->normal_update_interval, 0);
 	cancel_delayed_work(&mms->update_work);
+	spin_unlock_irqrestore(&mms->changed_lock, flags);
 
 	return 0;
 }
 
 int oplus_mms_restore_publish(struct oplus_mms *mms)
 {
+	unsigned long flags;
+
 	if (mms == NULL) {
 		chg_err("mms is NULL");
 		return -ENODEV;
 	}
-	mms->normal_update_interval = mms->static_update_interval;
+	spin_lock_irqsave(&mms->changed_lock, flags);
+	if (mms->removing) {
+		spin_unlock_irqrestore(&mms->changed_lock, flags);
+		return -ENODEV;
+	}
+	WRITE_ONCE(mms->normal_update_interval, mms->static_update_interval);
 	queue_delayed_work(mms_wq, &mms->update_work,
 			   msecs_to_jiffies(mms->normal_update_interval));
+	spin_unlock_irqrestore(&mms->changed_lock, flags);
 
 	return 0;
 }
@@ -1241,12 +1265,15 @@ static void oplus_mms_update_work(struct work_struct *work)
 {
 	struct oplus_mms *mms = container_of(work, struct oplus_mms,
 					update_work.work);
+	unsigned long flags;
 
 	mms->desc->update(mms, true);
 
-	if (mms->normal_update_interval > 0)
+	spin_lock_irqsave(&mms->changed_lock, flags);
+	if (!mms->removing && mms->normal_update_interval > 0)
 		queue_delayed_work(mms_wq, &mms->update_work,
 				   msecs_to_jiffies(mms->normal_update_interval));
+	spin_unlock_irqrestore(&mms->changed_lock, flags);
 }
 
 static void oplus_mms_msg_work(struct work_struct *work)
@@ -1283,7 +1310,9 @@ static void oplus_mms_stop_messages(struct oplus_mms *mms)
 
 	mutex_lock(&mms->sync_msg_lock);
 	mutex_lock(&mms->msg_lock);
+	spin_lock_irq(&mms->changed_lock);
 	mms->removing = true;
+	spin_unlock_irq(&mms->changed_lock);
 	mutex_unlock(&mms->msg_lock);
 	mutex_unlock(&mms->sync_msg_lock);
 
