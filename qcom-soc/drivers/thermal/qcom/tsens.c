@@ -1305,13 +1305,12 @@ int tsens_resume_common(struct tsens_priv *priv)
 
 static int tsens_thermal_zone_trip_update(struct thermal_trip *trip, void *data)
 {
-	struct thermal_zone_device *tz = (struct thermal_zone_device *)data;
-	int ret = 0;
-	u32 trip_delta = 0;
+	struct thermal_zone_device *tz = data;
 	const char *type = thermal_zone_device_type(tz);
+	int trip_delta;
 
-	if (trip->type == THERMAL_TRIP_CRITICAL)
-		return ret;
+	if (trip->type == THERMAL_TRIP_CRITICAL || trip->temperature == THERMAL_TEMP_INVALID)
+		return 0;
 
 	if (strnstr(type, "cpu", strlen(type)))
 		trip_delta = TSENS_ELEVATE_CPU_DELTA;
@@ -1320,21 +1319,22 @@ static int tsens_thermal_zone_trip_update(struct thermal_trip *trip, void *data)
 
 	thermal_zone_set_trip_temp(tz, trip, trip->temperature + trip_delta);
 
-	thermal_zone_device_update(tz, THERMAL_TRIP_CHANGED);
-
 	return 0;
 }
 
 static int tsens_nvmem_trip_update(struct thermal_zone_device *tz)
 {
 	const char *type = thermal_zone_device_type(tz);
+	int ret;
 
 	if (strnstr(type, "mdmss", strlen(type)))
 		return 0;
 
-	for_each_thermal_trip(tz, tsens_thermal_zone_trip_update, tz);
+	ret = thermal_zone_for_each_trip(tz, tsens_thermal_zone_trip_update, tz);
+	if (!ret)
+		thermal_zone_device_update(tz, THERMAL_TRIP_CHANGED);
 
-	return 0;
+	return ret;
 }
 
 static bool tsens_is_nvmem_trip_update_needed(struct tsens_priv *priv)
@@ -1370,8 +1370,8 @@ static bool tsens_is_nvmem_trip_update_needed(struct tsens_priv *priv)
 
 static int tsens_register(struct tsens_priv *priv)
 {
-	int i, ret;
 	struct thermal_zone_device *tzd;
+	int i, ret, registered = 0;
 
 	priv->need_trip_update = tsens_is_nvmem_trip_update_needed(priv);
 
@@ -1380,18 +1380,31 @@ static int tsens_register(struct tsens_priv *priv)
 		tzd = devm_thermal_of_zone_register(priv->dev, priv->sensor[i].hw_id,
 						    &priv->sensor[i],
 						    &tsens_of_ops);
-		if (IS_ERR(tzd))
-			continue;
+		if (IS_ERR(tzd)) {
+			ret = PTR_ERR(tzd);
+			if (ret == -ENODEV)
+				continue;
+			return dev_err_probe(priv->dev, ret, "failed to register sensor %u\n",
+					     priv->sensor[i].hw_id);
+		}
 		priv->sensor[i].tzd = tzd;
-		if (priv->ops->enable)
-			priv->ops->enable(priv, i);
+		if (priv->ops->enable) {
+			ret = priv->ops->enable(priv, i);
+			if (ret)
+				return ret;
+		}
 
-		/* update tsens trip based on fuse register */
-		if (priv->need_trip_update)
+		if (priv->need_trip_update) {
 			ret = tsens_nvmem_trip_update(tzd);
+			if (ret)
+				return ret;
+		}
 
 		devm_thermal_add_hwmon_sysfs(priv->dev, tzd);
+		registered++;
 	}
+	if (!registered)
+		return -ENODEV;
 
 	/* VER_0 require to set MIN and MAX THRESH
 	 * These 2 regs are set using the:

@@ -497,6 +497,107 @@ int main(void) {
 """
 
 
+ZONES = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#define dev_err_probe(dev,ret,...) (ret)
+#define IS_ERR(p) ((intptr_t)(p)<0)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+#define TSENS_ELEVATE_CPU_DELTA 5000
+#define TSENS_ELEVATE_DELTA 10000
+#define THERMAL_TRIP_CHANGED 3
+#define THERMAL_TEMP_INVALID (-274000)
+#define THERMAL_TRIP_CRITICAL 3
+#define VER_0_1 1
+#define tsens_version(p) 3
+#define regmap_field_write(...) ((void)0)
+#define thermal_zone_device_type(tz) ((tz)->type)
+#define strnstr(s,key,n) strstr(s,key)
+#define tsens_is_nvmem_trip_update_needed(p) (adjust)
+struct thermal_trip { int type, temperature; };
+struct thermal_zone_device {
+    const char *type;
+    int locked, updates;
+    struct thermal_trip trips[4];
+};
+struct tsens_priv {
+    bool need_trip_update;
+    int num_sensors;
+    struct { int hw_id; struct tsens_priv *priv; struct thermal_zone_device *tzd; } sensor[16];
+    struct ops { int (*enable)(struct tsens_priv *, int); } *ops;
+    struct feat { bool combo_int,crit_int; } *feat;
+};
+static int mode, at, adjust, irq, hwmon;
+static struct thermal_zone_device zones[16];
+static void thermal_zone_set_trip_temp(struct thermal_zone_device *t,
+        struct thermal_trip *trip,int value) {
+    assert(t->locked && !t->updates);
+    trip->temperature=value;
+}
+static void thermal_zone_device_update(struct thermal_zone_device *t,int why) {
+    assert(!t->locked && why==THERMAL_TRIP_CHANGED && !t->updates);
+    ++t->updates;
+}
+static int thermal_zone_for_each_trip(struct thermal_zone_device *t,
+        int (*cb)(struct thermal_trip *,void *),void *data) {
+    assert(!t->locked && t==data);
+    if (mode==5 && t==zones+at) return -EIO;
+    t->locked=1;
+    for (int i=0;i<4;i++) assert(!cb(&t->trips[i],data));
+    t->locked=0;
+    return 0;
+}
+static struct thermal_zone_device *zone(int idx) {
+    if (mode==1 || (mode==2 && idx==at)) return (void *)(intptr_t)-ENODEV;
+    if (mode==3 && idx==at) return (void *)(intptr_t)-517;
+    return &zones[idx];
+}
+#define devm_thermal_of_zone_register(dev,id,s,o) zone(id)
+#define devm_thermal_add_hwmon_sysfs(dev,t) (++hwmon)
+#define tsens_register_irq(dev,n,fn,w) (++irq,0)
+static int enable(struct tsens_priv *p,int i) { return mode==4 && i==at ? -EIO : 0; }
+"""
+ZONES_MAIN = r"""
+int main(void) {
+    struct ops ops={enable};
+    struct feat feat={.crit_int=1};
+    const char *names[]={"cpu-0-0-0","ddr","mdmss-0"};
+    for (mode=0;mode<6;mode++)
+        for (at=0;at<16;at++)
+            for (adjust=0;adjust<=1;adjust++)
+                for (int type=0;type<3;type++) {
+                    struct tsens_priv p={.num_sensors=16,.ops=&ops,.feat=&feat};
+                    irq=hwmon=0;
+                    for (int i=0;i<16;i++) {
+                        p.sensor[i].hw_id=i;
+                        zones[i]=(struct thermal_zone_device){
+                            .type=names[type],.trips={{0,90000},{1,95000},
+                                {THERMAL_TRIP_CRITICAL,115000},{0,THERMAL_TEMP_INVALID}}};
+                    }
+                    int rc=tsens_register(&p);
+                    bool apply=adjust && type!=2;
+                    int errors[]={0,-ENODEV,0,-517,-EIO,apply ? -EIO : 0};
+                    assert(rc==errors[mode] && irq==(rc ? 0 : 2));
+                    if (rc) continue;
+                    assert(hwmon==16-(mode==2));
+                    for (int i=0;i<16;i++) {
+                        bool used=mode!=2 || i!=at;
+                        int delta=apply && used ? (type ? 10000 : 5000) : 0;
+                        assert(zones[i].updates==(apply && used));
+                        assert(zones[i].trips[0].temperature==90000+delta);
+                        assert(zones[i].trips[1].temperature==95000+delta);
+                        assert(zones[i].trips[2].temperature==115000);
+                        assert(zones[i].trips[3].temperature==THERMAL_TEMP_INVALID);
+                    }
+                }
+    return 0;
+}
+"""
+
+
 class TsensTests(unittest.TestCase):
     def exercise(self, *parts):
         with tempfile.TemporaryDirectory() as folder:
@@ -512,6 +613,10 @@ class TsensTests(unittest.TestCase):
             CODE, "tsens_version", "code_to_degc", "tsens_hw_to_mC", "tsens_mC_to_hw",
             "tsens_set_interrupt_v1", "tsens_set_interrupt_v2", "tsens_set_interrupt",
             "tsens_threshold_violated", "tsens_read_irq_state", "tsens_set_trips"), WINDOW_MAIN)
+
+    def test_registration(self):
+        self.exercise(ZONES, functions(CODE, "tsens_thermal_zone_trip_update",
+                                      "tsens_nvmem_trip_update", "tsens_register"), ZONES_MAIN)
 
     def test_controller_features(self):
         self.exercise(REGISTERS, PERSIST, functions(CODE, "tsens_check_persist_data_feature"),
