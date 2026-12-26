@@ -430,9 +430,8 @@ static ssize_t store_min_freq(struct kobject *kobj,
 	ret = kstrtouint(buf, 10, &freq);
 	if (ret < 0)
 		return ret;
-	freq = max(freq, grp->hw_min_freq);
-	freq = min(freq, mon->max_freq);
 	mutex_lock(&mon->sysfs_lock);
+	freq = clamp(freq, grp->hw_min_freq, mon->max_freq);
 	if ((mon->type & CPUCP_MON) && ops) {
 		msg.hw_type = grp->hw_type;
 		msg.mon_idx = mon->index;
@@ -464,9 +463,8 @@ static ssize_t store_max_freq(struct kobject *kobj,
 	ret = kstrtouint(buf, 10, &freq);
 	if (ret < 0)
 		return ret;
-	freq = max(freq, mon->min_freq);
-	freq = min(freq, grp->hw_max_freq);
 	mutex_lock(&mon->sysfs_lock);
+	freq = clamp(freq, mon->min_freq, grp->hw_max_freq);
 	if ((mon->type & CPUCP_MON) && ops) {
 		msg.hw_type = grp->hw_type;
 		msg.mon_idx = mon->index;
@@ -1042,6 +1040,7 @@ static void calculate_mon_sampling_freq(struct memlat_mon *mon)
 	if (hw >= NUM_DCVS_HW_TYPES)
 		return;
 
+	guard(mutex)(&mon->sysfs_lock);
 	for_each_cpu(cpu, &mon->cpus) {
 		stats = per_cpu(sampling_stats, cpu);
 		if (mon->is_compute || (stats->wb_pct[hw] >= mon->wb_pct_thres
@@ -1056,8 +1055,9 @@ static void calculate_mon_sampling_freq(struct memlat_mon *mon)
 			     stats->freq_mhz < mon->freq_scale_ceil_mhz) &&
 			    (stats->fe_stall_pct >= mon->fe_stall_floor ||
 			     stats->be_stall_pct >= mon->be_stall_floor)) {
-				max_cpufreq_scaled += (stats->freq_mhz * ipm_diff *
-					mon->freq_scale_pct) / (mon->ipm_ceil * 100);
+				u64 scale = (u64)stats->freq_mhz * ipm_diff * mon->freq_scale_pct;
+
+				max_cpufreq_scaled += div_u64(scale, mon->ipm_ceil * 100);
 				max_cpufreq_scaled = min(mon->freq_scale_ceil_mhz,
 							 max_cpufreq_scaled);
 			}
@@ -2103,6 +2103,8 @@ static int memlat_mon_probe(struct platform_device *pdev)
 	mon->min_freq = memlat_grp->hw_min_freq;
 	mon->max_freq = memlat_grp->hw_max_freq;
 	mon->cur_freq = mon->min_freq;
+	mon->index = memlat_grp->num_inited_mons;
+	mutex_init(&mon->sysfs_lock);
 
 	if (mon->is_compute)
 		ret = kobject_init_and_add(&mon->kobj, &compute_mon_ktype,
@@ -2116,8 +2118,7 @@ static int memlat_mon_probe(struct platform_device *pdev)
 		goto unlock_out;
 	}
 
-	mon->index = memlat_grp->num_inited_mons++;
-	mutex_init(&mon->sysfs_lock);
+	memlat_grp->num_inited_mons++;
 unlock_out_init:
 	if (memlat_grps_and_mons_inited()) {
 		memlat_data->inited = true;
