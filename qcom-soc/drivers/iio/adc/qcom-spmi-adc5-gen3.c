@@ -679,9 +679,9 @@ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
 		goto handler_end;
 	}
 
-	/* CHAN0 is the preconfigured channel for immediate conversion */
-	if ((status & ADC5_GEN3_STATUS1_EOC) && !conv_err &&
-			(eoc_status & ADC5_GEN3_EOC_CHAN_0))
+	/* Only channel 0 of the first SDAM is reserved for direct reads. */
+	if (!sdam_num && (status & ADC5_GEN3_STATUS1_EOC) &&
+	    (eoc_status & ADC5_GEN3_EOC_CHAN_0) && !(conv_err & BIT(0)))
 		complete(&adc->complete);
 
 	pr_debug("Interrupt status:%#x, EOC status:%#x, conv_err:%#x\n",
@@ -699,14 +699,13 @@ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
 		if (ret < 0)
 			goto handler_end;
 
-		if (sdam_num == 0 && (conv_err & BIT(0))) {
-			return IRQ_HANDLED;
-		} else if (conv_err) {
+		if (!sdam_num)
+			conv_err &= ~BIT(0);
+		if (conv_err) {
 			spin_lock(&adc->tm_lock);
 			adc->conv_err[sdam_num] |= conv_err;
 			spin_unlock(&adc->tm_lock);
 			schedule_work(&adc->tm_err_handler_work);
-			return IRQ_HANDLED;
 		}
 	}
 
@@ -746,7 +745,8 @@ static void tm_err_handler_work(struct work_struct *work)
 
 		/* Reconfigure ADC TM channels */
 		for (i = 0; i < adc->nchannels; i++) {
-			if (!adc->chan_props[i].adc_tm)
+			if (adc->chan_props[i].adc_tm != ADC_TM &&
+			    adc->chan_props[i].adc_tm != ADC_TM_NON_THERMAL)
 				continue;
 
 			if (sdam_num != adc->chan_props[i].sdam_index)
