@@ -184,11 +184,6 @@ struct qcom_adsp {
 
 	const struct firmware *firmware;
 
-	struct completion start_done;
-	struct completion stop_done;
-	struct timer_list boot_timer;
-	u32 count_get_irq;
-
 	phys_addr_t mem_phys;
 	phys_addr_t dtb_mem_phys;
 	phys_addr_t mem_reloc;
@@ -232,8 +227,6 @@ struct qcom_adsp {
 	void __iomem *tcsr_addr;
 	void __iomem *spare_reg_addr;
 	bool check_status;
-	bool ready_irq;
-	bool crash_irq;
 	bool rproc_ddr_set_icc_low_svs;
 	unsigned int rproc_ddr_lowsvs_icc_bw;
 };
@@ -1526,91 +1519,68 @@ static unsigned long adsp_panic(struct rproc *rproc)
 	return qcom_q6v5_panic(&adsp->q6v5);
 }
 
-/*
- * read_early_boot_register: Read Slave kernel bits
- *
- * Function to read the slave kernel bits and update the rproc state
- * based off the read bits.
- *
- * return:
- *	  -EINVAL if the slave kernel bits have not been set
- *        -ENODATA if the slave kernel is read but the device has
- *		not crashed or boot up
- *        0 if the value has been read and the state has been set
- *
- */
-void read_early_boot_register(struct timer_list *timer)
+static void adsp_check_early_boot(struct qcom_adsp *adsp)
 {
-	struct qcom_adsp *adsp = NULL;
-	int ret = ENODATA;
+	struct qcom_q6v5 *q6v5 = &adsp->q6v5;
+	int i;
 
-	adsp = container_of(timer, struct qcom_adsp, boot_timer);
-	if (!adsp)
-		return;
+	for (i = 0; i <= EARLY_BOOT_RETRY_COUNT; i++) {
+		bool crashed = false, ready = false;
+		int fatal_ret, ready_ret;
 
-	ret = irq_get_irqchip_state(adsp->q6v5.fatal_irq,
-				    IRQCHIP_STATE_LINE_LEVEL, &adsp->crash_irq);
-	if (adsp->crash_irq) {
-		dev_err(adsp->dev, "Sub system has crashed before driver probe\n");
-		adsp->rproc->state = RPROC_CRASHED;
+		fatal_ret = irq_get_irqchip_state(q6v5->fatal_irq, IRQCHIP_STATE_LINE_LEVEL,
+					      &crashed);
+		ready_ret = irq_get_irqchip_state(q6v5->ready_irq, IRQCHIP_STATE_LINE_LEVEL,
+					      &ready);
+		if (!fatal_ret && crashed) {
+			dev_err(adsp->dev, "Subsystem crashed before attach\n");
+			return;
+		}
+		if ((!ready_ret && ready) || (fatal_ret != -ENODEV && ready_ret != -ENODEV) ||
+		    i == EARLY_BOOT_RETRY_COUNT)
+			return;
+
+		if (wait_for_completion_timeout(&q6v5->subsys_booted,
+						msecs_to_jiffies(EARLY_BOOT_RETRY_INTERVAL_MS)))
+			return;
 	}
-
-	ret = irq_get_irqchip_state(adsp->q6v5.ready_irq,
-				    IRQCHIP_STATE_LINE_LEVEL, &adsp->ready_irq);
-	if (adsp->ready_irq) {
-		dev_info(adsp->dev, "Sub system has boot-up before driver probe\n");
-		adsp->rproc->state = RPROC_DETACHED;
-	}
-
-	if ((adsp->count_get_irq++ < EARLY_BOOT_RETRY_COUNT) && (ret == -ENODEV))
-		mod_timer(&adsp->boot_timer,
-			  jiffies + msecs_to_jiffies(EARLY_BOOT_RETRY_INTERVAL_MS));
-	else
-		complete(&adsp->q6v5.subsys_booted);
-
 }
 
 static int adsp_attach(struct rproc *rproc)
 {
 	struct qcom_adsp *adsp = rproc->priv;
-	int ret = 0;
+	int ret;
 
-	if (adsp->q6v5.early_boot) {
-		timer_setup(&adsp->boot_timer, read_early_boot_register, 0);
-		init_completion(&adsp->q6v5.subsys_booted);
+	if (!adsp->q6v5.early_boot)
+		return 0;
 
-		read_early_boot_register(&(adsp->boot_timer));
+	adsp_check_early_boot(adsp);
+	ret = ping_subsystem(&adsp->q6v5);
+	if (ret == -ETIMEDOUT) {
+		rproc->state = RPROC_CRASHED;
+		panic("Panicking, timed out on ping/pong for %s\n", rproc->name);
+	}
+	if (ret)
+		return ret;
 
-		wait_for_completion(&adsp->q6v5.subsys_booted);
-		timer_delete(&adsp->boot_timer);
-
-		ret = ping_subsystem(&adsp->q6v5);
-		if (ret) {
-			dev_err(adsp->dev, "Timed out on ping/pong, assuming device crashed\n");
-			rproc->state = RPROC_CRASHED;
-			panic("Panicking, timed out on ping/pong for %s\n", rproc->name);
-		}
-		smp_store_release(&adsp->q6v5.running, true);
-
-		if (!adsp->firmware) {
-			ret = request_firmware(&adsp->firmware, rproc->firmware, adsp->dev);
-			if (ret) {
-				dev_err(adsp->dev, "request_firmware failed during attach: %d\n",
-					ret);
-				if (ret == -ENOENT)
-					ret = 0;
-
-				return ret;
-			}
-			adsp_add_coredump_segments(adsp, adsp->firmware);
-			release_firmware(adsp->firmware);
-			adsp->firmware = NULL;
-		} else {
-			adsp_add_coredump_segments(adsp, adsp->firmware);
-		}
+	smp_store_release(&adsp->q6v5.running, true);
+	if (adsp->firmware) {
+		adsp_add_coredump_segments(adsp, adsp->firmware);
+		return 0;
 	}
 
-	return ret;
+	ret = request_firmware(&adsp->firmware, rproc->firmware, adsp->dev);
+	if (ret) {
+		if (ret == -ENOENT)
+			return 0;
+		WRITE_ONCE(adsp->q6v5.running, false);
+		return ret;
+	}
+
+	adsp_add_coredump_segments(adsp, adsp->firmware);
+	release_firmware(adsp->firmware);
+	adsp->firmware = NULL;
+	return 0;
 }
 
 static const struct rproc_ops adsp_ops = {
