@@ -240,7 +240,8 @@ static int init_8909(struct tsens_priv *priv)
 	return init_common(priv);
 }
 
-static int init_8939(struct tsens_priv *priv) {
+static int init_8939(struct tsens_priv *priv)
+{
 	priv->sensor[0].slope = 2911;
 	priv->sensor[1].slope = 2789;
 	priv->sensor[2].slope = 2906;

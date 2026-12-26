@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Run the TSENS C callbacks against a scripted register bank."""
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 from test_lpm import functions
 
@@ -272,6 +272,7 @@ static int tsens_register(struct tsens_priv *p) {
     p->wake[0].irq=1; p->wake[1].irq=2;
     return fail==4 ? -EIO : 0;
 }
+static void tsens_log_init(struct platform_device *p) { assert(enabled); }
 static void tsens_debug_init(struct platform_device *p) { assert(enabled); ready=1; }
 """
 
@@ -598,6 +599,96 @@ int main(void) {
 """
 
 
+DEBUG = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#define __init
+#define __exit
+#define IS_ERR_OR_NULL(d) (!(d))
+#define IPC_LOGPAGES 10
+#define platform_get_drvdata(p) (&(p)->priv)
+#define dev_name(d) ((d)->name)
+#define debugfs_create_file(n,m,p,d,f) (++(p)->files)
+#define dev_warn(...)
+struct dentry { int files; bool active; };
+struct device { const char *name; void (*fn)(void *); void *arg; };
+struct tsens_priv {
+    struct device *dev;
+    void *ipc_log, *ipc_log1;
+    struct dentry *debug;
+    bool persist_max_min;
+};
+struct platform_device { struct device dev; struct tsens_priv priv; };
+static struct dentry dirs[5], *tsens_debug_root;
+static bool logs[4][2], registered;
+static int fail, tsens_driver;
+static int platform_driver_register(int *p) { return fail==1 ? -1 : (registered=true,0); }
+static void platform_driver_unregister(int *p) { assert(registered); registered=false; }
+static struct dentry *debugfs_create_dir(const char *name,struct dentry *parent) {
+    if (fail==2 && !parent) return NULL;
+    if (fail==3 && parent) return NULL;
+    if (parent) assert(parent==dirs && parent->active);
+    int i=parent ? name[0]-'0'+1 : 0;
+    assert(i>=0 && i<=4 && !dirs[i].active);
+    dirs[i]=(struct dentry){.active=true}; return dirs+i;
+}
+static void debugfs_remove_recursive(struct dentry *d) {
+    if (!d) return;
+    assert(d->active && (d!=dirs || !registered));
+    d->active=false;
+}
+static void *ipc_log_context_create(int pages, const char *name,int flags) {
+    int idx=name[0]-'0', n=name[2]-'0';
+    assert(idx>=0 && idx<4 && n>=0 && n<=1 && !logs[idx][n] && pages==10);
+    if (fail==4+n || fail==6) return NULL;
+    logs[idx][n]=true;
+    return &logs[idx][n];
+}
+static void ipc_log_context_destroy(void *p) { assert(*(bool*)p); *(bool*)p=false; }
+static int devm_add_action_or_reset(struct device *dev,void (*fn)(void *),void *arg) {
+    assert(!dev->fn);
+    if (fail==7) { fn(arg); return -1; }
+    dev->fn=fn; dev->arg=arg; return 0;
+}
+static void tsens_disable(struct tsens_priv *p) {}
+"""
+DEBUG_MAIN = r"""
+int main(void) {
+    for (int rep=0;rep<64;rep++) {
+        for (fail=0;fail<8;fail++) {
+            struct platform_device p[4]={};
+            char names[4][2]={"0","1","2","3"};
+            int ret=tsens_driver_init();
+            assert(!ret==(fail!=1));
+            if (ret) { assert(!dirs[0].active); continue; }
+            for (int i=0;i<4;i++) {
+                p[i].dev.name=names[i];
+                p[i].priv.dev=&p[i].dev;
+                p[i].priv.persist_max_min=i%2;
+                tsens_log_init(&p[i]);
+                tsens_debug_init(&p[i]);
+                if (fail!=2 && fail!=3) assert(dirs[i+1].files==2+i%2);
+                assert(logs[i][0]==(fail!=4 && fail<6));
+                assert(logs[i][1]==(fail!=5 && fail<6));
+            }
+            for (int i=0;i<4;i++) {
+                tsens_remove(&p[i]);
+                if (p[i].dev.fn) p[i].dev.fn(p[i].dev.arg);
+                assert(!logs[i][0] && !logs[i][1] && !dirs[i+1].active);
+                for (int j=i+1;j<4;j++)
+                    assert(dirs[j+1].active==(fail!=2 && fail!=3));
+            }
+            tsens_driver_exit();
+            assert(!registered && !dirs[0].active);
+        }
+    }
+    return 0;
+}
+"""
+
+
 class TsensTests(unittest.TestCase):
     def exercise(self, *parts):
         with tempfile.TemporaryDirectory() as folder:
@@ -627,6 +718,11 @@ class TsensTests(unittest.TestCase):
             CODE, "tsens_version", "tsens_set_interrupt_v1", "tsens_set_interrupt_v2",
             "tsens_set_interrupt", "tsens_threshold_violated", "tsens_check_watchdog",
             "tsens_critical_irq_thread", "tsens_irq_thread", "tsens_combined_irq_thread"), IRQ_MAIN)
+
+    def test_debug_lifetime(self):
+        self.exercise(DEBUG, functions(CODE, "tsens_log_destroy", "tsens_log_init",
+                                       "tsens_debug_init", "tsens_remove",
+                                       "tsens_driver_init", "tsens_driver_exit"), DEBUG_MAIN)
 
     def test_pm(self):
         self.exercise(PROBE, functions(CODE, "tsens_set_irq_wake", "tsens_suspend",

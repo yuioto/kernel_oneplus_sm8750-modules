@@ -632,7 +632,6 @@ struct tsens_wake_irq {
  * @feat: features of the IP
  * @fields: bitfield locations
  * @ops: pointer to list of callbacks supported by this device
- * @debug_root: pointer to debugfs dentry for all tsens
  * @debug: pointer to debugfs dentry for tsens controller
  * @wake: combined or uplow interrupt, and optional critical interrupt
  * @ipc_log: pointer for first ipc log context id
@@ -660,7 +659,6 @@ struct tsens_priv {
 	const struct tsens_ops		*ops;
 
 	struct tsens_wake_irq		wake[2];
-	struct dentry			*debug_root;
 	struct dentry			*debug;
 	void				*ipc_log;
 	void				*ipc_log1;

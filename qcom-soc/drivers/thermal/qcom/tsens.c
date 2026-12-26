@@ -799,6 +799,8 @@ int get_temp_common(const struct tsens_sensor *s, int *temp)
 	return -ETIMEDOUT;
 }
 
+static struct dentry *tsens_debug_root;
+
 #ifdef CONFIG_DEBUG_FS
 static int dbg_sensors_show(struct seq_file *s, void *data)
 {
@@ -858,35 +860,51 @@ DEFINE_SHOW_ATTRIBUTE(dbg_persist_max_min);
 static void tsens_debug_init(struct platform_device *pdev)
 {
 	struct tsens_priv *priv = platform_get_drvdata(pdev);
-	char tsens_name[32];
 
-	priv->debug_root = debugfs_lookup("tsens", NULL);
-	if (!priv->debug_root)
-		priv->debug_root = debugfs_create_dir("tsens", NULL);
+	if (IS_ERR_OR_NULL(tsens_debug_root))
+		return;
 
-	/* A directory for each instance of the TSENS IP */
-	priv->debug = debugfs_create_dir(dev_name(&pdev->dev), priv->debug_root);
+	priv->debug = debugfs_create_dir(dev_name(&pdev->dev), tsens_debug_root);
+	if (IS_ERR_OR_NULL(priv->debug))
+		return;
+
 	debugfs_create_file("version", 0444, priv->debug, pdev, &dbg_version_fops);
 	debugfs_create_file("sensors", 0444, priv->debug, pdev, &dbg_sensors_fops);
 	if (priv->persist_max_min)
 		debugfs_create_file("persist_max_min", 0444, priv->debug, pdev,
 					&dbg_persist_max_min_fops);
+}
 
-	/* Enable TSENS IPC logging context */
-	snprintf(tsens_name, sizeof(tsens_name), "%s_0", dev_name(&pdev->dev));
-	priv->ipc_log = ipc_log_context_create(IPC_LOGPAGES, tsens_name, 0);
-	if (!priv->ipc_log)
-		dev_err(&pdev->dev, "%s: unable to create IPC Logging for %s\n",
-				__func__, tsens_name);
+static void tsens_log_destroy(void *arg)
+{
+	struct tsens_priv *priv = arg;
 
-	snprintf(tsens_name, sizeof(tsens_name), "%s_1", dev_name(&pdev->dev));
-	priv->ipc_log1 = ipc_log_context_create(IPC_LOGPAGES, tsens_name, 0);
-	if (!priv->ipc_log1)
-		dev_err(&pdev->dev, "%s: unable to create IPC Logging for %s\n",
-				__func__, tsens_name);
+	if (priv->ipc_log1)
+		ipc_log_context_destroy(priv->ipc_log1);
+	if (priv->ipc_log)
+		ipc_log_context_destroy(priv->ipc_log);
+	priv->ipc_log1 = NULL;
+	priv->ipc_log = NULL;
+}
 
+static void tsens_log_init(struct platform_device *pdev)
+{
+	struct tsens_priv *priv = platform_get_drvdata(pdev);
+	char name[32];
+	int len;
+
+	len = snprintf(name, sizeof(name), "%s_0", dev_name(&pdev->dev));
+	if (len < 2 || len >= sizeof(name))
+		return;
+	priv->ipc_log = ipc_log_context_create(IPC_LOGPAGES, name, 0);
+	name[len - 1] = '1';
+	priv->ipc_log1 = ipc_log_context_create(IPC_LOGPAGES, name, 0);
+	if ((priv->ipc_log || priv->ipc_log1) &&
+	    devm_add_action_or_reset(priv->dev, tsens_log_destroy, priv))
+		dev_warn(priv->dev, "cannot retain thermal logs\n");
 }
 #else
+static inline void tsens_log_init(struct platform_device *pdev) {}
 static inline void tsens_debug_init(struct platform_device *pdev) {}
 #endif
 
@@ -1517,6 +1535,8 @@ static int tsens_probe_common(struct platform_device *pdev)
 		}
 	}
 
+	/* Keep logging alive until managed IRQs and sensors have gone away. */
+	tsens_log_init(pdev);
 	ret = tsens_register(priv);
 	if (ret)
 		goto err_disable;
@@ -1574,7 +1594,7 @@ static void tsens_remove(struct platform_device *pdev)
 {
 	struct tsens_priv *priv = platform_get_drvdata(pdev);
 
-	debugfs_remove_recursive(priv->debug_root);
+	debugfs_remove_recursive(priv->debug);
 	tsens_disable(priv);
 }
 
@@ -1587,7 +1607,26 @@ static struct platform_driver tsens_driver = {
 		.of_match_table = tsens_table,
 	},
 };
-module_platform_driver(tsens_driver);
+
+static int __init tsens_driver_init(void)
+{
+	int ret;
+
+	tsens_debug_root = debugfs_create_dir("tsens", NULL);
+	ret = platform_driver_register(&tsens_driver);
+	if (ret)
+		debugfs_remove_recursive(tsens_debug_root);
+
+	return ret;
+}
+module_init(tsens_driver_init);
+
+static void __exit tsens_driver_exit(void)
+{
+	platform_driver_unregister(&tsens_driver);
+	debugfs_remove_recursive(tsens_debug_root);
+}
+module_exit(tsens_driver_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("QCOM Temperature Sensor driver");
