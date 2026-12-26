@@ -12,6 +12,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/rwsem.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -105,7 +106,6 @@ struct subsystem_data {
 	const char *name;
 	u32 smem_item;
 	u32 pid;
-	bool not_present;
 };
 
 static struct subsystem_data subsystems[] = {
@@ -155,17 +155,24 @@ struct stats_drvdata {
 	dev_t		dev_no;
 	struct class	*stats_class;
 	struct device	*stats_device;
-	struct cdev	stats_cdev;
+	struct cdev	*stats_cdev;
 	struct mutex lock;
 	struct qmp *qmp;
+	struct sleep_snapshot *before;
+	struct sleep_snapshot *after;
+	bool present[ARRAY_SIZE(subsystems)];
+	bool suspended;
+	bool valid;
 };
 
 static struct stats_drvdata *drv;
+static DECLARE_RWSEM(stats_rwsem);
 
 #ifdef CONFIG_OPLUS_RPMH_QCOM
 void *get_drvdata(void)
 {
-	return (void *)drv;
+	guard(rwsem_read)(&stats_rwsem);
+	return drv;
 }
 
 EXPORT_SYMBOL_GPL(get_drvdata);
@@ -196,12 +203,12 @@ struct island_stats {
 };
 
 static bool subsystem_stats_debug_on;
-/* Subsystem stats before and after suspend */
-static struct sleep_stats *b_subsystem_stats;
-static struct sleep_stats *a_subsystem_stats;
-/* System sleep stats before and after suspend */
-static struct sleep_stats *b_system_stats;
-static struct sleep_stats *a_system_stats;
+
+struct sleep_snapshot {
+	struct sleep_stats subsystem[ARRAY_SIZE(subsystems)];
+	struct sleep_stats system[];
+};
+
 static DEFINE_MUTEX(sleep_stats_mutex);
 
 static inline void get_sleep_stat_name(u32 type, char *stat_type)
@@ -222,9 +229,14 @@ bool has_system_slept(bool *debug_aoss)
 	char stat_type[sizeof(u32) + 1] = {0};
 	bool aosd_entered = false, cxsd_entered = false;
 
+	guard(rwsem_read)(&stats_rwsem);
+	guard(mutex)(&sleep_stats_mutex);
+	if (!drv || !drv->valid)
+		return false;
+
 	for (i = 0; i < drv->config->num_records; i++) {
-		get_sleep_stat_name(b_system_stats[i].stat_type, stat_type);
-		if (b_system_stats[i].count == a_system_stats[i].count) {
+		get_sleep_stat_name(drv->before->system[i].stat_type, stat_type);
+		if (drv->before->system[i].count == drv->after->system[i].count) {
 			pr_warn("System %s has not entered sleep\n", stat_type);
 			sleep_flag = false;
 			continue;
@@ -238,7 +250,7 @@ bool has_system_slept(bool *debug_aoss)
 
 	}
 
-	if (cxsd_entered && !aosd_entered)
+	if (debug_aoss && cxsd_entered && !aosd_entered)
 		*debug_aoss = true;
 
 	return sleep_flag;
@@ -250,13 +262,18 @@ bool has_subsystem_slept(void)
 	int i;
 	bool sleep_flag = true;
 
-	for (i = 0; i < ARRAY_SIZE(subsystems); i++) {
-		if (subsystems[i].not_present)
-			continue;
+	guard(rwsem_read)(&stats_rwsem);
+	guard(mutex)(&sleep_stats_mutex);
+	if (!drv || !drv->valid)
+		return false;
 
-		if ((b_subsystem_stats[i].count == a_subsystem_stats[i].count) &&
-			(a_subsystem_stats[i].last_exited_at >
-				a_subsystem_stats[i].last_entered_at)) {
+	for (i = 0; i < ARRAY_SIZE(subsystems); i++) {
+		const struct sleep_stats *after = &drv->after->subsystem[i];
+
+		if (!drv->present[i])
+			continue;
+		if (drv->before->subsystem[i].count == after->count &&
+		    after->last_exited_at > after->last_entered_at) {
 			pr_warn("Subsystem %s has not entered sleep\n", subsystems[i].name);
 			sleep_flag = false;
 		}
@@ -268,7 +285,7 @@ EXPORT_SYMBOL_GPL(has_subsystem_slept);
 
 void subsystem_sleep_debug_enable(bool enable)
 {
-	subsystem_stats_debug_on = enable;
+	WRITE_ONCE(subsystem_stats_debug_on, enable);
 }
 EXPORT_SYMBOL_GPL(subsystem_sleep_debug_enable);
 
@@ -279,25 +296,31 @@ static inline int qcom_stats_copy_to_user(unsigned long arg, struct sleep_stats 
 	return copy_to_user((void __user *)arg, stats, size) ? -EFAULT : 0;
 }
 
-static inline void qcom_stats_update_accumulated_duration(struct sleep_stats *stats)
+static void qcom_stats_update_accumulated_duration(struct sleep_stats *stats)
 {
-	/*
-	 * If a subsystem is in sleep when reading the sleep stats from SMEM
-	 * adjust the accumulated sleep duration to show actual sleep time.
-	 * This ensures that the displayed stats are real when used for
-	 * the purpose of computing battery utilization.
-	 */
-	if (stats->last_entered_at > stats->last_exited_at)
-		stats->accumulated += (__arch_counter_get_cntvct() - stats->last_entered_at);
+	u64 now;
+
+	if (stats->last_entered_at <= stats->last_exited_at)
+		return;
+
+	now = __arch_counter_get_cntvct();
+	if (now > stats->last_entered_at)
+		stats->accumulated += now - stats->last_entered_at;
 }
 
-static inline void qcom_stats_copy(struct sleep_stats *src, struct sleep_stats *dst)
+static int qcom_stats_read_subsystem(const struct subsystem_data *subsystem,
+				     struct sleep_stats *stat)
 {
-	dst->stat_type = src->stat_type;
-	dst->count = src->count;
-	dst->last_entered_at = src->last_entered_at;
-	dst->last_exited_at = src->last_exited_at;
-	dst->accumulated = src->accumulated;
+	struct sleep_stats *src;
+	size_t size;
+
+	src = qcom_smem_get(subsystem->pid, subsystem->smem_item, &size);
+	if (IS_ERR(src))
+		return PTR_ERR(src);
+	if (!src || size < sizeof(*stat))
+		return -ENODATA;
+	memcpy_fromio(stat, src, sizeof(*stat));
+	return 0;
 }
 
 static u64 qcom_stats_fill_ddr_stats(void __iomem *reg, struct sleep_stats *data, u32 *entry_count)
@@ -336,14 +359,11 @@ static u64 qcom_stats_fill_ddr_stats(void __iomem *reg, struct sleep_stats *data
 
 static int qcom_stats_device_open(struct inode *inode, struct file *file)
 {
-	struct stats_drvdata *drv = NULL;
+	guard(rwsem_read)(&stats_rwsem);
+	if (!drv || inode->i_cdev != drv->stats_cdev)
+		return -ENODEV;
 
-	if (!inode || !inode->i_cdev || !file)
-		return -EINVAL;
-
-	drv = container_of(inode->i_cdev, struct stats_drvdata, stats_cdev);
-	file->private_data = drv;
-
+	file->private_data = inode->i_cdev;
 	return 0;
 }
 
@@ -354,6 +374,7 @@ static int qcom_stats_send_freqsync(void)
 
 int qcom_stats_ddr_freqsync_msg(void)
 {
+	guard(rwsem_read)(&stats_rwsem);
 	if (!drv || !drv->qmp || !drv->config->read_ddr_votes)
 		return -ENODEV;
 
@@ -396,27 +417,16 @@ static int qcom_stats_ddr_freq_sync(int *modes, struct sleep_stats *stat)
 	return 0;
 }
 
-static long qcom_stats_device_ioctl(struct file *file, unsigned int cmd,
-			     unsigned long arg)
+static int qcom_stats_device_query(struct file *file, unsigned int cmd, struct sleep_stats *stat)
 {
-	struct stats_drvdata *drv = file->private_data;
 	const struct subsystem_data *subsystem = NULL;
-	struct sleep_stats *stat;
-	struct sleep_stats *temp;
 	void __iomem *reg = NULL;
-	unsigned long size = sizeof(struct sleep_stats);
 	u32 stats_id;
-	int ret;
+	int modes, ret;
 
-	mutex_lock(&sleep_stats_mutex);
-	if (cmd != DDR_STATS_IOCTL)
-		stat = kzalloc(sizeof(struct sleep_stats), GFP_KERNEL);
-	else
-		stat = kcalloc(DDR_STATS_MAX_NUM_MODES, sizeof(struct sleep_stats), GFP_KERNEL);
-	if (!stat) {
-		mutex_unlock(&sleep_stats_mutex);
-		return -ENOMEM;
-	}
+	guard(rwsem_read)(&stats_rwsem);
+	if (!drv || file->private_data != drv->stats_cdev)
+		return -ENODEV;
 
 	switch (cmd) {
 	case MODEM_IOCTL:
@@ -471,47 +481,42 @@ static long qcom_stats_device_ioctl(struct file *file, unsigned int cmd,
 			reg = drv->d[stats_id].base;
 		break;
 	case DDR_STATS_IOCTL:
-		break;
+		ret = qcom_stats_ddr_freq_sync(&modes, stat);
+		if (ret)
+			return ret;
+		return modes * sizeof(*stat);
 	default:
-		pr_err("Incorrect command error\n");
-		ret = -EINVAL;
-		goto exit;
+		return -EINVAL;
 	}
 
 	if (subsystem) {
-		/* Items are allocated lazily, so lookup pointer each time */
-		temp = qcom_smem_get(subsystem->pid, subsystem->smem_item, NULL);
-		if (IS_ERR(temp)) {
-			ret = -EIO;
-			goto exit;
-		}
-
-		qcom_stats_copy(temp, stat);
-
-		qcom_stats_update_accumulated_duration(stat);
-
-		ret = qcom_stats_copy_to_user(arg, stat, size);
+		ret = qcom_stats_read_subsystem(subsystem, stat);
+		if (ret)
+			return ret;
 	} else if (reg) {
 		memcpy_fromio(stat, reg, sizeof(*stat));
-
-		qcom_stats_update_accumulated_duration(stat);
-
-		ret = qcom_stats_copy_to_user(arg, stat, size);
-	} else if (cmd == DDR_STATS_IOCTL) {
-		int modes;
-
-		ret = qcom_stats_ddr_freq_sync(&modes, stat);
-		if (ret)
-			goto exit;
-
-		ret = qcom_stats_copy_to_user(arg, stat, modes * size);
 	} else {
-		ret = -EOPNOTSUPP;
+		return -EOPNOTSUPP;
 	}
 
-exit:
+	qcom_stats_update_accumulated_duration(stat);
+	return sizeof(*stat);
+}
+
+static long qcom_stats_device_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct sleep_stats *stat;
+	int ret;
+
+	stat = kcalloc(cmd == DDR_STATS_IOCTL ? DDR_STATS_MAX_NUM_MODES : 1,
+		       sizeof(*stat), GFP_KERNEL);
+	if (!stat)
+		return -ENOMEM;
+
+	ret = qcom_stats_device_query(file, cmd, stat);
+	if (ret > 0)
+		ret = qcom_stats_copy_to_user(arg, stat, ret);
 	kfree(stat);
-	mutex_unlock(&sleep_stats_mutex);
 	return ret;
 }
 
@@ -528,6 +533,7 @@ int ddr_stats_get_freq_count(void)
 	void __iomem *reg;
 	int i;
 
+	guard(rwsem_read)(&stats_rwsem);
 	if (!drv || !drv->qmp || !drv->config->read_ddr_votes)
 		return -ENODEV;
 
@@ -560,6 +566,7 @@ int ddr_stats_get_residency(int freq_count, struct ddr_freq_residency *data)
 	u32 name, entry_count;
 	int i, j;
 
+	guard(rwsem_read)(&stats_rwsem);
 	if (freq_count < 0 || !data)
 		return -EINVAL;
 
@@ -588,6 +595,7 @@ EXPORT_SYMBOL_GPL(ddr_stats_get_residency);
 
 int ddr_stats_get_ss_count(void)
 {
+	guard(rwsem_read)(&stats_rwsem);
 	if (!drv)
 		return -ENODEV;
 
@@ -623,6 +631,7 @@ int ddr_stats_get_ss_vote_info(int ss_count,
 	void __iomem *reg;
 	int ret, i;
 
+	guard(rwsem_read)(&stats_rwsem);
 	if (!vote_info || !(ss_count == MAX_DRV) || !drv)
 		return -ENODEV;
 
@@ -690,6 +699,7 @@ int cx_stats_get_ss_vote_info(int ss_count,
 	int ret;
 	const int count = MAX_DRV + MAX_INT_DRV;
 
+	guard(rwsem_read)(&stats_rwsem);
 	if (!vote_info || !drv)
 		return -ENODEV;
 	if (ss_count != count && !(ss_count == count + 1 && drv->config->read_cx_final_vote))
@@ -729,6 +739,7 @@ int ddr_stats_get_change_his(struct ddr_stats_change_his_info *ddr_his_info)
 	int ret;
 	void __iomem *reg;
 
+	guard(rwsem_read)(&stats_rwsem);
 	if (!ddr_his_info)
 		return -EINVAL;
 	if (!drv || !drv->qmp || !drv->config->read_ddr_his)
@@ -760,6 +771,7 @@ int llc_stats_get_active_scids(struct llc_island_stats_active_scids *llc_active_
 	struct llc_island_stats_active_scids *local_scids;
 	size_t size;
 
+	guard(rwsem_read)(&stats_rwsem);
 	if (!llc_active_scids)
 		return -EINVAL;
 	if (!drv || !drv->config->llc_island_stats_avail)
@@ -777,33 +789,22 @@ int llc_stats_get_active_scids(struct llc_island_stats_active_scids *llc_active_
 }
 EXPORT_SYMBOL_GPL(llc_stats_get_active_scids);
 
-static void qcom_print_stats(struct seq_file *s, const struct sleep_stats *stat)
+static void qcom_print_stats(struct seq_file *s, struct sleep_stats *stat)
 {
-	u64 accumulated = stat->accumulated;
-	/*
-	 * If a subsystem is in sleep when reading the sleep stats adjust
-	 * the accumulated sleep duration to show actual sleep time.
-	 */
-	if (stat->last_entered_at > stat->last_exited_at)
-		accumulated += arch_timer_read_counter() - stat->last_entered_at;
-
+	qcom_stats_update_accumulated_duration(stat);
 	seq_printf(s, "Count: %u\n", stat->count);
 	seq_printf(s, "Last Entered At: %llu\n", stat->last_entered_at);
 	seq_printf(s, "Last Exited At: %llu\n", stat->last_exited_at);
-	seq_printf(s, "Accumulated Duration: %llu\n", accumulated);
+	seq_printf(s, "Accumulated Duration: %llu\n", stat->accumulated);
 }
 
 static int qcom_subsystem_sleep_stats_show(struct seq_file *s, void *unused)
 {
 	struct subsystem_data *subsystem = s->private;
-	struct sleep_stats *stat;
+	struct sleep_stats stat;
 
-	/* Items are allocated lazily, so lookup pointer each time */
-	stat = qcom_smem_get(subsystem->pid, subsystem->smem_item, NULL);
-	if (IS_ERR(stat))
-		return 0;
-
-	qcom_print_stats(s, stat);
+	if (!qcom_stats_read_subsystem(subsystem, &stat))
+		qcom_print_stats(s, &stat);
 
 	return 0;
 }
@@ -926,29 +927,37 @@ static int qcom_create_stats_device(struct stats_drvdata *drv)
 	if (ret)
 		return ret;
 
-	cdev_init(&drv->stats_cdev, &qcom_stats_device_fops);
-	ret = cdev_add(&drv->stats_cdev, drv->dev_no, 1);
-	if (ret) {
-		unregister_chrdev_region(drv->dev_no, 1);
-		return ret;
+	drv->stats_class = class_create(STATS_DEVICE_NAME);
+	if (IS_ERR(drv->stats_class)) {
+		ret = PTR_ERR(drv->stats_class);
+		goto unregister;
 	}
 
-	drv->stats_class = class_create(STATS_DEVICE_NAME);
-	if (IS_ERR_OR_NULL(drv->stats_class)) {
-		cdev_del(&drv->stats_cdev);
-		unregister_chrdev_region(drv->dev_no, 1);
-		return PTR_ERR(drv->stats_class);
+	/* Open files can outlive the platform device and its devres. */
+	drv->stats_cdev = cdev_alloc();
+	if (!drv->stats_cdev) {
+		ret = -ENOMEM;
+		goto destroy_class;
+	}
+	drv->stats_cdev->ops = &qcom_stats_device_fops;
+	drv->stats_cdev->owner = THIS_MODULE;
+	ret = cdev_add(drv->stats_cdev, drv->dev_no, STATS_MAX_MINOR);
+	if (ret) {
+		kobject_put(&drv->stats_cdev->kobj);
+		goto destroy_class;
 	}
 
 	drv->stats_device = device_create(drv->stats_class, NULL, drv->dev_no, NULL,
 					  STATS_DEVICE_NAME);
-	if (IS_ERR_OR_NULL(drv->stats_device)) {
-		class_destroy(drv->stats_class);
-		cdev_del(&drv->stats_cdev);
-		unregister_chrdev_region(drv->dev_no, 1);
-		return PTR_ERR(drv->stats_device);
-	}
+	if (!IS_ERR(drv->stats_device))
+		return 0;
 
+	ret = PTR_ERR(drv->stats_device);
+	cdev_del(drv->stats_cdev);
+destroy_class:
+	class_destroy(drv->stats_class);
+unregister:
+	unregister_chrdev_region(drv->dev_no, STATS_MAX_MINOR);
 	return ret;
 }
 
@@ -1036,7 +1045,8 @@ static void qcom_create_subsystem_stat_files(struct dentry *root,
 		return;
 
 	for (i = 0; i < n_subsystems; i++) {
-		of_property_read_string_index(node, "ss-name", i, &name);
+		if (of_property_read_string_index(node, "ss-name", i, &name))
+			continue;
 
 		for (j = 0; j < ARRAY_SIZE(subsystems); j++) {
 			if (!strcmp(subsystems[j].name, name)) {
@@ -1051,175 +1061,130 @@ static void qcom_create_subsystem_stat_files(struct dentry *root,
 
 static int qcom_stats_probe(struct platform_device *pdev)
 {
-	void __iomem *reg;
-	struct dentry *root;
-	const struct stats_config *config;
+	const struct stats_config *config = device_get_match_data(&pdev->dev);
+	struct stats_drvdata *priv;
 	struct stats_data *d;
-	int i;
-	int ret;
+	struct dentry *root;
+	void __iomem *reg;
+	size_t size;
+	int i, ret;
 
-	config = device_get_match_data(&pdev->dev);
 	if (!config)
 		return -ENODEV;
 
 	reg = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
 	if (IS_ERR(reg))
-		return -ENOMEM;
+		return PTR_ERR(reg);
 
-	d = devm_kcalloc(&pdev->dev, config->num_records,
-			 sizeof(*d), GFP_KERNEL);
+	d = devm_kcalloc(&pdev->dev, config->num_records, sizeof(*d), GFP_KERNEL);
 	if (!d)
 		return -ENOMEM;
 
-	drv = devm_kzalloc(&pdev->dev, sizeof(*drv), GFP_KERNEL);
-	if (!drv)
+	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+
+	size = struct_size(priv->before, system, config->num_records);
+	priv->before = devm_kzalloc(&pdev->dev, size, GFP_KERNEL);
+	priv->after = devm_kzalloc(&pdev->dev, size, GFP_KERNEL);
+	if (!priv->before || !priv->after)
 		return -ENOMEM;
 
 	for (i = 0; i < config->num_records; i++)
 		d[i].appended_stats_avail = config->appended_stats_avail;
 
-	root = debugfs_create_dir("qcom_stats", NULL);
+	priv->d = d;
+	priv->config = config;
+	priv->base = reg;
+	mutex_init(&priv->lock);
 
+	guard(rwsem_write)(&stats_rwsem);
+	if (drv)
+		return -EBUSY;
+
+	if (config->read_ddr_votes && config->ddr_stats_offset) {
+		priv->qmp = qmp_get(&pdev->dev);
+		if (IS_ERR(priv->qmp))
+			return PTR_ERR(priv->qmp);
+	}
+
+	drv = priv;
+	root = debugfs_create_dir("qcom_stats", NULL);
+	priv->root = root;
 	qcom_create_subsystem_stat_files(root, config, pdev->dev.of_node);
 	qcom_create_soc_sleep_stat_files(root, reg, d, config);
 	qcom_create_ddr_stat_files(root, reg, d, config);
 	qcom_create_island_stat_files(root, reg, d, config);
 
-	drv->d = d;
-	drv->config = config;
-	drv->base = reg;
-	drv->root = root;
-	mutex_init(&drv->lock);
-
-	ret = qcom_create_stats_device(drv);
-	if (ret)
-		goto fail_create_stats_device;
-
-	if (config->read_ddr_votes && config->ddr_stats_offset) {
-		drv->qmp = qmp_get(&pdev->dev);
-		if (IS_ERR(drv->qmp)) {
-			ret = PTR_ERR(drv->qmp);
-			goto fail;
-		}
+	ret = qcom_create_stats_device(priv);
+	if (ret) {
+		debugfs_remove_recursive(root);
+		drv = NULL;
+		qmp_put(priv->qmp);
+		return ret;
 	}
 
-	subsystem_stats_debug_on = false;
-	b_subsystem_stats = devm_kcalloc(&pdev->dev, ARRAY_SIZE(subsystems),
-					sizeof(struct sleep_stats), GFP_KERNEL);
-	if (!b_subsystem_stats) {
-		ret = -ENOMEM;
-		goto fail;
-	}
-
-	a_subsystem_stats = devm_kcalloc(&pdev->dev, ARRAY_SIZE(subsystems),
-					sizeof(struct sleep_stats), GFP_KERNEL);
-	if (!a_subsystem_stats) {
-		ret = -ENOMEM;
-		goto fail;
-	}
-
-	b_system_stats = devm_kcalloc(&pdev->dev, drv->config->num_records,
-					sizeof(struct sleep_stats), GFP_KERNEL);
-	if (!b_system_stats) {
-		ret = -ENOMEM;
-		goto fail;
-	}
-
-	a_system_stats = devm_kcalloc(&pdev->dev, drv->config->num_records,
-					sizeof(struct sleep_stats), GFP_KERNEL);
-	if (!a_system_stats) {
-		ret = -ENOMEM;
-		goto fail;
-	}
-
-	platform_set_drvdata(pdev, drv);
-
+	platform_set_drvdata(pdev, priv);
 	return 0;
-
-fail:
-	device_destroy(drv->stats_class, drv->dev_no);
-	class_destroy(drv->stats_class);
-	cdev_del(&drv->stats_cdev);
-	unregister_chrdev_region(drv->dev_no, 1);
-fail_create_stats_device:
-	debugfs_remove_recursive(drv->root);
-	return ret;
 }
 
 static void qcom_stats_remove(struct platform_device *pdev)
 {
-	struct stats_drvdata *drv = platform_get_drvdata(pdev);
+	struct stats_drvdata *priv = platform_get_drvdata(pdev);
 
-	device_destroy(drv->stats_class, drv->dev_no);
-	class_destroy(drv->stats_class);
-	cdev_del(&drv->stats_cdev);
-	unregister_chrdev_region(drv->dev_no, 1);
-
-	debugfs_remove_recursive(drv->root);
+	guard(rwsem_write)(&stats_rwsem);
+	device_destroy(priv->stats_class, priv->dev_no);
+	cdev_del(priv->stats_cdev);
+	class_destroy(priv->stats_class);
+	unregister_chrdev_region(priv->dev_no, STATS_MAX_MINOR);
+	debugfs_remove_recursive(priv->root);
+	drv = NULL;
+	qmp_put(priv->qmp);
 }
 
 static int qcom_stats_suspend(struct device *dev)
 {
-	struct stats_drvdata *drv = dev_get_drvdata(dev);
-	struct sleep_stats *tmp;
-	void __iomem *reg = NULL;
+	struct stats_drvdata *priv = dev_get_drvdata(dev);
 	int i;
-	u32 stats_id = 0;
 
-	if (!subsystem_stats_debug_on)
+	guard(mutex)(&sleep_stats_mutex);
+	priv->valid = false;
+	priv->suspended = READ_ONCE(subsystem_stats_debug_on);
+	if (!priv->suspended)
 		return 0;
 
-	mutex_lock(&sleep_stats_mutex);
-	for (i = 0; i < ARRAY_SIZE(subsystems); i++) {
-		tmp = qcom_smem_get(subsystems[i].pid, subsystems[i].smem_item, NULL);
-		if (IS_ERR(tmp)) {
-			subsystems[i].not_present = true;
-			continue;
-		} else
-			subsystems[i].not_present = false;
-		qcom_stats_copy(tmp, b_subsystem_stats + i);
-	}
+	for (i = 0; i < ARRAY_SIZE(subsystems); i++)
+		priv->present[i] = !qcom_stats_read_subsystem(&subsystems[i],
+							    &priv->before->subsystem[i]);
 
-	for (i = 0; i < drv->config->num_records; i++, stats_id++) {
-		if (drv->config->num_records > stats_id)
-			reg = drv->d[stats_id].base;
-		if (reg)
-			memcpy_fromio(b_system_stats + i, reg, sizeof(struct sleep_stats));
-	}
-	mutex_unlock(&sleep_stats_mutex);
+	for (i = 0; i < priv->config->num_records; i++)
+		memcpy_fromio(&priv->before->system[i], priv->d[i].base,
+			      sizeof(struct sleep_stats));
 
 	return 0;
 }
 
 static int qcom_stats_resume(struct device *dev)
 {
-	struct stats_drvdata *drv = dev_get_drvdata(dev);
-	struct sleep_stats *tmp;
-	void __iomem *reg = NULL;
+	struct stats_drvdata *priv = dev_get_drvdata(dev);
 	int i;
-	u32 stats_id = 0;
 
-	if (!subsystem_stats_debug_on)
+	guard(mutex)(&sleep_stats_mutex);
+	if (!priv->suspended)
 		return 0;
 
-	mutex_lock(&sleep_stats_mutex);
+	priv->suspended = false;
 	for (i = 0; i < ARRAY_SIZE(subsystems); i++) {
-		if (subsystems[i].not_present)
-			continue;
-		tmp = qcom_smem_get(subsystems[i].pid, subsystems[i].smem_item, NULL);
-		if (IS_ERR(tmp))
-			continue;
-		qcom_stats_copy(tmp, a_subsystem_stats + i);
+		if (priv->present[i] &&
+		    qcom_stats_read_subsystem(&subsystems[i], &priv->after->subsystem[i]))
+			priv->present[i] = false;
 	}
 
-	for (i = 0; i < drv->config->num_records; i++, stats_id++) {
-		if (drv->config->num_records > stats_id)
-			reg = drv->d[stats_id].base;
-		if (reg)
-			memcpy_fromio(a_system_stats + i, reg, sizeof(struct sleep_stats));
-	}
-	mutex_unlock(&sleep_stats_mutex);
+	for (i = 0; i < priv->config->num_records; i++)
+		memcpy_fromio(&priv->after->system[i], priv->d[i].base,
+			      sizeof(struct sleep_stats));
 
+	priv->valid = true;
 	return 0;
 }
 
