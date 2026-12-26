@@ -24,10 +24,9 @@ struct ipa3_intf {
 };
 
 struct ipa3_push_msg {
-	struct ipa_msg_meta meta;
-	ipa_msg_free_fn callback;
-	void *buff;
 	struct list_head link;
+	struct ipa_msg_meta meta;
+	u8 data[] __aligned(4);
 };
 
 struct ipa3_pull_msg {
@@ -378,109 +377,91 @@ int ipa3_query_intf_ext_props(struct ipa_ioc_query_intf_ext_props *ext)
 	return result;
 }
 
-static void ipa_send_msg_free(void *buff, u32 len, u32 type)
+static struct ipa3_push_msg *ipa3_msg_alloc(const struct ipa_msg_meta *meta, const void *buff)
 {
-	kfree(buff);
+	struct ipa3_push_msg *msg;
+
+	msg = kmalloc(struct_size(msg, data, meta->msg_len), GFP_KERNEL);
+	if (!msg)
+		return NULL;
+
+	msg->meta = *meta;
+	if (meta->msg_len)
+		memcpy(msg->data, buff, meta->msg_len);
+	return msg;
 }
 
-static int wlan_msg_process(struct ipa_msg_meta *meta, void *buff)
+static const u8 *ipa3_wlan_mac(const struct ipa_wlan_msg_ex *event)
 {
-	struct ipa3_push_msg *msg_dup;
-	struct ipa_wlan_msg_ex *event_ex_cur_con = NULL;
-	struct ipa_wlan_msg_ex *event_ex_list = NULL;
-	struct ipa_wlan_msg *event_ex_cur_discon = NULL;
-	void *data_dup = NULL;
-	struct ipa3_push_msg *entry;
-	struct ipa3_push_msg *next;
-	int cnt = 0, total = 0, max = 0;
-	uint8_t mac[IPA_MAC_ADDR_SIZE];
-	uint8_t mac2[IPA_MAC_ADDR_SIZE];
+	unsigned int i;
 
-	if (!buff)
-		return -EINVAL;
-	if (meta->msg_type == WLAN_CLIENT_CONNECT_EX) {
-		/* debug print */
-		event_ex_cur_con = buff;
-		for (cnt = 0; cnt < event_ex_cur_con->num_of_attribs; cnt++) {
-			if (event_ex_cur_con->attribs[cnt].attrib_type ==
-				WLAN_HDR_ATTRIB_MAC_ADDR) {
-				IPADBG("%02x:%02x:%02x:%02x:%02x:%02x,(%d)\n",
-				event_ex_cur_con->attribs[cnt].u.mac_addr[0],
-				event_ex_cur_con->attribs[cnt].u.mac_addr[1],
-				event_ex_cur_con->attribs[cnt].u.mac_addr[2],
-				event_ex_cur_con->attribs[cnt].u.mac_addr[3],
-				event_ex_cur_con->attribs[cnt].u.mac_addr[4],
-				event_ex_cur_con->attribs[cnt].u.mac_addr[5],
-				meta->msg_type);
-			}
-		}
+	for (i = 0; i < event->num_of_attribs; i++)
+		if (event->attribs[i].attrib_type == WLAN_HDR_ATTRIB_MAC_ADDR)
+			return event->attribs[i].u.mac_addr;
 
-		mutex_lock(&ipa3_ctx->msg_wlan_client_lock);
-		msg_dup = kzalloc(sizeof(*msg_dup), GFP_KERNEL);
-		if (msg_dup == NULL) {
-			mutex_unlock(&ipa3_ctx->msg_wlan_client_lock);
-			return -ENOMEM;
+	return NULL;
+}
+
+static void ipa3_wlan_forget(const char *name, const u8 *mac)
+{
+	struct ipa3_push_msg *entry, *next;
+
+	lockdep_assert_held(&ipa3_ctx->msg_wlan_client_lock);
+	list_for_each_entry_safe(entry, next, &ipa3_ctx->msg_wlan_client_list, link) {
+		const struct ipa_wlan_msg_ex *event = (const void *)entry->data;
+		const u8 *addr = ipa3_wlan_mac(event);
+
+		if (addr && !memcmp(mac, addr, IPA_MAC_ADDR_SIZE) &&
+		    !strncmp(name, event->name, IPA_RESOURCE_NAME_MAX)) {
+			list_del(&entry->link);
+			kfree(entry);
 		}
-		msg_dup->meta = *meta;
-		if (meta->msg_len > 0 && buff) {
-			data_dup = kmemdup(buff, meta->msg_len, GFP_KERNEL);
-			if (data_dup == NULL) {
-				kfree(msg_dup);
-				mutex_unlock(&ipa3_ctx->msg_wlan_client_lock);
-				return -ENOMEM;
-			}
-			memcpy(data_dup, buff, meta->msg_len);
-			msg_dup->buff = data_dup;
-			msg_dup->callback = ipa_send_msg_free;
-		} else {
-			IPAERR("msg_len %d\n", meta->msg_len);
-			kfree(msg_dup);
-			mutex_unlock(&ipa3_ctx->msg_wlan_client_lock);
-			return -ENOMEM;
+	}
+}
+
+static void ipa3_queue_msg(struct ipa3_push_msg *msg)
+{
+	guard(mutex)(&ipa3_ctx->msg_lock);
+	list_add_tail(&msg->link, &ipa3_ctx->msg_list);
+	IPA_STATS_INC_CNT(ipa3_ctx->stats.msg_w[msg->meta.msg_type]);
+}
+
+static int ipa3_queue_wlan_msg(struct ipa3_push_msg *msg)
+{
+	struct ipa3_push_msg *cached = NULL;
+	const char *name;
+	const u8 *mac;
+
+	if (msg->meta.msg_type == WLAN_CLIENT_CONNECT_EX) {
+		const struct ipa_wlan_msg_ex *event = (const void *)msg->data;
+
+		if (msg->meta.msg_len < sizeof(*event) ||
+		    msg->meta.msg_len < struct_size(event, attribs, event->num_of_attribs))
+			return -EINVAL;
+		name = event->name;
+		mac = ipa3_wlan_mac(event);
+		if (!mac) {
+			ipa3_queue_msg(msg);
+			return 0;
 		}
-		list_add_tail(&msg_dup->link, &ipa3_ctx->msg_wlan_client_list);
-		mutex_unlock(&ipa3_ctx->msg_wlan_client_lock);
+		cached = ipa3_msg_alloc(&msg->meta, msg->data);
+		if (!cached)
+			return -ENOMEM;
+	} else {
+		const struct ipa_wlan_msg *event = (const void *)msg->data;
+
+		if (msg->meta.msg_len < sizeof(*event))
+			return -EINVAL;
+		name = event->name;
+		mac = event->mac_addr;
 	}
 
-	/* remove the cache */
-	if (meta->msg_type == WLAN_CLIENT_DISCONNECT) {
-		/* debug print */
-		event_ex_cur_discon = buff;
-		IPADBG("Mac %pM, msg %d\n",
-		event_ex_cur_discon->mac_addr,
-		meta->msg_type);
-		memcpy(mac2,
-			event_ex_cur_discon->mac_addr,
-			sizeof(mac2));
-
-		mutex_lock(&ipa3_ctx->msg_wlan_client_lock);
-		list_for_each_entry_safe(entry, next,
-				&ipa3_ctx->msg_wlan_client_list,
-				link) {
-			event_ex_list = entry->buff;
-			max = event_ex_list->num_of_attribs;
-			for (cnt = 0; cnt < max; cnt++) {
-				memcpy(mac,
-					event_ex_list->attribs[cnt].u.mac_addr,
-					sizeof(mac));
-				if (event_ex_list->attribs[cnt].attrib_type ==
-					WLAN_HDR_ATTRIB_MAC_ADDR) {
-					pr_debug("%pM\n", mac);
-
-					/* compare to delete one*/
-					if (memcmp(mac2, mac,
-						sizeof(mac)) == 0) {
-						IPADBG("clean %d\n", total);
-						list_del(&entry->link);
-						kfree(entry);
-						break;
-					}
-				}
-			}
-			total++;
-		}
-		mutex_unlock(&ipa3_ctx->msg_wlan_client_lock);
-	}
+	/* Serialize cache changes and replay before taking the delivery queue lock. */
+	guard(mutex)(&ipa3_ctx->msg_wlan_client_lock);
+	ipa3_wlan_forget(name, mac);
+	if (cached)
+		list_add_tail(&cached->link, &ipa3_ctx->msg_wlan_client_list);
+	ipa3_queue_msg(msg);
 	return 0;
 }
 
@@ -503,9 +484,9 @@ int ipa_send_msg(struct ipa_msg_meta *meta, void *buff,
 		  ipa_msg_free_fn callback)
 {
 	struct ipa3_push_msg *msg;
-	void *data = NULL;
+	int ret;
 
-	if (meta == NULL || (buff == NULL && callback != NULL) ||
+	if (!meta || (!buff && meta->msg_len) || (!buff && callback) ||
 	    (buff != NULL && callback == NULL)) {
 		IPAERR_RL("invalid param meta=%pK buff=%pK, callback=%pK\n",
 		       meta, buff, callback);
@@ -525,30 +506,20 @@ int ipa_send_msg(struct ipa_msg_meta *meta, void *buff,
 		return 0;
 	}
 
-	msg = kzalloc(sizeof(struct ipa3_push_msg), GFP_KERNEL);
-	if (msg == NULL)
+	msg = ipa3_msg_alloc(meta, buff);
+	if (!msg)
 		return -ENOMEM;
 
-	msg->meta = *meta;
-	if (meta->msg_len > 0 && buff) {
-		data = kmemdup(buff, meta->msg_len, GFP_KERNEL);
-		if (data == NULL) {
+	if (meta->msg_type == WLAN_CLIENT_CONNECT_EX ||
+	    meta->msg_type == WLAN_CLIENT_DISCONNECT) {
+		ret = ipa3_queue_wlan_msg(msg);
+		if (ret) {
 			kfree(msg);
-			return -ENOMEM;
+			return ret;
 		}
-		msg->buff = data;
-		msg->callback = ipa_send_msg_free;
+	} else {
+		ipa3_queue_msg(msg);
 	}
-
-	mutex_lock(&ipa3_ctx->msg_lock);
-	list_add_tail(&msg->link, &ipa3_ctx->msg_list);
-	/* support for softap client event cache */
-	if (wlan_msg_process(meta, buff))
-		IPAERR_RL("wlan_msg_process failed\n");
-
-	/* unlock only after process */
-	mutex_unlock(&ipa3_ctx->msg_lock);
-	IPA_STATS_INC_CNT(ipa3_ctx->stats.msg_w[meta->msg_type]);
 
 	wake_up(&ipa3_ctx->msg_waitq);
 	if (buff)
@@ -569,51 +540,30 @@ EXPORT_SYMBOL(ipa_send_msg);
  */
 int ipa3_resend_wlan_msg(void)
 {
-	struct ipa_wlan_msg_ex *event_ex_list = NULL;
-	struct ipa3_push_msg *entry;
-	struct ipa3_push_msg *next;
-	int cnt = 0, total = 0;
-	struct ipa3_push_msg *msg;
-	void *data = NULL;
+	struct ipa3_push_msg *entry, *msg, *next;
+	LIST_HEAD(batch);
 
-	IPADBG("\n");
-
-	mutex_lock(&ipa3_ctx->msg_wlan_client_lock);
-	list_for_each_entry_safe(entry, next, &ipa3_ctx->msg_wlan_client_list,
-			link) {
-
-		event_ex_list = entry->buff;
-		for (cnt = 0; cnt < event_ex_list->num_of_attribs; cnt++) {
-			if (event_ex_list->attribs[cnt].attrib_type ==
-				WLAN_HDR_ATTRIB_MAC_ADDR) {
-				IPADBG("%d-Mac %pM\n", total,
-				event_ex_list->attribs[cnt].u.mac_addr);
-			}
-		}
-
-		msg = kzalloc(sizeof(*msg), GFP_KERNEL);
-		if (msg == NULL) {
-			mutex_unlock(&ipa3_ctx->msg_wlan_client_lock);
-			return -ENOMEM;
-		}
-		msg->meta = entry->meta;
-		data = kmemdup(entry->buff, entry->meta.msg_len, GFP_KERNEL);
-		if (data == NULL) {
-			kfree(msg);
-			mutex_unlock(&ipa3_ctx->msg_wlan_client_lock);
-			return -ENOMEM;
-		}
-		msg->buff = data;
-		msg->callback = ipa_send_msg_free;
-		mutex_lock(&ipa3_ctx->msg_lock);
-		list_add_tail(&msg->link, &ipa3_ctx->msg_list);
-		mutex_unlock(&ipa3_ctx->msg_lock);
-		wake_up(&ipa3_ctx->msg_waitq);
-
-		total++;
+	guard(mutex)(&ipa3_ctx->msg_wlan_client_lock);
+	list_for_each_entry(entry, &ipa3_ctx->msg_wlan_client_list, link) {
+		msg = ipa3_msg_alloc(&entry->meta, entry->data);
+		if (!msg)
+			goto free_batch;
+		list_add_tail(&msg->link, &batch);
 	}
-	mutex_unlock(&ipa3_ctx->msg_wlan_client_lock);
+
+	if (!list_empty(&batch)) {
+		scoped_guard(mutex, &ipa3_ctx->msg_lock)
+			list_splice_tail_init(&batch, &ipa3_ctx->msg_list);
+		wake_up(&ipa3_ctx->msg_waitq);
+	}
 	return 0;
+
+free_batch:
+	list_for_each_entry_safe(msg, next, &batch, link) {
+		list_del(&msg->link);
+		kfree(msg);
+	}
+	return -ENOMEM;
 }
 
 /**
@@ -707,81 +657,59 @@ int ipa3_deregister_pull_msg(struct ipa_msg_meta *meta)
 ssize_t ipa3_read(struct file *filp, char __user *buf, size_t count,
 		  loff_t *f_pos)
 {
-	char __user *start;
-	struct ipa3_push_msg *msg = NULL;
-	int ret;
 	DEFINE_WAIT_FUNC(wait, woken_wake_function);
-	int locked;
+	bool nonblock = filp->f_flags & O_NONBLOCK;
+	bool waiting = false;
+	struct ipa3_push_msg *msg;
+	ssize_t ret;
 
-	start = buf;
+	if (!count)
+		return 0;
 
-	add_wait_queue(&ipa3_ctx->msg_waitq, &wait);
-	while (1) {
-		mutex_lock(&ipa3_ctx->msg_lock);
-		locked = 1;
-
-		if (!list_empty(&ipa3_ctx->msg_list)) {
-			msg = list_first_entry(&ipa3_ctx->msg_list,
-					struct ipa3_push_msg, link);
-			list_del(&msg->link);
+	for (;;) {
+		scoped_guard(mutex, &ipa3_ctx->msg_lock) {
+			msg = list_first_entry_or_null(&ipa3_ctx->msg_list,
+						       struct ipa3_push_msg, link);
+			if (msg) {
+				ret = sizeof(msg->meta) + msg->meta.msg_len;
+				if (count < ret)
+					ret = -EMSGSIZE;
+				else
+					list_del(&msg->link);
+			} else if (!nonblock && !waiting) {
+				add_wait_queue(&ipa3_ctx->msg_waitq, &wait);
+				waiting = true;
+			}
+		}
+		if (msg)
+			break;
+		if (nonblock) {
+			ret = -EAGAIN;
+			break;
+		}
+		if (signal_pending(current)) {
+			ret = -EINTR;
+			break;
 		}
 
-		IPADBG_LOW("msg=%pK\n", msg);
-
-		if (msg) {
-			locked = 0;
-			mutex_unlock(&ipa3_ctx->msg_lock);
-			if (copy_to_user(buf, &msg->meta,
-					  sizeof(struct ipa_msg_meta))) {
-				ret = -EFAULT;
-				kfree(msg);
-				msg = NULL;
-				break;
-			}
-			buf += sizeof(struct ipa_msg_meta);
-			count -= sizeof(struct ipa_msg_meta);
-			if (msg->buff) {
-				if (copy_to_user(buf, msg->buff,
-						  msg->meta.msg_len)) {
-					ret = -EFAULT;
-					kfree(msg);
-					msg = NULL;
-					break;
-				}
-				buf += msg->meta.msg_len;
-				count -= msg->meta.msg_len;
-				msg->callback(msg->buff, msg->meta.msg_len,
-					       msg->meta.msg_type);
-			}
-			IPA_STATS_INC_CNT(
-				ipa3_ctx->stats.msg_r[msg->meta.msg_type]);
-			kfree(msg);
-			msg = NULL;
-		}
-
-		ret = -EAGAIN;
-		if (filp->f_flags & O_NONBLOCK)
-			break;
-
-		ret = -EINTR;
-		if (signal_pending(current))
-			break;
-
-		if (start != buf)
-			break;
-
-		locked = 0;
-		mutex_unlock(&ipa3_ctx->msg_lock);
 		wait_woken(&wait, TASK_INTERRUPTIBLE, MAX_SCHEDULE_TIMEOUT);
 	}
+	if (waiting)
+		remove_wait_queue(&ipa3_ctx->msg_waitq, &wait);
 
-	remove_wait_queue(&ipa3_ctx->msg_waitq, &wait);
-	if (start != buf && ret != -EFAULT)
-		ret = buf - start;
+	if (ret < 0)
+		return ret;
 
-	if (locked)
-		mutex_unlock(&ipa3_ctx->msg_lock);
+	if (copy_to_user(buf, &msg->meta, sizeof(msg->meta)) ||
+	    (msg->meta.msg_len && copy_to_user(buf + sizeof(msg->meta), msg->data,
+					       msg->meta.msg_len))) {
+		ret = -EFAULT;
+	} else {
+		guard(mutex)(&ipa3_ctx->msg_lock);
+		IPA_STATS_INC_CNT(ipa3_ctx->stats.msg_r[msg->meta.msg_type]);
+	}
 
+	kfree(msg);
 	return ret;
 }
 
