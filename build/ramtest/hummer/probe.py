@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run the fixed PKR110 RAM diagnostic. Device access requires --preflight or --boot."""
+import argparse
+import gzip
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1]))
+from ramtest.hummer import check_archive, smoke_check, smoke_stage
+from verify_dist import require
+
+ABL_B = "7309be791157270f68fd203211e8e3dc5bf6cb63c62e8a25d91518763c919d86"
+ANDROID = ("22d9", "2769")
+BOOTLOADER = ("18d1", "d00d")
+PROBE = ("1d6b", "0104")
+USB = Path("/sys/bus/usb/devices")
+VARS = {"product": "sun", "is-userspace": "no", "unlocked": "yes", "current-slot": "b",
+        "slot-successful:b": "yes", "slot-unbootable:b": "no", "snapshot-update-status": "none"}
+BOOT = "android.hardware.boot.IBootControl/default"
+FILES = ("boot-ram.img", "Image", "config", "root/init", "initramfs.cpio.gz",
+         "smoke_modules.h", "smoke_init.c", "smoke.list")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_files(out, dist, work):
+    key, release, modules, header = smoke_stage.recipe(dist)
+    for item in FILES:
+        require((out / item).is_file() and not (out / item).is_symlink(), f"bad file {item}")
+    sums = "".join(f"{sha((out / n).read_bytes())}  {n}\n" for n in FILES)
+    require(sums == (out / "SHA256SUMS").read_text(), "rebuild this incomplete or modified image")
+    for item in ("smoke_init.c", "smoke.list"):
+        require((out / item).read_bytes() == (HERE / item).read_bytes(), f"outdated {item}")
+    require((out / "smoke_modules.h").read_text() == header, "different module release")
+    config = set((out / "config").read_text().splitlines())
+    for item in ("CONFIG_INITRAMFS_FORCE=y", "CONFIG_INITRAMFS_COMPRESSION_GZIP=y",
+                 "CONFIG_ARM64_4K_PAGES=y", 'CONFIG_STATIC_USERMODEHELPER_PATH=""',
+                 "CONFIG_STATIC_USERMODEHELPER=y", "# CONFIG_SCSI_UFS_QCOM is not set",
+                 "# CONFIG_MMC_SDHCI_MSM is not set", "# CONFIG_PSTORE_BLK is not set",
+                 "CONFIG_WERROR=y"):
+        require(item in config, f"missing {item}")
+    root = out / "root"
+    expected = {"dev", "sys", "proc", "modules", "init"} | {"modules/" + name for name in modules}
+    require(expected == {str(p.relative_to(root)) for p in root.rglob("*")}, "unexpected RAM files")
+    require(not root.is_symlink() and not any(p.is_symlink() for p in root.rglob("*")), "symlink")
+    for name in modules:
+        require((root / "modules" / name).read_bytes() ==
+                (dist / "vendor_boot/lib/modules" / name).read_bytes(), f"module mismatch {name}")
+    # Reject stale or substituted userspace even if the staged checksums were refreshed.
+    smoke_stage.android_cc.build(HERE / "smoke_init.c", work / "init", cflags=("-I", str(out)))
+    require((work / "init").read_bytes() == (root / "init").read_bytes(), "different init or NDK")
+    with gzip.open(out / "initramfs.cpio.gz") as stream:
+        check_archive.audit(stream, root)
+    image_data = smoke_check.validate(out)
+    marker = b"IKCFG_ST\x1f\x8b"
+    require(image_data.count(marker) == 1, "missing embedded kernel configuration")
+    begin = image_data.index(marker) + 8
+    end = image_data.find(b"IKCFG_ED", begin)
+    require(end > begin and gzip.decompress(image_data[begin:end]) == (out / "config").read_bytes(),
+            "embedded configuration mismatch")
+    del image_data
+    data = (out / "boot-ram.img").read_bytes()
+    require(sha(data) == sums.split()[0], "boot image changed during validation")
+    for variant, status in (("bare", "child=0"), ("extra", "child=0"), ("control", "child=512")):
+        text = (out / f"vm-{variant}.log").read_text(errors="replace")
+        require(f"HUMMER-SMOKE pid1 {key}" in text and f"HUMMER-SMOKE {status}" in text and
+                "HUMMER-SMOKE restart" in text, f"missing VM evidence {variant}")
+    image = work / "boot-ram.img"
+    image.write_bytes(data)
+    image.chmod(0o400)
+    print(f"Validated {release} ID {key} modules={len(modules)} SHA256={sha(data)}", flush=True)
+    return image, key, release, len(modules)
+
+
+def command(*args, timeout=8):
+    # Avoid including a USB serial in exceptions or transcripts.
+    try:
+        result = subprocess.run(args, check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=timeout, text=True)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{args[0]} timed out") from None
+    require(result.returncode == 0, f"{args[0]} failed (exit {result.returncode})")
+    return result.stdout.strip()
+
+
+def field(port, attr):
+    try:
+        return (port / attr).read_text().strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def identity(port):
+    return field(port, "idVendor"), field(port, "idProduct")
+
+
+def locate():
+    require(not command("fastboot", "devices"), "disconnect other Fastboot devices")
+    serial = command("adb", "-d", "get-serialno")
+    require(re.fullmatch("[a-zA-Z0-9._-]{4,64}", serial), "connect one authorized USB phone")
+    found = [port for port in USB.iterdir() if identity(port) == ANDROID and field(port, "serial") == serial]
+    require(len(found) == 1, "unexpected physical device or port")
+    return found[0], serial
+
+
+def shell(cmd, serial):
+    try:
+        return command("adb", "-s", serial, "shell", cmd)
+    except ValueError as exc:
+        raise ValueError(f"{exc} ({cmd})") from None
+
+
+def service(serial, tx):
+    text = shell(f"su -c 'service call {BOOT} {tx}'", serial)
+    match = re.fullmatch(r"Result:\s+Parcel\(\s*00000000\s+([0-9a-fA-F]{8})\s+'[^']{8}'\)", text)
+    require(match, "unrecognized BootControl response")
+    return int(match[1], 16)
+
+
+def android(port, serial, before=True):
+    require(identity(port) == ANDROID and field(port, "serial") == serial and
+            command("adb", "-d", "get-serialno") == serial, "phone or port changed")
+    def read(cmd):
+        return shell(cmd, serial)
+
+    props = read("getprop ro.product.model; getprop ro.boot.slot_suffix; getprop sys.boot_completed; uname -r").splitlines()
+    require(props[:3] == ["PKR110", "_b", "1"], "unexpected phone, slot or boot state")
+    props.append(read("su -c 'cat /sys/firmware/devicetree/base/model'").rstrip("\0"))
+    require(len(props) == 5 and props[:3] == ["PKR110", "_b", "1"] and
+            props[4] == "Qualcomm Technologies, Inc. Sun MTP,hummer", "unexpected board or boot state")
+    require(re.fullmatch(r"6\.6\.118-android15-8[-.\w]+-4k", props[3]), "unrecognized daily kernel")
+    require(read("su -c 'sha256sum /dev/block/by-name/abl_b'").split()[:1] == [ABL_B],
+            "unrecognized B bootloader")
+    require(service(serial, "16777215") == 1, "unexpected BootControl version")
+    require([service(serial, x) for x in ("1", "2", "4", "6 i32 1", "7 i32 1")] == [1, 1, 0, 1, 1],
+            "B is not active, successful and bootable, or an OTA is merging")
+    if before:
+        status = read("su -c 'timeout 2 /system/bin/update_engine_client --follow 2>&1"
+                       " | grep onStatusUpdate'")
+        require(re.findall(r"onStatusUpdate\((\w+)", status) == ["UPDATE_STATUS_IDLE"],
+                "update engine not idle")
+        level, temp = map(int, read("cmd battery get level; cmd battery get temp").splitlines())
+        require(40 < level <= 100 and 50 <= temp < 400, "charge or temperature out of range")
+    print("Daily kernel", props[3], "slot B successful, no merge, ABL matched", flush=True)
+    return props[3]
+
+
+def wait_for(check, seconds, message):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(.2)
+    raise ValueError(message)
+
+
+def identify_fastboot(port, serial):
+    rows = command("fastboot", "devices", "-l").splitlines()
+    require(len(rows) == 1 and rows[0].split()[:2] == [serial, "fastboot"] and
+            identity(port) == BOOTLOADER and field(port, "serial") == serial,
+            "not the same single Fastboot device")
+
+
+def fastboot_check(port, serial, size):
+    identify_fastboot(port, serial)
+    for key, value in VARS.items():
+        rows = command("fastboot", "-s", serial, "getvar", key).splitlines()
+        require([row for row in rows if row.startswith(key + ":")] == [f"{key}: {value}"],
+                f"unexpected Fastboot {key}")
+    out = command("fastboot", "-s", serial, "getvar", "max-download-size")
+    sizes = re.findall(r"^max-download-size: (0x[0-9a-fA-F]+|[0-9]+)$", out, re.MULTILINE)
+    require(len(sizes) == 1 and size <= int(sizes[0], 0), "bad Fastboot download size")
+    identify_fastboot(port, serial)
+
+
+def result(product, key, release, count):
+    match = re.fullmatch(rf"H73-{key} {re.escape(release)} cpu(\d+) 4K ko(\d+)/{count} e(\d+)\.(\d+) "
+                         r"T(-?\d+) disk([01])", product)
+    require(match, "diagnostic descriptor missing or belongs to a different build")
+    cpus, ok, first, error, temp, disk = map(int, match.groups())
+    require(0 < cpus <= 8 and ok == count and not (first or error or disk) and -1 <= temp < 90000,
+            f"diagnostic reported an error: {product}")
+
+
+def observe(port, key):
+    start = time.monotonic()
+    previous = None
+    product = ""
+    while time.monotonic() - start < 95:
+        ids = identity(port)
+        if ids != previous:
+            print(f"{time.monotonic() - start:.2f}s", *ids, flush=True)
+            previous = ids
+        if ids == PROBE and field(port, "serial") == "H73-" + key:
+            label = field(port, "product")
+            if label and label != product:
+                product = label
+                print(product[:126], field(port, "configuration")[:126], flush=True)
+        if ids == ANDROID:
+            return product
+        time.sleep(.12)
+    raise ValueError("no return to ColorOS observed; check the phone before taking further action")
+
+
+def run(image, key, release, count):
+    port, serial = locate()
+    original = android(port, serial)
+    require(locate() == (port, serial), "device changed before reboot")
+    print("Restarting PKR110 in hardware Fastboot", flush=True)
+    command("adb", "-s", serial, "reboot", "bootloader", timeout=15)
+    wait_for(lambda: identity(port) == BOOTLOADER, 45, "no hardware Fastboot on the same port")
+    time.sleep(1)
+    identify_fastboot(port, serial)
+    try:
+        fastboot_check(port, serial, image.stat().st_size)
+    except ValueError:
+        identify_fastboot(port, serial)
+        command("fastboot", "-s", serial, "reboot")
+        raise
+    print("Temporary RAM diagnostic only", flush=True)
+    try:
+        command("fastboot", "-s", serial, "boot", image, timeout=35)
+    except ValueError:
+        if identity(port) == BOOTLOADER:
+            identify_fastboot(port, serial)
+            command("fastboot", "-s", serial, "reboot")
+        raise
+    product = observe(port, key)
+
+    def ready():
+        try:
+            return shell("getprop sys.boot_completed", serial) == "1"
+        except ValueError:
+            return False
+
+    wait_for(ready, 110, "Android did not finish booting or ADB was not authorized")
+    require(android(port, serial, before=False) == original, "daily kernel changed")
+    print("User 0 CE available:", shell("getprop sys.user.0.ce_available", serial) == "true")
+    result(product, key, release, count)
+    print("PKR110 RAM kernel and USB enumeration confirmed")
+
+
+def main():
+    os.umask(0o022)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--dist", type=Path, required=True, help="the same verified release used by build.sh")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--preflight", action="store_true", help="check the connected phone without rebooting")
+    action.add_argument("--boot", action="store_true", help="reboot the connected PKR110 once for the kernel check")
+    parser.add_argument("directory", type=Path, help="output of the isolated RAM build")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        arguments = check_files(args.directory.resolve(strict=True), args.dist.resolve(strict=True), Path(tmp))
+        if args.preflight:
+            android(*locate())
+        elif args.boot:
+            run(*arguments)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, EOFError, subprocess.SubprocessError) as exc:
+        sys.exit(f"RAM test stopped: {exc}")
