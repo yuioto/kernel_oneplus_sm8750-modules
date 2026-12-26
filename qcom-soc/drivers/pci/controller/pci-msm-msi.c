@@ -219,14 +219,6 @@ static void msm_msi_unmask_irq(struct irq_data *data)
 	spin_unlock_irqrestore(&msi->cfg_lock, flags);
 }
 
-static struct irq_chip msm_msi_irq_chip = {
-	.name = "gic_msm_pci_msi",
-	.irq_enable = msm_msi_unmask_irq,
-	.irq_disable = msm_msi_mask_irq,
-	.irq_mask = msm_msi_mask_irq,
-	.irq_unmask = msm_msi_unmask_irq,
-};
-
 static int msm_msi_domain_prepare(struct irq_domain *domain, struct device *dev,
 				int nvec, msi_alloc_info_t *arg)
 {
