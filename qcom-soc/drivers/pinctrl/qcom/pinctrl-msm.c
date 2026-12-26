@@ -51,7 +51,6 @@
  * @pctrl:          pinctrl handle.
  * @chip:           gpiochip handle.
  * @desc:           pin controller descriptor
- * @restart_nb:     restart notifier block.
  * @irq:            parent irq for the TLMM irq_chip.
  * @intr_target_use_scm: route irq to application cpu using scm calls
  * @lock:           Spinlock to protect register resources as well
@@ -71,7 +70,6 @@ struct msm_pinctrl {
 	struct pinctrl_dev *pctrl;
 	struct gpio_chip chip;
 	struct pinctrl_desc desc;
-	struct notifier_block restart_nb;
 
 	int irq;
 	int n_dir_conns;
@@ -98,7 +96,8 @@ struct msm_pinctrl {
 #endif
 };
 
-static struct msm_pinctrl *msm_pinctrl_data;
+static DEFINE_MUTEX(msm_pinctrl_lock);
+static struct msm_pinctrl __rcu *msm_pinctrl_data;
 static bool pinctrl_msm_log_mask;
 
 #define EGPIO_PRESENT			11
@@ -936,8 +935,13 @@ static int msm_gpio_init_valid_mask(struct gpio_chip *gc,
 	}
 
 	bitmap_zero(valid_mask, ngpios);
-	for (i = 0; i < len; i++)
+	for (i = 0; i < len; i++) {
+		if (tmp[i] >= ngpios) {
+			ret = -EINVAL;
+			goto out;
+		}
 		set_bit(tmp[i], valid_mask);
+	}
 
 out:
 	kfree(tmp);
@@ -1109,10 +1113,10 @@ static void configure_tlmm_dc_polarity(struct irq_data *d,
 		 */
 		raw_spin_lock_irqsave(&pctrl->lock, flags);
 		g = &pctrl->soc->groups[d->hwirq];
-		val = readl_relaxed(msm_pinctrl_data->regs[g->tile] +
+		val = readl_relaxed(pctrl->regs[g->tile] +
 						g->dir_conn_reg + (offset * 4));
 		val |= polarity << 8;
-		writel_relaxed(val, msm_pinctrl_data->regs[g->tile] +
+		writel_relaxed(val, pctrl->regs[g->tile] +
 						g->dir_conn_reg + (offset * 4));
 		raw_spin_unlock_irqrestore(&pctrl->lock, flags);
 	}
@@ -1715,6 +1719,8 @@ static int msm_gpio_init(struct msm_pinctrl *pctrl)
 		skip = irq_domain_qcom_handle_wakeup(chip->irq.parent_domain);
 		for (i = 0; skip && i < pctrl->soc->nwakeirq_map; i++) {
 			gpio = pctrl->soc->wakeirq_map[i].gpio;
+			if (gpio >= ngpio)
+				return -EINVAL;
 			set_bit(gpio, pctrl->skip_wake_irqs);
 		}
 	}
@@ -1760,7 +1766,20 @@ static int msm_gpio_init(struct msm_pinctrl *pctrl)
 	return 0;
 }
 
-static void msm_gpio_setup_dir_connects(struct msm_pinctrl *pctrl)
+static void msm_gpio_remove_dir_connects(void *data)
+{
+	struct msm_pinctrl *pctrl = data;
+
+	while (pctrl->n_dir_conns) {
+		struct msm_dir_conn *dc = &pctrl->soc->dir_conn[pctrl->n_dir_conns--];
+
+		irq_set_handler(dc->irq, NULL);
+		synchronize_irq(dc->irq);
+		irq_set_handler_data(dc->irq, NULL);
+	}
+}
+
+static int msm_gpio_setup_dir_connects(struct msm_pinctrl *pctrl)
 {
 	struct msm_dir_conn *dc = NULL;
 	unsigned int i, n_dir_conns = pctrl->n_dir_conns, offset = 0;
@@ -1776,53 +1795,49 @@ static void msm_gpio_setup_dir_connects(struct msm_pinctrl *pctrl)
 		if (dc->gpio == -1)
 			continue;
 
+		if (dc->gpio < 0 || dc->gpio >= pctrl->chip.ngpio ||
+		    !gpiochip_line_is_valid(&pctrl->chip, dc->gpio))
+			return -EINVAL;
+
 		gpio_irq = irq_create_mapping(child_domain, dc->gpio);
-		irq_set_parent(gpio_irq, dirconn_irq);
+		if (!gpio_irq || irq_set_parent(gpio_irq, dirconn_irq))
+			return -EINVAL;
 		irq_set_chip_data(gpio_irq, &(pctrl->chip));
 		irq_set_chip_and_handler_name(gpio_irq, &msm_gpio_irq_chip, NULL, NULL);
 
 		gpio_irq_data = irq_get_irq_data(gpio_irq);
-		if (!gpio_irq_data)
-			continue;
-
-		irq_set_handler_data(dirconn_irq, gpio_irq_data);
+		if (!gpio_irq_data || irq_set_handler_data(dirconn_irq, gpio_irq_data))
+			return -EINVAL;
 		msm_dirconn_cfg_reg(gpio_irq_data, offset);
 	}
+
+	return 0;
 }
 
-static int msm_ps_hold_restart(struct notifier_block *nb, unsigned long action,
-			       void *data)
+static int msm_ps_hold_reset(struct sys_off_data *data)
 {
-	struct msm_pinctrl *pctrl = container_of(nb, struct msm_pinctrl, restart_nb);
+	struct msm_pinctrl *pctrl = data->cb_data;
 
 	writel(0, pctrl->regs[0] + PS_HOLD_OFFSET);
 	mdelay(1000);
 	return NOTIFY_DONE;
 }
 
-static struct msm_pinctrl *poweroff_pctrl;
-
-static void msm_ps_hold_poweroff(void)
-{
-	msm_ps_hold_restart(&poweroff_pctrl->restart_nb, 0, NULL);
-}
-
 static void msm_pinctrl_setup_pm_reset(struct msm_pinctrl *pctrl)
 {
-	int i;
 	const struct pinfunction *func = pctrl->soc->functions;
+	int i;
 
-	for (i = 0; i < pctrl->soc->nfunctions; i++)
-		if (!strcmp(func[i].name, "ps_hold")) {
-			pctrl->restart_nb.notifier_call = msm_ps_hold_restart;
-			pctrl->restart_nb.priority = 128;
-			if (register_restart_handler(&pctrl->restart_nb))
-				dev_err(pctrl->dev,
-					"failed to setup restart handler.\n");
-			poweroff_pctrl = pctrl;
-			pm_power_off = msm_ps_hold_poweroff;
-			break;
-		}
+	for (i = 0; i < pctrl->soc->nfunctions; i++) {
+		if (strcmp(func[i].name, "ps_hold"))
+			continue;
+		if (devm_register_sys_off_handler(pctrl->dev, SYS_OFF_MODE_RESTART,
+						 128, msm_ps_hold_reset, pctrl))
+			dev_err(pctrl->dev, "failed to setup restart handler\n");
+		if (devm_register_power_off_handler(pctrl->dev, msm_ps_hold_reset, pctrl))
+			dev_err(pctrl->dev, "failed to setup power off handler\n");
+		break;
+	}
 }
 
 #ifdef CONFIG_HIBERNATION
@@ -1980,13 +1995,13 @@ EXPORT_SYMBOL(msm_pinctrl_dev_pm_ops);
 
 void debug_pintctrl_msm_enable(void)
 {
-	pinctrl_msm_log_mask = true;
+	WRITE_ONCE(pinctrl_msm_log_mask, true);
 }
 EXPORT_SYMBOL(debug_pintctrl_msm_enable);
 
 void debug_pintctrl_msm_disable(void)
 {
-	pinctrl_msm_log_mask = false;
+	WRITE_ONCE(pinctrl_msm_log_mask, false);
 }
 EXPORT_SYMBOL(debug_pintctrl_msm_disable);
 
@@ -1994,7 +2009,7 @@ static __maybe_unused int noirq_msm_pinctrl_suspend(struct device *dev)
 {
 	struct msm_pinctrl *pctrl = dev_get_drvdata(dev);
 
-	if (pinctrl_msm_log_mask) {
+	if (READ_ONCE(pinctrl_msm_log_mask)) {
 		printk_deferred("%s\n", pctrl->chip.label);
 		msm_gpios_status(&pctrl->chip);
 	}
@@ -2009,45 +2024,49 @@ EXPORT_SYMBOL(noirq_msm_pinctrl_dev_pm_ops);
 
 /*
  * msm_gpio_mpm_wake_set - API to make interrupt wakeup capable
- * @dev:        Device corrsponding to pinctrl
- * @gpio:       Gpio number to make interrupt wakeup capable
+ * @gpio:       TLMM pin index from the device tree
  * @enable:     Enable/Disable wakeup capability
  */
 int msm_gpio_mpm_wake_set(unsigned int gpio, bool enable)
 {
 	const struct msm_pingroup *g;
+	struct msm_pinctrl *pctrl;
 	unsigned long flags;
-	u32 val, intr_cfg;
+	u32 val;
 
-	g = &msm_pinctrl_data->soc->groups[gpio];
-	if (g->wake_bit == -1 && !g->intr_wakeup_present_bit)
-		return -ENOENT;
+	guard(rcu)();
+	pctrl = rcu_dereference(msm_pinctrl_data);
+	if (!pctrl)
+		return -ENODEV;
+	if (gpio >= pctrl->chip.ngpio || !gpiochip_line_is_valid(&pctrl->chip, gpio))
+		return -EINVAL;
 
-	raw_spin_lock_irqsave(&msm_pinctrl_data->lock, flags);
-
-	intr_cfg = msm_readl_intr_cfg(msm_pinctrl_data, g);
-	if (intr_cfg & BIT(g->intr_wakeup_present_bit)) {
-		if (enable)
-			intr_cfg |= BIT(g->intr_wakeup_enable_bit);
-		else
-			intr_cfg &= ~BIT(g->intr_wakeup_enable_bit);
-
-		msm_writel_intr_cfg(intr_cfg, msm_pinctrl_data, g);
-
-		goto exit;
+	g = &pctrl->soc->groups[gpio];
+	raw_spin_lock_irqsave(&pctrl->lock, flags);
+	if (g->intr_cfg_reg && g->intr_wakeup_present_bit) {
+		val = msm_readl_intr_cfg(pctrl, g);
+		if (val & BIT(g->intr_wakeup_present_bit)) {
+			if (enable)
+				val |= BIT(g->intr_wakeup_enable_bit);
+			else
+				val &= ~BIT(g->intr_wakeup_enable_bit);
+			msm_writel_intr_cfg(val, pctrl, g);
+			goto out;
+		}
 	}
 
-	val = readl_relaxed(msm_pinctrl_data->regs[g->tile] + g->wake_reg);
+	if (!g->wake_reg || g->wake_bit >= 32) {
+		raw_spin_unlock_irqrestore(&pctrl->lock, flags);
+		return -ENOENT;
+	}
+	val = readl_relaxed(pctrl->regs[g->tile] + g->wake_reg);
 	if (enable)
 		val |= BIT(g->wake_bit);
 	else
 		val &= ~BIT(g->wake_bit);
-
-	writel_relaxed(val, msm_pinctrl_data->regs[g->tile] + g->wake_reg);
-
-exit:
-	raw_spin_unlock_irqrestore(&msm_pinctrl_data->lock, flags);
-
+	writel_relaxed(val, pctrl->regs[g->tile] + g->wake_reg);
+out:
+	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
 	return 0;
 }
 EXPORT_SYMBOL(msm_gpio_mpm_wake_set);
@@ -2064,114 +2083,131 @@ bool msm_gpio_get_pin_address(unsigned int gpio_num, struct resource *res)
 	const struct msm_pingroup *g;
 	struct resource *tile_res;
 	struct platform_device *pdev;
+	struct msm_pinctrl *pctrl;
+	resource_size_t len;
 	unsigned int gpio;
 
-	if (!msm_pinctrl_data) {
-		pr_err("pinctrl data is not available\n");
+	guard(rcu)();
+	pctrl = rcu_dereference(msm_pinctrl_data);
+	if (!pctrl || !res)
 		return false;
-	}
 
-	chip = &msm_pinctrl_data->chip;
-	pdev = to_platform_device(msm_pinctrl_data->dev);
+	chip = &pctrl->chip;
+	if (gpio_num < chip->base)
+		return false;
 	gpio = gpio_num - chip->base;
-
-	if (!gpiochip_line_is_valid(chip, gpio))
-		return false;
-	if (!res)
+	if (gpio >= chip->ngpio || !gpiochip_line_is_valid(chip, gpio))
 		return false;
 
-	g = &msm_pinctrl_data->soc->groups[gpio];
-	if (msm_pinctrl_data->soc->tiles)
+	pdev = to_platform_device(pctrl->dev);
+	g = &pctrl->soc->groups[gpio];
+	if (pctrl->soc->tiles)
 		tile_res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
-					msm_pinctrl_data->soc->tiles[g->tile]);
+							pctrl->soc->tiles[g->tile]);
 	else
 		tile_res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!tile_res) {
-		dev_err(&pdev->dev, "failed to get resource\n");
+
+	len = (g->reg_size_4k ?: DEFAULT_REG_SIZE_4K) * SZ_4K;
+	if (!tile_res || resource_size(tile_res) < len ||
+	    g->ctl_reg > resource_size(tile_res) - len)
 		return false;
-	}
 
 	res->start = tile_res->start + g->ctl_reg;
-	res->end = res->start + (g->reg_size_4k ? : DEFAULT_REG_SIZE_4K) * SZ_4K - 1;
-
+	res->end = res->start + len - 1;
 	return true;
 }
 EXPORT_SYMBOL(msm_gpio_get_pin_address);
 
+static void __iomem *msm_qup_reg(struct msm_pinctrl *pctrl, u32 mode)
+{
+	const struct msm_pinctrl_soc_data *soc = pctrl->soc;
+	unsigned int i;
+
+	for (i = 0; i < soc->nqup_regs; i++)
+		if (soc->qup_regs[i].mode == mode)
+			return pctrl->regs[0] + soc->qup_regs[i].offset;
+
+	return NULL;
+}
+
 int msm_qup_write(u32 mode, u32 val)
 {
-	int i;
-	struct pinctrl_qup *regs = msm_pinctrl_data->soc->qup_regs;
-	int num_regs =  msm_pinctrl_data->soc->nqup_regs;
+	struct msm_pinctrl *pctrl;
+	void __iomem *reg;
 
-	/*Iterate over modes*/
-	for (i = 0; i < num_regs; i++) {
-		if (regs[i].mode == mode) {
-			writel_relaxed(val & QUP_MASK,
-				 msm_pinctrl_data->regs[0] + regs[i].offset);
-			return 0;
-		}
-	}
+	guard(rcu)();
+	pctrl = rcu_dereference(msm_pinctrl_data);
+	if (!pctrl)
+		return -ENODEV;
+	reg = msm_qup_reg(pctrl, mode);
+	if (!reg)
+		return -ENOENT;
 
-	return -ENOENT;
+	writel_relaxed(val & QUP_MASK, reg);
+	return 0;
 }
 EXPORT_SYMBOL(msm_qup_write);
 
 int msm_qup_read(unsigned int mode)
 {
-	int i, val;
-	struct pinctrl_qup *regs = msm_pinctrl_data->soc->qup_regs;
-	int num_regs =  msm_pinctrl_data->soc->nqup_regs;
+	struct msm_pinctrl *pctrl;
+	void __iomem *reg;
 
-	/*Iterate over modes*/
-	for (i = 0; i < num_regs; i++) {
-		if (regs[i].mode == mode) {
-			val = readl_relaxed(msm_pinctrl_data->regs[0] +
-								regs[i].offset);
-			return val & QUP_MASK;
-		}
-	}
+	guard(rcu)();
+	pctrl = rcu_dereference(msm_pinctrl_data);
+	if (!pctrl)
+		return -ENODEV;
+	reg = msm_qup_reg(pctrl, mode);
+	if (!reg)
+		return -ENOENT;
 
-	return -ENOENT;
+	return readl_relaxed(reg) & QUP_MASK;
 }
 EXPORT_SYMBOL(msm_qup_read);
 
+static void __iomem *msm_spare_reg(struct msm_pinctrl *pctrl, int index)
+{
+	const struct msm_pinctrl_soc_data *soc = pctrl->soc;
+
+	if (!soc->spare_regs || index < 0 || index >= soc->nspare_regs ||
+	    !soc->spare_regs[index].offset)
+		return NULL;
+
+	return pctrl->regs[0] + soc->spare_regs[index].offset;
+}
+
 int msm_spare_write(int spare_reg, u32 val)
 {
-	u32 offset;
-	const struct msm_spare_tlmm *regs = msm_pinctrl_data->soc->spare_regs;
-	int num_regs =  msm_pinctrl_data->soc->nspare_regs;
+	struct msm_pinctrl *pctrl;
+	void __iomem *reg;
 
-	if (!regs || spare_reg >= num_regs)
+	guard(rcu)();
+	pctrl = rcu_dereference(msm_pinctrl_data);
+	if (!pctrl)
+		return -ENODEV;
+	reg = msm_spare_reg(pctrl, spare_reg);
+	if (!reg)
 		return -ENOENT;
 
-	offset = regs[spare_reg].offset;
-	if (offset != 0) {
-		writel_relaxed(val & SPARE_MASK,
-				msm_pinctrl_data->regs[0] + offset);
-		return 0;
-	}
-
-	return -ENOENT;
+	writel_relaxed(val & SPARE_MASK, reg);
+	return 0;
 }
 EXPORT_SYMBOL_GPL(msm_spare_write);
 
 int msm_spare_read(int spare_reg)
 {
-	u32 offset, val;
-	const struct msm_spare_tlmm *regs = msm_pinctrl_data->soc->spare_regs;
-	int num_regs =  msm_pinctrl_data->soc->nspare_regs;
+	struct msm_pinctrl *pctrl;
+	void __iomem *reg;
 
-	if (!regs || spare_reg >= num_regs)
+	guard(rcu)();
+	pctrl = rcu_dereference(msm_pinctrl_data);
+	if (!pctrl)
+		return -ENODEV;
+	reg = msm_spare_reg(pctrl, spare_reg);
+	if (!reg)
 		return -ENOENT;
 
-	offset = regs[spare_reg].offset;
-	if (offset != 0) {
-		val = readl_relaxed(msm_pinctrl_data->regs[0] + offset);
-		return val & SPARE_MASK;
-	}
-
-	return -ENOENT;
+	return readl_relaxed(reg) & SPARE_MASK;
 }
 EXPORT_SYMBOL_GPL(msm_spare_read);
 
@@ -2182,7 +2218,7 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 	struct resource *res;
 	int ret, i, num_irq, irq;
 
-	msm_pinctrl_data = pctrl = devm_kzalloc(&pdev->dev, sizeof(*pctrl), GFP_KERNEL);
+	pctrl = devm_kzalloc(&pdev->dev, sizeof(*pctrl), GFP_KERNEL);
 	if (!pctrl)
 		return -ENOMEM;
 
@@ -2195,7 +2231,8 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 
 	raw_spin_lock_init(&pctrl->lock);
 
-	if (soc_data->ntiles > MAX_NR_TILES)
+	if (!soc_data->ngpios || soc_data->ngpios > soc_data->ngroups ||
+	    soc_data->ntiles > MAX_NR_TILES || (soc_data->tiles && !soc_data->ntiles))
 		return -EINVAL;
 
 	if (soc_data->tiles) {
@@ -2205,6 +2242,7 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 			pctrl->regs[i] = devm_ioremap_resource(&pdev->dev, res);
 			if (IS_ERR(pctrl->regs[i]))
 				return PTR_ERR(pctrl->regs[i]);
+			pctrl->phys_base[i] = res->start;
 		}
 	} else {
 		pctrl->regs[0] = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
@@ -2213,8 +2251,6 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 
 		pctrl->phys_base[0] = res->start;
 	}
-
-	msm_pinctrl_setup_pm_reset(pctrl);
 
 	pctrl->irq = platform_get_irq(pdev, 0);
 	if (pctrl->irq < 0)
@@ -2241,22 +2277,34 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 		return ret;
 
 	num_irq = platform_irq_count(pdev);
+	if (num_irq < 0)
+		return num_irq;
+	if (num_irq > 1) {
+		if (!soc_data->dir_conn)
+			return -EINVAL;
+		ret = devm_add_action_or_reset(&pdev->dev, msm_gpio_remove_dir_connects,
+					       pctrl);
+		if (ret)
+			return ret;
+	}
 
 	for (i = 1; i < num_irq; i++) {
 		struct msm_dir_conn *dc = &soc_data->dir_conn[i];
 
 		irq = platform_get_irq(pdev, i);
+		if (irq < 0)
+			return irq;
+		ret = irq_set_irq_type(irq, IRQ_TYPE_EDGE_RISING);
+		if (ret)
+			return ret;
 		dc->irq = irq;
-		__irq_set_handler(irq, msm_gpio_dirconn_handler, false, NULL);
-		irq_set_irq_type(irq, IRQ_TYPE_EDGE_RISING);
+		irq_set_handler(irq, msm_gpio_dirconn_handler);
 		pctrl->n_dir_conns++;
 	}
 
-	msm_gpio_setup_dir_connects(pctrl);
-
-	pinctrl_msm_log_mask = false;
-
-	platform_set_drvdata(pdev, pctrl);
+	ret = msm_gpio_setup_dir_connects(pctrl);
+	if (ret)
+		return ret;
 
 #ifdef CONFIG_HIBERNATION
 	ret = msm_pinctrl_pm_init(pctrl);
@@ -2264,6 +2312,13 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 		return ret;
 #endif
 
+	guard(mutex)(&msm_pinctrl_lock);
+	if (rcu_access_pointer(msm_pinctrl_data))
+		return -EBUSY;
+
+	msm_pinctrl_setup_pm_reset(pctrl);
+	platform_set_drvdata(pdev, pctrl);
+	rcu_assign_pointer(msm_pinctrl_data, pctrl);
 	dev_dbg(&pdev->dev, "Probed Qualcomm pinctrl driver\n");
 
 	return 0;
@@ -2274,7 +2329,11 @@ void msm_pinctrl_remove(struct platform_device *pdev)
 {
 	struct msm_pinctrl *pctrl = platform_get_drvdata(pdev);
 
-	unregister_restart_handler(&pctrl->restart_nb);
+	guard(mutex)(&msm_pinctrl_lock);
+	if (rcu_access_pointer(msm_pinctrl_data) == pctrl) {
+		rcu_assign_pointer(msm_pinctrl_data, NULL);
+		synchronize_rcu();
+	}
 }
 EXPORT_SYMBOL(msm_pinctrl_remove);
 
