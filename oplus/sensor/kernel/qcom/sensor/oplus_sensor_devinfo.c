@@ -7,6 +7,7 @@
 #include <linux/version.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/gpio.h>
+#include <linux/mutex.h>
 #include <linux/of_gpio.h>
 
 #define CLOSE_PD  1
@@ -32,6 +33,7 @@ struct sensor_info * g_chip = NULL;
 
 struct proc_dir_entry *sensor_proc_dir = NULL;
 static struct oplus_als_cali_data *gdata = NULL;
+static DEFINE_MUTEX(oplus_devinfo_lock);
 static uint32_t g_ldo_enable;
 static bool g_fold_dev_supt = false;
 
@@ -1032,7 +1034,8 @@ static void oplus_sensor_parse_dts(struct platform_device *pdev)
 	} else {
 		gdata->row_coe = value;
 	}
-	rc = of_property_read_u32(node, "ldo_enable", &g_ldo_enable);
+	if (of_property_read_u32(node, "ldo_enable", &g_ldo_enable))
+		g_ldo_enable = 0;
 
 	oplus_device_dir_redirect(chip);
 }
@@ -1654,86 +1657,82 @@ static int sensor_ldo_init(struct device *dev)
 	return 0;
 }
 
+static void oplus_devinfo_cleanup(struct platform_device *pdev)
+{
+	/* Drain calibration callbacks before clearing their shared data. */
+	proc_remove(sensor_proc_dir);
+	sensor_proc_dir = NULL;
+	oplus_press_cali_data_clean();
+	g_chip = NULL;
+	platform_set_drvdata(pdev, NULL);
+	kfree(gdata);
+	gdata = NULL;
+}
+
 static int oplus_devinfo_probe(struct platform_device *pdev)
 {
-	struct sensor_info * chip = NULL;
+	struct sensor_info *chip;
 	size_t smem_size = 0;
-	void *smem_addr = NULL;
-	int rc = 0;
-	struct oplus_als_cali_data *data = NULL;
+	int rc;
 
-	pr_info("%s call\n", __func__);
+	mutex_lock(&oplus_devinfo_lock);
+	if (gdata) {
+		rc = -EBUSY;
+		goto unlock;
+	}
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
-		smem_size = ALIGN4(struct sensor_info);
-		rc = qcom_smem_alloc(QCOM_SMEM_HOST_ANY, SMEM_SENSOR, smem_size);
-		if (rc < 0 && rc != -EEXIST) {
-				pr_err("%s smem_alloc fail\n", __func__);
-				rc = -EFAULT;
-				return rc;
-		}
-
-		smem_size = 0;
+	rc = qcom_smem_alloc(QCOM_SMEM_HOST_ANY, SMEM_SENSOR,
+			     ALIGN4(struct sensor_info));
+	if (rc < 0 && rc != -EEXIST) {
+		dev_err_probe(&pdev->dev, rc, "Cannot allocate sensor SMEM\n");
+		goto unlock;
+	}
 #endif
-	smem_addr = qcom_smem_get(QCOM_SMEM_HOST_ANY,
-			SMEM_SENSOR,
-			&smem_size);
-
-	if (IS_ERR(smem_addr)) {
-		pr_err("unable to acquire smem SMEM_SENSOR entry, smem_addr %p\n", smem_addr);
-		return -EPROBE_DEFER; /*return -EPROBE_DEFER if smem not ready*/
+	chip = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_SENSOR, &smem_size);
+	if (IS_ERR(chip)) {
+		rc = dev_err_probe(&pdev->dev, PTR_ERR(chip),
+				   "Cannot get sensor SMEM\n");
+		goto unlock;
+	}
+	if (smem_size < sizeof(*chip)) {
+		rc = dev_err_probe(&pdev->dev, -EINVAL,
+				   "Sensor SMEM too small (%zu bytes)\n", smem_size);
+		goto unlock;
 	}
 
-	chip = (struct sensor_info *)(smem_addr);
-
-	memset(chip, 0, sizeof(struct sensor_info));
-
-	if (gdata) {
-		printk("%s:just can be call one time\n", __func__);
-		return 0;
-	}
-
-	data = kzalloc(sizeof(struct oplus_als_cali_data), GFP_KERNEL);
-
-	if (data == NULL) {
+	gdata = kzalloc(sizeof(*gdata), GFP_KERNEL);
+	if (!gdata) {
 		rc = -ENOMEM;
-		printk("%s:kzalloc fail %d\n", __func__, rc);
-		return rc;
+		goto unlock;
 	}
 
-	gdata = data;
-
+	memset(chip, 0, sizeof(*chip));
 	platform_set_drvdata(pdev, chip);
-
 	oplus_sensor_parse_dts(pdev);
-
 	g_chip = chip;
-
-	pr_info("%s success\n", __func__);
 
 	sensor_proc_dir = proc_mkdir("sensor", NULL);
 	if (!sensor_proc_dir) {
-		pr_err("can't create proc_sensor proc\n");
 		rc = -EFAULT;
-		kfree(gdata);
-		gdata = NULL;
-		g_chip = NULL;
-		return rc;
+		goto cleanup;
 	}
-	oplus_press_cali_data_init();
+	rc = oplus_press_cali_data_init();
+	if (rc)
+		goto cleanup;
 	rc = oplus_als_cali_data_init();
+	if (rc)
+		goto cleanup;
 
-	if (rc < 0) {
-		proc_remove(sensor_proc_dir);
-		sensor_proc_dir = NULL;
-		kfree(gdata);
-		gdata = NULL;
-		g_chip = NULL;
-	}
-	if (g_ldo_enable) {
+	if (g_ldo_enable)
 		sensor_ldo_init(&pdev->dev);
-	}
-	return 0;
+	goto unlock;
+
+cleanup:
+	oplus_devinfo_cleanup(pdev);
+unlock:
+	mutex_unlock(&oplus_devinfo_lock);
+	return rc;
 }
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0))
@@ -1742,22 +1741,9 @@ static void oplus_devinfo_remove(struct platform_device *pdev)
 static int oplus_devinfo_remove(struct platform_device *pdev)
 #endif /* KERNEL_VERSION(6, 1, 0) */
 {
-	if (g_chip) {
-		g_chip = NULL;
-	}
-
-	if (sensor_proc_dir) {
-		proc_remove(sensor_proc_dir);
-		sensor_proc_dir = NULL;
-	}
-
-	if (gdata) {
-		kfree(gdata);
-		gdata = NULL;
-	}
-
-	oplus_press_cali_data_clean();
-
+	mutex_lock(&oplus_devinfo_lock);
+	oplus_devinfo_cleanup(pdev);
+	mutex_unlock(&oplus_devinfo_lock);
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0))
 	return 0;
 #endif /* KERNEL_VERSION(6, 1, 0) */
@@ -1780,13 +1766,16 @@ static struct platform_driver _driver = {
 
 static int __init oplus_devinfo_init(void)
 {
-	pr_info("oplus_devinfo_init call\n");
+	return platform_driver_register(&_driver);
+}
 
-	platform_driver_register(&_driver);
-	return 0;
+static void __exit oplus_devinfo_exit(void)
+{
+	platform_driver_unregister(&_driver);
 }
 
 arch_initcall(oplus_devinfo_init);
+module_exit(oplus_devinfo_exit);
 
 module_param_string(dsi_display0, sns_dsi_display_primary, MAX_CMDLINE_PARAM_LEN, 0600);
 MODULE_PARM_DESC(dsi_display0,
