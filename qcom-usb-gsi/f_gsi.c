@@ -1028,8 +1028,9 @@ static void gsi_ctrl_pkt_free(struct gsi_ctrl_pkt *pkt)
 	}
 }
 
-static void gsi_ctrl_clear_cpkt_queues(struct f_gsi *gsi, bool skip_req_q)
+static u32 gsi_ctrl_clear_cpkt_queues(struct f_gsi *gsi, bool skip_req_q)
 {
+	u32 generation;
 	struct gsi_ctrl_pkt *cpkt = NULL;
 	struct list_head *act, *tmp;
 	unsigned long flags;
@@ -1045,12 +1046,33 @@ static void gsi_ctrl_clear_cpkt_queues(struct f_gsi *gsi, bool skip_req_q)
 		gsi_ctrl_pkt_free(cpkt);
 	}
 clean_resp_q:
+	generation = gsi->c_port.resp_generation + 1;
+	WRITE_ONCE(gsi->c_port.resp_generation, generation);
 	list_for_each_safe(act, tmp, &gsi->c_port.cpkt_resp_q) {
 		cpkt = list_entry(act, struct gsi_ctrl_pkt, list);
 		list_del(&cpkt->list);
 		gsi_ctrl_pkt_free(cpkt);
 	}
 	spin_unlock_irqrestore(&gsi->c_port.lock, flags);
+	return generation;
+}
+
+static int gsi_ctrl_queue_response(struct f_gsi *gsi, struct gsi_ctrl_pkt *pkt,
+				   u32 generation)
+{
+	struct gsi_ctrl_port *port = &gsi->c_port;
+	unsigned long flags;
+
+	spin_lock_irqsave(&port->lock, flags);
+	if (!atomic_read(&gsi->connected) || generation != port->resp_generation) {
+		spin_unlock_irqrestore(&port->lock, flags);
+		gsi_ctrl_pkt_free(pkt);
+		return -ECONNRESET;
+	}
+	list_add_tail(&pkt->list, &port->cpkt_resp_q);
+	spin_unlock_irqrestore(&port->lock, flags);
+	gsi_ctrl_send_notification(gsi);
+	return 0;
 }
 
 static int gsi_ctrl_send_cpkt_tomodem(struct f_gsi *gsi, void *buf, size_t len)
@@ -1224,7 +1246,7 @@ static ssize_t gsi_ctrl_dev_write(struct file *fp, const char __user *buf,
 		size_t count, loff_t *pos)
 {
 	int ret = 0;
-	unsigned long flags;
+	u32 generation;
 	struct gsi_ctrl_pkt *cpkt;
 	struct gsi_ctrl_port *c_port;
 	enum ipa_usb_teth_prot prot_id =
@@ -1254,6 +1276,7 @@ static ssize_t gsi_ctrl_dev_write(struct file *fp, const char __user *buf,
 		return -EINVAL;
 	}
 
+	generation = READ_ONCE(c_port->resp_generation);
 	if (!atomic_read(&gsi->connected)) {
 		log_event_err("USB cable not connected\n");
 		return -ECONNRESET;
@@ -1275,7 +1298,7 @@ static ssize_t gsi_ctrl_dev_write(struct file *fp, const char __user *buf,
 	if (ret) {
 		log_event_err("copy_from_user failed err:%d", ret);
 		gsi_ctrl_pkt_free(cpkt);
-		return ret;
+		return -EFAULT;
 	}
 	cpkt->type = GSI_CTRL_NOTIFY_RESPONSE_AVAILABLE;
 	c_port->copied_from_modem++;
@@ -1283,16 +1306,11 @@ static ssize_t gsi_ctrl_dev_write(struct file *fp, const char __user *buf,
 		print_hex_dump(KERN_DEBUG, "WRITE:", DUMP_PREFIX_OFFSET, 16, 1,
 			cpkt->buf, min_t(int, 30, count), false);
 
-	spin_lock_irqsave(&c_port->lock, flags);
-	list_add_tail(&cpkt->list, &c_port->cpkt_resp_q);
-	spin_unlock_irqrestore(&c_port->lock, flags);
-
-	if (!gsi_ctrl_send_notification(gsi))
-		c_port->modem_to_host++;
-
-	log_event_dbg("Exit %zu", count);
-
-	return ret ? ret : count;
+	ret = gsi_ctrl_queue_response(gsi, cpkt, generation);
+	if (ret)
+		return ret;
+	c_port->modem_to_host++;
+	return count;
 }
 
 static long gsi_ctrl_dev_ioctl(struct file *fp, unsigned int cmd,
@@ -1301,13 +1319,13 @@ static long gsi_ctrl_dev_ioctl(struct file *fp, unsigned int cmd,
 	struct gsi_ctrl_port *c_port;
 	struct f_gsi *gsi;
 	struct gsi_ctrl_pkt *cpkt;
-	struct ep_info info;
+	struct ep_info info = {};
 	struct data_buf_info data_info = {0};
 	enum ipa_usb_teth_prot prot_id =
 		*(enum ipa_usb_teth_prot *)(fp->private_data);
 	struct gsi_inst_status *inst_cur = &inst_status[prot_id];
 	int val, ret = 0;
-	unsigned long flags;
+	u32 generation;
 
 	mutex_lock(&inst_cur->gsi_lock);
 	if (unlikely(!inst_cur->inst_exist)) {
@@ -1335,17 +1353,14 @@ static long gsi_ctrl_dev_ioctl(struct file *fp, unsigned int cmd,
 			goto exit_ioctl;
 		}
 		atomic_set(&c_port->ctrl_online, 0);
-		gsi_ctrl_clear_cpkt_queues(gsi, true);
+		generation = gsi_ctrl_clear_cpkt_queues(gsi, true);
 		cpkt = gsi_ctrl_pkt_alloc(0, GFP_KERNEL);
 		if (IS_ERR(cpkt)) {
 			log_event_err("%s: err allocating cpkt\n", __func__);
 			return -ENOMEM;
 		}
 		cpkt->type = GSI_CTRL_NOTIFY_OFFLINE;
-		spin_lock_irqsave(&c_port->lock, flags);
-		list_add_tail(&cpkt->list, &c_port->cpkt_resp_q);
-		spin_unlock_irqrestore(&c_port->lock, flags);
-		gsi_ctrl_send_notification(gsi);
+		ret = gsi_ctrl_queue_response(gsi, cpkt, generation);
 		break;
 	case QTI_CTRL_MODEM_ONLINE:
 		if (gsi->prot_id == IPA_USB_DIAG) {
@@ -1790,7 +1805,7 @@ static void gsi_rndis_response_available(void *_rndis)
 {
 	struct f_gsi *gsi = _rndis;
 	struct gsi_ctrl_pkt *cpkt;
-	unsigned long flags;
+	u32 generation = READ_ONCE(gsi->c_port.resp_generation);
 
 	cpkt = gsi_ctrl_pkt_alloc(0, GFP_ATOMIC);
 	if (IS_ERR(cpkt)) {
@@ -1799,10 +1814,7 @@ static void gsi_rndis_response_available(void *_rndis)
 	}
 
 	cpkt->type = GSI_CTRL_NOTIFY_RESPONSE_AVAILABLE;
-	spin_lock_irqsave(&gsi->c_port.lock, flags);
-	list_add_tail(&cpkt->list, &gsi->c_port.cpkt_resp_q);
-	spin_unlock_irqrestore(&gsi->c_port.lock, flags);
-	gsi_ctrl_send_notification(gsi);
+	gsi_ctrl_queue_response(gsi, cpkt, generation);
 }
 
 static void gsi_rndis_command_complete(struct usb_ep *ep,

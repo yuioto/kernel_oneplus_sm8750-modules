@@ -204,6 +204,7 @@ struct gsi_ctrl_port {
 
 	struct list_head cpkt_req_q;
 	u32 req_generation;
+	u32 resp_generation;
 	struct list_head cpkt_resp_q;
 	unsigned long cpkts_len;
 
