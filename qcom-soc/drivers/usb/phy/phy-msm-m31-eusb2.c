@@ -11,6 +11,7 @@
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
@@ -215,8 +216,11 @@ struct m31_eusb2_phy {
 	struct regulator	*vdd_refgen;
 	int			vdd_levels[3]; /* none, low, high */
 
+	struct mutex		lock;
+	bool			removing;
 	bool			clocks_enabled;
 	bool			power_enabled;
+	bool			repeater_powered;
 	bool			suspended;
 	bool			cable_connected;
 	bool			ref_clk_enable;
@@ -250,24 +254,29 @@ static inline bool is_eud_debug_mode_active(struct m31_eusb2_phy *phy)
 	return false;
 }
 
-static void msm_m31_eusb2_phy_clocks(struct m31_eusb2_phy *phy, bool on)
+static int msm_m31_eusb2_phy_clocks(struct m31_eusb2_phy *phy, bool on)
 {
+	int ret;
+
 	dev_dbg(phy->phy.dev, "clocks_enabled:%d on:%d\n",
 			phy->clocks_enabled, on);
 
 	if (phy->clocks_enabled == on)
-		return;
+		return 0;
 
 	if (on) {
-		clk_prepare_enable(phy->ref_clk_src);
+		ret = clk_prepare_enable(phy->ref_clk_src);
+		if (ret)
+			return ret;
 
-		if (phy->ref_clk)
-			clk_prepare_enable(phy->ref_clk);
-	/* HPG section 5.1.2 PLL Control mentions stabilization time of
-	 * output clocks PLLCK120, PLLCK480, CLK48M while re-enabling them
-	 * to take  around 1.5 ms.
-	 */
-	usleep_range(1500, 2000);
+		ret = clk_prepare_enable(phy->ref_clk);
+		if (ret) {
+			clk_disable_unprepare(phy->ref_clk_src);
+			return ret;
+		}
+
+		/* Allow the PLL outputs to stabilize per HPG section 5.1.2. */
+		usleep_range(1500, 2000);
 	} else {
 		if (phy->ref_clk)
 			clk_disable_unprepare(phy->ref_clk);
@@ -276,6 +285,7 @@ static void msm_m31_eusb2_phy_clocks(struct m31_eusb2_phy *phy, bool on)
 	}
 
 	phy->clocks_enabled = on;
+	return 0;
 }
 
 static void msm_m31_eusb2_phy_update_eud_detect(struct m31_eusb2_phy *phy, bool set)
@@ -542,6 +552,7 @@ static int msm_m31_eusb2_repeater_reset_and_init(struct m31_eusb2_phy *phy)
 		return ret;
 	}
 
+	phy->repeater_powered = true;
 	ret = usb_repeater_reset(phy->ur, true);
 	if (ret) {
 		dev_err(phy->phy.dev, "repeater reset failed: %d\n", ret);
@@ -573,11 +584,41 @@ static void msm_m31_eusb2_phy_write_configs(struct m31_eusb2_phy *phy,
 	}
 }
 
+static int msm_m31_eusb2_phy_keepalive(struct m31_eusb2_phy *phy)
+{
+	int ret;
+
+	ret = msm_m31_eusb2_phy_power(phy, true);
+	if (ret)
+		return ret;
+	ret = msm_m31_eusb2_phy_clocks(phy, true);
+	if (ret)
+		return ret;
+
+	return msm_m31_eusb2_repeater_reset_and_init(phy);
+}
+
+static void msm_m31_eusb2_repeater_powerdown(struct m31_eusb2_phy *phy)
+{
+	if (!phy->repeater_powered)
+		return;
+
+	/* Hold the repeater in reset after powering down the PHY. */
+	usb_repeater_reset(phy->ur, false);
+	usb_repeater_powerdown(phy->ur);
+	phy->repeater_powered = false;
+}
+
 static int msm_m31_eusb2_phy_init(struct usb_phy *uphy)
 {
 	struct m31_eusb2_phy *phy = container_of(uphy, struct m31_eusb2_phy, phy);
-	int ret;
 	const struct eusb_phy_cfg *cfg = phy->cfg;
+	bool had_power, had_repeater;
+	int ret;
+
+	guard(mutex)(&phy->lock);
+	if (phy->removing)
+		return -ENODEV;
 
 	dev_dbg(uphy->dev, "phy_flags:%x\n", phy->phy.flags);
 	if (is_eud_debug_mode_active(phy)) {
@@ -586,21 +627,23 @@ static int msm_m31_eusb2_phy_init(struct usb_phy *uphy)
 			qcom_scm_io_writel(phy->eud_reg, 0x0);
 			phy->re_enable_eud = true;
 		} else {
-			msm_m31_eusb2_phy_power(phy, true);
-			msm_m31_eusb2_phy_clocks(phy, true);
-			return msm_m31_eusb2_repeater_reset_and_init(phy);
+			return msm_m31_eusb2_phy_keepalive(phy);
 		}
 	}
 
+	had_power = phy->power_enabled;
+	had_repeater = phy->repeater_powered;
 	ret = msm_m31_eusb2_phy_power(phy, true);
 	if (ret)
 		return ret;
 
 	ret = msm_m31_eusb2_repeater_reset_and_init(phy);
 	if (ret)
-		return ret;
+		goto err_power;
 
-	msm_m31_eusb2_phy_clocks(phy, true);
+	ret = msm_m31_eusb2_phy_clocks(phy, true);
+	if (ret)
+		goto err_power;
 
 	msm_m31_eusb2_phy_reset(phy);
 
@@ -611,13 +654,43 @@ static int msm_m31_eusb2_phy_init(struct usb_phy *uphy)
 	msm_m31_eusb2_phy_write_configs(phy, cfg->reset_seq, cfg->reset_seq_num);
 
 	return 0;
+
+err_power:
+	/* The parent and child can initialize the same PHY. */
+	if (!had_power)
+		msm_m31_eusb2_phy_power(phy, false);
+	if (!had_repeater)
+		msm_m31_eusb2_repeater_powerdown(phy);
+	return ret;
+}
+
+static void msm_m31_eusb2_phy_powerdown(struct m31_eusb2_phy *phy)
+{
+	if (phy->ref_clk_enable) {
+		clk_disable_unprepare(phy->ref_clk);
+		phy->ref_clk_enable = false;
+	}
+
+	msm_m31_eusb2_phy_clocks(phy, false);
+	msm_m31_eusb2_phy_power(phy, false);
+	msm_m31_eusb2_repeater_powerdown(phy);
 }
 
 static int msm_m31_eusb2_phy_set_suspend(struct usb_phy *uphy, int suspend)
 {
 	struct m31_eusb2_phy *phy = container_of(uphy, struct m31_eusb2_phy, phy);
+	bool bus_suspend;
+	int ret;
 
-	if (phy->suspended && suspend) {
+	guard(mutex)(&phy->lock);
+	if (phy->removing)
+		return -ENODEV;
+
+	bus_suspend = READ_ONCE(phy->cable_connected) || (phy->phy.flags & PHY_HOST_MODE);
+	/* A second init or a cable disconnect changes the required suspend state. */
+	if (phy->suspended && suspend && !phy->clocks_enabled &&
+	    (bus_suspend || (!phy->power_enabled && !phy->ref_clk_enable &&
+			     !phy->repeater_powered && !phy->re_enable_eud))) {
 		dev_dbg(uphy->dev, "USB PHY is already suspended\n");
 		return 0;
 	}
@@ -625,8 +698,9 @@ static int msm_m31_eusb2_phy_set_suspend(struct usb_phy *uphy, int suspend)
 	dev_dbg(uphy->dev, "phy->flags:0x%x\n", phy->phy.flags);
 	if (suspend) {
 		/* Bus suspend handling */
-		if (phy->cable_connected ||
-			(phy->phy.flags & PHY_HOST_MODE)) {
+		if (bus_suspend) {
+			bool was_enabled = phy->clocks_enabled;
+
 			msm_m31_eusb2_phy_clocks(phy, false);
 			/*
 			 * Keep the ref_clk for PHY on to detect resume signalling in bus
@@ -634,8 +708,13 @@ static int msm_m31_eusb2_phy_set_suspend(struct usb_phy *uphy, int suspend)
 			 * shutdown.
 			 */
 			if (phy->ref_clk && !phy->ref_clk_enable) {
+				ret = clk_prepare_enable(phy->ref_clk);
+				if (ret) {
+					if (was_enabled)
+						msm_m31_eusb2_phy_clocks(phy, true);
+					return ret;
+				}
 				phy->ref_clk_enable = true;
-				clk_prepare_enable(phy->ref_clk);
 			}
 
 			goto suspend_exit;
@@ -652,20 +731,12 @@ static int msm_m31_eusb2_phy_set_suspend(struct usb_phy *uphy, int suspend)
 		if (phy->phy.flags & EUD_SPOOF_DISCONNECT || is_eud_debug_mode_active(phy))
 			goto suspend_exit;
 
-		if (phy->ref_clk && phy->ref_clk_enable) {
-			clk_disable_unprepare(phy->ref_clk);
-			phy->ref_clk_enable = false;
-		}
-
-		msm_m31_eusb2_phy_clocks(phy, false);
-		msm_m31_eusb2_phy_power(phy, false);
-
-		/* Hold repeater into reset after powering down PHY */
-		usb_repeater_reset(phy->ur, false);
-		usb_repeater_powerdown(phy->ur);
+		msm_m31_eusb2_phy_powerdown(phy);
 	} else {
 		/* Bus resume and cable connect handling */
-		msm_m31_eusb2_phy_clocks(phy, true);
+		ret = msm_m31_eusb2_phy_clocks(phy, true);
+		if (ret)
+			return ret;
 	}
 
 suspend_exit:
@@ -678,7 +749,7 @@ static int msm_m31_eusb2_phy_notify_connect(struct usb_phy *uphy,
 {
 	struct m31_eusb2_phy *phy = container_of(uphy, struct m31_eusb2_phy, phy);
 
-	phy->cable_connected = true;
+	WRITE_ONCE(phy->cable_connected, true);
 
 	return 0;
 }
@@ -688,7 +759,7 @@ static int msm_m31_eusb2_phy_notify_disconnect(struct usb_phy *uphy,
 {
 	struct m31_eusb2_phy *phy = container_of(uphy, struct m31_eusb2_phy, phy);
 
-	phy->cable_connected = false;
+	WRITE_ONCE(phy->cable_connected, false);
 	return 0;
 }
 
@@ -697,6 +768,7 @@ static void msm_m31_eusb2_phy_vbus_draw_work(struct work_struct *w)
 	struct m31_eusb2_phy *phy = container_of(w, struct m31_eusb2_phy,
 							vbus_draw_work);
 	union power_supply_propval val = {0};
+	unsigned int mA;
 	int ret;
 
 	if (!phy->usb_psy) {
@@ -707,9 +779,10 @@ static void msm_m31_eusb2_phy_vbus_draw_work(struct work_struct *w)
 		}
 	}
 
-	dev_info(phy->phy.dev, "Avail curr from USB = %u\n", phy->vbus_draw);
+	mA = READ_ONCE(phy->vbus_draw);
+	dev_info(phy->phy.dev, "Avail curr from USB = %u\n", mA);
 	/* Set max current limit in uA */
-	val.intval = 1000 * phy->vbus_draw;
+	val.intval = 1000 * mA;
 	ret = power_supply_set_property(phy->usb_psy,
 			POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val);
 	if (ret) {
@@ -722,10 +795,10 @@ static int msm_m31_eusb2_phy_set_power(struct usb_phy *uphy, unsigned int mA)
 {
 	struct m31_eusb2_phy *phy = container_of(uphy, struct m31_eusb2_phy, phy);
 
-	if (phy->cable_connected && (mA == 0))
+	if (READ_ONCE(phy->cable_connected) && (mA == 0))
 		return 0;
 
-	phy->vbus_draw = mA;
+	WRITE_ONCE(phy->vbus_draw, mA);
 	schedule_work(&phy->vbus_draw_work);
 
 	return 0;
@@ -737,19 +810,15 @@ static void msm_m31_eusb2_phy_create_debugfs(struct m31_eusb2_phy *phy)
 
 	debugfs_create_x8("xcfgi_39_32", 0644, phy->root,
 					&phy->xcfgi_39_32);
-	phy->xcfgi_39_32 = 0xFF;
 
 	debugfs_create_x8("xcfgi_71_64", 0644, phy->root,
 					&phy->xcfgi_71_64);
-	phy->xcfgi_71_64 = 0xFF;
 
 	debugfs_create_x8("xcfgi_31_24", 0644, phy->root,
 					&phy->xcfgi_31_24);
-	phy->xcfgi_31_24 = 0xFF;
 
 	debugfs_create_x8("xcfgi_7_0", 0644, phy->root,
 					&phy->xcfgi_7_0);
-	phy->xcfgi_7_0 = 0xFF;
 }
 
 static int msm_m31_eusb2_phy_probe(struct platform_device *pdev)
@@ -911,23 +980,31 @@ static int msm_m31_eusb2_phy_probe(struct platform_device *pdev)
 	phy->phy.type			= USB_PHY_TYPE_USB2;
 	phy->phy.label			= "M31 eUSB2";
 
-	ret = usb_add_phy_dev(&phy->phy);
-	if (ret)
-		goto err_ret;
-
+	mutex_init(&phy->lock);
 	INIT_WORK(&phy->vbus_draw_work, msm_m31_eusb2_phy_vbus_draw_work);
-	msm_m31_eusb2_phy_create_debugfs(phy);
+	phy->xcfgi_39_32 = 0xFF;
+	phy->xcfgi_71_64 = 0xFF;
+	phy->xcfgi_31_24 = 0xFF;
+	phy->xcfgi_7_0 = 0xFF;
+
 	/*
 	 * EUD may be enabled in boot loader and to keep EUD session alive across
 	 * kernel boot till USB phy driver is initialized based on cable status,
 	 * keep LDOs and clocks on here, and intiialize the USB repeater.
 	 */
 	if (is_eud_debug_mode_active(phy)) {
-		msm_m31_eusb2_phy_power(phy, true);
-		msm_m31_eusb2_phy_clocks(phy, true);
-		msm_m31_eusb2_repeater_reset_and_init(phy);
+		ret = msm_m31_eusb2_phy_keepalive(phy);
+		if (ret)
+			dev_err(dev, "PHY keepalive failed: %d\n", ret);
 	}
 
+	ret = usb_add_phy_dev(&phy->phy);
+	if (ret) {
+		msm_m31_eusb2_phy_powerdown(phy);
+		goto err_ret;
+	}
+
+	msm_m31_eusb2_phy_create_debugfs(phy);
 	dev_dbg(dev, "M31 Phy Probed");
 	return 0;
 
@@ -939,16 +1016,18 @@ static void msm_m31_eusb2_phy_remove(struct platform_device *pdev)
 {
 	struct m31_eusb2_phy *phy = platform_get_drvdata(pdev);
 
+	usb_remove_phy(&phy->phy);
+	/* Deliver the final disconnect request before blocking further work. */
 	flush_work(&phy->vbus_draw_work);
+	disable_work_sync(&phy->vbus_draw_work);
 	if (phy->usb_psy)
 		power_supply_put(phy->usb_psy);
 
 	debugfs_remove_recursive(phy->root);
-	usb_remove_phy(&phy->phy);
-	if (phy->ref_clk)
-		clk_disable_unprepare(phy->ref_clk);
-	msm_m31_eusb2_phy_clocks(phy, false);
-	msm_m31_eusb2_phy_power(phy, false);
+
+	guard(mutex)(&phy->lock);
+	phy->removing = true;
+	msm_m31_eusb2_phy_powerdown(phy);
 }
 
 static const struct of_device_id msm_usb_id_table[] = {

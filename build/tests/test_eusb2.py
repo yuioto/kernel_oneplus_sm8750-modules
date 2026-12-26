@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Run the M31 PHY and PMIC eUSB2 helpers on a host with stubbed regulators and regmap."""
-from pathlib import Path
 import re
 import unittest
+from pathlib import Path
 
 from test_charging import BASE, check
 
@@ -11,7 +11,7 @@ USB = Path('qcom-soc/drivers/usb')
 
 
 def function(source, name):
-    found = re.search(r'^static (?:inline )?int ' + name + r'\([^{;]*\{.*?^\}', source, re.M | re.S)
+    found = re.search(r'^static (?:inline )?int ' + name + r'\([^{;]*\{.*?^\}', source, re.MULTILINE | re.DOTALL)
     if not found:
         raise ValueError(name)
     return found[0] + '\n'
@@ -48,7 +48,7 @@ struct m31_eusb2_phy {
     struct { unsigned int flags; } phy;
     struct regulator *vdd, *vdda12, *vdd_refgen;
     int vdd_levels[3];
-    bool power_enabled, detect;
+    bool power_enabled, detect, repeater_powered;
     struct usb_repeater *ur;
 };
 static int regulator_ops, fail_op, enables, disables;
@@ -320,15 +320,15 @@ def translation_unit(source, modules):
     header = (modules / 'qcom-soc/include/linux/usb/repeater.h').read_text()
     definitions = repeater[repeater.index('#define EUSB2_3P0_VOL_MIN'):
                            repeater.index('/* Perform one or more register read */')]
-    definitions += re.search(r'^#define INIT_MAX_CNT.*$', repeater, re.M)[0] + '\n'
-    definitions += '\n'.join(re.findall(r'^#define USB_HSPHY_(?:VDD_HPM|1P2).*$', phy, re.M))
+    definitions += re.search(r'^#define INIT_MAX_CNT.*$', repeater, re.MULTILINE)[0] + '\n'
+    definitions += '\n'.join(re.findall(r'^#define USB_HSPHY_(?:VDD_HPM|1P2).*$', phy, re.MULTILINE))
     code = STUBS.replace('static int regmap_update_bits', definitions + '\nstatic int regmap_update_bits')
     for name in ('powerup', 'powerdown', 'reset', 'init', 'get_version'):
         code += function(header, 'usb_repeater_' + name)
     for name in ('reg_read', 'bulk_reg_write', 'reg_write', 'masked_write', 'get_version',
                  'power', 'init', 'reset', 'powerup', 'powerdown'):
         if name == 'get_version':
-            code += re.search(r'^static void eusb2_repeater_update_seq\(.*?^\}', repeater, re.M | re.S)[0] + '\n'
+            code += re.search(r'^static void eusb2_repeater_update_seq\(.*?^\}', repeater, re.MULTILINE | re.DOTALL)[0] + '\n'
         code += function(repeater, 'eusb2_repeater_' + name)
     code += function(phy, 'msm_m31_eusb2_phy_power')
     code += function(phy, 'msm_m31_eusb2_repeater_reset_and_init')
