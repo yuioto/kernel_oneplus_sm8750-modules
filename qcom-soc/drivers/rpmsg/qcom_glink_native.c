@@ -110,6 +110,7 @@ struct glink_defer_cmd {
  */
 struct glink_core_rx_intent {
 	void *data;
+	struct qcom_glink_mem_entry *mapping;
 	u32 id;
 	size_t size;
 	bool reuse;
@@ -327,6 +328,8 @@ static void qcom_glink_free_local_intent(struct glink_core_rx_intent *intent)
 {
 	if (!intent)
 		return;
+	if (intent->mapping)
+		qcom_glink_mem_put(intent->mapping, intent->data, intent->offset);
 	if (intent->size)
 		kfree(intent->data);
 	kfree(intent);
@@ -689,6 +692,12 @@ static int qcom_glink_send_rx_done(struct qcom_glink *glink,
 	};
 	unsigned long flags;
 	int ret;
+
+	if (intent->mapping) {
+		qcom_glink_mem_put(intent->mapping, intent->data, intent->offset);
+		intent->mapping = NULL;
+		intent->data = NULL;
+	}
 
 	/* The peer may reuse the buffer immediately after the doorbell. */
 	if (reuse) {
@@ -1382,7 +1391,7 @@ static int qcom_glink_rx_data_zero_copy(struct qcom_glink *glink, size_t avail)
 	intent->in_use = true;
 	spin_unlock_irqrestore(&channel->intent_lock, flags);
 
-	data = qcom_glink_prepare_da_for_cpu(da, len);
+	data = qcom_glink_mem_get(da, len, &intent->mapping);
 	if (!data) {
 		spin_lock_irqsave(&channel->intent_lock, flags);
 		intent->in_use = false;
