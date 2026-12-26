@@ -20,6 +20,7 @@ class PlatformTests(unittest.TestCase):
             log = event[:split] + warning + event[split:] + "\n"
             self.assertEqual(check_image.guest_lines(log), [event])
         for output in (warning.replace("workqueue", "Kernel panic"),
+                       warning.replace("workqueue", "Problem parsing in-kernel X.509 certificate list"),
                        "PKR110_VM_" + warning + "FAIL init\n",
                        "[    1.110000][    C0] module verification failed\n"):
             with self.assertRaises(ValueError):

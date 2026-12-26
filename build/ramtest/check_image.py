@@ -14,11 +14,12 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE.parent))
 import verify_dist
 
-DRIVERS = ("virtio_pci_legacy_dev", "virtio_pci_modern_dev", "virtio_pci", "virtio_blk")
+DRIVERS = ("virtio_pci_legacy_dev", "virtio_pci_modern_dev", "virtio_pci", "virtio_blk",
+           "zsmalloc", "zram")
 RESULT = "PKR110_VM_PASS"
 PRINTK = re.compile(r"\[\s*\d+\.\d{6}\]\[\s*[TC]\d+\] [^\r\n]*\r?\n")
 FAILURES = ("PKR110_VM_FAIL", "module verification failed", "Kernel panic", "BUG:", "Oops:",
-            "Problem loading in-kernel X.509 certificate")
+            "Problem loading in-kernel X.509 certificate", "Problem parsing in-kernel X.509")
 
 
 def guest_lines(console):
@@ -68,6 +69,7 @@ def run_guest(dist, ramdisk, image):
     release = (dist / "kernel.release").read_text().strip()
     expected = {RESULT, f"PKR110_VM release={release} arch=aarch64 page=4096",
                 "PKR110_VM Android init libraries resolved",
+                "PKR110_VM zram=lz4 bytes=4294967296 verified_pages=32",
                 *(f"PKR110_VM binder={name} protocol=8" for name in ("binder", "hwbinder", "vndbinder"))}
     try:
         lines = guest_lines(result.stdout)
@@ -80,7 +82,7 @@ def run_guest(dist, ramdisk, image):
         print(result.stdout, file=sys.stderr)
         raise ValueError(f"isolated boot check failed for {image.name}: {exc}") from exc
     for line in result.stdout.splitlines():
-        if "deprecated workqueue" in line or "Problem parsing in-kernel X.509" in line:
+        if "deprecated workqueue" in line:
             print(line[line.find("["):])
     for line in lines:
         if line.startswith("PKR110_VM"):

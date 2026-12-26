@@ -67,6 +67,72 @@ static void create_node(const char *sysfs, const char *node, mode_t mode)
 		fail(node);
 }
 
+static void write_setting(const char *path, const char *value)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	size_t len = strlen(value);
+
+	if (fd < 0 || write(fd, value, len) != (ssize_t)len || close(fd))
+		fail(path);
+}
+
+static void check_zram(void)
+{
+	static const unsigned long flags = MS_REMOUNT | MS_NOSUID | MS_NODEV | MS_NOEXEC;
+	static const unsigned long long capacity = 4ULL << 30;
+	static const char virt[] = "linux,dummy-virt";
+	static unsigned char src[4096] __attribute__((aligned(4096)));
+	static unsigned char dst[4096] __attribute__((aligned(4096)));
+	unsigned long long bytes, stored, compressed;
+	char buf[256];
+	FILE *file;
+	int fd;
+
+	/* Only exercise memory-backed I/O inside the QEMU virt guest. */
+	fd = open("/sys/firmware/devicetree/base/compatible", O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || read(fd, buf, sizeof(buf)) != sizeof(virt) || memcmp(buf, virt, sizeof(virt)))
+		fail("expected QEMU virt");
+	close(fd);
+	load_driver("/zsmalloc.ko");
+	load_driver("/zram.ko");
+	create_node("/sys/class/block/zram0/dev", "/dev/zram0", S_IFBLK);
+	if (mount(NULL, "/sys", NULL, flags, NULL))
+		fail("remount guest sysfs");
+	write_setting("/sys/block/zram0/comp_algorithm", "lz4");
+	write_setting("/sys/block/zram0/disksize", "4294967296");
+	if (mount(NULL, "/sys", NULL, flags | MS_RDONLY, NULL))
+		fail("restore read-only sysfs");
+	file = fopen("/sys/block/zram0/comp_algorithm", "r");
+	if (!file || !fgets(buf, sizeof(buf), file) || !strstr(buf, "[lz4]"))
+		fail("zram compressor");
+	fclose(file);
+	fd = open("/dev/zram0", O_RDWR | O_DIRECT | O_CLOEXEC);
+	if (fd < 0 || ioctl(fd, BLKGETSIZE64, &bytes) || bytes != capacity)
+		fail("zram capacity");
+	for (int pass = 0; pass < 2; pass++) {
+		for (unsigned int page = 0; page < 32; page++) {
+			off_t pos = page * ((capacity - sizeof(src)) / sizeof(src)) / 31 * sizeof(src);
+
+			for (unsigned int i = 0; i < sizeof(src); i++)
+				src[i] = (unsigned char)(i + 7 * page);
+			if (!pass) {
+				if (pwrite(fd, src, sizeof(src), pos) != sizeof(src))
+					fail("zram write");
+			} else if (pread(fd, dst, sizeof(dst), pos) != sizeof(dst) ||
+				   memcmp(src, dst, sizeof(src))) {
+				fail("zram readback");
+			}
+		}
+	}
+	close(fd);
+	file = fopen("/sys/block/zram0/mm_stat", "r");
+	if (!file || fscanf(file, "%llu %llu", &stored, &compressed) != 2 ||
+	    stored != sizeof(src) * 32 || !compressed || compressed >= stored)
+		fail("zram compression");
+	fclose(file);
+	printf("PKR110_VM zram=lz4 bytes=%llu verified_pages=32\n", bytes);
+}
+
 static void check_binder(void)
 {
 	static const char *const names[] = {"binder", "hwbinder", "vndbinder"};
@@ -173,6 +239,7 @@ int main(void)
 	load_driver("/virtio_pci.ko");
 	load_driver("/virtio_blk.ko");
 	check_disk();
+	check_zram();
 	check_android();
 	check_linker();
 	if (umount("/image"))
