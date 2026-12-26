@@ -733,9 +733,7 @@ int wlan_hdd_get_sap_go_peer_linkspeed(struct wlan_hdd_link_info *link_info,
  * @link_info: Link info pointer in HDD adapter
  *
  * STA gets rx rate stats through using the existed API
- * cdp_host_get_peer_stats. The reason that we make this
- * function is to avoid being disrupted by the flag
- * "get_station_fw_request_needed"
+ * cdp_host_get_peer_stats, independently of cached station requests.
  *
  * Return: void
  */

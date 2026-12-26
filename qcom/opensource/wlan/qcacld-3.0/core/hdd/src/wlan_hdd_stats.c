@@ -229,8 +229,6 @@ static bool wlan_hdd_is_he_mcs_12_13_supported(uint16_t he_mcs_12_13_map)
 }
 #endif
 
-static bool get_station_fw_request_needed = true;
-
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)) && \
 	defined(WLAN_FEATURE_11AX)
 /**
@@ -8577,6 +8575,7 @@ wlan_hdd_get_sta_tx_rate_stats(struct wlan_hdd_link_info *link_info)
  * @link_info: Link info pointer of STA adapter to get stats for
  * @mac: mac address of sta
  * @sinfo: kernel station_info struct to populate
+ * @request_fw: refresh station statistics from firmware
  *
  * Fetch the vdev-level aggregate stats for the given STA adapter. This is to
  * support "station dump" and "station get" for STA vdevs
@@ -8585,7 +8584,8 @@ wlan_hdd_get_sta_tx_rate_stats(struct wlan_hdd_link_info *link_info)
  */
 static int wlan_hdd_get_sta_stats(struct wlan_hdd_link_info *link_info,
 				  const uint8_t *mac,
-				  struct station_info *sinfo)
+				  struct station_info *sinfo,
+				  bool request_fw)
 {
 	struct hdd_adapter *adapter = link_info->adapter;
 	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
@@ -8626,7 +8626,8 @@ static int wlan_hdd_get_sta_stats(struct wlan_hdd_link_info *link_info,
 		wlan_hdd_get_rcpi(adapter, (uint8_t *)mac, &rcpi_value,
 				  RCPI_MEASUREMENT_TYPE_AVG_MGMT);
 
-	wlan_hdd_get_station_stats(link_info);
+	if (request_fw)
+		wlan_hdd_get_station_stats(link_info);
 
 	wlan_hdd_get_peer_rx_rate_stats(link_info);
 	if (!pmo_tgt_is_target_suspended(hdd_ctx->psoc))
@@ -8736,12 +8737,14 @@ wlan_hdd_update_mlo_sinfo(struct wlan_hdd_link_info *link_info,
  * @adapter: HDD adapter
  * @mac: mac address
  * @sinfo: kernel station_info struct to populate
+ * @request_fw: refresh station statistics from firmware
  *
  * Return: 0 on success; errno on failure
  */
 static int wlan_hdd_get_mlo_sta_stats(struct hdd_adapter *adapter,
 				      const uint8_t *mac,
-				      struct station_info *sinfo)
+				      struct station_info *sinfo,
+				      bool request_fw)
 {
 	struct hdd_adapter *ml_adapter, *link_adapter;
 	struct hdd_mlo_adapter_info *mlo_adapter_info;
@@ -8756,7 +8759,7 @@ static int wlan_hdd_get_mlo_sta_stats(struct hdd_adapter *adapter,
 	if (hdd_adapter_is_link_adapter(ml_adapter))
 		ml_adapter = hdd_adapter_get_mlo_adapter_from_link(adapter);
 
-	wlan_hdd_get_sta_stats(ml_adapter->deflink, mac, &link_sinfo);
+	wlan_hdd_get_sta_stats(ml_adapter->deflink, mac, &link_sinfo, request_fw);
 	wlan_hdd_update_mlo_sinfo(ml_adapter->deflink, &hdd_sinfo, &link_sinfo);
 
 	mlo_adapter_info = &ml_adapter->mlo_adapter_info;
@@ -8767,7 +8770,7 @@ static int wlan_hdd_get_mlo_sta_stats(struct hdd_adapter *adapter,
 			continue;
 		qdf_mem_zero(&link_sinfo, sizeof(struct station_info));
 		link_sinfo.signal = WLAN_INVALID_RSSI_VALUE;
-		wlan_hdd_get_sta_stats(link_adapter->deflink, mac, &link_sinfo);
+		wlan_hdd_get_sta_stats(link_adapter->deflink, mac, &link_sinfo, request_fw);
 		wlan_hdd_update_mlo_sinfo(link_adapter->deflink, &hdd_sinfo,
 					  &link_sinfo);
 	}
@@ -8782,7 +8785,8 @@ static int wlan_hdd_get_mlo_sta_stats(struct hdd_adapter *adapter,
 #else
 static int wlan_hdd_get_mlo_sta_stats(struct hdd_adapter *adapter,
 				      const uint8_t *mac,
-				      struct station_info *sinfo)
+				      struct station_info *sinfo,
+				      bool request_fw)
 {
 	struct wlan_hdd_link_info *link_info;
 	struct wlan_hdd_station_stats_info hdd_sinfo = {0};
@@ -8799,7 +8803,7 @@ static int wlan_hdd_get_mlo_sta_stats(struct hdd_adapter *adapter,
 			continue;
 		qdf_mem_zero(&link_sinfo, sizeof(struct station_info));
 		link_sinfo.signal = WLAN_INVALID_RSSI_VALUE;
-		wlan_hdd_get_sta_stats(link_info, mac, &link_sinfo);
+		wlan_hdd_get_sta_stats(link_info, mac, &link_sinfo, request_fw);
 		wlan_hdd_update_mlo_sinfo(link_info, &hdd_sinfo, &link_sinfo);
 	}
 
@@ -8814,9 +8818,10 @@ static int wlan_hdd_get_mlo_sta_stats(struct hdd_adapter *adapter,
 #else
 static int wlan_hdd_get_mlo_sta_stats(struct hdd_adapter *adapter,
 				      const uint8_t *mac,
-				      struct station_info *sinfo)
+				      struct station_info *sinfo,
+				      bool request_fw)
 {
-	return wlan_hdd_get_sta_stats(adapter->deflink, mac, sinfo);
+	return wlan_hdd_get_sta_stats(adapter->deflink, mac, sinfo, request_fw);
 }
 #endif
 
@@ -8866,30 +8871,32 @@ wlan_is_mlo_aggregated_stats_allowed(struct hdd_adapter *adapter,
  * @hdd_ctx: Pointer to hdd context
  * @mac: mac address
  * @sinfo: kernel station_info struct to populate
+ * @request_fw: refresh station statistics from firmware
  *
  * Return: 0 on success; errno on failure
  */
 static int wlan_hdd_send_mlo_station_stats(struct hdd_adapter *adapter,
 					   struct hdd_context *hdd_ctx,
 					   const uint8_t *mac,
-					   struct station_info *sinfo)
+					   struct station_info *sinfo,
+					   bool request_fw)
 {
 	struct wlan_hdd_link_info *link_info;
 
 	if (!wlan_hdd_is_mlo_connection(adapter->deflink)) {
 		hdd_nofl_debug("Fetching station stats for legacy connection");
-		return wlan_hdd_get_sta_stats(adapter->deflink, mac, sinfo);
+		return wlan_hdd_get_sta_stats(adapter->deflink, mac, sinfo, request_fw);
 	}
 
 	link_info = hdd_get_link_info_by_bssid(hdd_ctx, mac);
 	if (!link_info) {
 		if (wlan_is_mlo_aggregated_stats_allowed(adapter, mac))
-			return wlan_hdd_get_mlo_sta_stats(adapter, mac, sinfo);
+			return wlan_hdd_get_mlo_sta_stats(adapter, mac, sinfo, request_fw);
 
 		hdd_debug_rl("Invalid bssid");
 		return -EINVAL;
 	}
-	return wlan_hdd_get_sta_stats(link_info, mac, sinfo);
+	return wlan_hdd_get_sta_stats(link_info, mac, sinfo, request_fw);
 }
 
 /**
@@ -8898,13 +8905,15 @@ static int wlan_hdd_send_mlo_station_stats(struct hdd_adapter *adapter,
  * @dev: Pointer to network device
  * @mac: Pointer to mac
  * @sinfo: Pointer to station info
+ * @request_fw: refresh station statistics from firmware
  *
  * Return: 0 for success, non-zero for failure
  */
 static int __wlan_hdd_cfg80211_get_station(struct wiphy *wiphy,
 					   struct net_device *dev,
 					   const uint8_t *mac,
-					   struct station_info *sinfo)
+					   struct station_info *sinfo,
+					   bool request_fw)
 {
 	int errno;
 	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(dev);
@@ -8964,7 +8973,7 @@ static int __wlan_hdd_cfg80211_get_station(struct wiphy *wiphy,
 		return wlan_hdd_get_sap_stats(link_info, sinfo);
 	}
 
-	return wlan_hdd_send_mlo_station_stats(adapter, hdd_ctx, mac, sinfo);
+	return wlan_hdd_send_mlo_station_stats(adapter, hdd_ctx, mac, sinfo, request_fw);
 }
 
 /**
@@ -8989,6 +8998,7 @@ static int _wlan_hdd_cfg80211_get_station(struct wiphy *wiphy,
 	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(dev);
 	int errno;
 	QDF_STATUS status;
+	bool request_fw;
 
 	errno = wlan_hdd_validate_context(hdd_ctx);
 	if (errno)
@@ -9000,14 +9010,11 @@ static int _wlan_hdd_cfg80211_get_station(struct wiphy *wiphy,
 	}
 
 	status = wlan_hdd_stats_request_needed(adapter);
-	if (QDF_IS_STATUS_ERROR(status)) {
-		if (status == QDF_STATUS_E_ALREADY)
-			get_station_fw_request_needed = false;
-		else
-			return -EINVAL;
-	}
+	if (QDF_IS_STATUS_ERROR(status) && status != QDF_STATUS_E_ALREADY)
+		return -EINVAL;
 
-	if (get_station_fw_request_needed) {
+	request_fw = status != QDF_STATUS_E_ALREADY;
+	if (request_fw) {
 		errno = wlan_hdd_qmi_get_sync_resume();
 		if (errno) {
 			hdd_err("qmi sync resume failed: %d", errno);
@@ -9015,12 +9022,11 @@ static int _wlan_hdd_cfg80211_get_station(struct wiphy *wiphy,
 		}
 	}
 
-	errno = __wlan_hdd_cfg80211_get_station(wiphy, dev, mac, sinfo);
+	errno = __wlan_hdd_cfg80211_get_station(wiphy, dev, mac, sinfo,
+						request_fw);
 
-	if (get_station_fw_request_needed)
+	if (request_fw)
 		wlan_hdd_qmi_put_suspend();
-
-	get_station_fw_request_needed = true;
 
 	return errno;
 }
@@ -9167,10 +9173,10 @@ static int __wlan_hdd_cfg80211_dump_station(struct wiphy *wiphy,
 
 		if (wlan_hdd_is_mlo_connection(adapter->deflink) &&
 		    wlan_hdd_is_per_link_stats_supported(hdd_ctx))
-			return wlan_hdd_get_mlo_sta_stats(adapter, mac, sinfo);
+			return wlan_hdd_get_mlo_sta_stats(adapter, mac, sinfo, true);
 
 		hdd_nofl_debug("Sending Assoc Link stats");
-		errno = wlan_hdd_get_sta_stats(adapter->deflink, mac, sinfo);
+		errno = wlan_hdd_get_sta_stats(adapter->deflink, mac, sinfo, true);
 	}
 	return errno;
 }
@@ -10233,8 +10239,7 @@ int wlan_hdd_get_station_stats(struct wlan_hdd_link_info *link_info)
 	if (!vdev)
 		return -EINVAL;
 
-	if (!get_station_fw_request_needed ||
-	    ucfg_mc_cp_stats_is_req_pending(wlan_vdev_get_psoc(vdev),
+	if (ucfg_mc_cp_stats_is_req_pending(wlan_vdev_get_psoc(vdev),
 					    TYPE_STATION_STATS)) {
 		hdd_debug("return cached get_station stats");
 		hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_STATS_ID);
