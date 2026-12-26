@@ -70,34 +70,27 @@ struct lcf_strategy {
 	unsigned int temp_type;
 	struct low_curr_full_temp_range temp_range;
 	struct low_curr_full_curves_temp_range curves_temp_range[STRATEGY_TEMP_RANGE_MAX];
-	int low_curr_full_conut;
+	int temp_count;
+	int full_count;
+	int alarm_count;
+	struct oplus_mms *temp_topic;
 	char topic_name[NAME_LENGTH];
 	struct oplus_mms *topic;
 	int alarm_offset;
 };
 
-static struct oplus_mms *comm_topic;
-static struct oplus_mms *gauge_topic;
-
-__maybe_unused static bool is_comm_topic_available(void)
+static bool lcf_get_topic(struct oplus_mms **slot, const char *name)
 {
-	if (!comm_topic)
-		comm_topic = oplus_mms_get_by_name("common");
-	return !!comm_topic;
-}
+	struct oplus_mms *topic;
 
-__maybe_unused static bool is_gauge_topic_available(void)
-{
-	if (!gauge_topic)
-		gauge_topic = oplus_mms_get_by_name("gauge");
-	return !!gauge_topic;
-}
-
-__maybe_unused static bool is_gauge_topic_available_by_lcy(struct lcf_strategy *lcy)
-{
-	if (!lcy->topic)
-		lcy->topic = oplus_mms_get_by_name(lcy->topic_name);
-	return !!lcy->topic;
+	if (READ_ONCE(*slot))
+		return true;
+	topic = oplus_mms_get_by_name(name);
+	if (!topic)
+		return false;
+	if (cmpxchg(slot, NULL, topic))
+		oplus_mms_put(topic);
+	return true;
 }
 
 static int lcf_decode_curve(struct low_curr_full_curves_temp_range *out, const u32 *values, int count)
@@ -143,11 +136,11 @@ static int lcf_strategy_get_temp(struct lcf_strategy *lcf, int *temp)
 
 	switch (lcf->temp_type) {
 	case STRATEGY_USE_BATT_TEMP:
-		if (!is_gauge_topic_available()) {
+		if (!lcf_get_topic(&lcf->temp_topic, "gauge")) {
 			chg_err("gauge topic not found\n");
 			return -ENODEV;
 		}
-		rc = oplus_mms_get_item_data(gauge_topic, GAUGE_ITEM_TEMP,
+		rc = oplus_mms_get_item_data(lcf->temp_topic, GAUGE_ITEM_TEMP,
 					     &data, false);
 		if (rc < 0) {
 			chg_err("can't get battery temp, rc=%d\n", rc);
@@ -157,11 +150,11 @@ static int lcf_strategy_get_temp(struct lcf_strategy *lcf, int *temp)
 		*temp = data.intval;
 		break;
 	case STRATEGY_USE_SHELL_TEMP:
-		if (!is_comm_topic_available()) {
+		if (!lcf_get_topic(&lcf->temp_topic, "common")) {
 			chg_err("common topic not found\n");
 			return -ENODEV;
 		}
-		rc = oplus_mms_get_item_data(comm_topic, COMM_ITEM_SHELL_TEMP,
+		rc = oplus_mms_get_item_data(lcf->temp_topic, COMM_ITEM_SHELL_TEMP,
 					     &data, false);
 		if (rc < 0) {
 			chg_err("can't get shell temp, rc=%d\n", rc);
@@ -183,7 +176,7 @@ static int lcf_strategy_get_vbat(struct lcf_strategy *lcf, int *vbat)
 	union mms_msg_data data = { 0 };
 	int rc;
 
-	if (!is_gauge_topic_available_by_lcy(lcf)) {
+	if (!lcf_get_topic(&lcf->topic, lcf->topic_name)) {
 		chg_err("gauge topic not found\n");
 		return -ENODEV;
 	}
@@ -203,7 +196,7 @@ static int lcf_strategy_get_ibat(struct lcf_strategy *lcf, int *ibat)
 	union mms_msg_data data = { 0 };
 	int rc;
 
-	if (!is_gauge_topic_available_by_lcy(lcf)) {
+	if (!lcf_get_topic(&lcf->topic, lcf->topic_name)) {
 		chg_err("gauge topic not found\n");
 		return -ENODEV;
 	}
@@ -487,7 +480,9 @@ static int lcf_strategy_init(struct oplus_chg_strategy *strategy)
 
 	lcf->temp_range.status = lcf_get_temp_region(lcf);
 	lcf->temp_range.index = lcf->temp_range.status;
-	lcf->low_curr_full_conut = 0;
+	lcf->temp_count = 0;
+	lcf->full_count = 0;
+	lcf->alarm_count = 0;
 	return 0;
 }
 
@@ -500,6 +495,10 @@ static int lcf_strategy_release(struct oplus_chg_strategy *strategy)
 		return -EINVAL;
 	}
 	lcf = (struct lcf_strategy *)strategy;
+	if (lcf->temp_topic)
+		oplus_mms_put(lcf->temp_topic);
+	if (lcf->topic)
+		oplus_mms_put(lcf->topic);
 	kfree(lcf);
 
 	return 0;
@@ -507,21 +506,16 @@ static int lcf_strategy_release(struct oplus_chg_strategy *strategy)
 
 static void update_low_curr_temp_status(struct lcf_strategy *lcf)
 {
-	static int t_cnts = 0;
-	static int pre_index = STRATEGY_TEMP_RANGE_INVALID;
+	int region = lcf_get_temp_region(lcf);
 
-	lcf->temp_range.index = lcf_get_temp_region(lcf);
-
-	if (lcf->temp_range.index != pre_index) {
-		t_cnts++;
-		if (t_cnts >= LCF_TEMP_STATUS_OVER_COUNTS) {
-			pre_index = lcf->temp_range.index;
-			lcf->temp_range.status =
-				lcf->temp_range.index;
-			t_cnts = 0;
-			chg_info("update low curr full temp range, index=%d\n",
-				lcf->temp_range.index);
-		}
+	if (region != lcf->temp_range.index)
+		lcf->temp_count = 0;
+	lcf->temp_range.index = region;
+	if (region == lcf->temp_range.status)
+		return;
+	if (++lcf->temp_count >= LCF_TEMP_STATUS_OVER_COUNTS) {
+		lcf->temp_range.status = region;
+		lcf->temp_count = 0;
 	}
 }
 
@@ -530,7 +524,7 @@ static int __lcf_strategy_get_data(struct oplus_chg_strategy *strategy, void *re
 	struct lcf_strategy *lcf;
 	int i, vbatt, ibatt, temp_status, iterm, vterm;
 	bool low_curr = false;
-	int rc, *ret_val;
+	int rc, *ret_val, *count;
 
 	if ((strategy == NULL) || (ret == NULL)) {
 		chg_err("strategy or ret is NULL\n");
@@ -539,6 +533,7 @@ static int __lcf_strategy_get_data(struct oplus_chg_strategy *strategy, void *re
 	lcf = (struct lcf_strategy *)strategy;
 	ret_val = (int *)ret;
 	*ret_val = 0;
+	count = offset ? &lcf->alarm_count : &lcf->full_count;
 
 	update_low_curr_temp_status(lcf);
 	temp_status = lcf->temp_range.status;
@@ -570,14 +565,13 @@ static int __lcf_strategy_get_data(struct oplus_chg_strategy *strategy, void *re
 		}
 	}
 	if (low_curr) {
-		lcf->low_curr_full_conut++;
-		if (lcf->low_curr_full_conut > LCF_LOW_CURR_FULL_COUNTS) {
-			lcf->low_curr_full_conut = 0;
+		if (++*count > LCF_LOW_CURR_FULL_COUNTS) {
+			*count = 0;
 			*ret_val = 1;
 			chg_info("*ret_val = %d\n", *ret_val);
 		}
 	} else {
-		lcf->low_curr_full_conut = 0;
+		*count = 0;
 	}
 
 	return 0;
