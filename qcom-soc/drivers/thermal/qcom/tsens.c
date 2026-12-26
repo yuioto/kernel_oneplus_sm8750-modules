@@ -1415,7 +1415,7 @@ static int tsens_register(struct tsens_priv *priv)
 	return ret;
 }
 
-static int tsens_probe(struct platform_device *pdev)
+static int tsens_probe_common(struct platform_device *pdev)
 {
 	int ret, i;
 	struct device *dev;
@@ -1487,6 +1487,39 @@ static int tsens_probe(struct platform_device *pdev)
 	ret = tsens_register(priv);
 	if (!ret)
 		tsens_debug_init(pdev);
+
+	return ret;
+}
+
+static void tsens_release_resources(void *data)
+{
+	struct device *dev = data;
+
+	devres_release_group(dev->parent, dev);
+}
+
+static int tsens_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	int ret;
+
+	if (dev->of_node)
+		return tsens_probe_common(pdev);
+
+	if (!dev->parent)
+		return -ENODEV;
+
+	/* Release legacy GCC parent resources when the TSENS child goes away. */
+	/* https://git.kernel.org/linus/2468f93b2f9365ca2839e6e15c11d25aec091ee5 */
+	if (!devres_open_group(dev->parent, dev, GFP_KERNEL))
+		return -ENOMEM;
+
+	ret = devm_add_action_or_reset(dev, tsens_release_resources, dev);
+	if (ret)
+		return ret;
+
+	ret = tsens_probe_common(pdev);
+	devres_close_group(dev->parent, dev);
 
 	return ret;
 }

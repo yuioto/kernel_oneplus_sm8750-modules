@@ -125,6 +125,66 @@ int main(void) {
 """
 
 
+PARENT = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+struct device {
+    struct device *parent;
+    int of_node;
+    void (*cleanup)(void *);
+    void *arg;
+};
+struct platform_device { struct device dev; };
+static int fail, grouped, closed, calls, held;
+static void *devres_open_group(struct device *parent,struct device *dev,int flags) {
+    assert(parent==dev->parent && !grouped);
+    if (fail==1) return NULL;
+    grouped=1; return dev;
+}
+#define GFP_KERNEL 0
+static void devres_release_group(struct device *parent,struct device *dev) {
+    assert(parent==dev->parent && grouped && (closed || fail==2));
+    grouped=closed=held=0;
+}
+static int devm_add_action_or_reset(struct device *dev,void (*cleanup)(void*),void *arg) {
+    if (fail==2) { cleanup(arg); return -ENOMEM; }
+    dev->cleanup=cleanup; dev->arg=arg; return 0;
+}
+static void devres_close_group(struct device *parent,struct device *dev) {
+    assert(parent==dev->parent && grouped && !closed);
+    closed=1;
+}
+static int tsens_probe_common(struct platform_device *p) {
+    calls++;
+    assert(grouped==!p->dev.of_node);
+    held=grouped; return fail==3 ? -517 : 0;
+}
+"""
+
+PARENT_MAIN = r"""
+int main(void) {
+    struct device gcc={0};
+    struct platform_device missing={0};
+    assert(tsens_probe(&missing)==-ENODEV);
+    for (int i=0;i<1000;i++)
+        for (int dt=0;dt<=1;dt++)
+            for (fail=0;fail<4;fail++) {
+                struct platform_device p={.dev={.of_node=dt,.parent=&gcc}};
+                calls=0;
+                bool allocated=dt || (fail!=1 && fail!=2);
+                int rc=tsens_probe(&p);
+                assert(rc==(!allocated ? -ENOMEM : fail==3 ? -517 : 0));
+                assert(calls==allocated && held==(!dt && allocated));
+                if (p.dev.cleanup) p.dev.cleanup(p.dev.arg);
+                assert(!grouped && !closed && !held);
+            }
+    return 0;
+}
+"""
+
+
 class TsensTests(unittest.TestCase):
     def exercise(self, *parts):
         with tempfile.TemporaryDirectory() as folder:
@@ -134,6 +194,10 @@ class TsensTests(unittest.TestCase):
                             "-x", "c", "-", "-o", binary],
                            input="\n".join(parts), text=True, timeout=30, check=True)
             subprocess.run([binary], cwd=folder, timeout=10, check=True)
+
+    def test_parent_resources(self):
+        self.exercise(PARENT, functions(CODE, "tsens_release_resources", "tsens_probe"),
+                      PARENT_MAIN)
 
     def test_samples(self):
         self.exercise(REGISTERS, functions(CODE, "tsens_version", "code_to_degc",
