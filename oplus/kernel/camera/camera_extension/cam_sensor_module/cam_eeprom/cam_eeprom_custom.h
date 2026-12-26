@@ -19,9 +19,6 @@
 		struct cam_eeprom_memory_map_t *emap, int j, uint8_t *memptr);
 
 	void cam_eeprom_parse_dt_oem(struct cam_eeprom_ctrl_t *e_ctrl);
-	void set_actuator_ois_eeprom_shared_mutex_init_flag(bool init_flag);
-	bool get_actuator_ois_eeprom_shared_mutex_init_flag(void);
-	struct mutex* get_actuator_ois_eeprom_shared_mutex(void);
 	extern bool chip_version_old;
 	void cam_eeprom_init(struct cam_eeprom_ctrl_t *e_ctrl);
 	void cam_eeprom_register(void);

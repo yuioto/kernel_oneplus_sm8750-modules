@@ -1,4 +1,6 @@
 #include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
 #include <linux/crc32.h>
 #include "cam_sensor_io_custom.h"
 #include "cam_debug.h"
@@ -23,8 +25,7 @@
 
 uint64_t        total_size=0;
 bool chip_version_old = FALSE;
-struct mutex actuator_ois_eeprom_shared_mutex;
-bool actuator_ois_eeprom_shared_mutex_init_flag = false;
+static DEFINE_MUTEX(actuator_ois_eeprom_shared_mutex);
 
 extern struct v4l2_subdev_core_ops cam_eeprom_subdev_core_ops;
 
@@ -623,124 +624,66 @@ int32_t EEPROM_CommonWrite(struct cam_eeprom_ctrl_t *e_ctrl,
 }
 
 static int32_t cam_eeprom_write_data(struct cam_eeprom_ctrl_t *e_ctrl,
-	void *arg) {
-	int32_t  rc = -1;
-	//bool is_fm24pc256e = false;
-	//bool is_sem1217s = false;
+				     struct cam_control *cmd)
+{
+	struct cam_write_eeprom_t *request;
+	int rc;
 
-	struct cam_control    *cmd = (struct cam_control *)arg;
-	struct cam_write_eeprom_t cam_write_eeprom;
+	request = memdup_user(u64_to_user_ptr(cmd->handle), sizeof(*request));
+	if (IS_ERR(request))
+		return PTR_ERR(request);
 
-	if (!e_ctrl) {
-		CAM_EXT_ERR(CAM_EXT_EEPROM,"failed: e_ctrl is NULL");
-		return -EINVAL;
+	request->eepromName[sizeof(request->eepromName) - 1] = '\0';
+	if (!request->calibDataSize ||
+	    request->calibDataSize > sizeof(request->calibData) ||
+	    request->baseAddr > U16_MAX - (request->calibDataSize - 1)) {
+		rc = -EINVAL;
+		goto out;
 	}
 
-	memset(&cam_write_eeprom, 0, sizeof(struct cam_write_eeprom_t));
-	if (copy_from_user(&cam_write_eeprom,
-		(void __user *) cmd->handle,
-		sizeof(struct cam_write_eeprom_t))) {
-
-		CAM_EXT_ERR(CAM_EXT_EEPROM,"Failed Copy from User");
-		return -EFAULT;
+	switch (e_ctrl->eeprom_function) {
+	case EEPROM_FUNCTION_IMX766_FM24C256E:
+		rc = EEPROM_Fm24c256eWrite(e_ctrl, request);
+		break;
+	case EEPROM_FUNCTION_OV64B40_SEM1217S:
+		rc = EEPROM_Sem1217sWrite(e_ctrl, request);
+		break;
+	default:
+		rc = EEPROM_CommonWrite(e_ctrl, request);
+		break;
 	}
-/*
-	cam_write_eeprom.eepromName[EEPROM_NAME_LENGTH-1] = '\0';
-	if (strcmp(cam_write_eeprom.eepromName, "imx766_fm24c256e_wide_second") == 0) {
-		is_fm24pc256e = true;
-	} else if (strcmp(cam_write_eeprom.eepromName, "ov64b40_sem1217s") == 0) {
-		is_sem1217s = true;
-	}
-
-	//disable write protection
-	if (cam_write_eeprom.calibDataSize > 0
-		&& cam_write_eeprom.calibDataSize <= CALIB_DATA_LENGTH) {
-		if (is_fm24pc256e) {
-			rc = EEPROM_Fm24c256eWrite(e_ctrl, &cam_write_eeprom);
-		} else if (is_sem1217s) {
-			rc = EEPROM_Sem1217sWrite(e_ctrl, &cam_write_eeprom);
-		} else {
-			rc = EEPROM_CommonWrite(e_ctrl, &cam_write_eeprom);
-		}
-	}
-*/
-	if (cam_write_eeprom.calibDataSize > 0
-		&& cam_write_eeprom.calibDataSize <= CALIB_DATA_LENGTH)
-	{
-		if (e_ctrl->eeprom_function == EEPROM_FUNCTION_IMX766_FM24C256E) {
-			rc = EEPROM_Fm24c256eWrite(e_ctrl, &cam_write_eeprom);
-		} else if (e_ctrl->eeprom_function == EEPROM_FUNCTION_OV64B40_SEM1217S)
-		{
-			rc = EEPROM_Sem1217sWrite(e_ctrl, &cam_write_eeprom);
-		} else {
-			rc = EEPROM_CommonWrite(e_ctrl, &cam_write_eeprom);
-		}
-	}
-	else
-	{
-		CAM_EXT_ERR(CAM_EXT_EEPROM,"calibDataSize Error :%d",cam_write_eeprom.calibDataSize);
-	}
-
+out:
+	kfree(request);
 	return rc;
 }
 
 static int32_t cam_eeprom_check_data(struct cam_eeprom_ctrl_t *e_ctrl,
-	void *arg) {
-	int i = 0;
-	uint32_t readdata;
-	int32_t  rc = 0;
-	struct cam_control    *cmd = (struct cam_control *)arg;
-	struct check_eeprom_data_t check_eeprom_data;
-	memset(&check_eeprom_data, 0, sizeof(struct check_eeprom_data_t));
-	if (copy_from_user(&check_eeprom_data,
-		(void __user *) cmd->handle,
-		sizeof(struct check_eeprom_data_t))) {
+				     struct cam_control *cmd)
+{
+	struct check_eeprom_data_t request;
+	void __user *arg = u64_to_user_ptr(cmd->handle);
+	u32 value, i;
+	int rc;
 
-		CAM_EXT_ERR(CAM_EXT_EEPROM,"Failed Copy from User");
+	if (copy_from_user(&request, arg, sizeof(request)))
 		return -EFAULT;
+	if (!request.checkDataSize || request.checkDataSize > CALIB_DATA_LENGTH ||
+	    request.startAddr > U16_MAX - (request.checkDataSize - 1) * WRITE_DATA_MAX_LENGTH)
+		return -EINVAL;
+
+	request.eepromData_checksum = 0;
+	for (i = 0; i < request.checkDataSize; i++) {
+		rc = cam_ext_io_dev_read(e_ctrl->io_master_info.cci_client,
+					 request.startAddr + i * WRITE_DATA_MAX_LENGTH,
+					 &value, CAMERA_SENSOR_I2C_TYPE_WORD,
+					 CAMERA_SENSOR_I2C_TYPE_BYTE, false);
+		if (rc)
+			return rc;
+		request.eepromData_checksum += value;
 	}
 
-	if (check_eeprom_data.checkDataSize > 0
-			&& check_eeprom_data.checkDataSize <= CALIB_DATA_LENGTH) {
-		check_eeprom_data.eepromData_checksum = 0;
-		for (i = 0; i < check_eeprom_data.checkDataSize; i++) {
-			rc = cam_ext_io_dev_read(e_ctrl->io_master_info.cci_client,
-				(check_eeprom_data.startAddr + i*WRITE_DATA_MAX_LENGTH), &readdata,
-				CAMERA_SENSOR_I2C_TYPE_WORD,
-				CAMERA_SENSOR_I2C_TYPE_BYTE, false);
-			if (rc) {
-				CAM_EXT_ERR(CAM_EXT_EEPROM,"eeprom read failed rc %d",rc);
-				return rc;
-			}
-			check_eeprom_data.eepromData_checksum += readdata;
-		}
-
-		CAM_EXT_DBG(CAM_EXT_EEPROM,"eepromData_checksum: %d", check_eeprom_data.eepromData_checksum);
-
-		if (copy_to_user((void __user *) cmd->handle,
-			&check_eeprom_data,
-			sizeof(struct check_eeprom_data_t))) {
-
-			CAM_EXT_ERR(CAM_EXT_EEPROM,"Failed Copy to User");
-			return -EFAULT;
-		}
-	}
-	return rc;
+	return copy_to_user(arg, &request, sizeof(request)) ? -EFAULT : 0;
 }
-
-
-void set_actuator_ois_eeprom_shared_mutex_init_flag(bool init_flag) {
-	actuator_ois_eeprom_shared_mutex_init_flag = init_flag;
-}
-
-struct mutex *get_actuator_ois_eeprom_shared_mutex(void) {
-	return &actuator_ois_eeprom_shared_mutex;
-}
-
-bool get_actuator_ois_eeprom_shared_mutex_init_flag(void) {
-	return actuator_ois_eeprom_shared_mutex_init_flag;
-}
-
 
 void cam_eeprom_parse_dt_oem(struct cam_eeprom_ctrl_t *e_ctrl) {
 	int id = 0;
@@ -764,10 +707,6 @@ void cam_eeprom_parse_dt_oem(struct cam_eeprom_ctrl_t *e_ctrl) {
 		CAM_EXT_INFO(CAM_EXT_OIS, "read actuator_ois_eeprom_merge_flag success, value:%d", e_ctrl->actuator_ois_eeprom_merge_flag);
 
 		e_ctrl->actuator_ois_eeprom_merge_mutex = &actuator_ois_eeprom_shared_mutex;
-		if (!actuator_ois_eeprom_shared_mutex_init_flag) {
-			mutex_init(e_ctrl->actuator_ois_eeprom_merge_mutex);
-			actuator_ois_eeprom_shared_mutex_init_flag = true;
-		}
 	}
 
 	ret = of_property_read_u32(of_node, "eeprom_function", &id);
@@ -780,55 +719,45 @@ void cam_eeprom_parse_dt_oem(struct cam_eeprom_ctrl_t *e_ctrl) {
 	}
 }
 
-static long cam_eeprom_ioctl(struct v4l2_subdev *sd,
-	unsigned int cmd, void *arg) {
-	int                            rc = 0;
-	struct cam_eeprom_ctrl_t *e_ctrl =
-		v4l2_get_subdevdata(sd);
-	struct cam_control *cam_cmd = (struct cam_control *)arg;
+static long cam_eeprom_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
+{
+	struct cam_eeprom_ctrl_t *e_ctrl = v4l2_get_subdevdata(sd);
+	struct cam_control *control = arg;
+	int rc;
 
-	switch (cmd) {
-		case VIDIOC_CAM_CONTROL:
-			switch (cam_cmd->op_code) {
-				case CAM_WRITE_CALIBRATION_DATA:
-					CAM_EXT_DBG(CAM_EXT_EEPROM,"CAM_WRITE_CALIBRATION_DATA");
-					rc = cam_eeprom_write_data(e_ctrl, arg);
-					if (rc) {
-						CAM_EXT_ERR(CAM_EXT_EEPROM,"Failed in write calibration data");
-					}
-					break;
-				case CAM_CHECK_CALIBRATION_DATA:
-					CAM_EXT_DBG(CAM_EXT_EEPROM,"CAM_CHECK_CALIBRATION_DATA");
-					rc = cam_eeprom_check_data(e_ctrl, arg);
-					if (rc) {
-						CAM_EXT_ERR(CAM_EXT_EEPROM,"Failed in check eeprom data");
-					}
-					break;
-				case CAM_WRITE_AE_SYNC_DATA:
-					CAM_EXT_DBG(CAM_EXT_EEPROM,"CAM_WRITE_AE_SYNC_DATA");
-					rc = cam_eeprom_write_data(e_ctrl, arg);
-					if (rc) {
-						CAM_EXT_ERR(CAM_EXT_EEPROM,"Failed in write AE sync data");
-					}
-					break;
-				case CAM_QUERY_CAP: {
-					cam_eeprom_init(e_ctrl);
-					break;
-				}
-				default:
-					CAM_EXT_DBG(CAM_EXT_EEPROM,"finish cam_eeprom_driver_cmd");
-					break;
-			}
-			break;
-		default:
-			break;
+	if (cmd != VIDIOC_CAM_CONTROL)
+		return g_eeprom_core_ops.ioctl(sd, cmd, arg);
+	if (!e_ctrl || !control || control->handle_type != CAM_HANDLE_USER_POINTER)
+		return -EINVAL;
+
+	switch (control->op_code) {
+	case CAM_WRITE_CALIBRATION_DATA:
+	case CAM_WRITE_AE_SYNC_DATA:
+	case CAM_CHECK_CALIBRATION_DATA: {
+		guard(mutex)(&e_ctrl->eeprom_mutex);
+		if (e_ctrl->io_master_info.master_type != CCI_MASTER ||
+		    !e_ctrl->io_master_info.cci_client)
+			return -ENODEV;
+
+		if (e_ctrl->actuator_ois_eeprom_merge_flag)
+			mutex_lock(e_ctrl->actuator_ois_eeprom_merge_mutex);
+		if (control->op_code == CAM_CHECK_CALIBRATION_DATA)
+			rc = cam_eeprom_check_data(e_ctrl, control);
+		else
+			rc = cam_eeprom_write_data(e_ctrl, control);
+		if (e_ctrl->actuator_ois_eeprom_merge_flag)
+			mutex_unlock(e_ctrl->actuator_ois_eeprom_merge_mutex);
+		return rc;
+	}
+	case CAM_QUERY_CAP: {
+		guard(mutex)(&e_ctrl->eeprom_mutex);
+		cam_eeprom_init(e_ctrl);
+		break;
+	}
 	}
 
-	rc = g_eeprom_core_ops.ioctl(sd, cmd, arg);
-
-	return rc;
+	return g_eeprom_core_ops.ioctl(sd, cmd, arg);
 }
-
 
 void cam_eeprom_register(void) {
 	CAM_EXT_INFO(CAM_EXT_EEPROM, "cam_actuator_register E");
