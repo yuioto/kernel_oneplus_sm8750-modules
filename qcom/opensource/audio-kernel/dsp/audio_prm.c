@@ -18,6 +18,7 @@
 #include <dsp/audio_prm.h>
 #include <dsp/spf-core.h>
 #include <dsp/audio_notifier.h>
+#include "audio-gpr.h"
 
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
 #include "feedback/oplus_audio_kernel_fb.h"
@@ -26,426 +27,159 @@
 #define TIMEOUT_MS 200
 #define MAX_RETRY_COUNT 3
 #define APM_READY_WAIT_DURATION 2
-#define GPR_SEND_PKT_APM_TIMEOUT_MS 0
+#define PRM_ERROR_FB_COUNT 3
+#define PRM_ERROR_FB_LIMIT_MS 3000
 
-struct audio_prm {
-	struct gpr_device *adev;
-	wait_queue_head_t wait;
-	struct mutex lock;
-	bool resp_received;
-	atomic_t state;
-	atomic_t status;
-	int lpi_pcm_logging_enable;
-	bool is_adsp_up;
-	u32 prm_sleep_api_supported;
-};
-
-static struct audio_prm g_prm;
-
-static bool is_apm_ready_check_done = false;
+static DEFINE_MUTEX(prm_lock);
+static struct audio_gpr_xfer prm_xfer = AUDIO_GPR_XFER_INIT(prm_xfer);
+static struct gpr_device *prm_dev;
+static bool prm_bound;
+static bool adsp_up;
+static bool apm_ready;
+static u32 sleep_api;
+static int lpi_logging;
 
 static int audio_prm_callback(struct gpr_device *adev, void *data)
 {
-	struct gpr_hdr *hdr = (struct gpr_hdr *)data;
-	uint32_t *payload =  GPR_PKT_GET_PAYLOAD(uint32_t, data);
+	const struct gpr_hdr *hdr = data;
+	const u32 *payload = GPR_PKT_GET_PAYLOAD(u32, data);
+	u32 cmd;
+	int status;
 
-	//dev_err(&adev->dev, "%s: Payload %x", __func__, hdr->opcode);
+	if (GPR_PKT_GET_PAYLOAD_BYTE_SIZE(hdr->header) < 2 * sizeof(*payload))
+		return -EINVAL;
+	status = payload[1] ? -EINVAL : 0;
+
 	switch (hdr->opcode) {
 	case GPR_IBASIC_RSP_RESULT:
-		pr_err("%s: Failed response received",__func__);
-		atomic_set(&g_prm.status, payload[1]);
-		g_prm.resp_received = true;
+		cmd = payload[0];
 		break;
 	case PRM_CMD_RSP_REQUEST_HW_RSC:
+		cmd = PRM_CMD_REQUEST_HW_RSC;
+		break;
 	case PRM_CMD_RSP_RELEASE_HW_RSC:
-		/* payload[1] contains the error status for response */
-		if (payload[1] != 0) {
-			atomic_set(&g_prm.status, payload[1]);
-			pr_err("%s: cmd = 0x%x returned error = 0x%x\n",
-				__func__, payload[0], payload[1]);
-		}
-		g_prm.resp_received = true;
-		/* payload[0] contains the param_ID for response */
-		switch (payload[0]) {
-		case PARAM_ID_RSC_AUDIO_HW_CLK:
-		case PARAM_ID_RSC_LPASS_CORE:
-		case PARAM_ID_RSC_HW_CORE:
-		case PARAM_ID_RSC_CPU_LPR:
-			if (payload[1] != 0)
-				pr_err("%s: PRM command failed with error %d\n",
-					__func__, payload[1]);
-			atomic_set(&g_prm.state, payload[1]);
-			break;
-		default:
-			pr_err("%s: hit default case",__func__);
-		};
+		cmd = PRM_CMD_RELEASE_HW_RSC;
 		break;
 	default:
-		break;
-	};
-	if (g_prm.resp_received)
-		wake_up(&g_prm.wait);
+		return 0;
+	}
+	audio_gpr_reply(&prm_xfer, hdr, cmd, payload[0], status);
 	return 0;
 }
 
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
-#define PRM_ERROR_FB_COUNT    3
-#define PRM_ERROR_FB_LIMIT_MS 3000
-#endif /* CONFIG_OPLUS_FEATURE_MM_FEEDBACK */
-
-static int prm_gpr_send_pkt(struct gpr_pkt *pkt, wait_queue_head_t *wait)
+static int prm_send(u32 param, bool enable, const void *request, size_t size)
 {
-	int ret = 0;
-	int retry;
+	struct gpr_pkt *pkt __free(kfree) = NULL;
+	apm_module_param_data_t *module;
+	apm_cmd_header_t *header;
+	int ret, retry;
 
-	mutex_lock(&g_prm.lock);
-	pr_debug("%s: enter",__func__);
-
-	if (wait)
-		atomic_set(&g_prm.state, 1);
-	atomic_set(&g_prm.status, 0);
-
-	if (g_prm.adev == NULL) {
-		pr_err("%s: apr is unregistered\n", __func__);
-		mutex_unlock(&g_prm.lock);
+	lockdep_assert_held(&prm_lock);
+	if (!prm_dev)
 		return -ENODEV;
-	}
-	if (!is_apm_ready_check_done && g_prm.is_adsp_up &&
-			(gpr_get_q6_state() == GPR_SUBSYS_LOADED)) {
-		pr_info("%s: apm ready check not done\n", __func__);
-		retry = 0;
-		while (!spf_core_is_apm_ready(GPR_SEND_PKT_APM_TIMEOUT_MS) &&
-							retry < MAX_RETRY_COUNT) {
-			msleep(APM_READY_WAIT_DURATION);
-			++retry;
-		}
-		is_apm_ready_check_done = true;
-		pr_info("%s: apm ready check done\n", __func__);
-	}
-	g_prm.resp_received = false;
-	ret = gpr_send_pkt(g_prm.adev, pkt);
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
-	ratelimited_count_limit_fb(((ret < 0) && (gpr_get_q6_state() == GPR_SUBSYS_LOADED)), PRM_ERROR_FB_COUNT, PRM_ERROR_FB_LIMIT_MS,
-		"payload@@audio_prm:packet not transmitted,ret=%d", ret);
-#endif /* CONFIG_OPLUS_FEATURE_MM_FEEDBACK */
-	if (ret < 0) {
-		pr_err("%s: packet not transmitted %d\n", __func__, ret);
-		mutex_unlock(&g_prm.lock);
-		return ret;
+	if (!adsp_up || gpr_get_q6_state() != GPR_SUBSYS_LOADED)
+		return -ENETRESET;
+
+	for (retry = 0; !apm_ready; retry++) {
+		apm_ready = spf_core_is_apm_ready(0);
+		if (apm_ready)
+			break;
+		if (gpr_get_q6_state() != GPR_SUBSYS_LOADED)
+			return -ENETRESET;
+		if (retry == MAX_RETRY_COUNT)
+			return -EAGAIN;
+		msleep(APM_READY_WAIT_DURATION);
 	}
 
-	if (wait) {
-		ret = wait_event_timeout(g_prm.wait,
-				(g_prm.resp_received),
-				msecs_to_jiffies(TIMEOUT_MS));
-		if (!ret) {
-			pr_err("%s: pkt send timeout\n", __func__);
-			ret = -ETIMEDOUT;
-		} else if (atomic_read(&g_prm.status) > 0) {
-			pr_err("%s: DSP returned error %d\n", __func__,
-				atomic_read(&g_prm.status));
-			ret = -EINVAL;
-		} else {
-			ret = 0;
-		}
-	}
-	pr_debug("%s: exit",__func__);
-	mutex_unlock(&g_prm.lock);
+	pkt = kzalloc(GPR_HDR_SIZE + size, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+	pkt->hdr.header = GPR_SET_FIELD(GPR_PKT_VERSION, GPR_PKT_VER) |
+			  GPR_SET_FIELD(GPR_PKT_HEADER_SIZE, GPR_PKT_HEADER_WORD_SIZE_V) |
+			  GPR_SET_FIELD(GPR_PKT_PACKET_SIZE, GPR_HDR_SIZE + size);
+	pkt->hdr.src_port = GPR_SVC_ASM;
+	pkt->hdr.dst_port = PRM_MODULE_INSTANCE_ID;
+	pkt->hdr.dst_domain_id = GPR_IDS_DOMAIN_ID_ADSP_V;
+	pkt->hdr.src_domain_id = GPR_IDS_DOMAIN_ID_APPS_V;
+	pkt->hdr.opcode = enable ? PRM_CMD_REQUEST_HW_RSC : PRM_CMD_RELEASE_HW_RSC;
+
+	memcpy(pkt->payload, request, size);
+	header = (void *)pkt->payload;
+	header->payload_size = size - sizeof(*header);
+	module = (void *)(header + 1);
+	module->module_instance_id = PRM_MODULE_INSTANCE_ID;
+	module->param_id = param;
+	module->param_size = header->payload_size - sizeof(*module);
+
+	ret = audio_gpr_send(&prm_xfer, prm_dev, pkt, param, msecs_to_jiffies(TIMEOUT_MS));
+	if (ret == -ETIMEDOUT || ret == -ENETRESET)
+		apm_ready = false;
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_FEEDBACK)
-	ratelimited_count_limit_fb(((ret < 0) && (gpr_get_q6_state() == GPR_SUBSYS_LOADED)), PRM_ERROR_FB_COUNT, PRM_ERROR_FB_LIMIT_MS,
-		"payload@@audio_prm:DSP returned error,ret=%d", ret);
-#endif /* CONFIG_OPLUS_FEATURE_MM_FEEDBACK */
+	ratelimited_count_limit_fb(ret < 0 && gpr_get_q6_state() == GPR_SUBSYS_LOADED,
+		PRM_ERROR_FB_COUNT, PRM_ERROR_FB_LIMIT_MS,
+		"payload@@audio_prm:DSP request failed,ret=%d", ret);
+#endif
 	return ret;
 }
 
 void audio_prm_set_lpi_logging_status(int lpi_pcm_logging_enable)
 {
-	g_prm.lpi_pcm_logging_enable = lpi_pcm_logging_enable;
+	WRITE_ONCE(lpi_logging, lpi_pcm_logging_enable);
 }
 EXPORT_SYMBOL(audio_prm_set_lpi_logging_status);
 
-static int _audio_prm_set_lpass_cpu_lpr_req(uint8_t enable)
-{
-	struct gpr_pkt *pkt;
-	struct prm_cpu_lpr_request_t prm_lpr_request;
-	int ret = 0;
-	uint32_t size;
-
-	size = GPR_HDR_SIZE + sizeof(struct prm_cpu_lpr_request_t);
-	pkt = kzalloc(size,  GFP_KERNEL);
-	if (!pkt)
-		return -ENOMEM;
-
-	pkt->hdr.header = GPR_SET_FIELD(GPR_PKT_VERSION, GPR_PKT_VER) |
-		GPR_SET_FIELD(GPR_PKT_HEADER_SIZE, GPR_PKT_HEADER_WORD_SIZE_V) |
-		GPR_SET_FIELD(GPR_PKT_PACKET_SIZE, size);
-
-	pkt->hdr.src_port = GPR_SVC_ASM;
-	pkt->hdr.dst_port = PRM_MODULE_INSTANCE_ID;
-	pkt->hdr.dst_domain_id = GPR_IDS_DOMAIN_ID_ADSP_V;
-	pkt->hdr.src_domain_id = GPR_IDS_DOMAIN_ID_APPS_V;
-	pkt->hdr.token = 0; /* TBD */
-	if (enable)
-		pkt->hdr.opcode = PRM_CMD_REQUEST_HW_RSC;
-	else
-		pkt->hdr.opcode = PRM_CMD_RELEASE_HW_RSC;
-
-	prm_lpr_request.payload_header.payload_address_lsw = 0;
-	prm_lpr_request.payload_header.payload_address_msw = 0;
-	prm_lpr_request.payload_header.mem_map_handle = 0;
-	prm_lpr_request.payload_header.payload_size = sizeof(struct prm_cpu_lpr_request_t) -
-						sizeof(apm_cmd_header_t);
-
-	/** Populate the param payload */
-	prm_lpr_request.module_payload_0.module_instance_id = PRM_MODULE_INSTANCE_ID;
-	prm_lpr_request.module_payload_0.error_code = 0;
-	prm_lpr_request.module_payload_0.param_id = PARAM_ID_RSC_CPU_LPR;
-	prm_lpr_request.module_payload_0.param_size =
-		sizeof(struct prm_cpu_lpr_request_t) -
-		sizeof(apm_cmd_header_t) - sizeof(apm_module_param_data_t);
-
-
-	prm_lpr_request.lpr_state = LPR_CPU_SS_SLEEP_DISABLED;
-
-	memcpy(&pkt->payload, &prm_lpr_request, sizeof(struct prm_cpu_lpr_request_t));
-
-	ret = prm_gpr_send_pkt(pkt, &g_prm.wait);
-
-	kfree(pkt);
-	return ret;
-}
-
-/**
- */
-int _audio_prm_set_lpass_hw_core_req(uint32_t hw_core_id, uint8_t enable)
-{
-	struct gpr_pkt *pkt;
-        prm_cmd_request_hw_core_t prm_rsc_request;
-        int ret = 0;
-        uint32_t size;
-
-        size = GPR_HDR_SIZE + sizeof(prm_cmd_request_hw_core_t);
-        pkt = kzalloc(size,  GFP_KERNEL);
-        if (!pkt)
-                return -ENOMEM;
-
-        pkt->hdr.header = GPR_SET_FIELD(GPR_PKT_VERSION, GPR_PKT_VER) |
-                         GPR_SET_FIELD(GPR_PKT_HEADER_SIZE, GPR_PKT_HEADER_WORD_SIZE_V) |
-                         GPR_SET_FIELD(GPR_PKT_PACKET_SIZE, size);
-
-        pkt->hdr.src_port = GPR_SVC_ASM;
-        pkt->hdr.dst_port = PRM_MODULE_INSTANCE_ID;
-        pkt->hdr.dst_domain_id = GPR_IDS_DOMAIN_ID_ADSP_V;
-        pkt->hdr.src_domain_id = GPR_IDS_DOMAIN_ID_APPS_V;
-        pkt->hdr.token = 0; /* TBD */
-	if (enable)
-		pkt->hdr.opcode = PRM_CMD_REQUEST_HW_RSC;
-	else
-		pkt->hdr.opcode = PRM_CMD_RELEASE_HW_RSC;
-
-        prm_rsc_request.payload_header.payload_address_lsw = 0;
-        prm_rsc_request.payload_header.payload_address_msw = 0;
-        prm_rsc_request.payload_header.mem_map_handle = 0;
-        prm_rsc_request.payload_header.payload_size = sizeof(prm_cmd_request_hw_core_t) - sizeof(apm_cmd_header_t);
-
-        /** Populate the param payload */
-        prm_rsc_request.module_payload_0.module_instance_id = PRM_MODULE_INSTANCE_ID;
-        prm_rsc_request.module_payload_0.error_code = 0;
-        prm_rsc_request.module_payload_0.param_id = PARAM_ID_RSC_HW_CORE;
-        prm_rsc_request.module_payload_0.param_size =
-                sizeof(prm_cmd_request_hw_core_t) - sizeof(apm_cmd_header_t) - sizeof(apm_module_param_data_t);
-
-
-	prm_rsc_request.hw_core_id = hw_core_id;
-
-        memcpy(&pkt->payload, &prm_rsc_request, sizeof(prm_cmd_request_hw_core_t));
-
-        ret = prm_gpr_send_pkt(pkt, &g_prm.wait);
-
-        kfree(pkt);
-        return ret;
-}
-
 int audio_prm_set_lpass_hw_core_req(struct clk_cfg *cfg, uint32_t hw_core_id, uint8_t enable)
 {
+	prm_cmd_request_hw_core_t core = { .hw_core_id = hw_core_id };
 
-	if (hw_core_id == HW_CORE_ID_LPASS) {
-		if (g_prm.prm_sleep_api_supported)
-			return _audio_prm_set_lpass_cpu_lpr_req(enable);
-		else
-			return _audio_prm_set_lpass_hw_core_req(hw_core_id, enable);
+	guard(mutex)(&prm_lock);
+	if (hw_core_id == HW_CORE_ID_LPASS && sleep_api) {
+		struct prm_cpu_lpr_request_t lpr = { .lpr_state = LPR_CPU_SS_SLEEP_DISABLED };
+
+		return prm_send(PARAM_ID_RSC_CPU_LPR, enable, &lpr, sizeof(lpr));
 	}
-
-	return _audio_prm_set_lpass_hw_core_req(hw_core_id, enable);
+	return prm_send(PARAM_ID_RSC_HW_CORE, enable, &core, sizeof(core));
 }
 EXPORT_SYMBOL(audio_prm_set_lpass_hw_core_req);
 
-/**
- * prm_set_lpass_clk_cfg() - Set PRM clock
- *
- * Return: 0 if clock set is success
- */
-static int audio_prm_set_lpass_clk_cfg_req(struct clk_cfg *cfg)
+int audio_prm_set_lpass_clk_cfg(struct clk_cfg *clk, uint8_t enable)
 {
-	struct gpr_pkt *pkt;
-	prm_cmd_request_rsc_t prm_rsc_request;
-	int ret = 0;
-	uint32_t size;
+	prm_cmd_request_rsc_t req = {};
+	audio_hw_clk_cfg_t *cfg = &req.clock_ids_t[0];
 
-	size = GPR_HDR_SIZE + sizeof(prm_cmd_request_rsc_t);
-	pkt = kzalloc(size,  GFP_KERNEL);
-	if (!pkt)
-		return -ENOMEM;
+	if (!clk)
+		return -EINVAL;
 
-	pkt->hdr.header = GPR_SET_FIELD(GPR_PKT_VERSION, GPR_PKT_VER) |
-			 GPR_SET_FIELD(GPR_PKT_HEADER_SIZE, GPR_PKT_HEADER_WORD_SIZE_V) |
-			 GPR_SET_FIELD(GPR_PKT_PACKET_SIZE, size);
+	guard(mutex)(&prm_lock);
+	if (!enable) {
+		prm_cmd_release_rsc_t rel = {};
 
-	pkt->hdr.src_port = GPR_SVC_ASM;
-	pkt->hdr.dst_port = PRM_MODULE_INSTANCE_ID;
-	pkt->hdr.dst_domain_id = GPR_IDS_DOMAIN_ID_ADSP_V;
-	pkt->hdr.src_domain_id = GPR_IDS_DOMAIN_ID_APPS_V;
-	pkt->hdr.token = 0; /* TBD */
-	pkt->hdr.opcode = PRM_CMD_REQUEST_HW_RSC;
+		rel.num_clk_id_t.num_clock_id = MAX_AUD_HW_CLK_NUM_REQ;
+		rel.clock_ids_t[0].clock_id = clk->clk_id;
+		return prm_send(PARAM_ID_RSC_AUDIO_HW_CLK, false, &rel, sizeof(rel));
+	}
 
-	//pr_err("%s: clk_id %d size of cmd_req %ld \n",__func__, cfg->clk_id, sizeof(prm_cmd_request_rsc_t));
+	req.num_clk_id_t.num_clock_id = MAX_AUD_HW_CLK_NUM_REQ;
+	cfg->clock_id = clk->clk_id;
+	cfg->clock_freq = clk->clk_freq_in_hz;
+	cfg->clock_attri = clk->clk_attri;
+	cfg->clock_root = clk->clk_root;
+	if (READ_ONCE(lpi_logging) &&
+	    (clk->clk_id == CLOCK_ID_TX_CORE_MCLK || clk->clk_id == CLOCK_ID_WSA_CORE_TX_MCLK ||
+	     clk->clk_id == CLOCK_ID_WSA2_CORE_TX_MCLK || clk->clk_id == CLOCK_ID_RX_CORE_TX_MCLK))
+		cfg->clock_root = CLOCK_ROOT_SRC_RCO;
 
-	prm_rsc_request.payload_header.payload_address_lsw = 0;
-	prm_rsc_request.payload_header.payload_address_msw = 0;
-	prm_rsc_request.payload_header.mem_map_handle = 0;
-	prm_rsc_request.payload_header.payload_size = sizeof(prm_cmd_request_rsc_t) - sizeof(apm_cmd_header_t);
-
-	/** Populate the param payload */
-	prm_rsc_request.module_payload_0.module_instance_id = PRM_MODULE_INSTANCE_ID;
-	prm_rsc_request.module_payload_0.error_code = 0;
-	prm_rsc_request.module_payload_0.param_id = PARAM_ID_RSC_AUDIO_HW_CLK;
-	prm_rsc_request.module_payload_0.param_size =
-		sizeof(prm_cmd_request_rsc_t) - sizeof(apm_cmd_header_t) - sizeof(apm_module_param_data_t);
-
-	prm_rsc_request.num_clk_id_t.num_clock_id = MAX_AUD_HW_CLK_NUM_REQ;
-
-	prm_rsc_request.clock_ids_t[0].clock_id = cfg->clk_id;
-	prm_rsc_request.clock_ids_t[0].clock_freq = cfg->clk_freq_in_hz;
-	prm_rsc_request.clock_ids_t[0].clock_attri = cfg->clk_attri;
-	/*
-	 * Set TX RCG to RCO if lpi pcm logging is enabled and any one of the
-	 * tx core clocks are enabled
-	 */
-	if (g_prm.lpi_pcm_logging_enable &&
-		((cfg->clk_id == CLOCK_ID_TX_CORE_MCLK) ||
-		 (cfg->clk_id == CLOCK_ID_WSA_CORE_TX_MCLK) ||
-		 (cfg->clk_id == CLOCK_ID_WSA2_CORE_TX_MCLK) ||
-		 (cfg->clk_id == CLOCK_ID_RX_CORE_TX_MCLK)))
-		prm_rsc_request.clock_ids_t[0].clock_root = CLOCK_ROOT_SRC_RCO;
-	else
-		prm_rsc_request.clock_ids_t[0].clock_root = cfg->clk_root;
-
-	memcpy(&pkt->payload, &prm_rsc_request, sizeof(prm_cmd_request_rsc_t));
-
-	ret = prm_gpr_send_pkt(pkt, &g_prm.wait);
-
-	kfree(pkt);
-	return ret;
+	return prm_send(PARAM_ID_RSC_AUDIO_HW_CLK, true, &req, sizeof(req));
 }
+EXPORT_SYMBOL(audio_prm_set_lpass_clk_cfg);
 
-static int audio_prm_set_lpass_clk_cfg_rel(struct clk_cfg *cfg)
-{
-
-        struct gpr_pkt *pkt;
-        prm_cmd_release_rsc_t prm_rsc_release;
-        int ret = 0;
-        uint32_t size;
-
-        size = GPR_HDR_SIZE + sizeof(prm_cmd_release_rsc_t);
-        pkt = kzalloc(size,  GFP_KERNEL);
-        if (!pkt)
-                return -ENOMEM;
-
-        pkt->hdr.header = GPR_SET_FIELD(GPR_PKT_VERSION, GPR_PKT_VER) |
-                         GPR_SET_FIELD(GPR_PKT_HEADER_SIZE, GPR_PKT_HEADER_WORD_SIZE_V) |
-                         GPR_SET_FIELD(GPR_PKT_PACKET_SIZE, size);
-
-        pkt->hdr.src_port = GPR_SVC_ASM;
-        pkt->hdr.dst_port = PRM_MODULE_INSTANCE_ID;
-        pkt->hdr.dst_domain_id = GPR_IDS_DOMAIN_ID_ADSP_V;
-        pkt->hdr.src_domain_id = GPR_IDS_DOMAIN_ID_APPS_V;
-        pkt->hdr.token = 0; /* TBD */
-        pkt->hdr.opcode = PRM_CMD_RELEASE_HW_RSC;
-
-        //pr_err("%s: clk_id %d size of cmd_req %ld \n",__func__, cfg->clk_id, sizeof(prm_cmd_release_rsc_t));
-
-        prm_rsc_release.payload_header.payload_address_lsw = 0;
-        prm_rsc_release.payload_header.payload_address_msw = 0;
-        prm_rsc_release.payload_header.mem_map_handle = 0;
-        prm_rsc_release.payload_header.payload_size = sizeof(prm_cmd_release_rsc_t) - sizeof(apm_cmd_header_t);
-
-        /** Populate the param payload */
-        prm_rsc_release.module_payload_0.module_instance_id = PRM_MODULE_INSTANCE_ID;
-        prm_rsc_release.module_payload_0.error_code = 0;
-        prm_rsc_release.module_payload_0.param_id = PARAM_ID_RSC_AUDIO_HW_CLK;
-        prm_rsc_release.module_payload_0.param_size =
-                sizeof(prm_cmd_release_rsc_t) - sizeof(apm_cmd_header_t) - sizeof(apm_module_param_data_t);
-
-        prm_rsc_release.num_clk_id_t.num_clock_id = MAX_AUD_HW_CLK_NUM_REQ;
-
-        prm_rsc_release.clock_ids_t[0].clock_id = cfg->clk_id;
-
-        memcpy(&pkt->payload, &prm_rsc_release, sizeof(prm_cmd_release_rsc_t));
-
-        ret = prm_gpr_send_pkt(pkt, &g_prm.wait);
-
-        kfree(pkt);
-        return ret;
-}
-
-/**
- * audio_prm_set_cdc_earpa_duty_cycling_req() - send codec reg values
- * for codec duty cycling.
- *
- * Return: 0 if reg passing is success.
- */
 int audio_prm_set_cdc_earpa_duty_cycling_req(struct prm_earpa_hw_intf_config *earpa_config,
-								uint32_t enable)
+					    uint32_t enable)
 {
-	struct gpr_pkt *pkt;
-	prm_cmd_request_cdc_duty_cycling_t prm_rsc_request_reg_info;
-	int ret = 0;
-	uint32_t size;
+	prm_cmd_request_cdc_duty_cycling_t prm_rsc_request_reg_info = {};
 
-	size = GPR_HDR_SIZE + sizeof(prm_cmd_request_cdc_duty_cycling_t);
-	pkt = kzalloc(size,  GFP_KERNEL);
-	if (!pkt)
-		return -ENOMEM;
-	pkt->hdr.header = GPR_SET_FIELD(GPR_PKT_VERSION, GPR_PKT_VER) |
-			GPR_SET_FIELD(GPR_PKT_HEADER_SIZE, GPR_PKT_HEADER_WORD_SIZE_V) |
-			GPR_SET_FIELD(GPR_PKT_PACKET_SIZE, size);
-
-	pkt->hdr.src_port = GPR_SVC_ASM;
-	pkt->hdr.dst_port = PRM_MODULE_INSTANCE_ID;
-	pkt->hdr.dst_domain_id = GPR_IDS_DOMAIN_ID_ADSP_V;
-	pkt->hdr.src_domain_id = GPR_IDS_DOMAIN_ID_APPS_V;
-	pkt->hdr.token = 0;
-	if (enable)
-		pkt->hdr.opcode = PRM_CMD_REQUEST_HW_RSC;
-	else
-		pkt->hdr.opcode = PRM_CMD_RELEASE_HW_RSC;
-
-	memset(&prm_rsc_request_reg_info, 0, sizeof(prm_cmd_request_cdc_duty_cycling_t));
-	prm_rsc_request_reg_info.payload_header.payload_address_lsw = 0;
-	prm_rsc_request_reg_info.payload_header.payload_address_msw = 0;
-	prm_rsc_request_reg_info.payload_header.mem_map_handle = 0;
-	prm_rsc_request_reg_info.payload_header.payload_size =
-			sizeof(prm_cmd_request_cdc_duty_cycling_t) - sizeof(apm_cmd_header_t);
-
-	/* Populate the param payload */
-	prm_rsc_request_reg_info.module_payload_0.module_instance_id =
-							PRM_MODULE_INSTANCE_ID;
-	prm_rsc_request_reg_info.module_payload_0.error_code = 0;
-	prm_rsc_request_reg_info.module_payload_0.param_id =
-						PARAM_ID_RSC_HW_CODEC_REG_INFO;
-	prm_rsc_request_reg_info.module_payload_0.param_size =
-			sizeof(prm_cmd_request_cdc_duty_cycling_t) -
-			sizeof(apm_cmd_header_t) - sizeof(apm_module_param_data_t);
+	if (!earpa_config)
+		return -EINVAL;
 	prm_rsc_request_reg_info.hw_codec_reg_info_t.num_reg_info_t = MAX_EARPA_REG;
 	/* Setting up DIGITAL Mute register value */
 	prm_rsc_request_reg_info.hw_codec_reg_info_t.hw_codec_reg[0].hw_codec_reg_id =
@@ -482,107 +216,81 @@ int audio_prm_set_cdc_earpa_duty_cycling_req(struct prm_earpa_hw_intf_config *ea
 	prm_rsc_request_reg_info.hw_codec_reg_info_t.hw_codec_reg[1].hw_codec_op[1].hw_codec_op_value =
 					earpa_config->ear_pa_pkd_cfg.ear_pa_disable_pkd_reg_addr;
 
-	memcpy(&pkt->payload, &prm_rsc_request_reg_info, sizeof(prm_cmd_request_cdc_duty_cycling_t));
-	ret = prm_gpr_send_pkt(pkt, &g_prm.wait);
-	kfree(pkt);
-	return ret;
+	guard(mutex)(&prm_lock);
+	return prm_send(PARAM_ID_RSC_HW_CODEC_REG_INFO, enable, &prm_rsc_request_reg_info,
+			sizeof(prm_rsc_request_reg_info));
 }
 EXPORT_SYMBOL(audio_prm_set_cdc_earpa_duty_cycling_req);
 
 int audio_prm_set_vote_against_sleep(uint8_t enable)
 {
-	if (g_prm.prm_sleep_api_supported)
-		return _audio_prm_set_lpass_cpu_lpr_req(enable);
-	else
-		return _audio_prm_set_lpass_hw_core_req(HW_CORE_ID_LPASS, enable);
+	return audio_prm_set_lpass_hw_core_req(NULL, HW_CORE_ID_LPASS, enable);
 }
 EXPORT_SYMBOL(audio_prm_set_vote_against_sleep);
-
-int audio_prm_set_lpass_clk_cfg (struct clk_cfg *clk, uint8_t enable)
-{
-	int ret = 0;
-	if (enable)
-		ret = audio_prm_set_lpass_clk_cfg_req (clk);
-	else
-		ret = audio_prm_set_lpass_clk_cfg_rel (clk);
-	return ret;
-}
-EXPORT_SYMBOL(audio_prm_set_lpass_clk_cfg);
 
 static int audio_prm_service_cb(struct notifier_block *this,
 				unsigned long opcode, void *data)
 {
-	pr_info("%s: Service opcode 0x%lx\n", __func__, opcode);
+	if (opcode == AUDIO_NOTIFIER_SERVICE_DOWN)
+		audio_gpr_abort(&prm_xfer);
+	else if (opcode != AUDIO_NOTIFIER_SERVICE_UP)
+		return NOTIFY_OK;
 
-	switch (opcode) {
-	case AUDIO_NOTIFIER_SERVICE_DOWN:
-		mutex_lock(&g_prm.lock);
-		pr_debug("%s: making apm_ready check false\n", __func__);
-		is_apm_ready_check_done = false;
-		g_prm.is_adsp_up = false;
-		mutex_unlock(&g_prm.lock);
-		break;
-	case AUDIO_NOTIFIER_SERVICE_UP:
-		mutex_lock(&g_prm.lock);
-		g_prm.is_adsp_up = true;
-		mutex_unlock(&g_prm.lock);
-		break;
-	default:
-		break;
-	}
+	guard(mutex)(&prm_lock);
+	adsp_up = opcode == AUDIO_NOTIFIER_SERVICE_UP;
+	if (!adsp_up)
+		apm_ready = false;
 	return NOTIFY_OK;
 }
 
 static struct notifier_block service_nb = {
-	.notifier_call  = audio_prm_service_cb,
-	.priority = -INT_MAX,
+	.notifier_call = audio_prm_service_cb,
+	/* Update availability before GPR starts the sound-event callbacks. */
+	.priority = 1,
 };
 
 static int audio_prm_probe(struct gpr_device *adev)
 {
-	int ret = 0;
+	u32 supported = 0;
+	int ret;
 
-	if (!audio_notifier_probe_status()) {
-		pr_err("%s: Audio notify probe not completed, defer audio prm probe\n",
-				__func__);
+	if (!audio_notifier_probe_status())
 		return -EPROBE_DEFER;
+
+	of_property_read_u32(adev->dev.of_node, "qcom,sleep-api-supported", &supported);
+	scoped_guard(mutex, &prm_lock) {
+		if (prm_bound)
+			return -EBUSY;
+		prm_bound = true;
+		apm_ready = false;
+		/* PDR replays the current state synchronously. SSR may not. */
+		adsp_up = true;
+		sleep_api = supported;
 	}
 
-	ret = of_property_read_u32(adev->dev.of_node,
-		"qcom,sleep-api-supported", &g_prm.prm_sleep_api_supported);
-	if (ret < 0)
-		pr_debug("%s: sleep API not supported\n", __func__);
-
-	ret = audio_notifier_register("audio_prm", AUDIO_NOTIFIER_ADSP_DOMAIN,
-				      &service_nb);
-	if (ret < 0) {
-		if (ret != -EPROBE_DEFER)
-			pr_err("%s: Audio notifier register failed ret = %d\n",
-			       __func__, ret);
+	ret = audio_notifier_register("audio_prm", AUDIO_NOTIFIER_ADSP_DOMAIN, &service_nb);
+	guard(mutex)(&prm_lock);
+	if (ret) {
+		prm_bound = false;
+		adsp_up = false;
 		return ret;
 	}
-
-	dev_set_drvdata(&adev->dev, &g_prm);
-
-	g_prm.adev = adev;
-
-	init_waitqueue_head(&g_prm.wait);
-	g_prm.is_adsp_up = true;
-	pr_err("%s: prm probe success, Sleep API supported :%d\n",
-				__func__, g_prm.prm_sleep_api_supported);
-	return ret;
+	prm_dev = adev;
+	return 0;
 }
 
 static int audio_prm_remove(struct gpr_device *adev)
 {
-	int ret = 0;
-
+	audio_gpr_abort(&prm_xfer);
+	scoped_guard(mutex, &prm_lock) {
+		prm_dev = NULL;
+		apm_ready = false;
+	}
 	audio_notifier_deregister("audio_prm");
-	mutex_lock(&g_prm.lock);
-	g_prm.is_adsp_up = false;
-	g_prm.adev = NULL;
-	mutex_unlock(&g_prm.lock);
-	return ret;
+	guard(mutex)(&prm_lock);
+	adsp_up = false;
+	prm_bound = false;
+	return 0;
 }
 
 static const struct of_device_id audio_prm_device_id[]  = {
@@ -601,26 +309,6 @@ static struct gpr_driver qcom_audio_prm_driver = {
 	},
 };
 
-static int __init audio_prm_module_init(void)
-{
-	int ret;
-	ret = gpr_driver_register(&qcom_audio_prm_driver);
-
-	if (ret)
-		pr_err("%s: gpr driver register failed = %d\n", __func__, ret);
-
-	mutex_init(&g_prm.lock);
-
-	return ret;
-}
-
-static void __exit audio_prm_module_exit(void)
-{
-	mutex_destroy(&g_prm.lock);
-	gpr_driver_unregister(&qcom_audio_prm_driver);
-}
-
-module_init(audio_prm_module_init);
-module_exit(audio_prm_module_exit);
+module_gpr_driver(qcom_audio_prm_driver);
 MODULE_DESCRIPTION("audio prm");
 MODULE_LICENSE("GPL v2");
