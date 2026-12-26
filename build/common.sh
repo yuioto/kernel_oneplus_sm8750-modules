@@ -49,20 +49,35 @@ DIST="${DIST:-$ROOT/out/dist}"
 CCACHE_DIR="${CCACHE_DIR:-$ROOT/out/ccache}"
 JOBS="${JOBS:-8}"
 
-CLANG_BIN="${CLANG_BIN:-$PREBUILTS/clang-r596125/bin}"
-if [[ -d "$CLANG_BIN" ]]; then
-  export PATH="$CLANG_BIN:$PREBUILTS/rust-1.98.1.p1/bin:$PREBUILTS/clang-tools/bin:$PATH"
-  export LIBCLANG_PATH="${LIBCLANG_PATH:-$PREBUILTS/clang-r596125/lib}"
+# Follow the checked-out ACK. Read version strings without sourcing Starlark.
+ack_versions="$KSRC/bazel/constants.scl"
+if [[ -f "$ack_versions" ]]; then
+  ack_clang="$(sed -nE 's/^CLANG_VERSION[[:space:]]*=[[:space:]]*"([[:alnum:]_.-]+)".*/\1/p' "$ack_versions")"
+  ack_rust="$(sed -nE 's/^RUSTC_VERSION[[:space:]]*=[[:space:]]*"([[:alnum:]_.-]+)".*/\1/p' "$ack_versions")"
+  if [[ -n "$ack_clang" ]]; then CLANG_BIN="${CLANG_BIN:-$PREBUILTS/clang-$ack_clang/bin}"; fi
+  if [[ -n "$ack_rust" ]]; then RUST_BIN="${RUST_BIN:-$PREBUILTS/rust-$ack_rust/bin}"; fi
 fi
-if [[ -z "${KBUILD_PROCMACROLDFLAGS:-}" && -d "$PREBUILTS/musl-shim" && -d "$PREBUILTS/rust-1.98.1.p1/lib64" ]]; then
-  export KBUILD_PROCMACROLDFLAGS="-fuse-ld=lld -nostdlib -L$PREBUILTS/musl-shim -L$PREBUILTS/rust-1.98.1.p1/lib64 -Wl,-rpath,$PREBUILTS/rust-1.98.1.p1/lib64 -lc_musl -lunwind"
+CLANG_BIN="${CLANG_BIN:-}"
+RUST_BIN="${RUST_BIN:-}"
+if [[ -d "$RUST_BIN" ]]; then
+  export PATH="$RUST_BIN:$PATH"
+fi
+if [[ -d "$CLANG_BIN" ]]; then
+  export PATH="$CLANG_BIN:$PREBUILTS/clang-tools/bin:$PATH"
+  export LIBCLANG_PATH="${LIBCLANG_PATH:-$(dirname "$CLANG_BIN")/lib}"
+fi
+if [[ -z "${KBUILD_PROCMACROLDFLAGS:-}" && -d "$PREBUILTS/musl-shim" && -d "$RUST_BIN" ]]; then
+  rust_lib="$(dirname "$RUST_BIN")/lib64"
+  if [[ -d "$rust_lib" ]]; then
+    export KBUILD_PROCMACROLDFLAGS="-fuse-ld=lld -nostdlib -L$PREBUILTS/musl-shim -L$rust_lib -Wl,-rpath,$rust_lib -lc_musl -lunwind"
+  fi
 fi
 
 CLANG="${CLANG:-$(command -v clang || true)}"
 LLVM_STRIP="${LLVM_STRIP:-$(command -v llvm-strip || true)}"
 DEPMOD="${DEPMOD:-$(command -v depmod || true)}"
 if [[ -z "$CLANG" || ! -x "$CLANG" ]]; then
-  echo "ERROR: clang not found. Place ACK prebuilt clang-r596125 under \$PREBUILTS/clang-r596125 or set CLANG_BIN/CLANG." >&2
+  echo "ERROR: provide the Clang toolchain from $ack_versions or set CLANG_BIN/CLANG." >&2
   exit 1
 fi
 CCACHE_BIN="$(command -v ccache || true)"
