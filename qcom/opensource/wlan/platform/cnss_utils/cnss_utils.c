@@ -50,7 +50,6 @@ struct cnss_utils_status_notifier {
 	cnss_utils_status_update
 	status_update_cb[CNSS_UTILS_NOTIFIER_MAX_USER];
 	void *cb_ctx[CNSS_UTILS_NOTIFIER_MAX_USER];
-	u32 num_user;
 };
 
 static struct cnss_utils_priv {
@@ -158,6 +157,9 @@ enum cnss_utils_device_type cnss_utils_update_device_type(
 }
 EXPORT_SYMBOL(cnss_utils_update_device_type);
 
+/* FMD delivery may sleep. Drain it before detaching the PCI context. */
+static DEFINE_MUTEX(cnss_status_lock);
+
 static void
 cnss_utils_status_update_user(enum cnss_status_type status_type,
 			      bool status)
@@ -166,12 +168,14 @@ cnss_utils_status_update_user(enum cnss_status_type status_type,
 	struct cnss_utils_status_notifier *notifier_ctx;
 	int i;
 
+	if (!priv || (unsigned int)status_type >= CNSS_UTILS_MAX_STATUS_TYPE)
+		return;
+
+	guard(mutex)(&cnss_status_lock);
 	notifier_ctx = &priv->notifier_ctx[status_type];
-	for (i = 0; i < notifier_ctx->num_user; i++) {
+	for (i = 0; i < CNSS_UTILS_NOTIFIER_MAX_USER; i++) {
 		if (notifier_ctx->status_update_cb[i])
-			notifier_ctx->status_update_cb[i]
-					(notifier_ctx->cb_ctx[i],
-					status);
+			notifier_ctx->status_update_cb[i](notifier_ctx->cb_ctx[i], status);
 	}
 }
 
@@ -197,27 +201,52 @@ cnss_utils_register_status_notifier(enum cnss_status_type status_type,
 {
 	struct cnss_utils_priv *priv = cnss_utils_priv;
 	struct cnss_utils_status_notifier *notifier_ctx;
-	int num_user;
+	int i, slot = -1;
 
-	if (!priv)
+	if (!priv || !status_update_cb ||
+	    (unsigned int)status_type >= CNSS_UTILS_MAX_STATUS_TYPE)
 		return -EINVAL;
 
-	if (status_type >= CNSS_UTILS_MAX_STATUS_TYPE)
-		return -EINVAL;
-
+	guard(mutex)(&cnss_status_lock);
 	notifier_ctx = &priv->notifier_ctx[status_type];
-	num_user = notifier_ctx->num_user;
+	for (i = 0; i < CNSS_UTILS_NOTIFIER_MAX_USER; i++) {
+		if (notifier_ctx->status_update_cb[i] == status_update_cb &&
+		    notifier_ctx->cb_ctx[i] == cb_ctx)
+			return -EEXIST;
+		if (slot < 0 && !notifier_ctx->status_update_cb[i])
+			slot = i;
+	}
+	if (slot < 0)
+		return -ENOSPC;
 
-	if (num_user >= CNSS_UTILS_NOTIFIER_MAX_USER)
-		return -EINVAL;
-
-	notifier_ctx->status_update_cb[num_user] = status_update_cb;
-	notifier_ctx->cb_ctx[num_user] = cb_ctx;
-	notifier_ctx->num_user++;
-
+	notifier_ctx->status_update_cb[slot] = status_update_cb;
+	notifier_ctx->cb_ctx[slot] = cb_ctx;
 	return 0;
 }
 EXPORT_SYMBOL(cnss_utils_register_status_notifier);
+
+void cnss_utils_unregister_status_notifier(enum cnss_status_type status_type,
+					   cnss_utils_status_update cb, void *ctx)
+{
+	struct cnss_utils_priv *priv = cnss_utils_priv;
+	struct cnss_utils_status_notifier *notifier_ctx;
+	int i;
+
+	if (!priv || !cb || (unsigned int)status_type >= CNSS_UTILS_MAX_STATUS_TYPE)
+		return;
+
+	guard(mutex)(&cnss_status_lock);
+	notifier_ctx = &priv->notifier_ctx[status_type];
+	for (i = 0; i < CNSS_UTILS_NOTIFIER_MAX_USER; i++) {
+		if (notifier_ctx->status_update_cb[i] != cb ||
+		    notifier_ctx->cb_ctx[i] != ctx)
+			continue;
+		notifier_ctx->status_update_cb[i] = NULL;
+		notifier_ctx->cb_ctx[i] = NULL;
+		break;
+	}
+}
+EXPORT_SYMBOL_GPL(cnss_utils_unregister_status_notifier);
 
 int cnss_utils_wlan_set_dfs_nol(struct device *dev,
 				const void *info, u16 info_len)
@@ -651,6 +680,7 @@ static int __init cnss_utils_init(void)
 static void __exit cnss_utils_exit(void)
 {
 	cnss_utils_smem_mailbox_deinit();
+	debugfs_remove_recursive(cnss_utils_priv->root_dentry);
 	kfree(cnss_utils_priv);
 	cnss_utils_priv = NULL;
 }

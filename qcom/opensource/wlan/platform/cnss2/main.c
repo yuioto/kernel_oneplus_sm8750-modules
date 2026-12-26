@@ -7095,18 +7095,6 @@ static void cnss_deinitialize_mem_pool(void)
 }
 #endif
 
-static void cnss_fmd_status_update_cb(void *cb_ctx, bool status)
-{
-	struct cnss_plat_data *plat_priv = (struct cnss_plat_data *)cb_ctx;
-
-	cnss_pr_dbg("FMD status update: %d\n", status);
-	if (status) {
-		set_bit(CNSS_IN_REBOOT, &plat_priv->driver_state);
-		cnss_bus_update_status(plat_priv, CNSS_BUS_EVENT);
-		cnss_bus_fmd_status(plat_priv, status);
-	}
-}
-
 static int cnss_get_wlan_tsf_gpio_info(struct cnss_plat_data *plat_priv)
 {
 	struct device *dev = &plat_priv->plat_dev->dev;
@@ -7362,9 +7350,6 @@ static int cnss_misc_init(struct cnss_plat_data *plat_priv)
 		cnss_pr_err("QMI IPC connection call back register failed, err = %d\n",
 			    ret);
 
-	cnss_utils_register_status_notifier(CNSS_UTILS_FMD_STATUS,
-					    cnss_fmd_status_update_cb,
-					    plat_priv);
 	cnss_sram_dump_init(plat_priv);
 
 	if (of_property_read_bool(plat_priv->plat_dev->dev.of_node,

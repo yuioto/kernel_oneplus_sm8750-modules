@@ -27,6 +27,7 @@
 
 #include "main.h"
 #include "bus.h"
+#include "cnss_utils.h"
 #include "debug.h"
 #include "pci.h"
 #include "pci_platform.h"
@@ -9380,6 +9381,18 @@ static void cnss_pci_suspend_pwroff(struct pci_dev *pci_dev)
 	}
 }
 
+static void cnss_fmd_status_update_cb(void *cb_ctx, bool status)
+{
+	struct cnss_plat_data *plat_priv = (struct cnss_plat_data *)cb_ctx;
+
+	cnss_pr_dbg("FMD status update: %d\n", status);
+	if (status) {
+		set_bit(CNSS_IN_REBOOT, &plat_priv->driver_state);
+		cnss_bus_update_status(plat_priv, CNSS_BUS_EVENT);
+		cnss_bus_fmd_status(plat_priv, status);
+	}
+}
+
 static int cnss_pci_probe(struct pci_dev *pci_dev,
 			  const struct pci_device_id *id)
 {
@@ -9521,6 +9534,10 @@ static int cnss_pci_probe(struct pci_dev *pci_dev,
 
 probe_done:
 	set_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state);
+	ret = cnss_utils_register_status_notifier(CNSS_UTILS_FMD_STATUS,
+						  cnss_fmd_status_update_cb, plat_priv);
+	if (ret)
+		cnss_pr_err("Failed to register FMD status notifier: %d\n", ret);
 
 	return 0;
 
@@ -9550,6 +9567,8 @@ static void cnss_pci_remove(struct pci_dev *pci_dev)
 	struct cnss_plat_data *plat_priv =
 		cnss_bus_dev_to_plat_priv(&pci_dev->dev);
 
+	cnss_utils_unregister_status_notifier(CNSS_UTILS_FMD_STATUS,
+					      cnss_fmd_status_update_cb, plat_priv);
 	clear_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state);
 	cnss_stop_reg_work(plat_priv);
 	cnss_pci_unregister_driver_hdlr(pci_priv);

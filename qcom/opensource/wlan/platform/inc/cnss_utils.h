@@ -169,6 +169,8 @@ extern int
 cnss_utils_register_status_notifier(enum cnss_status_type status_type,
 				    cnss_utils_status_update status_update_cb,
 				    void *cb_ctx);
+void cnss_utils_unregister_status_notifier(enum cnss_status_type status_type,
+					   cnss_utils_status_update cb, void *ctx);
 extern int cnss_utils_wlan_set_dfs_nol(struct device *dev,
 				       const void *info, u16 info_len);
 extern int cnss_utils_wlan_get_dfs_nol(struct device *dev,
