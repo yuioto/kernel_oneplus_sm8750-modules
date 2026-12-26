@@ -201,8 +201,11 @@ static int eusb2_repeater_get_version(struct usb_repeater *ur)
 	struct eusb2_repeater *er =
 			container_of(ur, struct eusb2_repeater, ur);
 	u8 reg;
+	int ret;
 
-	eusb2_repeater_reg_read(er, &reg, EUSB2_REVISION1, 1);
+	ret = eusb2_repeater_reg_read(er, &reg, EUSB2_REVISION1, 1);
+	if (ret)
+		return ret;
 
 	return reg;
 }
@@ -348,6 +351,7 @@ static int eusb2_repeater_init(struct usb_repeater *ur)
 	struct eusb2_repeater *er =
 			container_of(ur, struct eusb2_repeater, ur);
 	unsigned int rptr_init_cnt = INIT_MAX_CNT;
+	int ret;
 
 #ifdef OPLUS_FEATURE_CHG_BASIC
 	if (ur->flags & PHY_HOST_MODE) {
@@ -444,15 +448,17 @@ static int eusb2_repeater_init(struct usb_repeater *ur)
 
 	/* Wait for RPTR_STATUS for OK */
 	do {
-		eusb2_repeater_reg_read(er, &status, EUSB2_RPTR_STATUS, 1);
-		if (status & RPTR_OK)
+		ret = eusb2_repeater_reg_read(er, &status, EUSB2_RPTR_STATUS, 1);
+		if (!ret && (status & RPTR_OK))
 			break;
 		usleep_range(10, 20);
 	} while (--rptr_init_cnt);
+	if (ret)
+		return ret;
 
 	dev_info(er->ur.dev, "eUSB2 repeater status:%s\n",
 			(status & RPTR_OK) ? "OK" : "NOT OK");
-	return 0;
+	return (status & RPTR_OK) ? 0 : -ETIMEDOUT;
 }
 
 static int eusb2_repeater_reset(struct usb_repeater *ur,
@@ -463,9 +469,8 @@ static int eusb2_repeater_reset(struct usb_repeater *ur,
 
 	dev_dbg(ur->dev, "eUSB2 repeater %s\n",
 		bring_out_of_reset ? "out of reset" : "hold into reset");
-	eusb2_repeater_masked_write(er, EUSB2_EN_CTL1, EUSB2_RPTR_EN,
-		bring_out_of_reset ? EUSB2_RPTR_EN : 0x0);
-	return 0;
+	return eusb2_repeater_masked_write(er, EUSB2_EN_CTL1, EUSB2_RPTR_EN,
+					   bring_out_of_reset ? EUSB2_RPTR_EN : 0x0);
 }
 
 static int eusb2_repeater_powerup(struct usb_repeater *ur)
