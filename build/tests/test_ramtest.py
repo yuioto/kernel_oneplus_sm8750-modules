@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Offline checks for the PKR110 RAM test tools."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ramtest import audit_platform as audit
+from ramtest import check_image
+
+
+class PlatformTests(unittest.TestCase):
+    def test_init(self):
+        lines = list(audit.init_inventory(
+            "# start vendor.soter \\\n"
+            "service benign /system/bin/benign\n"
+            "    interface aidl vendor.hardware.weaver/default\n"
+            "    onrestart start vendor.qseecomd\n"
+            "on init\n"
+            "    exec -- /vendor/bin/\\\n"
+            "        esepmdaemon\n"
+            "    chmod 0600 /dev/bsg/ufs-bsg0\n"
+            "    start normal # vendor.soter\n"
+            "import /odm/etc/$" "{ro.boot.sku}.rc\n"))
+        self.assertEqual([row["line"] for row in lines], [3, 4, 6, 8, 10])
+        self.assertEqual([row.get("service") for row in lines], ["benign", "benign", None, None, None])
+        self.assertEqual(lines[-1]["kind"], "dynamic import")
+
+    def test_malformed(self):
+        for text in ['service vendor.nfc', 'import ', 'import a b', 'start "', 'start \\', '\\']:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                list(audit.init_inventory(text))
+
+    def test_components(self):
+        for item in ("nxpnfc", "qseecomd", "weaver", "strongbox", "secure_element",
+                     "gatekeeper", "keymint", "soter", "secureprocessor", "spcom",
+                     "/dev/nq-nci", "/dev/p73", "/dev/bsg/ufs-bsg0", "esepmdaemon"):
+            with self.subTest(name=item):
+                self.assertTrue(list(audit.init_inventory(f"service example {item}")))
+        self.assertFalse(list(audit.init_inventory("service ok /vendor/bin/qsap_qapeservice")))
+
+    def test_vintf(self):
+        xml = """<manifest>
+          <hal><name>android.hardware.radio</name><fqname>IRadioModem/slot1</fqname></hal>
+          <hal><name>android.hardware.security.keymint</name>
+            <fqname>IKeyMintDevice/default</fqname><fqname>IKeyMintDevice/strongbox</fqname></hal>
+          <hal><name>vendor.hw</name><interface><instance>eSE1</instance></interface></hal>
+          <hal><name>vendor.another</name><interface><name>IGateKeeper</name></interface></hal>
+        </manifest>"""
+        matches = list(audit.declarations(xml))
+        self.assertEqual(len(matches), 3)
+        self.assertEqual(matches[0]["instances"], ["IKeyMintDevice/default", "IKeyMintDevice/strongbox"])
+        self.assertFalse(list(audit.declarations("<compatibility-matrix/>")))
+        for text in ["<other/>", "<manifest><hal/></manifest>", "<!DOCTYPE foo><manifest/>"]:
+            with self.subTest(xml=text), self.assertRaises(ValueError):
+                list(audit.declarations(text))
+
+    def test_reverse_closure(self):
+        modules = {"nxp_nci", "spcom", "provider", "intermediate", "client", "ok"}
+        deps = {name: set() for name in modules}
+        deps["spcom"].add("provider")
+        deps["intermediate"].update(["spcom", "client"])
+        deps["client"].add("intermediate")
+        self.assertEqual(audit.excluded_modules(modules, deps),
+                         ["client", "intermediate", "nxp_nci", "spcom"])
+
+    def test_missing_or_linked_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for part in ("vendor", "odm"):
+                for folder in ("init", "vintf"):
+                    (root / part / "etc" / folder).mkdir(parents=True)
+            with self.assertRaises(ValueError):
+                audit.inspect_tree(root)
+            for part in ("vendor", "odm"):
+                (root / part / "etc/init/init.rc").write_text("on init\n")
+                (root / part / "etc/vintf/manifest.xml").write_text("<manifest/>")
+            (root / "vendor/etc/init/hw").symlink_to(root)
+            (root / "vendor/etc/init/loop.rc").symlink_to("loop.rc")
+            (root / "odm/etc/vintf/live.xml").symlink_to("/proc/does-not-exist")
+            (root / "odm/etc/vintf/invalid.xml").write_text("<manifest>")
+            (root / "odm/etc/init/invalid.rc").write_text("service")
+            report = audit.inspect_tree(root)
+            self.assertEqual(report["scanned"], {"init": 3, "vintf": 3})
+            kinds = [row["kind"] for row in report["findings"]]
+            self.assertEqual(kinds.count("unresolved file"), 3)
+            self.assertEqual(kinds.count("unparsed"), 2)
+
+    def test_nonraw_input(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch("subprocess.run") as run:
+            work = Path(directory)
+            image = work / "system.img"
+            for item in (work, image):
+                with self.assertRaises(ValueError):
+                    check_image.run_guest(work, work, item)
+            image.write_bytes(b"\x3a\xff\x26\xed")
+            with self.assertRaises(ValueError):
+                check_image.run_guest(work, work, image)
+            run.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
