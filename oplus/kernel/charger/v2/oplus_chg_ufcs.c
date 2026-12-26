@@ -810,10 +810,9 @@ static int ufcs_find_level_to_current(int val, const struct current_level * cons
 	return 0;
 }
 
-static int oplus_ufcs_parse_temperature_strategy_init(struct oplus_ufcs *chip)
+static int oplus_ufcs_parse_temperature_strategy_init(struct oplus_ufcs *chip, struct device_node *node)
 {
 	int rc = 0;
-	struct device_node *node = oplus_get_node_by_type(chip->dev->of_node);
 
 	rc = of_property_read_string(node, "oplus,temperature_strategy_name", (const char **)&chip->temperature_strategy_name);
 	if (rc < 0) {
@@ -2220,11 +2219,11 @@ static void oplus_ufcs_charge_btb_allow_check(struct oplus_ufcs *chip)
 		oplus_wired_set_shaft_btb_over(false);
 }
 
-static int oplus_ufcs_parse_vfa_strategy(struct oplus_ufcs *chip)
+static int oplus_ufcs_parse_vfa_strategy(struct oplus_ufcs *chip, struct device_node *node)
 {
 	struct device_node *vfa_node;
 
-	vfa_node = of_parse_phandle(oplus_get_node_by_type(chip->dev->of_node), "oplus,ufcs_vfa_strategy", 0);
+	vfa_node = of_parse_phandle(node, "oplus,ufcs_vfa_strategy", 0);
 	if (!vfa_node) {
 		chg_info("ufcs_vfa_strategy not found, skip vfa strategy\n");
 		return 0;
@@ -2241,10 +2240,8 @@ static int oplus_ufcs_parse_vfa_strategy(struct oplus_ufcs *chip)
 	return 0;
 }
 
-static int oplus_ufcs_parse_ccd_strategy(struct oplus_ufcs *chip)
+static int oplus_ufcs_parse_ccd_strategy(struct oplus_ufcs *chip, struct device_node *node)
 {
-	struct device_node *node = oplus_get_node_by_type(chip->dev->of_node);
-
 	chip->ccd_strategy = oplus_chg_strategy_alloc_by_node("cycle_current_derating", node);
 	if (IS_ERR_OR_NULL(chip->ccd_strategy))
 		chip->ccd_strategy = NULL;
@@ -7564,7 +7561,7 @@ static int oplus_ufcs_boot_vote_callback(struct votable *votable, void *data,
 	return 0;
 }
 
-static int oplus_ufcs_parse_charge_strategy(struct oplus_ufcs *chip)
+static int oplus_ufcs_parse_charge_strategy(struct oplus_ufcs *chip, struct device_node *node)
 {
 	int rc;
 	int length = 0;
@@ -7572,7 +7569,6 @@ static int oplus_ufcs_parse_charge_strategy(struct oplus_ufcs *chip)
 	int high_temp_tmp[6] = { 425, 430, 435, 400, 415, 420 };
 	int high_curr_tmp[6] = { 4000, 3000, 2000, 3000, 4000, 4000 };
 	int low_curr_temp_tmp[4] = { 120, 200, 300, 440 };
-	struct device_node *node = oplus_get_node_by_type(chip->dev->of_node);
 
 	rc = of_property_read_u32(node, "oplus,ufcs_warm_allow_vol",
 				  &chip->limits.ufcs_warm_allow_vol);
@@ -7900,9 +7896,8 @@ static int oplus_ufcs_parse_low_curr_full_curves(struct oplus_ufcs *chip)
 	return rc;
 }
 
-static int oplus_ufcs_parse_dt(struct oplus_ufcs *chip)
+static int oplus_ufcs_parse_dt(struct oplus_ufcs *chip, struct device_node *node)
 {
-	struct device_node *node = oplus_get_node_by_type(chip->dev->of_node);
 	struct oplus_ufcs_config *config = &chip->config;
 	int rc;
 	int data[2] = { 0 };
@@ -8005,7 +8000,7 @@ static int oplus_ufcs_parse_dt(struct oplus_ufcs *chip)
 
 	ufcs_pr_parse_dt(chip, node);
 
-	(void)oplus_ufcs_parse_charge_strategy(chip);
+	(void)oplus_ufcs_parse_charge_strategy(chip, node);
 	(void)oplus_ufcs_parse_low_curr_full_curves(chip);
 
 	return 0;
@@ -8159,7 +8154,7 @@ static int oplus_ufcs_get_mos_node_impedance(void *data)
 
 static int oplus_ufcs_init_imp_node(struct oplus_ufcs *chip)
 {
-	struct device_node *imp_node;
+	struct device_node *imp_node __free(device_node) = NULL;
 	struct device_node *child;
 	const char *name;
 	int rc;
@@ -8476,107 +8471,11 @@ static int oplus_plat_ufcs_notify_reg(struct oplus_ufcs *chip)
 #include "config/dynamic_cfg/oplus_ufcs_cfg.h"
 #endif
 
-#define LCF_NAME_LENGTH 32
-static int oplus_ufcs_parse_lcf_strategy_dt(struct oplus_ufcs *chip)
-{
-	struct device_node *startegy_node;
-	int rc = 0;
-	int i;
-	char lcf_name[LCF_NAME_LENGTH] = {0};
-	struct device_node *child_node;
-
-	chip->oplus_lcf_num = 0;
-	for_each_child_of_node(chip->dev->of_node, child_node) {
-		if (strncmp(child_node->name, "ufcs_oplus_lcf_strategy", strlen("ufcs_oplus_lcf_strategy")) == 0)
-			chip->oplus_lcf_num++;
-	}
-	chip->oplus_lcf_strategy = devm_kzalloc(chip->dev, sizeof(struct oplus_chg_strategy *) * chip->oplus_lcf_num, GFP_KERNEL);
-	chip->third_lcf_num = 0;
-	for_each_child_of_node(chip->dev->of_node, child_node) {
-		if (!child_node)
-			continue;
-		if (strncmp(child_node->name, "ufcs_third_lcf_strategy", strlen("ufcs_third_lcf_strategy")) == 0)
-			chip->third_lcf_num++;
-	}
-	chip->third_lcf_strategy = devm_kzalloc(chip->dev, sizeof(struct oplus_chg_strategy *) * chip->third_lcf_num, GFP_KERNEL);
-
-	startegy_node = of_get_child_by_name(oplus_get_node_by_type(chip->dev->of_node), "ufcs_oplus_lcf_strategy");
-	if (startegy_node == NULL) {
-		chg_err("ufcs_oplus_lcf_strategy not found\n");
-		rc = -ENODEV;
-	} else {
-		chip->oplus_lcf_strategy[0] = oplus_chg_strategy_alloc_by_node("low_curr_full_strategy", startegy_node);
-		if (IS_ERR_OR_NULL(chip->oplus_lcf_strategy[0])) {
-			chg_err("alloc oplus_lcf_strategy error, rc=%ld", PTR_ERR(chip->oplus_lcf_strategy[0]));
-			chip->oplus_lcf_strategy[0] = NULL;
-			rc = -EFAULT;
-		} else {
-			chg_info("oplus_lcf_strategy 0 alloc success");
-		}
-	}
-	for (i = 1; i < chip->oplus_lcf_num && rc >= 0; i++) {
-		snprintf(lcf_name, sizeof(lcf_name), "ufcs_oplus_lcf_strategy_%d", i);
-		startegy_node = of_get_child_by_name(oplus_get_node_by_type(chip->dev->of_node), lcf_name);
-		if (startegy_node == NULL) {
-			rc = -ENODEV;
-			break;
-		} else {
-			chip->oplus_lcf_strategy[i] = oplus_chg_strategy_alloc_by_node("low_curr_full_strategy", startegy_node);
-			if (IS_ERR_OR_NULL(chip->oplus_lcf_strategy[i])) {
-				chg_err("alloc oplus_lcf_strategy error, rc=%ld", PTR_ERR(chip->oplus_lcf_strategy[i]));
-				chip->oplus_lcf_strategy[i] = NULL;
-				rc = -EFAULT;
-				break;
-			} else {
-				chg_info("oplus_lcf_strategy %d alloc success", i);
-			}
-		}
-	}
-
-	rc = 0;
-	startegy_node = of_get_child_by_name(oplus_get_node_by_type(chip->dev->of_node), "ufcs_third_lcf_strategy");
-	if (startegy_node == NULL) {
-		chg_err("ufcs_third_lcf_strategy not found\n");
-		rc = -ENODEV;
-	} else {
-		chip->third_lcf_strategy[0] = oplus_chg_strategy_alloc_by_node("low_curr_full_strategy", startegy_node);
-		if (IS_ERR_OR_NULL(chip->third_lcf_strategy[0])) {
-			chg_err("alloc third_lcf_strategy error, rc=%ld", PTR_ERR(chip->third_lcf_strategy[0]));
-			chip->third_lcf_strategy[0] = NULL;
-			rc = -EFAULT;
-		} else {
-			chg_info("third_lcf_strategy 0 alloc success");
-		}
-	}
-	for (i = 1; i < chip->third_lcf_num && rc >= 0; i++) {
-		snprintf(lcf_name, sizeof(lcf_name), "ufcs_third_lcf_strategy_%d", i);
-		startegy_node = of_get_child_by_name(oplus_get_node_by_type(chip->dev->of_node), lcf_name);
-		if (startegy_node == NULL) {
-			rc = -ENODEV;
-			break;
-		} else {
-			chip->third_lcf_strategy[i] = oplus_chg_strategy_alloc_by_node("low_curr_full_strategy", startegy_node);
-			if (IS_ERR_OR_NULL(chip->third_lcf_strategy[i])) {
-				chg_err("alloc third_lcf_strategy error, rc=%ld", PTR_ERR(chip->third_lcf_strategy[i]));
-				chip->third_lcf_strategy[i] = NULL;
-				rc = -EFAULT;
-				break;
-			}  else {
-				chg_info("third_lcf_strategy %d alloc success", i);
-			}
-		}
-	}
-
-	chg_info("oplus_lcf_num %d, third_lcf_num %d", chip->oplus_lcf_num, chip->third_lcf_num);
-
-	return rc;
-}
-
 #define THIRD_MAX_POWER_DATA_LENGTH 5
 static int oplus_ufcs_get_third_max_power(struct oplus_ufcs *chip, struct device_node *node)
 {
 	int rc;
-	struct device_node *soc_node;
+	struct device_node *soc_node __free(device_node) = NULL;
 	int data[THIRD_MAX_POWER_DATA_LENGTH] = { 0 };
 
 	if (node == NULL) {
@@ -8587,7 +8486,7 @@ static int oplus_ufcs_get_third_max_power(struct oplus_ufcs *chip, struct device
 
 	soc_node = of_get_child_by_name(node, "strategy_soc_range_min");
 	if (!soc_node) {
-		chg_err("can't find strategy_soc_range_mid node\n");
+		chg_err("can't find strategy_soc_range_min node\n");
 		rc = -ENODEV;
 		goto exit;
 	}
@@ -8629,18 +8528,70 @@ static void oplus_ufcs_get_temp_region_cnt(struct oplus_ufcs *chip, struct devic
 	chip->temp_region_cnt = rc - 1;
 }
 
+static void ufcs_release_curves(struct oplus_ufcs *chip)
+{
+	while (chip->oplus_lcf_num)
+		oplus_chg_strategy_release(chip->oplus_lcf_strategy[--chip->oplus_lcf_num]);
+	while (chip->third_lcf_num)
+		oplus_chg_strategy_release(chip->third_lcf_strategy[--chip->third_lcf_num]);
+	if (chip->oplus_curve_strategy)
+		oplus_chg_strategy_release(chip->oplus_curve_strategy);
+	if (chip->third_curve_strategy)
+		oplus_chg_strategy_release(chip->third_curve_strategy);
+	chip->oplus_curve_strategy = NULL;
+	chip->third_curve_strategy = NULL;
+}
+
+static int ufcs_parse_curves(struct oplus_ufcs *chip, struct device_node *node)
+{
+	struct device_node *third __free(device_node) = of_get_child_by_name(node, "ufcs_charge_third_strategy");
+	struct device_node *oplus __free(device_node) = of_get_child_by_name(node, "ufcs_charge_oplus_strategy");
+	const char *name = chip->config.curve_strategy_name;
+	int rc;
+
+	if (!third || !oplus)
+		return -ENODEV;
+	chip->third_curve_strategy = oplus_chg_strategy_alloc_by_node(name, third);
+	if (!chip->third_curve_strategy)
+		return -EINVAL;
+	rc = oplus_ufcs_get_third_max_power(chip, third);
+	if (rc)
+		return rc;
+
+	oplus_ufcs_get_temp_region_cnt(chip, third);
+	chip->oplus_curve_strategy = oplus_chg_strategy_alloc_by_node(name, oplus);
+	if (!chip->oplus_curve_strategy)
+		return -EINVAL;
+	rc = oplus_chg_strategy_alloc_lcf(chip->dev, node, "ufcs_oplus_lcf_strategy",
+					 &chip->oplus_lcf_strategy);
+	if (rc < 0)
+		return rc;
+	chip->oplus_lcf_num = rc;
+	rc = oplus_chg_strategy_alloc_lcf(chip->dev, node, "ufcs_third_lcf_strategy",
+					 &chip->third_lcf_strategy);
+	if (rc < 0)
+		return rc;
+	chip->third_lcf_num = rc;
+	return 0;
+}
+
 static int oplus_ufcs_probe(struct platform_device *pdev)
 {
 	struct oplus_ufcs *chip;
 	const char *name;
-	struct device_node *startegy_node;
+	struct device_node *node __free(device_node) = NULL;
 	int rc;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(struct oplus_ufcs), GFP_KERNEL);
 	if (chip == NULL) {
 		chg_err("alloc oplus_ufcs struct buffer error\n");
-		return 0;
+		return -ENOMEM;
 	}
+	node = oplus_get_node_by_type(pdev->dev.of_node);
+	if (!node)
+		return -ENODEV;
+	if (node == pdev->dev.of_node)
+		of_node_get(node);
 	chip->dev = &pdev->dev;
 	platform_set_drvdata(pdev, chip);
 	mutex_init(&chip->ccd_lock);
@@ -8648,7 +8599,7 @@ static int oplus_ufcs_probe(struct platform_device *pdev)
 	chip->handshake_ok = false;
 	init_completion(&chip->reset_abnormal_ack);
 
-	oplus_ufcs_parse_dt(chip);
+	oplus_ufcs_parse_dt(chip, node);
 	atomic_set(&chip->cp_offline, 0);
 	INIT_DELAYED_WORK(&chip->switch_check_work, oplus_ufcs_switch_check_work);
 	INIT_DELAYED_WORK(&chip->monitor_work, oplus_ufcs_monitor_work);
@@ -8680,7 +8631,7 @@ static int oplus_ufcs_probe(struct platform_device *pdev)
 	INIT_WORK(&chip->cp_offline_handler_work, oplus_ufcs_cp_offline_handler_work);
 	INIT_WORK(&chip->set_fcs_icl_work, oplus_ufcs_set_fcs_icl_work);
 
-	oplus_ufcs_parse_temperature_strategy_init(chip);
+	oplus_ufcs_parse_temperature_strategy_init(chip, node);
 	atomic_set(&chip->temp_recover_debounce_thd, 0);
 
 	rc = oplus_ufcs_init_imp_node(chip);
@@ -8707,43 +8658,11 @@ static int oplus_ufcs_probe(struct platform_device *pdev)
 			goto nb_reg_err;
 	}
 
-	startegy_node = of_get_child_by_name(oplus_get_node_by_type(pdev->dev.of_node), "ufcs_charge_third_strategy");
-	if (startegy_node == NULL) {
-		chg_err("ufcs_charge_third_strategy not found\n");
-		rc = -ENODEV;
-		goto third_startegy_err;
-	}
-	chip->third_curve_strategy = oplus_chg_strategy_alloc_by_node(chip->config.curve_strategy_name, startegy_node);
-	if (IS_ERR_OR_NULL(chip->third_curve_strategy)) {
-		chg_err("alloc third curve startegy error, rc=%ld", PTR_ERR(chip->third_curve_strategy));
-		chip->third_curve_strategy = NULL;
-		rc = -EFAULT;
-		goto third_startegy_err;
-	}
-	rc = oplus_ufcs_get_third_max_power(chip, startegy_node);
+	rc = ufcs_parse_curves(chip, node);
 	if (rc < 0)
-		goto third_startegy_err;
-
-	oplus_ufcs_get_temp_region_cnt(chip, startegy_node);
-	startegy_node = of_get_child_by_name(oplus_get_node_by_type(pdev->dev.of_node), "ufcs_charge_oplus_strategy");
-	if (startegy_node == NULL) {
-		chg_err("ufcs_charge_oplus_strategy not found\n");
-		rc = -ENODEV;
-		goto oplus_startegy_err;
-	}
-	chip->oplus_curve_strategy = oplus_chg_strategy_alloc_by_node(chip->config.curve_strategy_name, startegy_node);
-	if (IS_ERR_OR_NULL(chip->oplus_curve_strategy)) {
-		chg_err("alloc oplus curve startegy error, rc=%ld", PTR_ERR(chip->oplus_curve_strategy));
-		chip->oplus_curve_strategy = NULL;
-		rc = -EFAULT;
-		goto oplus_startegy_err;
-	}
-
-	oplus_ufcs_parse_lcf_strategy_dt(chip);
-
-	oplus_ufcs_parse_vfa_strategy(chip);
-
-	oplus_ufcs_parse_ccd_strategy(chip);
+		goto curves_err;
+	oplus_ufcs_parse_vfa_strategy(chip, node);
+	oplus_ufcs_parse_ccd_strategy(chip, node);
 
 	/* Encryption is not required when the maximum current is less than 3A */
 	if (chip->config.curr_max_ma <= UFCS_VERIFY_CURR_THR_MA) {
@@ -8777,14 +8696,8 @@ static int oplus_ufcs_probe(struct platform_device *pdev)
 
 	return 0;
 
-oplus_startegy_err:
-	if (chip->ccd_strategy != NULL) {
-		oplus_chg_strategy_release(chip->ccd_strategy);
-		chip->ccd_strategy = NULL;
-	}
-	if (chip->third_curve_strategy != NULL)
-		oplus_chg_strategy_release(chip->third_curve_strategy);
-third_startegy_err:
+curves_err:
+	ufcs_release_curves(chip);
 	if (chip->config.adsp_ufcs_project)
 		plat_ufcs_unreg_event_notifier(&chip->nb);
 	else
@@ -8818,7 +8731,6 @@ static int oplus_ufcs_remove(struct platform_device *pdev)
 #endif
 {
 	struct oplus_ufcs *chip = platform_get_drvdata(pdev);
-	int i;
 
 #if IS_ENABLED(CONFIG_OPLUS_DYNAMIC_CONFIG_CHARGER)
 	oplus_ufcs_unreg_debug_config(chip);
@@ -8847,20 +8759,7 @@ static int oplus_ufcs_remove(struct platform_device *pdev)
 		oplus_chg_strategy_release(chip->vfa_strategy);
 	if (chip->ccd_strategy != NULL)
 		oplus_chg_strategy_release(chip->ccd_strategy);
-	if (chip->oplus_curve_strategy != NULL)
-		oplus_chg_strategy_release(chip->oplus_curve_strategy);
-	if (chip->third_curve_strategy != NULL)
-		oplus_chg_strategy_release(chip->third_curve_strategy);
-	for (i = 0; i < chip->oplus_lcf_num; i++) {
-		if (chip->oplus_lcf_strategy[i] != NULL)
-			oplus_chg_strategy_release(chip->oplus_lcf_strategy[i]);
-	}
-	for (i = 0; i < chip->third_lcf_num; i++) {
-		if (chip->third_lcf_strategy[i] != NULL)
-			oplus_chg_strategy_release(chip->third_lcf_strategy[i]);
-	}
-	devm_kfree(chip->dev, chip->oplus_lcf_strategy);
-	devm_kfree(chip->dev, chip->third_lcf_strategy);
+	ufcs_release_curves(chip);
 	if (chip->config.adsp_ufcs_project)
 		plat_ufcs_unreg_event_notifier(&chip->nb);
 	else
