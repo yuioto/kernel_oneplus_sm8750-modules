@@ -1658,69 +1658,40 @@ static void gsi_rndis_flow_ctrl_enable(bool enable, struct rndis_params *param)
 	queue_delayed_work(gsi->d_port.ipa_usb_wq, &gsi->d_port.usb_ipa_w, 0);
 }
 
-static int queue_notification_request(struct f_gsi *gsi)
+static int gsi_ctrl_send_notification(struct f_gsi *gsi)
 {
-	int ret;
+	struct gsi_ctrl_port *port = &gsi->c_port;
+	struct usb_cdc_notification *event;
+	struct usb_composite_dev *cdev;
+	struct gsi_ctrl_pkt *cpkt;
+	struct usb_request *req;
 	unsigned long flags;
+	bool del_free_cpkt = false;
+	int ret = 0;
+	__le32 *data;
 
-	if (!gsi->func_is_suspended) {
-		ret = usb_ep_queue(gsi->c_port.notify,
-				   gsi->c_port.notify_req, GFP_ATOMIC);
-	} else {
+	spin_lock_irqsave(&port->lock, flags);
+	if (!atomic_read(&gsi->connected) || !port->notify ||
+	    port->notify->driver_data != gsi || !port->notify_req) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (port->notify_req_queued || list_empty(&port->cpkt_resp_q))
+		goto out;
+
+	cpkt = list_first_entry(&port->cpkt_resp_q, struct gsi_ctrl_pkt, list);
+	if (cpkt->notified)
+		goto out;
+	if (gsi->func_is_suspended) {
 		ret = -EOPNOTSUPP;
 #if IS_ENABLED(CONFIG_USB_FUNC_WAKEUP_SUPPORTED)
 		if (gsi->func_wakeup_allowed)
 			ret = usb_func_wakeup(&gsi->function);
 #endif
+		goto out;
 	}
 
-	if (ret < 0 || gsi->func_is_suspended) {
-		spin_lock_irqsave(&gsi->c_port.lock, flags);
-		gsi->c_port.notify_req_queued = false;
-		spin_unlock_irqrestore(&gsi->c_port.lock, flags);
-	}
-
-	log_event_dbg("%s: ret:%d req_queued:%d",
-		__func__, ret, gsi->c_port.notify_req_queued);
-
-	return ret;
-}
-
-static int gsi_ctrl_send_notification(struct f_gsi *gsi)
-{
-	__le32 *data;
-	struct usb_cdc_notification *event;
-	struct usb_request *req = gsi->c_port.notify_req;
-	struct usb_composite_dev *cdev;
-	struct gsi_ctrl_pkt *cpkt;
-	unsigned long flags;
-	bool del_free_cpkt = false;
-
-	if (!atomic_read(&gsi->connected)) {
-		log_event_dbg("%s: cable disconnect", __func__);
-		return -ENODEV;
-	}
-
-	spin_lock_irqsave(&gsi->c_port.lock, flags);
-	if (list_empty(&gsi->c_port.cpkt_resp_q)) {
-		spin_unlock_irqrestore(&gsi->c_port.lock, flags);
-		log_event_dbg("%s: cpkt_resp_q is empty\n", __func__);
-		return 0;
-	}
-
-	log_event_dbg("%s: notify_req_queued:%d\n",
-		__func__, gsi->c_port.notify_req_queued);
-
-	if (gsi->c_port.notify_req_queued) {
-		spin_unlock_irqrestore(&gsi->c_port.lock, flags);
-		log_event_dbg("%s: notify_req is already queued.\n", __func__);
-		return 0;
-	}
-
-	cpkt = list_first_entry(&gsi->c_port.cpkt_resp_q,
-			struct gsi_ctrl_pkt, list);
-	log_event_dbg("%s: cpkt->type:%d\n", __func__, cpkt->type);
-
+	req = port->notify_req;
 	event = req->buf;
 	cdev = gsi->function.config->cdev;
 
@@ -1760,49 +1731,37 @@ static int gsi_ctrl_send_notification(struct f_gsi *gsi)
 			data = req->buf;
 			data[0] = cpu_to_le32(1);
 			data[1] = cpu_to_le32(0);
-			/*
-			 * we need to free dummy packet for RNDIS as sending
-			 * notification about response available multiple time,
-			 * RNDIS host driver doesn't like. All SEND/GET
-			 * ENCAPSULATED response is one-to-one for RNDIS case
-			 * and host expects to have below sequence:
-			 * ep0: USB_CDC_SEND_ENCAPSULATED_COMMAND
-			 * int_ep: device->host: RESPONSE_AVAILABLE
-			 * ep0: USB_GET_SEND_ENCAPSULATED_COMMAND
-			 * For RMNET case: host ignores multiple notification.
-			 */
 			del_free_cpkt = true;
 		}
 		break;
 	default:
-		spin_unlock_irqrestore(&gsi->c_port.lock, flags);
-		log_event_err("%s:unknown notify state", __func__);
-		WARN_ON(1);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
-	/*
-	 * Delete and free cpkt related to non NOTIFY_RESPONSE_AVAILABLE
-	 * notification whereas NOTIFY_RESPONSE_AVAILABLE related cpkt is
-	 * deleted from USB_CDC_GET_ENCAPSULATED_RESPONSE setup request
-	 */
+	/* Queue and commit under one lock. Completion cannot run inline. */
+	req->length = sizeof(*event) + le16_to_cpu(event->wLength);
+	ret = usb_ep_queue(port->notify, req, GFP_ATOMIC);
+	if (ret)
+		goto out;
+
+	port->notify_req_queued = true;
 	if (del_free_cpkt) {
 		list_del(&cpkt->list);
 		gsi_ctrl_pkt_free(cpkt);
+	} else {
+		/* The host consumes this entry with GET_ENCAPSULATED_RESPONSE. */
+		cpkt->notified = true;
 	}
-
-	gsi->c_port.notify_req_queued = true;
-	spin_unlock_irqrestore(&gsi->c_port.lock, flags);
-	log_event_dbg("send Notify type %02x", event->bNotificationType);
-
-	return queue_notification_request(gsi);
+out:
+	spin_unlock_irqrestore(&port->lock, flags);
+	return ret;
 }
 
 static void gsi_ctrl_notify_resp_complete(struct usb_ep *ep,
 					struct usb_request *req)
 {
 	struct f_gsi *gsi = req->context;
-	struct usb_cdc_notification *event = req->buf;
 	int status = req->status;
 	unsigned long flags;
 
@@ -1813,16 +1772,16 @@ static void gsi_ctrl_notify_resp_complete(struct usb_ep *ep,
 	switch (status) {
 	case -ECONNRESET:
 	case -ESHUTDOWN:
-		/* connection gone */
-		log_event_dbg("ESHUTDOWN/ECONNRESET, connection gone");
-		gsi_ctrl_clear_cpkt_queues(gsi, false);
-		gsi_ctrl_send_cpkt_tomodem(gsi, NULL, 0);
+		if (atomic_read(&gsi->connected)) {
+			gsi_ctrl_clear_cpkt_queues(gsi, false);
+			gsi_ctrl_send_cpkt_tomodem(gsi, NULL, 0);
+		}
+		break;
+	case 0:
+		gsi_ctrl_send_notification(gsi);
 		break;
 	default:
-		log_event_err("Unknown event %02x --> %d",
-			event->bNotificationType, req->status);
-		fallthrough;
-	case 0:
+		log_event_err("control notification failed: %d", status);
 		break;
 	}
 }
@@ -2068,6 +2027,10 @@ gsi_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
 
 		cpkt = list_first_entry(&gsi->c_port.cpkt_resp_q,
 					struct gsi_ctrl_pkt, list);
+		if (cpkt->type != GSI_CTRL_NOTIFY_RESPONSE_AVAILABLE) {
+			spin_unlock(&gsi->c_port.lock);
+			break;
+		}
 		list_del(&cpkt->list);
 		gsi->c_port.get_encap_cnt++;
 		spin_unlock(&gsi->c_port.lock);
@@ -2315,7 +2278,9 @@ static void gsi_disable(struct usb_function *f)
 	bool data_up;
 
 	spin_lock_irqsave(&gsi->d_port.lock, flags);
+	spin_lock(&gsi->c_port.lock);
 	atomic_set(&gsi->connected, 0);
+	spin_unlock(&gsi->c_port.lock);
 	data_up = gsi->data_interface_up;
 	gsi->data_interface_up = false;
 	gsi->func_is_suspended = false;
@@ -2341,7 +2306,9 @@ static void gsi_disable(struct usb_function *f)
 	gsi_ctrl_clear_cpkt_queues(gsi, false);
 	/* send 0 len pkt to qti/qbi to notify state change */
 	gsi_ctrl_send_cpkt_tomodem(gsi, NULL, 0);
+	spin_lock_irqsave(&gsi->c_port.lock, flags);
 	gsi->c_port.notify_req_queued = false;
+	spin_unlock_irqrestore(&gsi->c_port.lock, flags);
 	/* Disable Data Path  - only if it was initialized already (alt=1) */
 	if (!data_up)
 		return;

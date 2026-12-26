@@ -149,6 +149,7 @@ struct gsi_ctrl_pkt {
 	void				*buf;
 	int				len;
 	enum gsi_ctrl_notify_state	type;
+	bool				notified;
 	struct list_head		list;
 };
 
