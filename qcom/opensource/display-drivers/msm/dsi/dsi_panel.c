@@ -3478,12 +3478,11 @@ static int dsi_panel_parse_dsc_params(struct dsi_display_mode *mode,
 	priv_info = mode->priv_info;
 
 	priv_info->dsc_enabled = false;
+	mode->timing.dsc_enabled = false;
+	mode->timing.dsc = NULL;
 	compression = utils->get_property(utils->data,
 			"qcom,compression-mode", NULL);
-	if (compression && !strcmp(compression, "dsc"))
-		priv_info->dsc_enabled = true;
-
-	if (!priv_info->dsc_enabled) {
+	if (!compression || strcmp(compression, "dsc")) {
 		DSI_DEBUG("dsc compression is not enabled for the mode\n");
 		return 0;
 	}
@@ -3534,6 +3533,8 @@ static int dsi_panel_parse_dsc_params(struct dsi_display_mode *mode,
 		DSI_ERR("failed to parse qcom,mdss-dsc-slice-height\n");
 		goto error;
 	}
+	if (data <= 1 || data > U16_MAX)
+		return -EINVAL;
 	priv_info->dsc.config.slice_height = data;
 
 	rc = utils->read_u32(utils->data, "qcom,mdss-dsc-slice-width", &data);
@@ -3541,10 +3542,12 @@ static int dsi_panel_parse_dsc_params(struct dsi_display_mode *mode,
 		DSI_ERR("failed to parse qcom,mdss-dsc-slice-width\n");
 		goto error;
 	}
+	if (!data || data > U16_MAX)
+		return -EINVAL;
 	priv_info->dsc.config.slice_width = data;
 
 	intf_width = mode->timing.h_active;
-	if (intf_width % priv_info->dsc.config.slice_width) {
+	if (intf_width <= 0 || intf_width % priv_info->dsc.config.slice_width) {
 		DSI_ERR("invalid slice width for the intf width:%d slice width:%d\n",
 			intf_width, priv_info->dsc.config.slice_width);
 		rc = -EINVAL;
@@ -3560,7 +3563,7 @@ static int dsi_panel_parse_dsc_params(struct dsi_display_mode *mode,
 		goto error;
 	} else if (!data || (data > 2)) {
 		DSI_ERR("invalid dsc slice-per-pkt:%d\n", data);
-		goto error;
+		return -EINVAL;
 	}
 	priv_info->dsc.slice_per_pkt = data;
 
@@ -3593,12 +3596,10 @@ static int dsi_panel_parse_dsc_params(struct dsi_display_mode *mode,
 		DSI_DEBUG("failed to parse qcom,src-chroma-format\n");
 		rc = 0;
 		data = MSM_CHROMA_444;
-	} else if (data == MSM_CHROMA_422) {
-		priv_info->dsc.config.native_422 = 1;
-	} else if (data == MSM_CHROMA_420) {
-		priv_info->dsc.config.native_420 = 1;
 	}
 
+	priv_info->dsc.config.native_422 = data == MSM_CHROMA_422;
+	priv_info->dsc.config.native_420 = data == MSM_CHROMA_420;
 	priv_info->dsc.chroma_format = data;
 
 	rc = utils->read_u32(utils->data, "qcom,src-color-space",
@@ -3642,6 +3643,7 @@ static int dsi_panel_parse_dsc_params(struct dsi_display_mode *mode,
 			priv_info->dsc.chroma_format,
 			priv_info->dsc.config.bits_per_component);
 
+	priv_info->dsc_enabled = true;
 	mode->timing.dsc_enabled = true;
 	mode->timing.dsc = &priv_info->dsc;
 	mode->timing.pclk_scale = priv_info->pclk_scale;
