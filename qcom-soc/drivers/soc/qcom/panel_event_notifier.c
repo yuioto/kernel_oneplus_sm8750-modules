@@ -4,7 +4,9 @@
  *
  */
 
-#include <linux/list.h>
+#include <linux/atomic.h>
+#include <linux/err.h>
+#include <linux/wait.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/soc/qcom/panel_event_notifier.h>
@@ -14,8 +16,11 @@ struct panel_event_notifier_entry {
 	void *pvt_data;
 	struct drm_panel *panel;
 	enum panel_event_notifier_tag tag;
+	atomic_t active;
+	unsigned int retiring;
 };
 
+static DECLARE_WAIT_QUEUE_HEAD(panel_event_idle);
 static DEFINE_MUTEX(panel_event_notifier_entries_lock);
 static struct panel_event_notifier_entry
 		panel_event_notifier_entries[PANEL_EVENT_NOTIFIER_CLIENT_MAX];
@@ -73,7 +78,7 @@ void *panel_event_notifier_register(enum panel_event_notifier_tag tag,
 
 	mutex_lock(&panel_event_notifier_entries_lock);
 	entry = &panel_event_notifier_entries[client_handle];
-	if (entry->handler) {
+	if (entry->handler || entry->retiring) {
 		mutex_unlock(&panel_event_notifier_entries_lock);
 		return ERR_PTR(-EEXIST);
 	}
@@ -92,19 +97,28 @@ EXPORT_SYMBOL(panel_event_notifier_register);
  * panel_event_notifier_unregister: responsible for unregistering clients.
  *
  * @cookie: cookie used for unregistering client.
+ *
+ * Waits for in-flight notifications. Do not call from the client callback.
  */
 void panel_event_notifier_unregister(void *cookie)
 {
 	struct panel_event_notifier_entry *entry = cookie;
 
-	if (!cookie)
+	if (IS_ERR_OR_NULL(cookie))
 		return;
 
 	mutex_lock(&panel_event_notifier_entries_lock);
+	entry->retiring++;
 	entry->panel = NULL;
 	entry->handler = NULL;
 	entry->pvt_data = NULL;
 	entry->tag = PANEL_EVENT_NOTIFICATION_NONE;
+	mutex_unlock(&panel_event_notifier_entries_lock);
+
+	wait_event(panel_event_idle, !atomic_read(&entry->active));
+
+	mutex_lock(&panel_event_notifier_entries_lock);
+	entry->retiring--;
 	mutex_unlock(&panel_event_notifier_entries_lock);
 }
 EXPORT_SYMBOL(panel_event_notifier_unregister);
@@ -127,11 +141,11 @@ void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
 		 struct panel_event_notification *notification)
 {
 	struct panel_event_notifier_entry *entry;
-	panel_event_notifier_handler handler = NULL;
+	panel_event_notifier_handler handler;
 	void *pvt_data;
 	int i;
 
-	if (!panel_event_notifier_tag_valid(tag)) {
+	if (!notification || !panel_event_notifier_tag_valid(tag)) {
 		pr_err("Invalid panel notifier tag\n");
 		return;
 	}
@@ -139,19 +153,12 @@ void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
 	for (i = 0; i < PANEL_EVENT_NOTIFIER_CLIENT_MAX; i++) {
 		mutex_lock(&panel_event_notifier_entries_lock);
 		entry = &panel_event_notifier_entries[i];
-		if (notification->panel != entry->panel) {
-			pr_debug("invalid panel found notification_panel\n");
+		if (!entry->handler || notification->panel != entry->panel || entry->tag != tag) {
 			mutex_unlock(&panel_event_notifier_entries_lock);
 			continue;
 		}
 
-		/* skip client entries not subscribed to tag */
-		if (entry->tag != tag) {
-			pr_err("tag mismatch entry->tag:%d tag:%d\n", entry->tag, tag);
-			mutex_unlock(&panel_event_notifier_entries_lock);
-			continue;
-		}
-
+		atomic_inc(&entry->active);
 		handler = entry->handler;
 		pvt_data = entry->pvt_data;
 		mutex_unlock(&panel_event_notifier_entries_lock);
@@ -159,9 +166,9 @@ void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
 		pr_debug("triggering notification for tag:%d, type:%d\n",
 				tag, notification->notif_type);
 
-		if (handler)
-			handler(tag, notification, pvt_data);
-
+		handler(tag, notification, pvt_data);
+		if (atomic_dec_and_test(&entry->active) && waitqueue_active(&panel_event_idle))
+			wake_up_all(&panel_event_idle);
 	}
 }
 EXPORT_SYMBOL(panel_event_notification_trigger);
