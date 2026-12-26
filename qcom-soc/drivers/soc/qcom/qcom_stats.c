@@ -6,7 +6,6 @@
 
 #include <linux/cdev.h>
 #include <linux/debugfs.h>
-#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -35,6 +34,7 @@
 
 #define DDR_STATS_MAGIC_KEY	0xA1157A75
 #define DDR_STATS_MAX_NUM_MODES	0x14
+#define DDR_STATS_LPM_MODES	4
 #define MAX_DRV			28
 #define MAX_INT_DRV			14
 #define MAX_MSG_LEN		64
@@ -158,7 +158,6 @@ struct stats_drvdata {
 	struct cdev	stats_cdev;
 	struct mutex lock;
 	struct qmp *qmp;
-	ktime_t ddr_freqsync_msg_time;
 };
 
 static struct stats_drvdata *drv;
@@ -277,7 +276,7 @@ static inline int qcom_stats_copy_to_user(unsigned long arg, struct sleep_stats 
 					  unsigned long size)
 {
 
-	return copy_to_user((void __user *)arg, stats, size);
+	return copy_to_user((void __user *)arg, stats, size) ? -EFAULT : 0;
 }
 
 static inline void qcom_stats_update_accumulated_duration(struct sleep_stats *stats)
@@ -301,30 +300,23 @@ static inline void qcom_stats_copy(struct sleep_stats *src, struct sleep_stats *
 	dst->accumulated = src->accumulated;
 }
 
-static bool ddr_stats_is_freq_overtime(struct sleep_stats *data)
-{
-	if ((data->count == 0) && (drv->config->ddr_freq_update))
-		return true;
-
-	return false;
-}
-
 static u64 qcom_stats_fill_ddr_stats(void __iomem *reg, struct sleep_stats *data, u32 *entry_count)
 {
 	u64 accumulated_duration = 0;
+	u32 count = readl_relaxed(reg + DDR_STATS_NUM_MODES_ADDR);
 	int i;
 
-	*entry_count = readl_relaxed(reg + DDR_STATS_NUM_MODES_ADDR);
-	if (*entry_count > DDR_STATS_MAX_NUM_MODES) {
+	*entry_count = 0;
+	if (count > DDR_STATS_MAX_NUM_MODES) {
 		pr_err("Invalid entry count\n");
 		return 0;
 	}
 
 	reg += DDR_STATS_ENTRY_ADDR;
 
-	for (i = 0; i < *entry_count; i++) {
+	for (i = 0; i < count; i++) {
 		data[i].count = readl_relaxed(reg + DDR_STATS_COUNT_ADDR);
-		if ((i >= 0x4) && (ddr_stats_is_freq_overtime(&data[i]))) {
+		if (i >= DDR_STATS_LPM_MODES && drv->config->ddr_freq_update && !data[i].count) {
 			pr_err("ddr_stats: Freq update failed\n");
 			return 0;
 		}
@@ -335,6 +327,7 @@ static u64 qcom_stats_fill_ddr_stats(void __iomem *reg, struct sleep_stats *data
 		data[i].accumulated = readq_relaxed(reg + DDR_STATS_DURATION_ADDR);
 
 		accumulated_duration += data[i].accumulated;
+		*entry_count = i + 1;
 		reg += sizeof(struct sleep_stats) - 2 * sizeof(u64);
 	}
 
@@ -354,63 +347,52 @@ static int qcom_stats_device_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
+static int qcom_stats_send_freqsync(void)
+{
+	return qmp_send(drv->qmp, "%s", "{class: ddr, action: freqsync}");
+}
+
 int qcom_stats_ddr_freqsync_msg(void)
 {
-	static const char buf[MAX_MSG_LEN] = "{class: ddr, action: freqsync}";
-	int ret = 0;
-
 	if (!drv || !drv->qmp || !drv->config->read_ddr_votes)
 		return -ENODEV;
 
-	mutex_lock(&drv->lock);
-	ret = qmp_send(drv->qmp, "%s", buf);
-	if (ret) {
-		pr_err("Error sending qmp message: %d\n", ret);
-		mutex_unlock(&drv->lock);
-		return ret;
-	}
-
-	mutex_unlock(&drv->lock);
-
-	drv->ddr_freqsync_msg_time = ktime_get_boottime();
-
-	return ret;
+	guard(mutex)(&drv->lock);
+	return qcom_stats_send_freqsync();
 }
 EXPORT_SYMBOL_GPL(qcom_stats_ddr_freqsync_msg);
 
 static int qcom_stats_ddr_freq_sync(int *modes, struct sleep_stats *stat)
 {
-	void __iomem *reg = NULL;
-	u32 entry_count, name;
-	ktime_t now;
-	int i, j, ret;
+	void __iomem *reg;
+	u32 entry_count;
+	int i, ret;
 
+	if (!drv->config->ddr_stats_offset)
+		return -EOPNOTSUPP;
+
+	/* qmp_send waits for completion. Keep the snapshot in the same transaction. */
+	guard(mutex)(&drv->lock);
 	if (drv->config->read_ddr_votes) {
-		ret = qcom_stats_ddr_freqsync_msg();
+		ret = qcom_stats_send_freqsync();
 		if (ret)
 			return ret;
-
-		now = ktime_get_boottime();
-		while (now < drv->ddr_freqsync_msg_time) {
-			udelay(500);
-			now = ktime_get_boottime();
-		}
 	}
 
 	reg = drv->base + drv->config->ddr_stats_offset;
 	qcom_stats_fill_ddr_stats(reg, stat, &entry_count);
+	if (!entry_count)
+		return -ENODATA;
 
 	if (drv->config->read_ddr_votes) {
-		for (i = 0, j = 0; i < entry_count; i++) {
-			name = (stat[i].stat_type >> 8) & 0xFF;
-			if (name == 0x1 && !stat[i].count)
+		for (i = 0; i < entry_count; i++) {
+			if (((stat[i].stat_type >> 8) & 0xff) == 1 && !stat[i].count)
 				break;
-			++j;
 		}
-		if (j < DDR_STATS_MAX_NUM_MODES)
-			*modes = j;
+		entry_count = i;
 	}
 
+	*modes = entry_count;
 	return 0;
 }
 
@@ -515,14 +497,16 @@ static long qcom_stats_device_ioctl(struct file *file, unsigned int cmd,
 		qcom_stats_update_accumulated_duration(stat);
 
 		ret = qcom_stats_copy_to_user(arg, stat, size);
-	} else {
-		int modes = DDR_STATS_MAX_NUM_MODES;
+	} else if (cmd == DDR_STATS_IOCTL) {
+		int modes;
 
 		ret = qcom_stats_ddr_freq_sync(&modes, stat);
 		if (ret)
 			goto exit;
 
 		ret = qcom_stats_copy_to_user(arg, stat, modes * size);
+	} else {
+		ret = -EOPNOTSUPP;
 	}
 
 exit:
@@ -574,7 +558,6 @@ int ddr_stats_get_residency(int freq_count, struct ddr_freq_residency *data)
 	struct sleep_stats stat[DDR_STATS_MAX_NUM_MODES];
 	void __iomem *reg;
 	u32 name, entry_count;
-	ktime_t now;
 	int i, j;
 
 	if (freq_count < 0 || !data)
@@ -583,24 +566,17 @@ int ddr_stats_get_residency(int freq_count, struct ddr_freq_residency *data)
 	if (!drv || !drv->qmp || !drv->config->read_ddr_votes)
 		return -ENODEV;
 
-	now = ktime_get_boottime();
-	while (now < drv->ddr_freqsync_msg_time) {
-		udelay(500);
-		now = ktime_get_boottime();
-	}
-
 	mutex_lock(&drv->lock);
 
 	reg = drv->base + drv->config->ddr_stats_offset;
 	qcom_stats_fill_ddr_stats(reg, stat, &entry_count);
 
-	for (i = 0, j = 0; i < entry_count; i++) {
+	for (i = 0, j = 0; i < entry_count && j < freq_count; i++) {
 		name = stat[i].stat_type;
 		if (((name >> 8) & 0xFF) == 0x1 && stat[i].count) {
 			data[j].freq = name >> 16;
 			data[j].residency = stat[i].accumulated;
-			if (++j > freq_count)
-				break;
+			j++;
 		}
 	}
 
@@ -612,6 +588,9 @@ EXPORT_SYMBOL_GPL(ddr_stats_get_residency);
 
 int ddr_stats_get_ss_count(void)
 {
+	if (!drv)
+		return -ENODEV;
+
 	return drv->config->read_ddr_votes ? MAX_DRV : -EOPNOTSUPP;
 }
 EXPORT_SYMBOL_GPL(ddr_stats_get_ss_count);
@@ -903,16 +882,17 @@ static int ddr_stats_show(struct seq_file *s, void *d)
 {
 	struct sleep_stats data[DDR_STATS_MAX_NUM_MODES];
 	void __iomem *reg = s->private;
-	u32 entry_count;
-	u64 accumulated_duration = 0, accumulated_duration_ddr_mode = 0;
+	u32 entry_count, lpm_modes;
+	u64 accumulated_duration, accumulated_duration_ddr_mode = 0;
 	int i, lpm_count = 0;
 
 	accumulated_duration = qcom_stats_fill_ddr_stats(reg, data, &entry_count);
+	lpm_modes = min_t(u32, entry_count, DDR_STATS_LPM_MODES);
 
-	for (i = 0; i < DDR_STATS_NUM_MODES_ADDR; i++)
+	for (i = 0; i < lpm_modes; i++)
 		accumulated_duration_ddr_mode += data[i].accumulated;
 
-	for (i = 0; i < DDR_STATS_NUM_MODES_ADDR; i++)
+	for (i = 0; i < lpm_modes; i++)
 		print_ddr_stats(s, &lpm_count, &data[i], accumulated_duration_ddr_mode);
 
 	if (!accumulated_duration) {
@@ -921,7 +901,7 @@ static int ddr_stats_show(struct seq_file *s, void *d)
 	}
 
 	accumulated_duration -= accumulated_duration_ddr_mode;
-	for (i = DDR_STATS_NUM_MODES_ADDR; i < entry_count; i++)
+	for (i = lpm_modes; i < entry_count; i++)
 		print_ddr_stats(s, &lpm_count, &data[i], accumulated_duration);
 
 	return 0;
@@ -1130,7 +1110,6 @@ static int qcom_stats_probe(struct platform_device *pdev)
 	drv->config = config;
 	drv->base = reg;
 	drv->root = root;
-	drv->ddr_freqsync_msg_time = 0;
 	mutex_init(&drv->lock);
 
 	ret = qcom_create_stats_device(drv);
