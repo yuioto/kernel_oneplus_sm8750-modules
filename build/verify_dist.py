@@ -56,6 +56,7 @@ class Module:
     exports: dict
     depends: set
     softdeps: list
+    of_aliases: tuple = ()
 
 
 def read_module(path):
@@ -135,12 +136,13 @@ def parse_module(data):
     for row in section(".modinfo").split(b"\0"):
         if b"=" in row:
             key, value = row.split(b"=", 1)
-            if key in (b"name", b"vermagic", b"depends", b"softdep"):
+            if key in (b"name", b"vermagic", b"depends", b"softdep") or (
+                    key == b"alias" and value.startswith(b"of:")):
                 info[key].append(value.decode("ascii"))
     require(len(info[b"name"]) == len(info[b"vermagic"]) == 1, "missing or duplicate module identity")
     depends = {module_name(d) for line in info[b"depends"] for d in line.split(",") if d}
     return Module(info[b"name"][0], info[b"vermagic"][0], required, weak,
-                  imports, exports, depends, info[b"softdep"])
+                  imports, exports, depends, info[b"softdep"], tuple(info[b"alias"]))
 
 
 def kernel_exports(path):
@@ -311,6 +313,19 @@ def closure(modules, name):
     return deps
 
 
+def check_bcl_modules(directory, modules, loaded):
+    aliases = {tuple(row.split()) for row in lines(directory / "modules.alias")}
+    for name, compatibles in {
+        "bcl_pmic5": ("qcom,bcl-v5", "qcom,pm8550-bcl-v5"),
+        "bcl_soc": ("qcom,msm-bcl-soc",),
+    }.items():
+        require(name in loaded, f"missing early battery monitor {name}")
+        for compatible in compatibles:
+            alias = "of:N*T*C" + compatible
+            require(alias in modules[name].of_aliases, f"{name}: missing OF binding {compatible}")
+            require(("alias", alias, name) in aliases, f"unindexed {name} binding {compatible}")
+
+
 def check_load_lists(dist, modules):
     graph = dependencies(modules)
     paths, owners, loaded = {}, {}, {}
@@ -339,6 +354,8 @@ def check_load_lists(dist, modules):
             missing = graph[name] - loaded.keys()
             require(not missing, f"{part}/{filename}: loaded before {sorted(missing)}")
             loaded[name] = len(loaded)
+        if part == "vendor_boot":
+            check_bcl_modules(directory, modules, loaded)
         counts[part] = {"installed": len(order), "load": len(load)}
 
     require(loaded.get("qcom_gki_compat") == 0, "qcom-gki-compat must be first")

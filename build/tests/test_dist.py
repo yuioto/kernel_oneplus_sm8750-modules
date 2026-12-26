@@ -20,6 +20,27 @@ def mod(name, depends=(), soft=()):
 
 
 class DistTests(unittest.TestCase):
+    def test_battery_bindings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            modules = {name: mod(name) for name in ("bcl_pmic5", "bcl_soc")}
+            modules["bcl_pmic5"].of_aliases = ("of:N*T*Cqcom,bcl-v5", "of:N*T*Cqcom,pm8550-bcl-v5")
+            modules["bcl_soc"].of_aliases = ("of:N*T*Cqcom,msm-bcl-soc",)
+            index = root / "modules.alias"
+            aliases = [f"alias {alias} {name}\n" for name, item in modules.items()
+                       for alias in item.of_aliases]
+            index.write_text("".join(aliases))
+            check.check_bcl_modules(root, modules, modules)
+            with self.assertRaisesRegex(ValueError, "missing early"):
+                check.check_bcl_modules(root, modules, {"bcl_pmic5"})
+            index.write_text(aliases[0] + aliases[2])
+            with self.assertRaisesRegex(ValueError, "unindexed.*pm8550"):
+                check.check_bcl_modules(root, modules, modules)
+            index.write_text("".join(aliases))
+            modules["bcl_pmic5"].of_aliases = modules["bcl_pmic5"].of_aliases[:1]
+            with self.assertRaisesRegex(ValueError, "missing OF binding.*pm8550"):
+                check.check_bcl_modules(root, modules, modules)
+
     def test_abi_failures(self):
         a, b = mod("a"), mod("b", ["a"])
         a.exports["driver"] = 42

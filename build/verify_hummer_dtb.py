@@ -168,7 +168,45 @@ def check_tlmm(tree):
             raise ValueError(f"invalid {side} speaker GPIO or I2C link {wiring}")
 
 
+def check_bcl(tree):
+    pm8550, pmih, soc = tree.symbols("pm8550_bcl", "pmih010x_bcl", "bcl_soc")
+    zone_dir = "/soc/thermal-zones/"
+    phandles = tree.props([(node, "phandle") for node in (pm8550, pmih, soc)])
+    if len(set(phandles)) != 3 or any(len(ids) != 1 or not ids[0] for ids in phandles):
+        raise ValueError("invalid battery limiter phandles")
+    chips = (("pm8550", pm8550, 1, "qcom,pm8550-bcl-v5"),
+             ("pmih010x", pmih, 7, "qcom,bcl-v5"))
+    zones = {"socd": phandles[2], "vbat": (*phandles[1], 2)}
+    for index, (name, node, sid, compat) in enumerate(chips):
+        tree.enabled(node.rsplit("/", 1)[0], node)
+        strings = tree.props([(node, "compatible"), (node, "interrupt-names")], "s")
+        regs, irqs = tree.props([(node, "reg"), (node, "interrupts")])
+        if strings != [compat, "bcl-lvl0 bcl-lvl1 bcl-lvl2"] or regs != (0x4700, 0x100):
+            raise ValueError(f"{node} invalid BCL binding")
+        if irqs != tuple(v for level in range(3) for v in (sid, 0x47, level, 0)):
+            raise ValueError(f"{node} invalid BCL interrupts {irqs}")
+        for level in range(3):
+            zones[f"{name}-bcl-lvl{level}"] = (*phandles[index], 5 + level)
+    for level in range(2):
+        zones[f"pmih010x-ibat-lvl{level}"] = (*phandles[1], level)
+    tree.enabled(soc, *(zone_dir + name for name in zones))
+    if tree.props([(soc, "compatible")], "s") != ["qcom,msm-bcl-soc"]:
+        raise ValueError("invalid battery depletion sensor")
+    sensors = tree.props([(zone_dir + name, "thermal-sensors") for name in zones])
+    for name, actual in zip(zones, sensors):
+        if actual != zones[name]:
+            raise ValueError(f"{name} uses {actual}, expected {zones[name]}")
+    trips = tree.children(zone_dir + "vbat/trips")
+    if len(trips) != 3:
+        raise ValueError("expected three VBAT comparator levels")
+    levels = tree.props([(trip, "temperature") for trip in trips])
+    if any(len(row) != 1 or not 2250 <= row[0] <= 3600 for row in levels) or not (
+            levels[0] > levels[1] > levels[2]):
+        raise ValueError(f"invalid VBAT trip order or range {levels}")
+
+
 def check(tree):
+    check_bcl(tree)
     check_ufs(tree)
     check_tlmm(tree)
     gpu, gmu, iommu, pdc = tree.symbols("msm_gpu", "gmu", "kgsl_msm_iommu", "pcie_pdc")
@@ -229,7 +267,7 @@ def check(tree):
             raise ValueError(f"{path} initial GPU level {initial} is out of range")
         counts.append(f"{len(freqs)}/{len(set(freqs))}")
     print(f"{tree.path.name} CPU 6+2, GPU levels/OPPs {', '.join(counts)}, "
-          "IOMMU, PDC, UFS and speaker GPIOs OK")
+          "IOMMU, PDC, dual BCL, UFS and speaker GPIOs OK")
 
 
 def main():
