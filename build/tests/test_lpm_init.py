@@ -151,6 +151,117 @@ int main(void) {
 """
 
 
+
+DOMAIN = r"""
+#include <assert.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+#include <stddef.h>
+#define GENPD_FLAG_MIN_RESIDENCY 2
+#define GENPD_FLAG_CPU_DOMAIN 4
+#define GFP_KERNEL 0
+#define PRED_PREMATURE_CNT 3
+#define CLUST_SMPL_INVLD_TIME 40000
+#define MAX_CLUSTER_STATES 4
+#define KTIME_MAX INT64_MAX
+#define EPROBE_DEFER 517
+#define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
+typedef int64_t ktime_t;
+struct device_node { int unused; };
+struct generic_pm_domain { int flags; unsigned int state_count; void *states; int cpus; };
+struct device { struct device_node *of_node; struct generic_pm_domain *pm_domain; };
+struct lpm_cluster {
+    struct device *dev;
+    struct generic_pm_domain *genpd;
+    int lock, list, entry_idx, restrict_idx, histtimer;
+    int pred_premature_cnt, samples_invalid_time;
+    int64_t next_wakeup, pred_wakeup, pred_residency, *cpu_next_wakeup;
+    bool state_allowed[4], use_bias_timer, predicted, initialized, added_min_residency;
+    struct { int notifier_call, priority; } genpd_nb;
+};
+struct platform_device { struct device dev; struct lpm_cluster *bound; };
+static int fail_at, runtime, groups, notifier, published, pending;
+static struct lpm_cluster instance;
+static ktime_t wakeups[8];
+static struct lpm_cluster *to_cluster(struct generic_pm_domain *domain) {
+    return published ? &instance : NULL;
+}
+#define pd_to_genpd(p) (p)
+#define cpumask_available(m) ((m)!=0)
+#define devm_kzalloc(d,n,g) (fail_at==1 ? NULL : memset(&instance,0,sizeof(instance)))
+#define devm_alloc_percpu(d,t) (fail_at==2 ? NULL : wakeups)
+#define of_property_read_u32(n,p,v) (-EINVAL)
+#define of_property_read_bool(n,p) false
+#define for_each_possible_cpu(i) for (i=0;i<8;i++)
+#define per_cpu_ptr(p,i) (&(p)[i])
+#define spin_lock_init(l) (*(l)=1)
+#define hrtimer_setup(t,f,c,m) (*(t)=1)
+#define hrtimer_cancel(t) do { assert(!notifier); pending=0; } while(0)
+#define pm_runtime_enable(d) (++runtime)
+#define pm_runtime_disable(d) (--runtime)
+#define platform_set_drvdata(p,x) ((p)->bound=(x))
+#define platform_get_drvdata(p) ((p)->bound)
+#define cluster_power_cb 1
+#define register_cluster_governor_ops(p) ((void)0)
+#define dev_pm_genpd_add_notifier(d,n) (fail_at==3 ? -EIO : (++notifier,0))
+#define dev_pm_genpd_remove_notifier(d) (--notifier)
+#define create_cluster_sysfs_nodes(c) (fail_at==4 ? -ENOMEM : (++groups,0))
+#define remove_cluster_sysfs_nodes(c) do { assert(groups==1); --groups; } while(0)
+#define list_add_tail(p,h) (++published)
+#define list_add_tail_rcu list_add_tail
+#define list_del_rcu(p) (--published)
+#define synchronize_rcu() assert(!published)
+#define mutex_lock(l) ((void)0)
+#define mutex_unlock(l) ((void)0)
+#define WRITE_ONCE(x,v) ((x)=(v))
+"""
+
+DOMAIN_MAIN = r"""
+int main(void) {
+    struct generic_pm_domain pd = {.state_count=1, .cpus=1, .states=wakeups};
+    struct platform_device p = { .dev.pm_domain =&pd };
+    for (int preset=0; preset<=GENPD_FLAG_MIN_RESIDENCY; preset+=GENPD_FLAG_MIN_RESIDENCY) {
+        int saved=GENPD_FLAG_CPU_DOMAIN|preset;
+        pd.flags=saved;
+        for (fail_at=4;fail_at>=0;fail_at--) {
+            int result=lpm_cluster_gov_probe(&p);
+            if (fail_at) {
+                assert(result==(fail_at==3 ? -EIO : -ENOMEM));
+            } else {
+                assert(!result && notifier==1 && groups==1 && runtime==1 && published==1);
+                assert(instance.state_allowed[0] && instance.entry_idx==INT_MIN);
+                assert(pd.flags & GENPD_FLAG_MIN_RESIDENCY);
+                pending=1;
+                lpm_cluster_gov_remove(&p);
+            }
+            assert(!published && !notifier && !runtime && !groups && !pending);
+            assert(pd.flags==saved);
+        }
+    }
+    fail_at=0;
+    pd.state_count=5;
+    assert(lpm_cluster_gov_probe(&p)==-EINVAL);
+    pd.state_count=0;
+    assert(lpm_cluster_gov_probe(&p)==-EINVAL);
+    pd.state_count=1;
+    pd.cpus=0;
+    assert(lpm_cluster_gov_probe(&p)==-EINVAL);
+    pd.cpus=1;
+    pd.flags=0;
+    assert(lpm_cluster_gov_probe(&p)==-EINVAL);
+    pd.flags=GENPD_FLAG_CPU_DOMAIN;
+    pd.states=NULL;
+    assert(lpm_cluster_gov_probe(&p)==-EINVAL);
+    p.dev.pm_domain=NULL;
+    assert(lpm_cluster_gov_probe(&p)<0);
+    assert(!published && !notifier && !runtime && !groups && !pending);
+}
+"""
+
+
 class LowPowerStartup(unittest.TestCase):
     def exercise(self, *parts):
         with tempfile.TemporaryDirectory() as folder:
@@ -163,6 +274,10 @@ class LowPowerStartup(unittest.TestCase):
 
     def test_governor_commit_point(self):
         self.exercise(INIT, functions(CPU, "qcom_lpm_governor_init"), START)
+
+    def test_cluster_lifetime(self):
+        self.exercise(DOMAIN, functions(CLUSTER, "lpm_cluster_gov_probe",
+                                        "lpm_cluster_gov_remove"), DOMAIN_MAIN)
 
     def test_sysfs_stages(self):
         self.exercise(FILES, functions(SYSFS, "remove_global_sysfs_nodes",

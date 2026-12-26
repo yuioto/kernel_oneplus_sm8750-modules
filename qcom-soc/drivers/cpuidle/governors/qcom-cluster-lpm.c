@@ -11,6 +11,8 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/rculist.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -29,18 +31,22 @@
 #include "trace-cluster-lpm.h"
 #include "qcom-lpm.h"
 
-LIST_HEAD(cluster_dev_list);
+static LIST_HEAD(cluster_dev_list);
+static DEFINE_MUTEX(cluster_dev_lock);
+
+#if defined(_TRACE_HOOK_PM_DOMAIN_H)
 
 static struct lpm_cluster *to_cluster(struct generic_pm_domain *genpd)
 {
 	struct lpm_cluster *cluster_gov;
 
-	list_for_each_entry(cluster_gov, &cluster_dev_list, list)
+	list_for_each_entry_rcu(cluster_gov, &cluster_dev_list, list)
 		if (cluster_gov->genpd == genpd)
 			return cluster_gov;
 
 	return NULL;
 }
+#endif
 
 /**
  * clusttimer_fn() - Will be executed when cluster prediction timer expires
@@ -219,7 +225,7 @@ static void update_cluster_history(struct lpm_cluster *cluster_gov)
 	int idx = genpd->state_idx, samples_idx = cluster_gov->samples_idx;
 	struct lpm_cluster *gov;
 
-	if (prediction_disabled || cluster_gov->entry_idx != idx)
+	if (READ_ONCE(prediction_disabled) || cluster_gov->entry_idx != idx)
 		return;
 
 	residency = ktime_sub(cluster_gov->now, cluster_gov->entry_time);
@@ -258,12 +264,10 @@ static void update_cluster_history(struct lpm_cluster *cluster_gov)
 	if (num_possible_cpus() == cpumask_weight(genpd->cpus) &&
 	    idx == genpd->state_count - 1) {
 		clear_cpu_predict_history();
-		list_for_each_entry(gov, &cluster_dev_list, list) {
-			if (!gov->initialized)
-				continue;
-
+		rcu_read_lock();
+		list_for_each_entry_rcu(gov, &cluster_dev_list, list)
 			clear_cluster_history(gov);
-		}
+		rcu_read_unlock();
 		return;
 	}
 }
@@ -368,11 +372,12 @@ static int cluster_power_cb(struct notifier_block *nb,
 	struct genpd_power_state *state = &pd->states[pd->state_idx];
 	struct lpm_cpu *cpu_gov;
 	int cpu, ret;
-	u32 *suspend_param = state->data;
+	const u32 *suspend_param = state->data;
 
 	switch (action) {
 	case GENPD_NOTIFY_ON:
-		trace_cluster_exit(raw_smp_processor_id(), pd->state_idx, *suspend_param);
+		trace_cluster_exit(raw_smp_processor_id(), pd->state_idx,
+				   suspend_param ? *suspend_param : 0);
 		if (cluster_gov->genpd->suspended_count != 0)
 			break;
 
@@ -388,7 +393,7 @@ static int cluster_power_cb(struct notifier_block *nb,
 		if (!cpumask_intersects(cluster_gov->genpd->cpus, cpu_online_mask))
 			return NOTIFY_OK;
 
-		if (!cluster_gov->state_allowed[pd->state_idx])
+		if (!READ_ONCE(cluster_gov->state_allowed[pd->state_idx]))
 			return NOTIFY_BAD;
 
 		if (cluster_gov->genpd->suspended_count != 0) {
@@ -416,7 +421,8 @@ static int cluster_power_cb(struct notifier_block *nb,
 
 		break;
 	case GENPD_NOTIFY_OFF:
-		trace_cluster_enter(raw_smp_processor_id(), pd->state_idx, *suspend_param);
+		trace_cluster_enter(raw_smp_processor_id(), pd->state_idx,
+				   suspend_param ? *suspend_param : 0);
 		break;
 	default:
 		break;
@@ -474,10 +480,8 @@ static void cluster_gov_reflect(struct lpm_cpu *cpu_gov)
 	struct lpm_cluster *cluster_gov;
 	int cpu = cpu_gov->cpu;
 
-	list_for_each_entry(cluster_gov, &cluster_dev_list, list) {
-		if (!cluster_gov->initialized)
-			continue;
-
+	rcu_read_lock();
+	list_for_each_entry_rcu(cluster_gov, &cluster_dev_list, list) {
 		genpd = cluster_gov->genpd;
 		if (cpumask_test_cpu(cpu, genpd->cpus)) {
 			spin_lock(&cluster_gov->lock);
@@ -486,6 +490,7 @@ static void cluster_gov_reflect(struct lpm_cpu *cpu_gov)
 			spin_unlock(&cluster_gov->lock);
 		}
 	}
+	rcu_read_unlock();
 }
 
 /**
@@ -499,10 +504,8 @@ static void update_cluster_select(struct lpm_cpu *cpu_gov)
 	struct lpm_cluster *cluster_gov;
 	int cpu = cpu_gov->cpu;
 
-	list_for_each_entry(cluster_gov, &cluster_dev_list, list) {
-		if (!cluster_gov->initialized)
-			continue;
-
+	rcu_read_lock();
+	list_for_each_entry_rcu(cluster_gov, &cluster_dev_list, list) {
 		genpd = cluster_gov->genpd;
 		if (cpumask_test_cpu(cpu, genpd->cpus)) {
 			spin_lock(&cluster_gov->lock);
@@ -512,6 +515,7 @@ static void update_cluster_select(struct lpm_cpu *cpu_gov)
 			spin_unlock(&cluster_gov->lock);
 		}
 	}
+	rcu_read_unlock();
 }
 
 #if defined(_TRACE_HOOK_PM_DOMAIN_H)
@@ -519,12 +523,13 @@ static void android_vh_allow_domain_state(void *unused,
 					  struct generic_pm_domain *genpd,
 					  uint32_t idx, bool *allow)
 {
-	struct lpm_cluster *cluster_gov = to_cluster(genpd);
+	struct lpm_cluster *cluster_gov;
 
-	if (!cluster_gov)
-		return;
-
-	*allow = cluster_gov->state_allowed[idx];
+	rcu_read_lock();
+	cluster_gov = to_cluster(genpd);
+	if (cluster_gov && idx < genpd->state_count && !READ_ONCE(cluster_gov->state_allowed[idx]))
+		*allow = false;
+	rcu_read_unlock();
 }
 #endif
 
@@ -542,7 +547,7 @@ static void cluster_gov_enable(void)
 #endif
 }
 
-struct cluster_governor gov_ops = {
+static struct cluster_governor gov_ops = {
 	.select = update_cluster_select,
 	.enable = cluster_gov_enable,
 	.disable = cluster_gov_disable,
@@ -551,24 +556,35 @@ struct cluster_governor gov_ops = {
 
 static void lpm_cluster_gov_remove(struct platform_device *pdev)
 {
-	struct generic_pm_domain *genpd = pd_to_genpd(pdev->dev.pm_domain);
-	struct lpm_cluster *cluster_gov = to_cluster(genpd);
+	struct lpm_cluster *cluster_gov = platform_get_drvdata(pdev);
 
-	if (!cluster_gov)
-		return;
+	mutex_lock(&cluster_dev_lock);
+	list_del_rcu(&cluster_gov->list);
+	mutex_unlock(&cluster_dev_lock);
+	synchronize_rcu();
 
-	pm_runtime_disable(&pdev->dev);
-	cluster_gov->genpd->flags &= ~GENPD_FLAG_MIN_RESIDENCY;
-	remove_cluster_sysfs_nodes(cluster_gov);
 	dev_pm_genpd_remove_notifier(cluster_gov->dev);
+	hrtimer_cancel(&cluster_gov->histtimer);
+	remove_cluster_sysfs_nodes(cluster_gov);
+	if (cluster_gov->added_min_residency)
+		cluster_gov->genpd->flags &= ~GENPD_FLAG_MIN_RESIDENCY;
+	pm_runtime_disable(&pdev->dev);
 }
 
 static int lpm_cluster_gov_probe(struct platform_device *pdev)
 {
 	struct device_node *dn = pdev->dev.of_node;
 	struct lpm_cluster *cluster_gov;
-	static bool gov_ops_registered;
+	struct generic_pm_domain *genpd;
 	int ret, i;
+
+	if (!pdev->dev.pm_domain)
+		return -ENODEV;
+	genpd = pd_to_genpd(pdev->dev.pm_domain);
+	if (!(genpd->flags & GENPD_FLAG_CPU_DOMAIN) || !genpd->states ||
+	    !genpd->state_count || genpd->state_count > MAX_CLUSTER_STATES ||
+	    !cpumask_available(genpd->cpus))
+		return -EINVAL;
 
 	cluster_gov = devm_kzalloc(&pdev->dev,
 				   sizeof(struct lpm_cluster),
@@ -599,34 +615,34 @@ static int lpm_cluster_gov_probe(struct platform_device *pdev)
 	cluster_gov->pred_residency = 0;
 	cluster_gov->predicted = false;
 	cluster_gov->restrict_idx = -1;
-	pm_runtime_enable(&pdev->dev);
+	cluster_gov->entry_idx = INT_MIN;
 	hrtimer_setup(&cluster_gov->histtimer, clusttimer_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	cluster_gov->genpd = pd_to_genpd(cluster_gov->dev->pm_domain);
+	cluster_gov->genpd = genpd;
 	cluster_gov->genpd_nb.notifier_call = cluster_power_cb;
 	cluster_gov->genpd_nb.priority = INT_MAX;
-	cluster_gov->genpd->flags |= GENPD_FLAG_MIN_RESIDENCY;
-	ret = dev_pm_genpd_add_notifier(cluster_gov->dev,
-					&cluster_gov->genpd_nb);
+	for (i = 0; i < genpd->state_count; i++)
+		cluster_gov->state_allowed[i] = true;
+	for_each_possible_cpu(i)
+		*per_cpu_ptr(cluster_gov->cpu_next_wakeup, i) = KTIME_MAX;
+
+	ret = create_cluster_sysfs_nodes(cluster_gov);
+	if (ret)
+		return ret;
+
+	pm_runtime_enable(&pdev->dev);
+	ret = dev_pm_genpd_add_notifier(cluster_gov->dev, &cluster_gov->genpd_nb);
 	if (ret) {
 		pm_runtime_disable(&pdev->dev);
+		remove_cluster_sysfs_nodes(cluster_gov);
 		return ret;
 	}
 
-	if (create_cluster_sysfs_nodes(cluster_gov)) {
-		pm_runtime_disable(&pdev->dev);
-		return ret;
-	}
-
-	list_add_tail(&cluster_gov->list, &cluster_dev_list);
-	cluster_gov->initialized = true;
-
-	for (i = 0; i < cluster_gov->genpd->state_count; i++)
-		cluster_gov->state_allowed[i] = true;
-
-	if (!gov_ops_registered) {
-		register_cluster_governor_ops(&gov_ops);
-		gov_ops_registered = true;
-	}
+	cluster_gov->added_min_residency = !(genpd->flags & GENPD_FLAG_MIN_RESIDENCY);
+	genpd->flags |= GENPD_FLAG_MIN_RESIDENCY;
+	platform_set_drvdata(pdev, cluster_gov);
+	mutex_lock(&cluster_dev_lock);
+	list_add_tail_rcu(&cluster_gov->list, &cluster_dev_list);
+	mutex_unlock(&cluster_dev_lock);
 
 	return 0;
 }
@@ -648,10 +664,14 @@ static struct platform_driver qcom_cluster_lpm_driver = {
 
 void qcom_cluster_lpm_governor_deinit(void)
 {
-	 platform_driver_unregister(&qcom_cluster_lpm_driver);
+	platform_driver_unregister(&qcom_cluster_lpm_driver);
 }
 
 int qcom_cluster_lpm_governor_init(void)
 {
-	return platform_driver_register(&qcom_cluster_lpm_driver);
+	int ret = platform_driver_register(&qcom_cluster_lpm_driver);
+
+	if (!ret)
+		register_cluster_governor_ops(&gov_ops);
+	return ret;
 }

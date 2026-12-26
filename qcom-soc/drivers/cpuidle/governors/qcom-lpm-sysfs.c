@@ -28,7 +28,7 @@ static ssize_t cluster_idle_set(struct kobject *kobj,
 	if (ret)
 		return -EINVAL;
 
-	d->cluster->state_allowed[d->state_idx] = !disable;
+	WRITE_ONCE(d->cluster->state_allowed[d->state_idx], !disable);
 
 	return len;
 }
@@ -39,7 +39,7 @@ static ssize_t cluster_idle_get(struct kobject *kobj,
 {
 	struct qcom_cluster_node *d = container_of(attr, struct qcom_cluster_node, disable_attr);
 
-	return scnprintf(buf, PAGE_SIZE, "%d\n", !d->cluster->state_allowed[d->state_idx]);
+	return sysfs_emit(buf, "%d\n", !READ_ONCE(d->cluster->state_allowed[d->state_idx]));
 }
 
 static int create_cluster_state_node(struct device *dev, struct qcom_cluster_node *d)
@@ -138,7 +138,7 @@ static ssize_t sleep_disabled_show(struct kobject *kobj,
 				 struct kobj_attribute *attr,
 				 char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, "%u\n", sleep_disabled);
+	return sysfs_emit(buf, "%u\n", READ_ONCE(sleep_disabled));
 }
 
 static ssize_t sleep_disabled_store(struct kobject *kobj,
@@ -154,7 +154,7 @@ static ssize_t sleep_disabled_store(struct kobject *kobj,
 		return ret;
 	}
 
-	sleep_disabled = val;
+	WRITE_ONCE(sleep_disabled, val);
 
 	return count;
 }
@@ -163,7 +163,7 @@ static ssize_t prediction_disabled_show(struct kobject *kobj,
 				struct kobj_attribute *attr,
 				char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, "%u\n", prediction_disabled);
+	return sysfs_emit(buf, "%u\n", READ_ONCE(prediction_disabled));
 }
 
 static ssize_t prediction_disabled_store(struct kobject *kobj,
@@ -179,7 +179,7 @@ static ssize_t prediction_disabled_store(struct kobject *kobj,
 		return ret;
 	}
 
-	prediction_disabled = val;
+	WRITE_ONCE(prediction_disabled, val);
 
 	return count;
 }

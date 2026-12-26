@@ -101,7 +101,7 @@ struct lpm_cluster {
 	struct list_head list;
 	spinlock_t lock;
 	bool predicted;
-	bool initialized;
+	bool added_min_residency;
 	bool is_timer_expired;
 	bool is_timer_queued;
 	bool need_timer_requeue;

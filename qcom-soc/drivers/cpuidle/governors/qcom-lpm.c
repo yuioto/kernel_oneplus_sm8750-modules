@@ -73,7 +73,7 @@ static bool lpm_disallowed(s64 sleep_ns, int cpu)
 	if (!check_cpu_isactive(cpu))
 		return false;
 
-	if ((sleep_disabled || sleep_ns < 0))
+	if (READ_ONCE(sleep_disabled) || sleep_ns < 0)
 		return true;
 
 #if IS_ENABLED(CONFIG_SCHED_WALT)
@@ -245,7 +245,7 @@ static void cpu_predict(struct lpm_cpu *cpu_gov, u64 duration_ns)
 	u32 intervals[MAXSAMPLES];
 	unsigned long flags;
 
-	if (prediction_disabled)
+	if (READ_ONCE(prediction_disabled))
 		return;
 
 	/*
@@ -334,7 +334,7 @@ void clear_cpu_predict_history(void)
 	struct history_lpm *lpm_history;
 	int i, cpu;
 
-	if (prediction_disabled)
+	if (READ_ONCE(prediction_disabled))
 		return;
 
 	for_each_possible_cpu(cpu) {
@@ -364,8 +364,8 @@ static void update_cpu_history(struct lpm_cpu *cpu_gov)
 	u64 measured_us = ktime_to_us(cpu_gov->dev->last_residency_ns);
 	struct cpuidle_state *target;
 
-	if (sleep_disabled || prediction_disabled || idx < 0 ||
-	    idx > cpu_gov->drv->state_count - 1)
+	if (READ_ONCE(sleep_disabled) || READ_ONCE(prediction_disabled) ||
+	    idx < 0 || idx >= cpu_gov->drv->state_count)
 		return;
 
 	target = &cpu_gov->drv->states[idx];
