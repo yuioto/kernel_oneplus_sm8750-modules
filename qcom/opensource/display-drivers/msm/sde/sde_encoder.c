@@ -6945,7 +6945,11 @@ static int _sde_encoder_prepare_for_kickoff_processing(struct drm_encoder *drm_e
 
 	_sde_encoder_update_master(drm_enc, params);
 
-	_sde_encoder_update_roi(drm_enc);
+	if (sde_enc->cur_master) {
+		rc = _sde_encoder_update_roi(drm_enc);
+		if (rc)
+			return rc;
+	}
 
 	if (sde_enc->cur_master && sde_enc->cur_master->connector) {
 		rc = sde_connector_pre_kickoff(sde_enc->cur_master->connector);
@@ -6961,8 +6965,9 @@ static int _sde_encoder_prepare_for_kickoff_processing(struct drm_encoder *drm_e
 			!sde_enc->cur_master->cont_splash_enabled)) {
 		rc = sde_encoder_dce_setup(sde_enc, params);
 		if (rc) {
-			SDE_ERROR_ENC(sde_enc, "failed to setup DSC: %d\n", rc);
-			ret = rc;
+			SDE_ERROR_ENC(sde_enc, "failed to setup DCE: %d\n", rc);
+			if (!ret)
+				ret = rc;
 		}
 	}
 
@@ -7103,10 +7108,8 @@ int sde_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc,
 	struct sde_encoder_virt *sde_enc;
 	struct sde_encoder_phys *phys, *cur_master;
 	struct sde_kms *sde_kms = NULL;
-	struct sde_crtc *sde_crtc;
 	bool needs_hw_reset = false, is_cmd_mode;
 	int i, rc, ret = 0;
-	struct msm_display_info *disp_info;
 
 	if (!drm_enc || !params || !drm_enc->dev ||
 		!drm_enc->dev->dev_private) {
@@ -7117,9 +7120,6 @@ int sde_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc,
 	sde_kms = sde_encoder_get_kms(drm_enc);
 	if (!sde_kms)
 		return -EINVAL;
-
-	disp_info = &sde_enc->disp_info;
-	sde_crtc = to_sde_crtc(sde_enc->crtc);
 
 	SDE_DEBUG_ENC(sde_enc, "\n");
 	SDE_EVT32(DRMID(drm_enc), DPUID(drm_enc->dev));
@@ -7151,7 +7151,7 @@ int sde_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc,
 			if (phys->ops.prepare_for_kickoff) {
 				rc = phys->ops.prepare_for_kickoff(
 						phys, params);
-				if (rc)
+				if (rc && !ret)
 					ret = rc;
 			}
 			if (phys->enable_state == SDE_ENC_ERR_NEEDS_HW_RESET)
@@ -7184,12 +7184,15 @@ int sde_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc,
 	rc = sde_encoder_resource_control(drm_enc, SDE_ENC_RC_EVENT_KICKOFF);
 	if (rc) {
 		SDE_ERROR_ENC(sde_enc, "resource kickoff failed rc %d\n", rc);
-		ret = rc;
+		if (!ret)
+			ret = rc;
 		goto end;
 	}
 
-	ret = _sde_encoder_prepare_for_kickoff_processing(drm_enc, params, sde_enc, sde_kms,
+	rc = _sde_encoder_prepare_for_kickoff_processing(drm_enc, params, sde_enc, sde_kms,
 			needs_hw_reset, is_cmd_mode);
+	if (!ret)
+		ret = rc;
 
 end:
 	SDE_ATRACE_END("sde_encoder_prepare_for_kickoff");
