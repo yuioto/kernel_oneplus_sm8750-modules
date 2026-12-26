@@ -141,13 +141,6 @@ enum plt_pwr_state {
 	BT_MAX_PWR_STATE,
 };
 
-enum {
-	PWR_WAITING_RSP = -2,
-	PWR_RSP_RECV = 0,
-	PWR_FAIL_RSP_RECV = -1,
-	PWR_CLIENT_KILLED,
-};
-
 static inline char *ConvertRetentionModeToString(int state)
 {
 	switch (state) {
@@ -631,7 +624,6 @@ struct btpower_state_machine {
 	enum grant_states grant_pending;
 };
 
-#define BTPWR_MAX_REQ         BT_MAX_PWR_STATE 
 /*
  * Platform data for the bluetooth power driver.
  */
@@ -686,11 +678,6 @@ struct platform_pwr_data {
 	struct workqueue_struct *workq;
 	struct work_struct bt_wq;
 	struct work_struct uwb_wq;
-	wait_queue_head_t rsp_wait_q[BTPWR_MAX_REQ];
-	int wait_status[BTPWR_MAX_REQ];
-	struct work_struct wq_pwr_voting;
-	struct sk_buff_head rxq;
-	struct mutex pwr_mtx;
 	bool is_fmd_mode_enable;
 	struct nvmem_cell *nvmem_cell_fmd_set;
 	struct nvmem_cell *nvmem_cell_fmd_chg_pon;

@@ -16,7 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/rfkill.h>
 #include <linux/rwsem.h>
-#include <linux/skbuff.h>
+#include <linux/completion.h>
 #include <linux/gpio.h>
 #include <linux/gpio/consumer.h>
 #include <linux/of_gpio.h>
@@ -431,7 +431,6 @@ char *default_crash_reason = "Crash reason not found";
 
 static int btpower_enable_ipa_vreg(struct platform_pwr_data *pdata);
 static inline int btpower_get_retenion_mode_state(void);
-static void bt_power_vote(struct work_struct *work);
 
 static struct {
 	int platform_state[BT_POWER_SRC_SIZE];
@@ -1929,7 +1928,7 @@ static int bt_power_probe(struct platform_device *pdev)
 		pwr_data->is_ganges_dt = of_property_read_bool(dev->of_node, "qcom,peach-bt") ||
 					 of_property_read_bool(dev->of_node, "qcom,wcn786x");
 
-	pwr_data->workq = alloc_workqueue("btpower", WQ_HIGHPRI | WQ_PERCPU, WQ_DFL_ACTIVE);
+	pwr_data->workq = alloc_ordered_workqueue("btpower", WQ_HIGHPRI);
 	if (!pwr_data->workq) {
 		ret = -ENOMEM;
 		goto clear;
@@ -1937,14 +1936,6 @@ static int bt_power_probe(struct platform_device *pdev)
 
 	INIT_WORK(&pwr_data->uwb_wq, uwb_signal_handler);
 	INIT_WORK(&pwr_data->bt_wq, bt_signal_handler);
-	INIT_WORK(&pwr_data->wq_pwr_voting, bt_power_vote);
-
-	for (itr = 0; itr < BTPWR_MAX_REQ; itr++) {
-		init_waitqueue_head(&pwr_data->rsp_wait_q[itr]);
-	}
-
-	skb_queue_head_init(&pwr_data->rxq);
-	mutex_init(&pwr_data->pwr_mtx);
 	mutex_init(&pwr_data->btpower_state.state_machine_lock);
 	pwr_data->btpower_state.power_state = IDLE;
 	pwr_data->btpower_state.retention_mode = RETENTION_IDLE;
@@ -1991,8 +1982,6 @@ static void bt_power_remove(struct platform_device *pdev)
 {
 	guard(rwsem_write)(&btpower_devices);
 	btpower_rfkill_remove(pdev);
-	cancel_work_sync(&pwr_data->wq_pwr_voting);
-	skb_queue_purge(&pwr_data->rxq);
 	destroy_workqueue(pwr_data->workq);
 	qmp_put(pwr_data->qmp);
 	if (pdev->dev.platform_data == pwr_data)
@@ -2432,12 +2421,6 @@ int btpower_on(enum plt_pwr_state client)
 	return ret;
 }
 
-int STREAM_TO_UINT32 (struct sk_buff *skb)
-{
-	return (skb->data[0] | (skb->data[1] << 8) |
-		(skb->data[2] << 16) | (skb->data[3] << 24));
-}
-
 int btpower_access_ctrl(enum plt_pwr_state request)
 {
 	enum grant_states grant_state = btpower_get_grant_state();
@@ -2505,86 +2488,73 @@ int btpower_access_ctrl(enum plt_pwr_state request)
 	return ACCESS_DISALLOWED;
 }
 
-static void bt_power_vote(struct work_struct *work)
+struct btpower_vote {
+	struct work_struct work;
+	struct completion done;
+	refcount_t refs;
+	enum plt_pwr_state request;
+	int status;
+};
+
+static void btpower_vote_put(struct btpower_vote *vote)
 {
-	struct sk_buff *skb;
-	int request;
-	int ret;
-
-	while (1) {
-		mutex_lock(&pwr_data->pwr_mtx);
-		if (!(skb = skb_dequeue(&pwr_data->rxq))) {
-			mutex_unlock(&pwr_data->pwr_mtx);
-			break;
-		}
-		request = STREAM_TO_UINT32(skb);
-		skb_pull(skb, sizeof(uint32_t));
-		mutex_unlock(&pwr_data->pwr_mtx);
-		pr_info("%s: Start %s %s, %s state access %s pending %s\n",
-			__func__,
-			ConvertPowerStatusToString(get_pwr_state()),
-			ConvertSsrStatusToString(get_sub_state()),
-			ConvertRetentionModeToString(btpower_get_retenion_mode_state()),
-			ConvertGrantToString(btpower_get_grant_state()),
-			ConvertGrantToString(btpower_get_grant_pending_state()));
-		if (request == POWER_ON_BT || request == POWER_ON_UWB)
-			ret = btpower_on((enum plt_pwr_state)request);
-		else if (request == POWER_OFF_UWB || request == POWER_OFF_BT)
-			ret = btpower_off((enum plt_pwr_state)request);
-		else if (request == POWER_ON_BT_RETENION || request == POWER_ON_UWB_RETENION)
-			ret = btpower_retenion(request);
-		else if (request >= BT_ACCESS_REQ && request <= UWB_RELEASE_ACCESS) {
-			ret = btpower_access_ctrl(request);
-			pr_info("%s: grant status %s", __func__, ConvertGrantRetToString((int)ret));
-		}
-		pr_info("%s: Completed %s %s, %s state access %s pending %s\n",
-			__func__,
-			ConvertPowerStatusToString(get_pwr_state()),
-			ConvertSsrStatusToString(get_sub_state()),
-			ConvertRetentionModeToString(btpower_get_retenion_mode_state()),
-			ConvertGrantToString(btpower_get_grant_state()),
-			ConvertGrantToString(btpower_get_grant_pending_state()));
-
-		pwr_data->wait_status[request] = ret;
-		kfree_skb(skb);
-		wake_up_interruptible(&pwr_data->rsp_wait_q[request]);
-	}
+	if (refcount_dec_and_test(&vote->refs))
+		kfree(vote);
 }
 
-int schedule_client_voting(enum plt_pwr_state request)
+static void bt_power_vote(struct work_struct *work)
 {
-	struct sk_buff *skb;
-	wait_queue_head_t *rsp_wait_q;
-	int *status;
-	int ret = 0;
-	uint32_t req = (uint32_t)request;
+	struct btpower_vote *vote = container_of(work, struct btpower_vote, work);
 
-	mutex_lock(&pwr_data->pwr_mtx);
-	skb = alloc_skb(sizeof(uint32_t), GFP_KERNEL);
-
-	if (!skb) {
-		pr_err("%s: Unable to create skbuff\n", __func__);
-		mutex_unlock(&pwr_data->pwr_mtx);
-		return -1;
+	switch (vote->request) {
+	case POWER_ON_BT:
+	case POWER_ON_UWB:
+		vote->status = btpower_on(vote->request);
+		break;
+	case POWER_OFF_BT:
+	case POWER_OFF_UWB:
+		vote->status = btpower_off(vote->request);
+		break;
+	case POWER_ON_BT_RETENION:
+	case POWER_ON_UWB_RETENION:
+		vote->status = btpower_retenion(vote->request);
+		break;
+	default:
+		vote->status = btpower_access_ctrl(vote->request);
+		break;
 	}
 
-	rsp_wait_q = &pwr_data->rsp_wait_q[(u8)request];
-	status = &pwr_data->wait_status[(u8)request];
-	*status = PWR_WAITING_RSP;
-	skb_put_data(skb, &req, sizeof(uint32_t));
-	skb_queue_tail(&pwr_data->rxq, skb);
-	queue_work(system_highpri_wq, &pwr_data->wq_pwr_voting);
-	mutex_unlock(&pwr_data->pwr_mtx);
-	ret = wait_event_interruptible_timeout(*rsp_wait_q, (*status) != PWR_WAITING_RSP,
-					       msecs_to_jiffies(BTPOWER_CONFIG_MAX_TIMEOUT));
-	pr_err("%s: %d", __func__, *status);
-	if (ret == 0) {
-		pr_err("%s: failed to vote %d due to timeout", __func__, request);
-		ret = -ETIMEDOUT;
-	} else {
-		ret = *status;
-	}
+	complete(&vote->done);
+	btpower_vote_put(vote);
+}
 
+static int schedule_client_voting(enum plt_pwr_state request)
+{
+	struct btpower_vote *vote;
+	long waited;
+	int ret;
+
+	if ((unsigned int)request >= BT_MAX_PWR_STATE)
+		return -EINVAL;
+
+	vote = kzalloc_obj(*vote);
+	if (!vote)
+		return -ENOMEM;
+
+	/* The waiter may leave before its ordered hardware transition completes. */
+	refcount_set(&vote->refs, 2);
+	init_completion(&vote->done);
+	INIT_WORK(&vote->work, bt_power_vote);
+	vote->request = request;
+	queue_work(pwr_data->workq, &vote->work);
+
+	waited = wait_for_completion_interruptible_timeout(&vote->done,
+					msecs_to_jiffies(BTPOWER_CONFIG_MAX_TIMEOUT));
+	if (waited > 0)
+		ret = vote->status;
+	else
+		ret = waited ? waited : -ETIMEDOUT;
+	btpower_vote_put(vote);
 	return ret;
 }
 
