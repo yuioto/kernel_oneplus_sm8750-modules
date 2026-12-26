@@ -17,6 +17,8 @@
 #include <linux/scmi_protocol.h>
 #include <linux/qcom_scmi_vendor.h>
 #include <linux/debugfs.h>
+#include <linux/mutex.h>
+#include <linux/workqueue.h>
 
 #define MAX_PRINT_SIZE		1024
 #define MAX_BUF_NUM		4
@@ -26,8 +28,6 @@
 #if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
 #define CPUCP_CTRL_ALGO_STR (0x435055435043544c) /* CPUCPCTL ASCII */
 #define LOG_NAME_MAX_LENGTH 32
-static struct scmi_protocol_handle *ph;
-static const struct qcom_scmi_vendor_ops *ops;
 
 enum cpucp_ctrl_param_ids {
 	LOGBUF_IDX = 1,
@@ -78,11 +78,17 @@ struct cpucp_log_info {
 	struct mbox_client cl;
 	struct mbox_chan *ch;
 	struct mbox_chan *tx_ch;
-	struct delayed_work work;
+	struct work_struct work;
+	struct dentry *dir;
+	struct mutex tx_lock;
+#if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
+	struct scmi_device *sdev;
+	struct scmi_protocol_handle *ph;
+	const struct qcom_scmi_vendor_ops *ops;
+#endif
 	struct device *dev;
 	enum cpucp_log_type type;
 	u32 enabled;
-	void __iomem *base;
 	unsigned int num_bufs;
 	char *rem_buf;
 	char *glb_buf;
@@ -93,15 +99,15 @@ struct cpucp_log_info {
 	spinlock_t full_list_lock;
 };
 
-static struct workqueue_struct *cpucp_wq;
 static struct dentry *pdp_log_dir;
 
 #if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
 static int flush_cpucp_log(void *data, u64 val)
 {
+	struct cpucp_log_info *info = data;
 	int ret;
 
-	ret =  ops->set_param(ph, &val, CPUCP_CTRL_ALGO_STR,
+	ret = info->ops->set_param(info->ph, &val, CPUCP_CTRL_ALGO_STR,
 			DDR_LOGBUF_FLUSH, sizeof(val));
 	if (ret < 0) {
 		pr_err("failed to flush cpucp log, ret = %d\n", ret);
@@ -112,9 +118,10 @@ static int flush_cpucp_log(void *data, u64 val)
 
 static int set_log_level(void *data, u64 val)
 {
+	struct cpucp_log_info *info = data;
 	int ret;
 
-	ret =  ops->set_param(ph, &val, CPUCP_CTRL_ALGO_STR,
+	ret = info->ops->set_param(info->ph, &val, CPUCP_CTRL_ALGO_STR,
 			LOGBUF_IDX, sizeof(val));
 	if (ret < 0) {
 		pr_err("failed to set log level, ret = %d\n", ret);
@@ -125,10 +132,11 @@ static int set_log_level(void *data, u64 val)
 
 static int get_log_level(void *data, u64 *val)
 {
+	struct cpucp_log_info *info = data;
 	u64 log_level = 1;
 	int ret;
 
-	ret =  ops->get_param(ph, &log_level, CPUCP_CTRL_ALGO_STR,
+	ret = info->ops->get_param(info->ph, &log_level, CPUCP_CTRL_ALGO_STR,
 			LOGBUF_IDX, 0, sizeof(log_level));
 	if (ret < 0) {
 		pr_err("failed to get log level, ret = %d\n", ret);
@@ -141,6 +149,7 @@ static int get_log_level(void *data, u64 *val)
 static ssize_t get_module_ids(struct file *file, char __user *user_buf,
 			     size_t count, loff_t *ppos)
 {
+	struct cpucp_log_info *info = file->private_data;
 	int ret;
 	struct scmi_module_log_data_t  rx_value;
 	ssize_t r = 0, bytes = 0;
@@ -155,7 +164,7 @@ static ssize_t get_module_ids(struct file *file, char __user *user_buf,
 
 	do {
 		rx_value.module_id = module_id;
-		ret =  ops->get_param(ph, &rx_value, CPUCP_CTRL_ALGO_STR,
+		ret = info->ops->get_param(info->ph, &rx_value, CPUCP_CTRL_ALGO_STR,
 				MODULE_LOG_LEVEL, sizeof(module_id),
 				sizeof(struct scmi_module_log_data_t));
 		if (!ret) {
@@ -176,6 +185,7 @@ static ssize_t get_module_ids(struct file *file, char __user *user_buf,
 static ssize_t set_module_log_level(struct file *file,
 	const char __user *user_buf, size_t count, loff_t *ppos)
 {
+	struct cpucp_log_info *info = file->private_data;
 	struct scmi_module_log_level_t log_cfg;
 	void *kern_buf;
 	int ret;
@@ -187,7 +197,7 @@ static ssize_t set_module_log_level(struct file *file,
 	ret = sscanf(kern_buf, "%u %u", &log_cfg.module_id, &log_cfg.log_level);
 	if (ret < 0)
 		return ret;
-	ret =  ops->set_param(ph, &log_cfg, CPUCP_CTRL_ALGO_STR,
+	ret = info->ops->set_param(info->ph, &log_cfg, CPUCP_CTRL_ALGO_STR,
 			MODULE_LOG_LEVEL, sizeof(log_cfg));
 	if (ret < 0) {
 		pr_err("failed to set module log level, ret = %d\n", ret);
@@ -208,6 +218,7 @@ static const struct file_operations avbl_module_ops = {
 };
 
 static const struct file_operations set_module_log_level_fops = {
+	.open = simple_open,
 	.write = set_module_log_level,
 };
 #endif
@@ -218,20 +229,22 @@ static int set_log_enabled(void *data, u64 val)
 	int ret;
 	u32 enable = val ? 1 : 0;
 
+	guard(mutex)(&info->tx_lock);
 	ret = mbox_send_message(info->tx_ch, &enable);
 	if (ret < 0) {
 		pr_err("failed to set log enabled, ret = %d\n", ret);
 		return ret;
 	}
 	mbox_client_txdone(info->tx_ch, 0);
-	info->enabled = enable;
+	WRITE_ONCE(info->enabled, enable);
 	return 0;
 }
 
 static int get_log_enabled(void *data, u64 *val)
 {
 	struct cpucp_log_info *info = data;
-	*val = info->enabled;
+
+	*val = READ_ONCE(info->enabled);
 	return 0;
 }
 DEFINE_DEBUGFS_ATTRIBUTE(log_enabled_ops, get_log_enabled, set_log_enabled, "%llu\n");
@@ -253,65 +266,22 @@ static inline bool get_last_newline(char *buf, int size, int *cnt)
 }
 
 #if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
-static int scmi_cpucp_log_create_fs_entries(struct cpucp_log_info *info)
+static void scmi_cpucp_log_create_fs_entries(struct cpucp_log_info *info)
 {
-	struct dentry *ret, *dir;
+	struct dentry *dir = debugfs_create_dir("cpucp_log", NULL);
 
-	dir = debugfs_create_dir("cpucp_log", 0);
-	if (IS_ERR(dir)) {
-		dev_err(info->dev, "Debugfs cpucp directory creation failed\n");
-		return -ENOENT;
-	}
-	ret = debugfs_create_file("log_level", 0644, dir, NULL, &log_level_ops);
-	if (IS_ERR(ret)) {
-		dev_err(info->dev, "Debugfs log_level file creation failed\n");
-		return -ENOENT;
-	}
-	ret = debugfs_create_file("flush_log", 0200, dir, NULL, &flush_log_ops);
-	if (IS_ERR(ret)) {
-		dev_err(info->dev, "Debugfs flush_log file creation failed\n");
-		return -ENOENT;
-	}
-
-	ret = debugfs_create_file("module_log_level", 0200, dir, NULL, &set_module_log_level_fops);
-	if (IS_ERR(ret)) {
-		dev_err(info->dev, "Debugfs directory creation failed for set_module_log_level\n");
-		return -ENOENT;
-	}
-	ret = debugfs_create_file("available_modules", 0400, dir, NULL,
-				  &avbl_module_ops);
-	if (IS_ERR(ret)) {
-		pr_err("Debugfs directory creation for available_modules failed\n");
-		return PTR_ERR(ret);
-	}
-	return 0;
+	info->dir = dir;
+	debugfs_create_file("log_level", 0644, dir, info, &log_level_ops);
+	debugfs_create_file("flush_log", 0200, dir, info, &flush_log_ops);
+	debugfs_create_file("module_log_level", 0200, dir, info, &set_module_log_level_fops);
+	debugfs_create_file("available_modules", 0400, dir, info, &avbl_module_ops);
 }
 #endif
 
-static int pdp_log_create_fs_entries(struct cpucp_log_info *info)
+static void pdp_log_create_fs_entries(struct cpucp_log_info *info)
 {
-	struct dentry *ret, *dir;
-
-	if (!pdp_log_dir) {
-		pdp_log_dir = debugfs_create_dir("pdp_log", 0);
-		if (IS_ERR(pdp_log_dir)) {
-			dev_err(info->dev, "Debugfs pdp directory creation failed\n");
-			return -ENOENT;
-		}
-	}
-
-	dir = debugfs_create_dir(cpucp_log_names[info->type], pdp_log_dir);
-	if (IS_ERR(dir)) {
-		dev_err(info->dev, "Debugfs pdp directory creation failed\n");
-		return -ENOENT;
-	}
-	ret = debugfs_create_file("log_enabled", 0644, dir, info, &log_enabled_ops);
-	if (IS_ERR(ret)) {
-		dev_err(info->dev, "Debugfs log_enabled file creation failed\n");
-		return -ENOENT;
-	}
-
-	return 0;
+	info->dir = debugfs_create_dir(cpucp_log_names[info->type], pdp_log_dir);
+	debugfs_create_file("log_enabled", 0644, info->dir, info, &log_enabled_ops);
 }
 
 static inline void print_to_trace(enum cpucp_log_type type, char *str)
@@ -335,7 +305,7 @@ static void cpucp_log_work(struct work_struct *work)
 {
 	struct cpucp_log_info *info = container_of(work,
 						struct cpucp_log_info,
-						work.work);
+						work);
 	char *src;
 	int buf_start = 0;
 	int cnt = 0, print_size = 0, buf_size = 0;
@@ -473,8 +443,12 @@ static void cpucp_log_rx(struct mbox_client *client, void *msg)
 	list_add_tail(&buf_node->node, &info->full_buffers_list);
 	spin_unlock_irqrestore(&info->full_list_lock, flags);
 
-	if (!delayed_work_pending(&info->work))
-		queue_delayed_work(cpucp_wq, &info->work, 0);
+	queue_work(system_freezable_power_efficient_wq, &info->work);
+}
+
+static void cpucp_log_free(void *arg)
+{
+	kvfree(arg);
 }
 
 static int populate_free_buffers(struct platform_device *pdev,
@@ -483,6 +457,7 @@ static int populate_free_buffers(struct platform_device *pdev,
 	struct device *dev = &pdev->dev;
 	struct cpucp_buf *buf_nodes;
 	unsigned int i, prev_size = 0;
+	int ret;
 	struct remote_mem *rmem;
 	void __iomem *mem_base;
 	struct resource *res;
@@ -490,7 +465,7 @@ static int populate_free_buffers(struct platform_device *pdev,
 	if (!pdev->num_resources)
 		return -EINVAL;
 
-	rmem = kcalloc(pdev->num_resources, sizeof(*rmem), GFP_KERNEL);
+	rmem = devm_kcalloc(dev, pdev->num_resources, sizeof(*rmem), GFP_KERNEL);
 	if (!rmem)
 		return -ENOMEM;
 
@@ -525,10 +500,13 @@ static int populate_free_buffers(struct platform_device *pdev,
 
 		info->num_bufs++;
 	}
-	info->glb_buf = devm_kcalloc(dev, MAX_BUF_NUM, rmem->size + MAX_PRINT_SIZE,
-				     GFP_KERNEL);
+	/* Sun needs 260 KiB per logger, with no contiguous DMA requirement. */
+	info->glb_buf = kvcalloc(MAX_BUF_NUM, rmem->size + MAX_PRINT_SIZE, GFP_KERNEL);
 	if (!info->glb_buf)
 		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, cpucp_log_free, info->glb_buf);
+	if (ret)
+		return ret;
 
 	info->rem_buf = devm_kzalloc(dev, MAX_RESIDUAL_SIZE, GFP_KERNEL);
 	if (!info->rem_buf)
@@ -553,119 +531,103 @@ static int populate_free_buffers(struct platform_device *pdev,
 	return 0;
 }
 
+static void cpucp_log_release(void *arg)
+{
+	struct cpucp_log_info *info = arg;
+
+	debugfs_remove(info->dir);
+	if (info->tx_ch && info->tx_ch != info->ch)
+		mbox_free_channel(info->tx_ch);
+	mbox_free_channel(info->ch);
+	cancel_work_sync(&info->work);
+#if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
+	if (info->ops)
+		info->sdev->handle->devm_protocol_put(info->sdev, QCOM_SCMI_VENDOR_PROTOCOL);
+#endif
+}
+
 static int cpucp_log_probe(struct platform_device *pdev)
 {
-	enum cpucp_log_type log_type = NUM_CPUCP_LOG_TYPES;
 	struct device *dev = &pdev->dev;
 	struct cpucp_log_info *info;
 #if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
-	struct scmi_device *sdev;
+	struct scmi_device *sdev = NULL;
 #endif
 	struct mbox_client *cl;
-	int num_chans;
-	int ret;
+	struct mbox_chan *tx;
+	int num_chans, ret;
+	u32 log_type;
 
+	ret = of_property_read_u32(dev->of_node, "qcom,log-type", &log_type);
+	if (ret || log_type >= NUM_CPUCP_LOG_TYPES)
+		return dev_err_probe(dev, -EINVAL, "invalid log type\n");
+
+	num_chans = of_count_phandle_with_args(dev->of_node, "mboxes", "#mbox-cells");
+	if (num_chans < 1 || num_chans > 2)
+		return dev_err_probe(dev, -EINVAL, "expected one or two mailboxes\n");
+
+#if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
+	if (log_type == CPUCP && IS_ENABLED(CONFIG_DEBUG_FS)) {
+		sdev = get_qcom_scmi_device();
+		if (IS_ERR(sdev))
+			return dev_err_probe(dev, PTR_ERR(sdev), "cannot get SCMI device\n");
+		if (!device_link_add(dev, &sdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+			return dev_err_probe(dev, -EINVAL, "cannot link SCMI device\n");
+	}
+#endif
 	info = devm_kzalloc(dev, sizeof(*info), GFP_KERNEL);
 	if (!info)
 		return -ENOMEM;
-	ret = of_property_read_u32(dev->of_node, "qcom,log-type", &log_type);
-	if (log_type >= NUM_CPUCP_LOG_TYPES || ret < 0) {
-		dev_err(dev, "Invalid log type:%u, ret:%d\n", log_type, ret);
-		return -ENODEV;
-	}
 	info->type = log_type;
 	info->dev = dev;
+	INIT_WORK(&info->work, cpucp_log_work);
+	spin_lock_init(&info->free_list_lock);
+	spin_lock_init(&info->full_list_lock);
+	mutex_init(&info->tx_lock);
 
-#if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
-	if (ops || info->type != CPUCP)
-		goto scmi_out;
-
-	sdev = get_qcom_scmi_device();
-	if (IS_ERR(sdev)) {
-		ret = PTR_ERR(sdev);
-		return dev_err_probe(dev, ret, "Error getting scmi_dev ret=%d\n", ret);
-	}
-	ops = sdev->handle->devm_protocol_get(sdev, QCOM_SCMI_VENDOR_PROTOCOL, &ph);
-	if (IS_ERR(ops)) {
-		ret = PTR_ERR(ops);
-		ops = NULL;
-		dev_err(dev, "Error getting vendor protocol ops: %d\n", ret);
-	}
-scmi_out:
-	if (info->type == CPUCP && ops) {
-		if (scmi_cpucp_log_create_fs_entries(info)) {
-			dev_err(dev, "Failed to create debugfs entries\n");
-			return -ENOENT;
-		}
-	}
-#endif
-	if (info->type == PDP0 || info->type == PDP1) {
-		if (pdp_log_create_fs_entries(info)) {
-			dev_err(dev, "Failed to create pdp debugfs entries\n");
-			return -ENOENT;
-		}
-	}
+	/* A pending interrupt can arrive during the channel request. */
+	ret = populate_free_buffers(pdev, info);
+	if (ret)
+		return ret;
 
 	cl = &info->cl;
 	cl->dev = dev;
-	cl->tx_block = false;
 	cl->knows_txdone = true;
 	cl->rx_callback = cpucp_log_rx;
-
 	dev_set_drvdata(dev, info);
-	INIT_DEFERRABLE_WORK(&info->work, &cpucp_log_work);
-	spin_lock_init(&info->free_list_lock);
-	spin_lock_init(&info->full_list_lock);
-	if (!cpucp_wq)
-		cpucp_wq = create_freezable_workqueue("cpucp_wq");
-
 	info->ch = mbox_request_channel(cl, 0);
-	if (IS_ERR(info->ch)) {
-		ret = PTR_ERR(info->ch);
-		if (ret != -EPROBE_DEFER)
-			dev_err(dev, "Failed to request mbox info: %d\n", ret);
-		return ret;
-	}
-	num_chans = of_count_phandle_with_args(dev->of_node, "mboxes", "#mbox-cells");
-	if (num_chans >= 2) {
-		if (num_chans > 2)
-			dev_warn(dev, "Found %d mboxes which is not expected\n", num_chans);
-		info->tx_ch = mbox_request_channel(cl, 1);
-		if (IS_ERR(info->tx_ch)) {
-			ret = PTR_ERR(info->tx_ch);
-			if (ret != -EPROBE_DEFER)
-				dev_err(dev, "Failed to request tx mbox info: %d\n", ret);
-			return ret;
-		}
+	if (IS_ERR(info->ch))
+		return dev_err_probe(dev, PTR_ERR(info->ch), "cannot get RX mailbox\n");
 
-	} else
+	ret = devm_add_action_or_reset(dev, cpucp_log_release, info);
+	if (ret)
+		return ret;
+
+	if (num_chans == 2) {
+		tx = mbox_request_channel(cl, 1);
+		if (IS_ERR(tx))
+			return dev_err_probe(dev, PTR_ERR(tx), "cannot get TX mailbox\n");
+		info->tx_ch = tx;
+	} else {
 		info->tx_ch = info->ch;
-
-	ret = populate_free_buffers(pdev, info);
-	if (ret < 0) {
-		kfree(info->rmem);
-		return ret;
 	}
 
-	dev_dbg(dev, "CPUCP logging initialized\n");
-
+#if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
+	if (sdev) {
+		info->sdev = sdev;
+		info->ops = sdev->handle->devm_protocol_get(sdev, QCOM_SCMI_VENDOR_PROTOCOL,
+							  &info->ph);
+		if (IS_ERR(info->ops)) {
+			dev_warn(dev, "SCMI log controls unavailable: %pe\n", info->ops);
+			info->ops = NULL;
+		} else {
+			scmi_cpucp_log_create_fs_entries(info);
+		}
+	}
+#endif
+	if (info->type != CPUCP)
+		pdp_log_create_fs_entries(info);
 	return 0;
-}
-
-static void cpucp_log_remove(struct platform_device *pdev)
-{
-	struct cpucp_log_info *info;
-	bool tx_chan;
-
-	info = dev_get_drvdata(&pdev->dev);
-	tx_chan = (info->ch != info->tx_ch) ? true : false;
-
-	kfree(info->rmem);
-	info->rmem = NULL;
-
-	mbox_free_channel(info->ch);
-	if (tx_chan)
-		mbox_free_channel(info->tx_ch);
 }
 
 static const struct of_device_id cpucp_log[] = {
@@ -680,8 +642,25 @@ static struct platform_driver cpucp_log_driver = {
 		.of_match_table = cpucp_log,
 	},
 	.probe = cpucp_log_probe,
-	.remove = cpucp_log_remove,
 };
-builtin_platform_driver(cpucp_log_driver);
+
+static int __init cpucp_log_init(void)
+{
+	int ret;
+
+	pdp_log_dir = debugfs_create_dir("pdp_log", NULL);
+	ret = platform_driver_register(&cpucp_log_driver);
+	if (ret)
+		debugfs_remove(pdp_log_dir);
+	return ret;
+}
+module_init(cpucp_log_init);
+
+static void __exit cpucp_log_exit(void)
+{
+	platform_driver_unregister(&cpucp_log_driver);
+	debugfs_remove(pdp_log_dir);
+}
+module_exit(cpucp_log_exit);
 
 MODULE_LICENSE("GPL");
