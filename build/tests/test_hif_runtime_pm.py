@@ -53,7 +53,8 @@ static int qdf_atomic_dec_if_positive(atomic_int *p) {
 #define QDF_DEBUG_PANIC(...) ((void)0)
 #define hif_debug(...) ((void)0)
 #define hif_info_high(...) ((void)0)
-#define hif_err(...) ((void)0)
+#define hif_rtpm_id_to_string(id) "client"
+static void hif_err(const char *fmt, ...) {}
 #define qdf_mem_set(ptr, size, val) memset(ptr, val, size)
 #define HIF_RTPM_ID_MAX 10
 #define HIF_RTPM_ID_RESERVED 0
@@ -108,12 +109,28 @@ struct hif_rtpm_ctx {
     bool enable_rpm;
     void *dev;
     struct { unsigned prevent_suspend, allow_suspend, runtime_get_err;
-             uint64_t request_resume_ts, request_resume_id, last_busy_ts; } stats;
+             uint64_t request_resume_ts, request_resume_id, last_busy_ts;
+             unsigned suspend_err_count, resume_count, suspend_count;
+             uint64_t suspend_ts, resume_ts, suspend_err_ts; } stats;
 };
 static struct hif_rtpm_ctx ctx, *gp_hif_rtpm_ctx;
 #define g_hif_rtpm_ctx ctx
 #define qdf_spinlock_create(p) ((void)0)
 #define HIF_RTPM_STATE_NONE 0
+#define HIF_RTPM_STATE_ON 1
+#define HIF_RTPM_STATE_SUSPENDED 5
+struct hif_opaque_softc;
+struct device;
+#define hif_can_suspend_link(hif) true
+#define hif_rtpm_set_state(state) (ctx.pm_state = (state))
+#define hif_rtpm_print_prevent_list() ((void)0)
+#define hif_rtpm_set_monitor_wake_intr(val) (ctx.monitor_wake_intr = (val))
+static void hif_process_runtime_resume_success(void);
+static int resume_result;
+static int __hif_rtpm_resume(struct device *dev) {
+    if (!resume_result) hif_process_runtime_resume_success();
+    return resume_result;
+}
 #define hif_rtpm_alloc_last_busy_hist() ((void)0)
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_barrier_t barrier;
@@ -310,6 +327,25 @@ static void put_race(void) {
     assert(!hif_rtpm_deregister(4));
     putters = 0;
 }
+static void transitions(void) {
+    reset();
+    refs = 1;
+    ctx.monitor_wake_intr = 1;
+    assert(hif_pre_runtime_suspend(NULL) == -EBUSY);
+    hif_process_runtime_suspend_failure();
+    assert(ctx.stats.suspend_err_count == 1);
+    assert(ctx.pm_state == HIF_RTPM_STATE_ON && !ctx.monitor_wake_intr);
+    refs = 0;
+    assert(!hif_pre_runtime_suspend(NULL));
+    hif_process_runtime_suspend_success();
+    assert(ctx.pm_state == HIF_RTPM_STATE_SUSPENDED && ctx.stats.suspend_count == 1);
+    assert(!hif_rtpm_sync_resume());
+    assert(ctx.stats.resume_count == 1);
+    resume_result = 1;
+    assert(!hif_rtpm_sync_resume() && ctx.stats.resume_count == 1);
+    resume_result = -EIO;
+    assert(hif_rtpm_sync_resume() && ctx.stats.resume_count == 1);
+}
 int main(int argc, char **argv) {
     assert(argc == 2);
     if (!strcmp(argv[1], "close")) teardown(false);
@@ -323,6 +359,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "put")) {
         for (int i = 0; i < 128; i++) put_race();
     }
+    else if (!strcmp(argv[1], "stats")) transitions();
     else abort();
     return 0;
 }
@@ -338,7 +375,7 @@ def function(source, name):
 
 
 class HifPowerTest(unittest.TestCase):
-    def test_locks(self):
+    def test_runtime_pm(self):
         source = SOURCE.read_text()
         funcs = [
             "hif_rtpm_client_by_id", "hif_rtpm_register", "hif_rtpm_open", "hif_rtpm_drop_client",
@@ -348,7 +385,9 @@ class HifPowerTest(unittest.TestCase):
             "hif_pm_runtime_prevent_suspend",
             "hif_pm_runtime_prevent_suspend_sync", "hif_pm_runtime_allow_suspend",
             "hif_runtime_lock_deinit", "hif_rtpm_sanitize_exit",
-            "hif_rtpm_close",
+            "hif_rtpm_close", "hif_rtpm_is_suspend_allowed", "hif_pre_runtime_suspend",
+            "hif_process_runtime_suspend_success", "hif_process_runtime_suspend_failure",
+            "hif_process_runtime_resume_success", "hif_rtpm_sync_resume",
         ]
         code = "\n".join([PRELUDE, *(function(source, f) for f in funcs), CHECKS])
         with tempfile.TemporaryDirectory() as folder:
@@ -356,7 +395,7 @@ class HifPowerTest(unittest.TestCase):
             subprocess.run([os.environ.get("CC", "clang"), "-std=gnu11", "-pthread", "-O1",
                             "-Wall", "-Werror", "-fsanitize=address,undefined", "-x", "c", "-",
                             "-o", binary], input=code, text=True, check=True)
-            for test in ("close", "restart", "race", "error", "clients", "put", "detach"):
+            for test in ("close", "restart", "race", "error", "clients", "put", "detach", "stats"):
                 with self.subTest(test=test):
                     subprocess.run([binary, test], timeout=10, check=True)
 

@@ -939,10 +939,8 @@ QDF_STATUS hif_rtpm_sync_resume(void)
 	__hif_rtpm_mark_last_busy(dev);
 
 	if (ret >= 0) {
-		gp_hif_rtpm_ctx->stats.resume_count++;
-		gp_hif_rtpm_ctx->stats.resume_ts = qdf_get_log_timestamp();
-		gp_hif_rtpm_ctx->stats.last_busy_ts =
-					gp_hif_rtpm_ctx->stats.resume_ts;
+		/* The resume callback counts actual transitions, including sync. */
+		gp_hif_rtpm_ctx->stats.last_busy_ts = qdf_get_log_timestamp();
 		return QDF_STATUS_SUCCESS;
 	}
 
@@ -1122,7 +1120,7 @@ void hif_rtpm_print_prevent_list(void)
 	if (!str_buf)
 		return;
 
-	qdf_spin_lock(&gp_hif_rtpm_ctx->prevent_list_lock);
+	qdf_spin_lock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
 	prevent_list_count = gp_hif_rtpm_ctx->prevent_cnt;
 	if (prevent_list_count) {
 		list_for_each_entry(ctx, &gp_hif_rtpm_ctx->prevent_list, list)
@@ -1130,7 +1128,7 @@ void hif_rtpm_print_prevent_list(void)
 				PREVENT_LIST_STRING_LEN - len,
 				"%s ", ctx->name);
 	}
-	qdf_spin_unlock(&gp_hif_rtpm_ctx->prevent_list_lock);
+	qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
 
 	if (prevent_list_count)
 		hif_info_high("prevent_suspend_cnt %u, prevent_list: %s",
@@ -1204,10 +1202,8 @@ int hif_pre_runtime_suspend(struct hif_opaque_softc *hif_ctx)
 	if (!hif_rtpm_is_suspend_allowed()) {
 		qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->runtime_lock);
 		hif_rtpm_print_prevent_list();
-		gp_hif_rtpm_ctx->stats.suspend_err_count++;
-		gp_hif_rtpm_ctx->stats.suspend_err_ts = qdf_get_log_timestamp();
 		hif_info_high("Runtime PM not allowed now");
-		return -EINVAL;
+		return -EBUSY;
 	}
 
 	qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->runtime_lock);
@@ -1225,6 +1221,7 @@ void hif_process_runtime_suspend_success(void)
 void hif_process_runtime_suspend_failure(void)
 {
 	qdf_spin_lock_bh(&gp_hif_rtpm_ctx->runtime_lock);
+	hif_rtpm_set_monitor_wake_intr(0);
 	hif_rtpm_set_state(HIF_RTPM_STATE_ON);
 	hif_rtpm_pending_job();
 	qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->runtime_lock);
