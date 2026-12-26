@@ -10,6 +10,7 @@
 #include <linux/io.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/rculist.h>
 #include <linux/rpmsg.h>
 
 #include <trace/events/rproc_qcom.h>
@@ -73,7 +74,7 @@ static LIST_HEAD(sysmon_list);
 
 uint32_t qcom_sysmon_get_txn_id(struct qcom_sysmon *sysmon)
 {
-	return sysmon->transaction_id;
+	return READ_ONCE(sysmon->transaction_id);
 }
 EXPORT_SYMBOL(qcom_sysmon_get_txn_id);
 
@@ -89,14 +90,17 @@ static void sysmon_send_event(struct qcom_sysmon *sysmon,
 	int len;
 	int ret;
 
-	len = scnprintf(req, sizeof(req), "ssr:%s:%s", source->name,
+	len = snprintf(req, sizeof(req), "ssr:%s:%s", source->name,
 		       subdevice_state_string[source->state]);
 	if (len >= sizeof(req))
 		return;
 
 	mutex_lock(&sysmon->lock);
+	if (!sysmon->ept)
+		goto out_unlock;
+
 	reinit_completion(&sysmon->comp);
-	sysmon->ssr_ack = false;
+	WRITE_ONCE(sysmon->ssr_ack, false);
 
 	ret = rpmsg_send(sysmon->ept, req, len);
 	if (ret < 0) {
@@ -111,7 +115,7 @@ static void sysmon_send_event(struct qcom_sysmon *sysmon,
 		goto out_unlock;
 	}
 
-	if (!sysmon->ssr_ack)
+	if (!READ_ONCE(sysmon->ssr_ack))
 		dev_err(sysmon->dev, "unexpected response to sysmon event\n");
 
 out_unlock:
@@ -131,8 +135,11 @@ static bool sysmon_request_shutdown(struct qcom_sysmon *sysmon)
 	int ret;
 
 	mutex_lock(&sysmon->lock);
+	if (!sysmon->ept)
+		goto out_unlock;
+
 	reinit_completion(&sysmon->comp);
-	sysmon->ssr_ack = false;
+	WRITE_ONCE(sysmon->ssr_ack, false);
 
 	ret = rpmsg_send(sysmon->ept, req, strlen(req) + 1);
 	if (ret < 0) {
@@ -147,7 +154,7 @@ static bool sysmon_request_shutdown(struct qcom_sysmon *sysmon)
 		goto out_unlock;
 	}
 
-	if (!sysmon->ssr_ack)
+	if (!READ_ONCE(sysmon->ssr_ack))
 		dev_err(sysmon->dev,
 			"unexpected response to sysmon shutdown request\n");
 	else
@@ -162,19 +169,26 @@ out_unlock:
 static int sysmon_callback(struct rpmsg_device *rpdev, void *data, int count,
 			   void *priv, u32 addr)
 {
-	struct qcom_sysmon *sysmon = priv;
-	const char *ssr_ack = "ssr:ack";
-	const int ssr_ack_len = strlen(ssr_ack) + 1;
+	struct rpmsg_endpoint *ept = READ_ONCE(rpdev->ept);
+	struct qcom_sysmon *sysmon;
+	int ret = -ENODEV;
 
-	if (!sysmon)
+	if (!ept || !data || count < 0)
 		return -EINVAL;
 
-	if (count >= ssr_ack_len && !memcmp(data, ssr_ack, ssr_ack_len))
-		sysmon->ssr_ack = true;
-
-	complete(&sysmon->comp);
-
-	return 0;
+	/* The transport may have fetched priv before endpoint removal. */
+	rcu_read_lock();
+	list_for_each_entry_rcu(sysmon, &sysmon_list, node) {
+		if (READ_ONCE(sysmon->ept) != ept)
+			continue;
+		if (count >= sizeof("ssr:ack") && !memcmp(data, "ssr:ack", sizeof("ssr:ack")))
+			WRITE_ONCE(sysmon->ssr_ack, true);
+		complete(&sysmon->comp);
+		ret = 0;
+		break;
+	}
+	rcu_read_unlock();
+	return ret;
 }
 
 #define SSCTL_SHUTDOWN_REQ		0x21
@@ -338,15 +352,27 @@ static bool ssctl_request_shutdown_wait(struct qcom_sysmon *sysmon)
 	return false;
 }
 
+static int ssctl_snapshot(struct qcom_sysmon *sysmon, struct sockaddr_qrtr *addr)
+{
+	int version;
+
+	mutex_lock(&sysmon->lock);
+	version = sysmon->ssctl_version;
+	*addr = sysmon->ssctl;
+	mutex_unlock(&sysmon->lock);
+	return version;
+}
+
 /**
  * ssctl_request_shutdown() - request shutdown via SSCTL QMI service
  * @sysmon:	sysmon context
+ * @addr:	SSCTL endpoint snapshot
  *
  * Return: boolean indicator of the remote processor acking the request
  */
-static bool ssctl_request_shutdown(struct qcom_sysmon *sysmon)
+static bool ssctl_request_shutdown(struct qcom_sysmon *sysmon, struct sockaddr_qrtr *addr)
 {
-	struct ssctl_shutdown_resp resp;
+	struct ssctl_shutdown_resp resp = {};
 	struct qmi_txn txn;
 	bool acked = false;
 	int ret;
@@ -362,7 +388,7 @@ static bool ssctl_request_shutdown(struct qcom_sysmon *sysmon)
 		return false;
 	}
 
-	ret = qmi_send_request(&sysmon->qmi, &sysmon->ssctl, &txn,
+	ret = qmi_send_request(&sysmon->qmi, addr, &txn,
 			       SSCTL_SHUTDOWN_REQ, 0, NULL, NULL);
 	if (ret < 0) {
 		dev_err(sysmon->dev, "failed to send shutdown request\n");
@@ -389,10 +415,11 @@ static bool ssctl_request_shutdown(struct qcom_sysmon *sysmon)
 /**
  * ssctl_send_event() - send notification of other remote's SSR event
  * @sysmon:	sysmon context
- * @event:	sysmon event context
+ * @source:	sysmon event context
+ * @addr:	SSCTL endpoint snapshot
  */
 static void ssctl_send_event(struct qcom_sysmon *sysmon,
-			     const struct qcom_sysmon *source)
+			     const struct qcom_sysmon *source, struct sockaddr_qrtr *addr)
 {
 	struct ssctl_subsys_event_resp resp;
 	struct ssctl_subsys_event_req req;
@@ -415,9 +442,9 @@ static void ssctl_send_event(struct qcom_sysmon *sysmon,
 	req.event = source->state;
 	req.evt_driven_valid = true;
 	req.evt_driven = SSCTL_SSR_EVENT_FORCED;
-	req.transaction_id = sysmon->transaction_id;
+	req.transaction_id = READ_ONCE(sysmon->transaction_id);
 
-	ret = qmi_send_request(&sysmon->qmi, &sysmon->ssctl, &txn,
+	ret = qmi_send_request(&sysmon->qmi, addr, &txn,
 			       SSCTL_SUBSYS_EVENT_WITH_TID_REQ, 40,
 			       ssctl_subsys_event_req_ei, &req);
 	if (ret < 0) {
@@ -463,6 +490,7 @@ static int ssctl_new_server(struct qmi_handle *qmi, struct qmi_service *svc)
 		return -EINVAL;
 	}
 
+	mutex_lock(&sysmon->lock);
 	sysmon->ssctl_version = svc->version;
 
 	sysmon->ssctl.sq_family = AF_QIPCRTR;
@@ -472,6 +500,7 @@ static int ssctl_new_server(struct qmi_handle *qmi, struct qmi_service *svc)
 	svc->priv = sysmon;
 
 	complete(&sysmon->ssctl_comp);
+	mutex_unlock(&sysmon->lock);
 
 	return 0;
 }
@@ -485,7 +514,15 @@ static void ssctl_del_server(struct qmi_handle *qmi, struct qmi_service *svc)
 {
 	struct qcom_sysmon *sysmon = svc->priv;
 
-	sysmon->ssctl_version = 0;
+	if (!sysmon)
+		return;
+	mutex_lock(&sysmon->lock);
+	if (sysmon->ssctl_version == svc->version && sysmon->ssctl.sq_node == svc->node &&
+	    sysmon->ssctl.sq_port == svc->port) {
+		sysmon->ssctl_version = 0;
+		reinit_completion(&sysmon->ssctl_comp);
+	}
+	mutex_unlock(&sysmon->lock);
 }
 
 static const struct qmi_ops ssctl_ops = {
@@ -520,6 +557,7 @@ static void sysmon_shutdown_notif_timeout_handler(struct timer_list *t)
 
 static inline void send_event(struct qcom_sysmon *sysmon, struct qcom_sysmon *source)
 {
+	struct sockaddr_qrtr addr;
 	unsigned long timeout;
 
 	source->timeout_data.timer.function = sysmon_notif_timeout_handler;
@@ -528,9 +566,9 @@ static inline void send_event(struct qcom_sysmon *sysmon, struct qcom_sysmon *so
 	mod_timer(&source->timeout_data.timer, timeout);
 
 	/* Only SSCTL version 2 supports SSR events */
-	if (sysmon->ssctl_version == 2)
-		ssctl_send_event(sysmon, source);
-	else if (sysmon->ept)
+	if (ssctl_snapshot(sysmon, &addr) == 2)
+		ssctl_send_event(sysmon, source, &addr);
+	else
 		sysmon_send_event(sysmon, source);
 
 	timer_delete_sync(&source->timeout_data.timer);
@@ -543,7 +581,7 @@ static int sysmon_prepare(struct rproc_subdev *subdev)
 
 	trace_rproc_qcom_event(dev_name(sysmon->rproc->dev.parent), SYSMON_SUBDEV_NAME, "prepare");
 	mutex_lock(&sysmon->state_lock);
-	sysmon->state = QCOM_SSR_BEFORE_POWERUP;
+	WRITE_ONCE(sysmon->state, QCOM_SSR_BEFORE_POWERUP);
 	blocking_notifier_call_chain(&sysmon_notifiers, 0, (void *)sysmon);
 	mutex_unlock(&sysmon->state_lock);
 
@@ -565,10 +603,9 @@ static int sysmon_start(struct rproc_subdev *subdev)
 						  subdev);
 	struct qcom_sysmon *target;
 
-	reinit_completion(&sysmon->ssctl_comp);
 	trace_rproc_qcom_event(dev_name(sysmon->rproc->dev.parent), SYSMON_SUBDEV_NAME, "start");
 	mutex_lock(&sysmon->state_lock);
-	sysmon->state = QCOM_SSR_AFTER_POWERUP;
+	WRITE_ONCE(sysmon->state, QCOM_SSR_AFTER_POWERUP);
 	blocking_notifier_call_chain(&sysmon_notifiers, 0, (void *)sysmon);
 	mutex_unlock(&sysmon->state_lock);
 
@@ -592,15 +629,17 @@ static void sysmon_stop(struct rproc_subdev *subdev, bool crashed)
 {
 	unsigned long timeout;
 	struct qcom_sysmon *sysmon = container_of(subdev, struct qcom_sysmon, subdev);
+	struct sockaddr_qrtr addr;
+	int version;
 
 	trace_rproc_qcom_event(dev_name(sysmon->rproc->dev.parent), SYSMON_SUBDEV_NAME,
 			       crashed ? "crash stop" : "stop");
 	sysmon->shutdown_acked = false;
 
 	mutex_lock(&sysmon->state_lock);
-	sysmon->state = QCOM_SSR_BEFORE_SHUTDOWN;
+	WRITE_ONCE(sysmon->state, QCOM_SSR_BEFORE_SHUTDOWN);
 
-	sysmon->transaction_id++;
+	WRITE_ONCE(sysmon->transaction_id, sysmon->transaction_id + 1);
 	dev_info(sysmon->dev, "Incrementing tid for %s to %d\n", sysmon->name,
 		 sysmon->transaction_id);
 
@@ -611,20 +650,20 @@ static void sysmon_stop(struct rproc_subdev *subdev, bool crashed)
 	if (crashed)
 		return;
 
-	sysmon->timeout_data.timer.function = sysmon_shutdown_notif_timeout_handler;
-	timeout = jiffies + msecs_to_jiffies(SYSMON_SHUTDOWN_NOTIF_TIMEOUT);
-
-	if (sysmon->ssctl_instance != -EINVAL) {
+	version = ssctl_snapshot(sysmon, &addr);
+	if (!version && sysmon->ssctl_instance != -EINVAL) {
 		if (!wait_for_completion_timeout(&sysmon->ssctl_comp, HZ / 2))
 			dev_err(sysmon->dev, "timeout waiting for ssctl service\n");
+		version = ssctl_snapshot(sysmon, &addr);
 	}
 
+	sysmon->timeout_data.timer.function = sysmon_shutdown_notif_timeout_handler;
+	timeout = jiffies + msecs_to_jiffies(SYSMON_SHUTDOWN_NOTIF_TIMEOUT);
 	mod_timer(&sysmon->timeout_data.timer, timeout);
-	if (sysmon->ssctl_version)
-		sysmon->shutdown_acked = ssctl_request_shutdown(sysmon);
-	else if (sysmon->ept)
+	if (version)
+		sysmon->shutdown_acked = ssctl_request_shutdown(sysmon, &addr);
+	else
 		sysmon->shutdown_acked = sysmon_request_shutdown(sysmon);
-
 	timer_delete_sync(&sysmon->timeout_data.timer);
 }
 
@@ -636,7 +675,7 @@ static void sysmon_unprepare(struct rproc_subdev *subdev)
 	trace_rproc_qcom_event(dev_name(sysmon->rproc->dev.parent), SYSMON_SUBDEV_NAME,
 			       "unprepare");
 	mutex_lock(&sysmon->state_lock);
-	sysmon->state = QCOM_SSR_AFTER_SHUTDOWN;
+	WRITE_ONCE(sysmon->state, QCOM_SSR_AFTER_SHUTDOWN);
 	blocking_notifier_call_chain(&sysmon_notifiers, 0, (void *)sysmon);
 	mutex_unlock(&sysmon->state_lock);
 }
@@ -652,12 +691,13 @@ static int sysmon_notify(struct notifier_block *nb, unsigned long event,
 {
 	struct qcom_sysmon *sysmon = container_of(nb, struct qcom_sysmon, nb);
 	struct qcom_sysmon *source = data;
+	int state = READ_ONCE(sysmon->state);
 
 	/* Skip non-running rprocs and the originating instance */
-	if (sysmon->state != QCOM_SSR_AFTER_POWERUP ||
+	if (state != QCOM_SSR_AFTER_POWERUP ||
 	    !strcmp(source->name, sysmon->name)) {
 		dev_dbg(source->dev, "not notifying %s target_state: %s\n",
-			sysmon->name, subdevice_state_string[sysmon->state]);
+			sysmon->name, subdevice_state_string[state]);
 		return NOTIFY_DONE;
 	}
 
@@ -690,6 +730,9 @@ struct qcom_sysmon *qcom_add_sysmon_subdev(struct rproc *rproc,
 	struct qcom_sysmon *sysmon;
 	int ret;
 
+	if (!name || !*name)
+		return ERR_PTR(-EINVAL);
+
 	sysmon = kzalloc(sizeof(*sysmon), GFP_KERNEL);
 	if (!sysmon)
 		return ERR_PTR(-ENOMEM);
@@ -713,37 +756,27 @@ struct qcom_sysmon *qcom_add_sysmon_subdev(struct rproc *rproc,
 
 	sysmon->shutdown_irq = of_irq_get_byname(sysmon->dev->of_node,
 						 "shutdown-ack");
-	if (sysmon->shutdown_irq < 0) {
+	if (sysmon->shutdown_irq <= 0) {
 		if (sysmon->shutdown_irq != -ENODATA) {
-			dev_err(sysmon->dev,
-				"failed to retrieve shutdown-ack IRQ\n");
-			ret = sysmon->shutdown_irq;
-			kfree(sysmon);
-			return ERR_PTR(ret);
+			ret = sysmon->shutdown_irq ?: -EINVAL;
+			goto free_sysmon;
 		}
 	} else {
-		ret = devm_request_threaded_irq(sysmon->dev,
-						sysmon->shutdown_irq,
-						NULL, sysmon_shutdown_interrupt,
-						IRQF_TRIGGER_RISING | IRQF_ONESHOT,
-						"q6v5 shutdown-ack", sysmon);
-		if (ret) {
-			dev_err(sysmon->dev,
-				"failed to acquire shutdown-ack IRQ\n");
-			kfree(sysmon);
-			return ERR_PTR(ret);
-		}
+		ret = request_threaded_irq(sysmon->shutdown_irq, NULL, sysmon_shutdown_interrupt,
+					   IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+					   "q6v5 shutdown-ack", sysmon);
+		if (ret)
+			goto free_sysmon;
 	}
 
 	ret = qmi_handle_init(&sysmon->qmi, SSCTL_MAX_MSG_LEN, &ssctl_ops,
 			      qmi_indication_handler);
-	if (ret < 0) {
-		dev_err(sysmon->dev, "failed to initialize qmi handle\n");
-		kfree(sysmon);
-		return ERR_PTR(ret);
-	}
+	if (ret < 0)
+		goto free_shutdown_irq;
 
-	qmi_add_lookup(&sysmon->qmi, 43, 0, 0);
+	ret = qmi_add_lookup(&sysmon->qmi, 43, 0, 0);
+	if (ret)
+		goto release_qmi;
 
 add_subdev_callbacks:
 	sysmon->subdev.prepare = sysmon_prepare;
@@ -751,16 +784,28 @@ add_subdev_callbacks:
 	sysmon->subdev.stop = sysmon_stop;
 	sysmon->subdev.unprepare = sysmon_unprepare;
 
+	sysmon->nb.notifier_call = sysmon_notify;
+	ret = blocking_notifier_chain_register(&sysmon_notifiers, &sysmon->nb);
+	if (ret)
+		goto release_qmi;
+
 	rproc_add_subdev(rproc, &sysmon->subdev);
 
-	sysmon->nb.notifier_call = sysmon_notify;
-	blocking_notifier_chain_register(&sysmon_notifiers, &sysmon->nb);
-
 	mutex_lock(&sysmon_lock);
-	list_add(&sysmon->node, &sysmon_list);
+	list_add_rcu(&sysmon->node, &sysmon_list);
 	mutex_unlock(&sysmon_lock);
 
 	return sysmon;
+
+release_qmi:
+	if (sysmon->ssctl_instance != -EINVAL)
+		qmi_handle_release(&sysmon->qmi);
+free_shutdown_irq:
+	if (sysmon->shutdown_irq > 0)
+		free_irq(sysmon->shutdown_irq, sysmon);
+free_sysmon:
+	kfree(sysmon);
+	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL_GPL(qcom_add_sysmon_subdev);
 
@@ -770,19 +815,26 @@ EXPORT_SYMBOL_GPL(qcom_add_sysmon_subdev);
  */
 void qcom_remove_sysmon_subdev(struct qcom_sysmon *sysmon)
 {
-	if (!sysmon)
+	if (IS_ERR_OR_NULL(sysmon))
 		return;
 
 	mutex_lock(&sysmon_lock);
-	list_del(&sysmon->node);
+	mutex_lock(&sysmon->lock);
+	WRITE_ONCE(sysmon->ept, NULL);
+	mutex_unlock(&sysmon->lock);
+	list_del_rcu(&sysmon->node);
 	mutex_unlock(&sysmon_lock);
+	synchronize_rcu();
 
 	blocking_notifier_chain_unregister(&sysmon_notifiers, &sysmon->nb);
 
 	rproc_remove_subdev(sysmon->rproc, &sysmon->subdev);
+	timer_shutdown_sync(&sysmon->timeout_data.timer);
 
 	if (sysmon->ssctl_instance != -EINVAL)
 		qmi_handle_release(&sysmon->qmi);
+	if (sysmon->shutdown_irq > 0)
+		free_irq(sysmon->shutdown_irq, sysmon);
 
 	kfree(sysmon);
 }
@@ -815,46 +867,48 @@ EXPORT_SYMBOL_GPL(qcom_sysmon_shutdown_acked);
  */
 static int sysmon_probe(struct rpmsg_device *rpdev)
 {
+	struct rproc *rproc = rproc_get_by_child(&rpdev->dev);
 	struct qcom_sysmon *sysmon;
-	struct rproc *rproc;
+	int ret = -ENODEV;
 
-	rproc = rproc_get_by_child(&rpdev->dev);
-	if (!rproc) {
-		dev_err(&rpdev->dev, "sysmon device not child of rproc\n");
+	if (!rproc || !rpdev->ept)
 		return -EINVAL;
-	}
 
 	mutex_lock(&sysmon_lock);
 	list_for_each_entry(sysmon, &sysmon_list, node) {
-		if (sysmon->rproc == rproc)
-			goto found;
+		if (sysmon->rproc != rproc)
+			continue;
+
+		mutex_lock(&sysmon->lock);
+		if (sysmon->ept) {
+			ret = -EBUSY;
+		} else {
+			WRITE_ONCE(sysmon->ept, rpdev->ept);
+			ret = 0;
+		}
+		mutex_unlock(&sysmon->lock);
+		break;
 	}
 	mutex_unlock(&sysmon_lock);
-
-	dev_err(&rpdev->dev, "no sysmon associated with parent rproc\n");
-
-	return -EINVAL;
-
-found:
-	mutex_unlock(&sysmon_lock);
-
-	rpdev->ept->priv = sysmon;
-	sysmon->ept = rpdev->ept;
-
-	return 0;
+	return ret;
 }
 
-/**
- * sysmon_remove() - sys_mon channel remove handler
- * @rpdev:	rpmsg device handle
- *
- * Disassociate the rpmsg device with the sysmon instance.
- */
 static void sysmon_remove(struct rpmsg_device *rpdev)
 {
-	struct qcom_sysmon *sysmon = rpdev->ept->priv;
+	struct qcom_sysmon *sysmon;
 
-	sysmon->ept = NULL;
+	mutex_lock(&sysmon_lock);
+	list_for_each_entry(sysmon, &sysmon_list, node) {
+		if (sysmon->ept != rpdev->ept)
+			continue;
+
+		mutex_lock(&sysmon->lock);
+		WRITE_ONCE(sysmon->ept, NULL);
+		mutex_unlock(&sysmon->lock);
+		break;
+	}
+	mutex_unlock(&sysmon_lock);
+	synchronize_rcu();
 }
 
 static const struct rpmsg_device_id sysmon_match[] = {
