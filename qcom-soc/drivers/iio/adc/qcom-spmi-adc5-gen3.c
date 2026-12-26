@@ -2075,14 +2075,12 @@ static void adc5_gen3_exit(struct platform_device *pdev)
 static int adc5_gen3_freeze(struct device *dev)
 {
 	struct adc5_chip *adc = dev_get_drvdata(dev);
-	int i = 0;
+	unsigned int i;
 
-	mutex_lock(&adc->lock);
-
+	adc5_gen3_stop_tm(adc);
+	guard(mutex)(&adc->lock);
 	for (i = 0; i < adc->num_sdams; i++)
-		devm_free_irq(dev, adc->base[i].irq, adc);
-
-	mutex_unlock(&adc->lock);
+		disable_irq(adc->base[i].irq);
 
 	return 0;
 }
@@ -2090,17 +2088,12 @@ static int adc5_gen3_freeze(struct device *dev)
 static int adc5_gen3_restore(struct device *dev)
 {
 	struct adc5_chip *adc = dev_get_drvdata(dev);
-	int i = 0;
-	int ret = 0;
+	unsigned int i;
 
-	for (i = 0; i < adc->num_sdams; i++) {
-		ret = devm_request_irq(dev, adc->base[i].irq, adc5_gen3_isr,
-				0, adc->base[i].irq_name, adc);
-		if (ret < 0)
-			return ret;
-	}
-
-	return ret;
+	for (i = 0; i < adc->num_sdams; i++)
+		enable_irq(adc->base[i].irq);
+	adc5_gen3_start_tm(adc);
+	return 0;
 }
 
 static int adc5_gen3_suspend(struct device *dev)
@@ -2119,6 +2112,8 @@ static int adc5_gen3_resume(struct device *dev)
 
 static const struct dev_pm_ops adc5_gen3_pm_ops = {
 	.freeze = adc5_gen3_freeze,
+	.thaw = adc5_gen3_restore,
+	.poweroff = adc5_gen3_freeze,
 	.restore = adc5_gen3_restore,
 	.suspend = adc5_gen3_suspend,
 	.resume = adc5_gen3_resume,
