@@ -665,34 +665,21 @@ int ddr_stats_get_ss_vote_info(int ss_count,
 }
 EXPORT_SYMBOL_GPL(ddr_stats_get_ss_vote_info);
 
-static void cxvt_info_fill_data(void __iomem *reg, u32 entry_count,
-								u32 *data)
+static void __iomem *cx_stats_read_votes(void __iomem *reg, int count,
+					 struct qcom_stats_cx_vote_info *votes)
 {
+	u32 word = 0;
 	int i;
 
-	for (i = 0; i < entry_count; i++) {
-		data[i] = readl_relaxed(reg);
-		reg += sizeof(u32);
-	}
-}
-
-static void cx_stats_get_drv_vote_info(int drv_entry, int drv_num,
-			       u32 *data, struct qcom_stats_cx_vote_info *vote_info)
-{
-	int i, j, k;
-	int group = 4;
-
-	for (i = 0, j = drv_entry; i < ((drv_num + 0x3) & (~0x3))/4; i++, j += 4) {
-		if (i == ((drv_num + 0x3) & (~0x3))/4 - 1) {
-			if (drv_num % 4 == 0)
-				group = 4;
-			else
-				group = drv_num % 4;
+	for (i = 0; i < count; i++) {
+		if (!(i % 4)) {
+			word = readl_relaxed(reg);
+			reg += sizeof(u32);
 		}
-
-		for (k = 0; k < group; k++)
-			vote_info[j+k].level = (data[i] >> (k * 8)) & 0xff;
+		votes[i].level = word & 0xff;
+		word >>= 8;
 	}
+	return reg;
 }
 
 int cx_stats_get_ss_vote_info(int ss_count,
@@ -701,11 +688,12 @@ int cx_stats_get_ss_vote_info(int ss_count,
 	static const char buf[MAX_MSG_LEN] = "{class: misc_debug, res: cx_vote}";
 	void __iomem *reg;
 	int ret;
-	u32 data[((MAX_DRV + 0x3) & (~0x3))/4 + ((MAX_INT_DRV + 0x3) & (~0x3))/4 + 1];
-	u32 entry_count = 0;
+	const int count = MAX_DRV + MAX_INT_DRV;
 
-	if (!vote_info || !(ss_count == (MAX_DRV + MAX_INT_DRV)) || !drv)
+	if (!vote_info || !drv)
 		return -ENODEV;
+	if (ss_count != count && !(ss_count == count + 1 && drv->config->read_cx_final_vote))
+		return -EINVAL;
 
 	if (!drv->qmp || !drv->config->cx_vote_offset)
 		return -EOPNOTSUPP;
@@ -725,17 +713,10 @@ int cx_stats_get_ss_vote_info(int ss_count,
 		return -EINVAL;
 	}
 
-	if (drv->config->read_cx_final_vote)
-		entry_count = ((MAX_DRV + 0x3) & (~0x3))/4 + ((MAX_INT_DRV + 0x3) & (~0x3))/4 + 1;
-	else
-		entry_count = ((MAX_DRV + 0x3) & (~0x3))/4 + ((MAX_INT_DRV + 0x3) & (~0x3))/4;
-	cxvt_info_fill_data(reg, entry_count, data);
-
-	cx_stats_get_drv_vote_info(0, MAX_DRV, data, vote_info);
-	cx_stats_get_drv_vote_info(MAX_DRV, MAX_INT_DRV, data, vote_info);
-
-	if (drv->config->read_cx_final_vote)
-		vote_info[MAX_DRV + MAX_INT_DRV].level = (u8)data[entry_count - 1];
+	reg = cx_stats_read_votes(reg, MAX_DRV, vote_info);
+	reg = cx_stats_read_votes(reg, MAX_INT_DRV, vote_info + MAX_DRV);
+	if (ss_count > count)
+		vote_info[count].level = readl_relaxed(reg) & 0xff;
 
 	mutex_unlock(&drv->lock);
 	return 0;
@@ -748,6 +729,8 @@ int ddr_stats_get_change_his(struct ddr_stats_change_his_info *ddr_his_info)
 	int ret;
 	void __iomem *reg;
 
+	if (!ddr_his_info)
+		return -EINVAL;
 	if (!drv || !drv->qmp || !drv->config->read_ddr_his)
 		return -ENODEV;
 
@@ -774,27 +757,22 @@ EXPORT_SYMBOL_GPL(ddr_stats_get_change_his);
 
 int llc_stats_get_active_scids(struct llc_island_stats_active_scids *llc_active_scids)
 {
-	static struct llc_island_stats_active_scids *local_scids;
+	struct llc_island_stats_active_scids *local_scids;
+	size_t size;
 
+	if (!llc_active_scids)
+		return -EINVAL;
 	if (!drv || !drv->config->llc_island_stats_avail)
 		return -ENODEV;
 
-	mutex_lock(&drv->lock);
-	if (IS_ERR_OR_NULL(local_scids)) {
-		local_scids = qcom_smem_get(
-						ISLAND_STATS_PID,
-						LLC_ISLAND_STATS_SMEM_ID,
-						NULL);
-		if (IS_ERR_OR_NULL(local_scids)) {
-			mutex_unlock(&drv->lock);
-			return -ENOMEM;
-		}
-	} else {
-		memcpy_fromio(llc_active_scids, local_scids, sizeof(*local_scids));
-	}
+	guard(mutex)(&drv->lock);
+	local_scids = qcom_smem_get(ISLAND_STATS_PID, LLC_ISLAND_STATS_SMEM_ID, &size);
+	if (IS_ERR(local_scids))
+		return PTR_ERR(local_scids);
+	if (!local_scids || size < sizeof(*local_scids))
+		return -ENODATA;
 
-	mutex_unlock(&drv->lock);
-
+	memcpy_fromio(llc_active_scids, local_scids, sizeof(*local_scids));
 	return 0;
 }
 EXPORT_SYMBOL_GPL(llc_stats_get_active_scids);
@@ -910,18 +888,19 @@ static int ddr_stats_show(struct seq_file *s, void *d)
 static int island_stats_show(struct seq_file *s, void *unused)
 {
 	struct island_stats *stat;
+	size_t size;
 	int i;
 
 	/* Items are allocated lazily, so lookup pointer each time */
-	stat = qcom_smem_get(ISLAND_STATS_PID, ISLAND_STATS_SMEM_ID, NULL);
-	if (IS_ERR(stat))
+	stat = qcom_smem_get(ISLAND_STATS_PID, ISLAND_STATS_SMEM_ID, &size);
+	if (IS_ERR_OR_NULL(stat))
 		return 0;
 
-	for (i = 0; i < MAX_ISLAND_STATS; i++) {
-		if (!strcmp(stat[i].name, "DEADDEAD"))
+	for (i = 0; i < MAX_ISLAND_STATS && i < size / sizeof(*stat); i++) {
+		if (!strncmp(stat[i].name, "DEADDEAD", sizeof(stat[i].name)))
 			continue;
 
-		seq_printf(s, "Name: %s\n", stat[i].name);
+		seq_printf(s, "Name: %.*s\n", MAX_ISLAND_STATS_NAME_LENGTH, stat[i].name);
 		seq_printf(s, "Count: %u\n", stat[i].count);
 		seq_printf(s, "Last Entered At: %llu\n", stat[i].last_entered_at);
 		seq_printf(s, "Last Exited At: %llu\n", stat[i].last_exited_at);
