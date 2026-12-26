@@ -1373,6 +1373,7 @@ static void oplus_mms_dev_release(struct device *dev)
 {
 	struct oplus_mms *mms = to_oplus_mms(dev);
 	dev_dbg(dev, "%s\n", __func__);
+	WARN_ON(atomic_read(&mms->use_cnt));
 	kfree(mms);
 }
 
@@ -1389,14 +1390,11 @@ __oplus_mms_register(struct device *parent, const struct oplus_mms_desc *desc,
 	struct device_attribute *attr;
 #endif
 
+	if (!desc || !desc->name || !desc->item_table || desc->item_num <= 0 || !desc->update)
+		return ERR_PTR(-EINVAL);
+
 	if (!parent)
 		chg_info("Expected proper parent device for '%s'\n", desc->name);
-
-	if (!desc || !desc->name || !desc->item_table || !desc->item_num)
-		return ERR_PTR(-EINVAL);
-
-	if (desc->update_interval && !desc->update)
-		return ERR_PTR(-EINVAL);
 
 	mms = kzalloc(sizeof(struct oplus_mms), GFP_KERNEL);
 	if (!mms)
@@ -1485,10 +1483,10 @@ __oplus_mms_register(struct device *parent, const struct oplus_mms_desc *desc,
 
 #ifdef CONFIG_OPLUS_CHG_MMS_DEBUG
 device_create_file_err:
-	device_init_wakeup(&mms->dev, false);
-	device_unregister(&mms->dev);
+	device_init_wakeup(dev, false);
 #endif /* CONFIG_OPLUS_CHG_MMS_DEBUG */
 wakeup_init_failed:
+	device_del(dev);
 device_add_failed:
 dev_set_name_failed:
 	put_device(dev);
@@ -1566,7 +1564,6 @@ void oplus_mms_unregister(struct oplus_mms *mms)
 	struct device_attribute *attr;
 #endif /* CONFIG_OPLUS_CHG_MMS_DEBUG */
 
-	WARN_ON(atomic_dec_return(&mms->use_cnt));
 	oplus_mms_stop_messages(mms);
 	cancel_work_sync(&mms->callback_work);
 	sysfs_remove_link(&mms->dev.kobj, "powers");
@@ -1579,6 +1576,7 @@ void oplus_mms_unregister(struct oplus_mms *mms)
 	while ((attr = *attrs++))
 		device_remove_file(&mms->dev, attr);
 #endif /* CONFIG_OPLUS_CHG_MMS_DEBUG */
+	atomic_dec(&mms->use_cnt);
 	device_init_wakeup(&mms->dev, false);
 	device_unregister(&mms->dev);
 }
@@ -1614,7 +1612,7 @@ static __init int oplus_mms_class_init(void)
 	if (!mms_wq) {
 		pr_err("alloc mms_wq error\n");
 		class_destroy(oplus_mms_class);
-		return ENOMEM;
+		return -ENOMEM;
 	}
 
 	return 0;
