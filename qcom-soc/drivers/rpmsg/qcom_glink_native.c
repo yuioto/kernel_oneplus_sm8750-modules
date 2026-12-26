@@ -77,7 +77,6 @@ struct glink_msg {
 	__le16 cmd;
 	__le16 param1;
 	__le32 param2;
-	u8 data[];
 } __packed;
 
 /**
@@ -93,7 +92,7 @@ struct glink_defer_cmd {
 	struct list_head node;
 
 	struct glink_msg msg;
-	u8 data[];
+	char data[];
 };
 
 /**
@@ -1053,32 +1052,43 @@ static void qcom_glink_handle_intent_req(struct qcom_glink *glink,
 	qcom_glink_channel_ref_put(channel);
 }
 
-static int qcom_glink_rx_defer(struct qcom_glink *glink, size_t extra)
+static int qcom_glink_rx_defer(struct qcom_glink *glink, const struct glink_msg *msg)
 {
 	struct glink_defer_cmd *dcmd;
+	size_t extra = 0;
+	size_t len;
+	bool open = le16_to_cpu(msg->cmd) == GLINK_CMD_OPEN;
 
-	extra = ALIGN(extra, 8);
+	/* OPEN carries the name length in the low half of param2. */
+	if (open)
+		extra = lower_16_bits(le32_to_cpu(msg->param2));
+	len = sizeof(*msg) + ALIGN(extra, 8);
+	if (qcom_glink_rx_avail(glink) < len)
+		return -EAGAIN;
 
-	if (qcom_glink_rx_avail(glink) < sizeof(struct glink_msg) + extra) {
-		dev_dbg(glink->dev, "Insufficient data in rx fifo");
-		return -ENXIO;
-	}
+	if (open && (!extra || extra > GLINK_NAME_SIZE))
+		goto discard;
 
-	dcmd = kzalloc(struct_size(dcmd, data, extra), GFP_ATOMIC);
+	dcmd = kzalloc(struct_size(dcmd, data, extra + 1), GFP_ATOMIC);
 	if (!dcmd)
 		return -ENOMEM;
 
-	INIT_LIST_HEAD(&dcmd->node);
-
-	qcom_glink_rx_peek(glink, &dcmd->msg, 0, sizeof(dcmd->msg) + extra);
+	dcmd->msg = *msg;
+	if (open) {
+		qcom_glink_rx_peek(glink, dcmd->data, sizeof(*msg), extra);
+		if (!dcmd->data[0] || strnlen(dcmd->data, GLINK_NAME_SIZE) == GLINK_NAME_SIZE) {
+			kfree(dcmd);
+			goto discard;
+		}
+	}
 
 	spin_lock(&glink->rx_lock);
 	list_add_tail(&dcmd->node, &glink->rx_queue);
 	spin_unlock(&glink->rx_lock);
 
 	schedule_work(&glink->rx_work);
-	qcom_glink_rx_advance(glink, sizeof(dcmd->msg) + extra);
-
+discard:
+	qcom_glink_rx_advance(glink, len);
 	return 0;
 }
 
@@ -1641,13 +1651,11 @@ void qcom_glink_native_rx(struct qcom_glink *glink)
 		case GLINK_CMD_CLOSE:
 		case GLINK_CMD_CLOSE_ACK:
 		case GLINK_CMD_RX_INTENT_REQ:
-			ret = qcom_glink_rx_defer(glink, 0);
+		case GLINK_CMD_OPEN:
+			ret = qcom_glink_rx_defer(glink, &msg);
 			break;
 		case GLINK_CMD_OPEN_ACK:
 			ret = qcom_glink_rx_open_ack(glink, param1);
-			break;
-		case GLINK_CMD_OPEN:
-			ret = qcom_glink_rx_defer(glink, param2);
 			break;
 		case GLINK_CMD_TX_DATA:
 		case GLINK_CMD_TX_DATA_CONT:
@@ -2382,7 +2390,7 @@ static void qcom_glink_work(struct work_struct *work)
 			qcom_glink_receive_version_ack(glink, param1, param2);
 			break;
 		case GLINK_CMD_OPEN:
-			qcom_glink_rx_open(glink, param1, msg->data);
+			qcom_glink_rx_open(glink, param1, dcmd->data);
 			break;
 		case GLINK_CMD_CLOSE:
 			qcom_glink_rx_close(glink, param1);
