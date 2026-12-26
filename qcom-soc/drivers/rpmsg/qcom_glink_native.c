@@ -323,6 +323,15 @@ static struct glink_channel *qcom_glink_alloc_channel(struct qcom_glink *glink,
 	return channel;
 }
 
+static void qcom_glink_free_local_intent(struct glink_core_rx_intent *intent)
+{
+	if (!intent)
+		return;
+	if (intent->size)
+		kfree(intent->data);
+	kfree(intent);
+}
+
 static void qcom_glink_channel_release(struct kref *ref)
 {
 	struct glink_channel *channel = container_of(ref, struct glink_channel,
@@ -332,34 +341,27 @@ static void qcom_glink_channel_release(struct kref *ref)
 	unsigned long flags;
 	int iid;
 
-	CH_INFO(channel, "\n");
+	qcom_glink_free_local_intent(channel->buf);
 
 	spin_lock_irqsave(&channel->recv_lock, flags);
 	list_for_each_entry_safe(intent, tmp, &channel->rx_queue, node) {
 		spin_lock(&channel->intent_lock);
-		idr_remove(&channel->liids, intent->id);
+		if (idr_find(&channel->liids, intent->id) == intent)
+			idr_remove(&channel->liids, intent->id);
 		spin_unlock(&channel->intent_lock);
-		if (!intent->size)
-			intent->data = NULL;
-		kfree(intent->data);
-		kfree(intent);
+		qcom_glink_free_local_intent(intent);
 	}
 	spin_unlock_irqrestore(&channel->recv_lock, flags);
 
 	spin_lock_irqsave(&channel->intent_lock, flags);
 	list_for_each_entry_safe(intent, tmp, &channel->defer_intents, node) {
-		idr_remove(&channel->liids, intent->id);
-		if (!intent->size)
-			intent->data = NULL;
-		kfree(intent->data);
-		kfree(intent);
+		if (idr_find(&channel->liids, intent->id) == intent)
+			idr_remove(&channel->liids, intent->id);
+		qcom_glink_free_local_intent(intent);
 	}
 
 	idr_for_each_entry(&channel->liids, tmp, iid) {
-		if (!tmp->size)
-			tmp->data = NULL;
-		kfree(tmp->data);
-		kfree(tmp);
+		qcom_glink_free_local_intent(tmp);
 	}
 	idr_destroy(&channel->liids);
 
@@ -676,73 +678,57 @@ static void qcom_glink_send_close_ack(struct qcom_glink *glink,
 }
 
 static int qcom_glink_send_rx_done(struct qcom_glink *glink,
-				struct glink_channel *channel,
-				struct glink_core_rx_intent *intent,
-				bool wait)
+				    struct glink_channel *channel,
+				    struct glink_core_rx_intent *intent, bool wait)
 {
-	struct {
-		u16 id;
-		u16 lcid;
-		u32 liid;
-	} __packed cmd;
-	unsigned int cid = channel->lcid;
-	unsigned int iid = intent->id;
 	bool reuse = intent->reuse;
+	struct glink_msg cmd = {
+		.cmd = cpu_to_le16(reuse ? GLINK_CMD_RX_DONE_W_REUSE : GLINK_CMD_RX_DONE),
+		.param1 = cpu_to_le16(channel->lcid),
+		.param2 = cpu_to_le32(intent->id),
+	};
+	unsigned long flags;
 	int ret;
 
-	cmd.id = reuse ? GLINK_CMD_RX_DONE_W_REUSE : GLINK_CMD_RX_DONE;
-	cmd.lcid = cid;
-	cmd.liid = iid;
-
-	intent->offset = 0;
-
-	ret = qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, wait);
-	if (ret)
-		return ret;
-
-	/* clear data if zero copy intent */
-	if (!intent->size)
-		intent->data = NULL;
-
-	if (!reuse) {
-		kfree(intent->data);
-		kfree(intent);
+	/* The peer may reuse the buffer immediately after the doorbell. */
+	if (reuse) {
+		spin_lock_irqsave(&channel->intent_lock, flags);
+		intent->offset = 0;
+		if (!intent->size)
+			intent->data = NULL;
+		intent->in_use = false;
+		spin_unlock_irqrestore(&channel->intent_lock, flags);
 	}
 
-	CH_INFO(channel, "reuse:%d liid:%d", reuse, iid);
-	return 0;
+	ret = qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, wait);
+	if (!wait && ret == -EAGAIN) {
+		spin_lock_irqsave(&channel->intent_lock, flags);
+		intent->in_use = true;
+		spin_unlock_irqrestore(&channel->intent_lock, flags);
+	} else if (!reuse) {
+		qcom_glink_free_local_intent(intent);
+	}
+	return ret;
 }
 
 static int __qcom_glink_rx_done(struct qcom_glink *glink,
 			       struct glink_channel *channel,
-			       struct glink_core_rx_intent *intent,
-			       bool wait)
+			       struct glink_core_rx_intent *intent, bool wait)
 {
 	unsigned long flags;
-	int ret;
 
-	/* We don't send RX_DONE to intentless systems */
 	if (glink->intentless) {
-		kfree(intent->data);
-		kfree(intent);
+		qcom_glink_free_local_intent(intent);
 		return 0;
 	}
 
-	/* Take it off the tree of receive intents */
-	if (!intent->reuse) {
-		spin_lock_irqsave(&channel->intent_lock, flags);
-		idr_remove(&channel->liids, intent->id);
-		spin_unlock_irqrestore(&channel->intent_lock, flags);
-	}
-
 	spin_lock_irqsave(&channel->intent_lock, flags);
-	/* Remove intent from intent defer list */
+	if (!intent->reuse)
+		idr_remove(&channel->liids, intent->id);
 	list_del(&intent->node);
 	spin_unlock_irqrestore(&channel->intent_lock, flags);
 
-	ret = qcom_glink_send_rx_done(glink, channel, intent, wait);
-
-	return ret;
+	return qcom_glink_send_rx_done(glink, channel, intent, wait);
 }
 
 bool qcom_glink_rx_done_supported(struct rpmsg_endpoint *ept)
@@ -750,13 +736,13 @@ bool qcom_glink_rx_done_supported(struct rpmsg_endpoint *ept)
 	struct glink_channel *channel;
 	struct qcom_glink *glink;
 
-	if (WARN_ON(!ept))
-		return -EINVAL;
+	if (!ept)
+		return false;
 
 	channel = to_glink_channel(ept);
 	glink = channel->glink;
 
-	return glink->features & GLINK_FEATURE_ZERO_COPY;
+	return !glink->intentless && (glink->features & GLINK_FEATURE_ZERO_COPY);
 }
 EXPORT_SYMBOL_GPL(qcom_glink_rx_done_supported);
 
@@ -792,8 +778,7 @@ int qcom_glink_rx_done(struct rpmsg_endpoint *ept, void *data)
 
 			spin_unlock_irqrestore(&channel->intent_lock, flags);
 
-			qcom_glink_send_rx_done(glink, channel, intent, true);
-			return 0;
+			return qcom_glink_send_rx_done(glink, channel, intent, true);
 		}
 	}
 	spin_unlock_irqrestore(&channel->intent_lock, flags);
@@ -1061,7 +1046,8 @@ static void qcom_glink_handle_intent_req(struct qcom_glink *glink,
 
 	spin_lock_irqsave(&channel->intent_lock, flags);
 	idr_for_each_entry(&channel->liids, tmp, iid) {
-		if (size && tmp->size >= size && tmp->reuse && tmp->advertised && !tmp->in_use) {
+		if (size && tmp->size >= size && tmp->reuse && tmp->advertised &&
+		    !tmp->in_use && !tmp->offset) {
 			intent = tmp;
 			break;
 		}
@@ -1160,17 +1146,17 @@ static int qcom_glink_rx_thread(void *data)
 		list_del(&intent->node);
 		spin_unlock_irqrestore(&channel->recv_lock, flags);
 
+		if (intent->cb_irq_done) {
+			intent->cb_irq_done = false;
+			qcom_glink_send_rx_done(glink, channel, intent, true);
+			continue;
+		}
+
 		if (intent->data) {
 			if (!glink->intentless) {
 				spin_lock_irqsave(&channel->intent_lock, flags);
 				list_add_tail(&intent->node, &channel->defer_intents);
 				spin_unlock_irqrestore(&channel->intent_lock, flags);
-			}
-
-			if (intent->cb_irq_done) {
-				intent->cb_irq_done = false;
-				__qcom_glink_rx_done(glink, channel, intent, true);
-				continue;
 			}
 
 			if (channel->ept.cb) {
@@ -1215,163 +1201,137 @@ static void qcom_glink_rx_data_handler(struct qcom_glink *glink,
 				       struct glink_core_rx_intent *intent,
 				       unsigned int iters)
 {
-	if (channel->cb_irq &&
-	    (iters < GLINK_IRQ_ITERATION_LIMITS) &&
-	    list_empty(&channel->rx_queue)) {
-		int ret = 0;
+	unsigned int size = intent->offset;
+	int ret = 0;
 
-		if (!channel->glink->intentless) {
-			spin_lock(&channel->intent_lock);
-			list_add_tail(&intent->node, &channel->defer_intents);
-			spin_unlock(&channel->intent_lock);
-		}
+	if (!channel->cb_irq || iters >= GLINK_IRQ_ITERATION_LIMITS ||
+	    !list_empty(&channel->rx_queue))
+		goto queue;
 
-		spin_lock(&channel->recv_lock);
-		if (READ_ONCE(channel->channel_ready) && channel->ept.cb) {
-			ret = channel->ept.cb(channel->ept.rpdev,
-					intent->data,
-					intent->offset,
-					channel->ept.priv,
-					RPMSG_ADDR_ANY);
-
-			if (ret < 0) {
-				if (ret != -ENODEV) {
-					CH_ERR(channel,
-						"callback error ret = %d\n", ret);
-				}
-			}
-		} else {
-			CH_ERR(channel, "callback not present\n");
-		}
-		spin_unlock(&channel->recv_lock);
-
-		if (qcom_glink_is_wakeup(true))
-			pr_info("%s[%d:%d] %s: wakeup packet size:%d\n",
-				channel->name, channel->lcid, channel->rcid,
-				__func__, intent->offset);
-
-		intent->offset = 0;
-
-		if (!(qcom_glink_rx_done_supported(&channel->ept) && ret == RPMSG_DEFER)) {
-			ret = __qcom_glink_rx_done(glink, channel, intent, false);
-			if (ret < 0) {
-				intent->cb_irq_done = true;
-				goto out;
-			}
-		}
-
-		channel->buf = NULL;
-		return;
+	if (!glink->intentless) {
+		spin_lock(&channel->intent_lock);
+		list_add_tail(&intent->node, &channel->defer_intents);
+		spin_unlock(&channel->intent_lock);
 	}
 
-out:
+	spin_lock(&channel->recv_lock);
+	if (READ_ONCE(channel->channel_ready) && channel->ept.cb)
+		ret = channel->ept.cb(channel->ept.rpdev, intent->data, size,
+				      channel->ept.priv, RPMSG_ADDR_ANY);
+	spin_unlock(&channel->recv_lock);
+
+	if (qcom_glink_is_wakeup(true))
+		pr_info("%s[%d:%d] %s: wakeup packet size:%u\n",
+			channel->name, channel->lcid, channel->rcid, __func__, size);
+
+	if (ret == RPMSG_DEFER && qcom_glink_rx_done_supported(&channel->ept))
+		return;
+	if (__qcom_glink_rx_done(glink, channel, intent, false) != -EAGAIN)
+		return;
+
+	intent->cb_irq_done = true;
+queue:
 	spin_lock(&channel->recv_lock);
 	list_add_tail(&intent->node, &channel->rx_queue);
 	spin_unlock(&channel->recv_lock);
-
 	wake_up_interruptible(&channel->rx_wq);
 }
 
 static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail, unsigned int iters)
 {
-	struct glink_core_rx_intent *intent;
-	struct glink_channel *channel = NULL;
 	struct {
 		struct glink_msg msg;
 		__le32 chunk_size;
 		__le32 left_size;
 	} __packed hdr;
-	unsigned int chunk_size;
-	unsigned int left_size;
-	unsigned int rcid;
-	unsigned int liid;
-	int ret = 0;
+	struct glink_core_rx_intent *intent;
+	struct glink_channel *channel;
 	unsigned long flags;
+	size_t chunk, left, offset;
+	size_t len;
+	bool first;
+	u32 liid;
 
-	if (avail < sizeof(hdr)) {
-		dev_dbg(glink->dev, "Not enough data in fifo\n");
+	if (avail < sizeof(hdr))
 		return -EAGAIN;
-	}
 
 	qcom_glink_rx_peek(glink, &hdr, 0, sizeof(hdr));
-	chunk_size = le32_to_cpu(hdr.chunk_size);
-	left_size = le32_to_cpu(hdr.left_size);
-
-	if (avail < sizeof(hdr) + chunk_size) {
-		dev_dbg(glink->dev, "Payload not yet in fifo\n");
+	chunk = le32_to_cpu(hdr.chunk_size);
+	left = le32_to_cpu(hdr.left_size);
+	len = ALIGN(sizeof(hdr) + chunk, 8);
+	if (avail < len)
 		return -EAGAIN;
-	}
 
-	rcid = le16_to_cpu(hdr.msg.param1);
-	channel = qcom_glink_channel_ref_get(glink, true, rcid);
-	if (!channel) {
-		dev_dbg(glink->dev, "Data on non-existing channel\n");
+	channel = qcom_glink_channel_ref_get(glink, true, le16_to_cpu(hdr.msg.param1));
+	if (!channel)
+		goto consume;
 
-		/* Drop the message */
-		goto advance_rx;
+	first = le16_to_cpu(hdr.msg.cmd) == GLINK_CMD_TX_DATA;
+	if (glink->intentless && first) {
+		qcom_glink_free_local_intent(channel->buf);
+		channel->buf = NULL;
 	}
-	CH_INFO(channel, "chunk_size:%d left_size:%d\n", chunk_size, left_size);
+	if ((!chunk && left) || chunk > INT_MAX || left > INT_MAX - chunk)
+		goto consume;
 
 	if (glink->intentless) {
-		/* Might have an ongoing, fragmented, message to append */
-		if (!channel->buf) {
-			intent = kzalloc(sizeof(*intent), GFP_ATOMIC);
-			if (!intent) {
-				qcom_glink_channel_ref_put(channel);
-				return -ENOMEM;
-			}
+		intent = channel->buf;
+		if (first) {
+			if (chunk + left > KMALLOC_MAX_SIZE)
+				goto consume;
 
-			intent->data = kmalloc(chunk_size + left_size,
-					       GFP_ATOMIC);
+			intent = kzalloc(sizeof(*intent), GFP_ATOMIC);
+			if (!intent)
+				goto consume;
+			intent->size = chunk + left;
+			intent->data = kmalloc(intent->size, GFP_ATOMIC);
 			if (!intent->data) {
 				kfree(intent);
-				qcom_glink_channel_ref_put(channel);
-				return -ENOMEM;
+				goto consume;
 			}
-
-			intent->id = 0xbabababa;
-			intent->size = chunk_size + left_size;
-			intent->offset = 0;
-
 			channel->buf = intent;
-		} else {
-			intent = channel->buf;
 		}
+
+		if (!intent || intent->offset > intent->size ||
+		    chunk + left != intent->size - intent->offset) {
+			qcom_glink_free_local_intent(intent);
+			channel->buf = NULL;
+			goto consume;
+		}
+		offset = intent->offset;
+		intent->offset += chunk;
+		if (!left)
+			channel->buf = NULL;
 	} else {
 		liid = le32_to_cpu(hdr.msg.param2);
-
 		spin_lock_irqsave(&channel->intent_lock, flags);
 		intent = idr_find(&channel->liids, liid);
-		spin_unlock_irqrestore(&channel->intent_lock, flags);
-
-		if (!intent) {
-			dev_err(glink->dev,
-				"no intent found for channel %s intent %d",
-				channel->name, liid);
-			ret = -ENOENT;
-			goto advance_rx;
+		if (!intent || !intent->advertised || intent->in_use || !intent->size ||
+		    (!first && !intent->offset)) {
+			spin_unlock_irqrestore(&channel->intent_lock, flags);
+			goto consume;
 		}
+		if (first)
+			intent->offset = 0;
+		if (intent->offset > intent->size || chunk + left > intent->size - intent->offset) {
+			intent->offset = 0;
+			spin_unlock_irqrestore(&channel->intent_lock, flags);
+			goto consume;
+		}
+		offset = intent->offset;
+		intent->offset += chunk;
+		intent->in_use = !left;
+		spin_unlock_irqrestore(&channel->intent_lock, flags);
 	}
 
-	if (intent->size - intent->offset < chunk_size) {
-		dev_err(glink->dev, "Insufficient space in intent\n");
-
-		/* The packet header lied, drop payload */
-		goto advance_rx;
-	}
-
-	qcom_glink_rx_peek(glink, intent->data + intent->offset,
-			   sizeof(hdr), chunk_size);
-	intent->offset += chunk_size;
-
-	/* Handle message when no fragments remain to be received */
-	if (!left_size)
+	if (chunk)
+		qcom_glink_rx_peek(glink, intent->data + offset, sizeof(hdr), chunk);
+	if (!left)
 		qcom_glink_rx_data_handler(glink, channel, intent, iters);
-
-advance_rx:
-	qcom_glink_rx_advance(glink, ALIGN(sizeof(hdr) + chunk_size, 8));
+consume:
+	qcom_glink_rx_advance(glink, len);
 	qcom_glink_channel_ref_put(channel);
-	return ret;
+	return 0;
 }
 
 static int qcom_glink_rx_data_zero_copy(struct qcom_glink *glink, size_t avail)
@@ -1388,7 +1348,6 @@ static int qcom_glink_rx_data_zero_copy(struct qcom_glink *glink, size_t avail)
 	unsigned int rcid;
 	unsigned int liid;
 	unsigned int len;
-	int ret = 0;
 	void *data;
 	u64 da;
 
@@ -1398,10 +1357,8 @@ static int qcom_glink_rx_data_zero_copy(struct qcom_glink *glink, size_t avail)
 	}
 	qcom_glink_rx_peek(glink, &hdr, 0, sizeof(hdr));
 
-	if (glink->intentless) {
-		dev_dbg(glink->dev, "Zero copy cannot be intentless\n");
+	if (glink->intentless || !(glink->features & GLINK_FEATURE_ZERO_COPY))
 		goto advance_rx;
-	}
 
 	rcid = le16_to_cpu(hdr.msg.param1);
 	channel = qcom_glink_channel_ref_get(glink, true, rcid);
@@ -1410,29 +1367,28 @@ static int qcom_glink_rx_data_zero_copy(struct qcom_glink *glink, size_t avail)
 		goto advance_rx;
 	}
 
+	da = le64_to_cpu(hdr.addr);
+	len = le32_to_cpu(hdr.size);
+	if (!len || len > INT_MAX)
+		goto advance_rx;
+
 	liid = le32_to_cpu(hdr.msg.param2);
 	spin_lock_irqsave(&channel->intent_lock, flags);
 	intent = idr_find(&channel->liids, liid);
+	if (!intent || !intent->advertised || intent->size || intent->in_use) {
+		spin_unlock_irqrestore(&channel->intent_lock, flags);
+		goto advance_rx;
+	}
+	intent->in_use = true;
 	spin_unlock_irqrestore(&channel->intent_lock, flags);
-	if (!intent) {
-		CH_ERR(channel, "no intent found liid:%d\n", liid);
-		ret = -ENOENT;
-		goto advance_rx;
-	}
-	if (intent->size) {
-		CH_ERR(channel, "zero copy req bad intent liid:%d size:%zu\n", liid, intent->size);
-		goto advance_rx;
-	}
 
-	/* Only process the first vector in the array */
-	da = le64_to_cpu(hdr.addr);
-	len = le32_to_cpu(hdr.size);
 	data = qcom_glink_prepare_da_for_cpu(da, len);
 	if (!data) {
-		CH_ERR(channel, "failed to get va da:0x%llx len:%d\n", da, len);
+		spin_lock_irqsave(&channel->intent_lock, flags);
+		intent->in_use = false;
+		spin_unlock_irqrestore(&channel->intent_lock, flags);
 		goto advance_rx;
 	}
-	CH_INFO(channel, "da:0x%llx va:%pK len:%d\n", da, data, len);
 
 	intent->data = data;
 	intent->offset = len;
