@@ -34,6 +34,7 @@ static struct {
 	struct kthread_worker kworker;
 	struct kthread_work work;
 	struct task_struct *task;
+	void (*saved_data_ready)(struct sock *sk);
 	int local_node;
 } qrtr_ns;
 
@@ -786,7 +787,25 @@ static void qrtr_ns_data_ready(struct sock *sk)
 {
 	trace_sk_data_ready(sk);
 
-	kthread_queue_work(&qrtr_ns.kworker, &qrtr_ns.work);
+	read_lock_bh(&sk->sk_callback_lock);
+	if (sk->sk_data_ready == qrtr_ns_data_ready)
+		kthread_queue_work(&qrtr_ns.kworker, &qrtr_ns.work);
+	read_unlock_bh(&sk->sk_callback_lock);
+}
+
+/* Restore the socket callback before stopping the name service worker. */
+/* https://android.googlesource.com/kernel/common/+/refs/heads/android12-5.10/net/qrtr/ns.c */
+static void qrtr_ns_stop(void)
+{
+	struct sock *sk = qrtr_ns.sock->sk;
+
+	write_lock_bh(&sk->sk_callback_lock);
+	sk->sk_data_ready = qrtr_ns.saved_data_ready;
+	write_unlock_bh(&sk->sk_callback_lock);
+
+	kthread_cancel_work_sync(&qrtr_ns.work);
+	synchronize_net();
+	kthread_stop(qrtr_ns.task);
 }
 
 int qrtr_ns_init(void)
@@ -823,7 +842,10 @@ int qrtr_ns_init(void)
 	/* Camera Team, BugID: 9846848, Set the task priority to FIFO low */
 	sched_set_fifo_low(qrtr_ns.task);
 
+	write_lock_bh(&qrtr_ns.sock->sk->sk_callback_lock);
+	qrtr_ns.saved_data_ready = qrtr_ns.sock->sk->sk_data_ready;
 	qrtr_ns.sock->sk->sk_data_ready = qrtr_ns_data_ready;
+	write_unlock_bh(&qrtr_ns.sock->sk->sk_callback_lock);
 
 	sq.sq_port = QRTR_PORT_CTRL;
 	qrtr_ns.local_node = sq.sq_node;
@@ -866,7 +888,7 @@ int qrtr_ns_init(void)
 	return 0;
 
 err_wq:
-	kthread_stop(qrtr_ns.task);
+	qrtr_ns_stop();
 err_sock:
 	sock_release(qrtr_ns.sock);
 	return ret;
@@ -875,8 +897,7 @@ EXPORT_SYMBOL_GPL(qrtr_ns_init);
 
 void qrtr_ns_remove(void)
 {
-	kthread_flush_worker(&qrtr_ns.kworker);
-	kthread_stop(qrtr_ns.task);
+	qrtr_ns_stop();
 
 	/* sock_release() expects the two references that were put during
 	 * qrtr_ns_init(). This function is only called during module remove,
