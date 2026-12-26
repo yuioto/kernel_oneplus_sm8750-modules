@@ -30,20 +30,15 @@
 #define topology_cluster_id(cpu) topology_physical_package_id(cpu)
 #endif
 
-struct snd_card_pdata {
-	struct kobject snd_card_kobj;
-	int card_status;
-}*snd_card_pdata;
+static struct kobject *snd_card_kobj;
+static int snd_card_state;
 
 #define to_asoc_mach_common_pdata(kobj) \
 	container_of((kobj), struct msm_common_pdata, aud_dev_kobj)
 
 #define DEVICE_ENABLE 1
-#define DEVICE_DISABLE 0
 
 #define ARRAY_SZ 21
-#define BUF_SZ 32
-#define DIR_SZ 10
 
 #define MAX_CODEC_DAI 8
 #define TDM_SLOT_WIDTH_BITS 32
@@ -55,15 +50,10 @@ struct snd_card_pdata {
 #define SAMPLING_RATE_176P4KHZ  176400
 #define SAMPLING_RATE_352P8KHZ  352800
 
-struct mutex vote_against_sleep_lock;
+static DEFINE_MUTEX(vote_against_sleep_lock);
 
 static struct attribute device_state_attr = {
 	.name = "state",
-	.mode = 0660,
-};
-
-static struct attribute card_state_attr = {
-	.name = "card_state",
 	.mode = 0660,
 };
 
@@ -111,75 +101,58 @@ static ssize_t aud_dev_sysfs_store(struct kobject *kobj,
 		struct attribute *attr,
 		const char *buf, size_t count)
 {
-	ssize_t ret = -EINVAL;
 	struct msm_common_pdata *pdata = to_asoc_mach_common_pdata(kobj);
-	uint32_t pcm_id, state = 0;
+	unsigned int pcm_id, state;
+	char extra;
 
-	if (count > MAX_USR_INPUT) {
-		pr_err("%s: invalid string written", __func__);
-		goto done;
+	if (count > MAX_USR_INPUT || sscanf(buf, "%u %u %c", &pcm_id, &state, &extra) != 2 ||
+	    pcm_id >= pdata->num_aud_devs || state > DEVICE_ENABLE)
+		return -EINVAL;
+
+	WRITE_ONCE(pdata->aud_dev_state[pcm_id], state);
+	return count;
+}
+
+static void aud_dev_release(struct kobject *kobj)
+{
+	struct msm_common_pdata *pdata = to_asoc_mach_common_pdata(kobj);
+	int i;
+
+	for (i = 0; i < MI2S_TDM_AUXPCM_MAX; i++) {
+		of_node_put(pdata->mi2s_gpio_p[i]);
+		mutex_destroy(&pdata->lock[i]);
 	}
-
-	sscanf(buf, "%d %d", &pcm_id, &state);
-
-	if ((pcm_id >= pdata->num_aud_devs) || (pcm_id < 0)) {
-		pr_err("%s: invalid pcm id %d \n", __func__, pcm_id);
-		goto done;
-	}
-
-	if ((state > DEVICE_ENABLE) || (state < DEVICE_DISABLE)) {
-		pr_err("%s: invalid state %d \n", __func__, state);
-		goto done;
-	}
-	pr_debug("%s: pcm_id %d state %d \n", __func__, pcm_id, state);
-
-	pdata->aud_dev_state[pcm_id] = state;
-
-	ret = count;
-done:
-	return ret;
+	mutex_destroy(&pdata->aud_dev_lock);
+	kfree(pdata->aud_dev_state);
+	kfree(pdata);
 }
 
 static const struct sysfs_ops aud_dev_sysfs_ops = {
 	.store = aud_dev_sysfs_store,
 };
 
-static struct kobj_type aud_dev_ktype = {
+static const struct kobj_type aud_dev_ktype = {
 	.sysfs_ops = &aud_dev_sysfs_ops,
+	.release = aud_dev_release,
 };
 
 static int aud_dev_sysfs_init(struct msm_common_pdata *pdata)
 {
-	int ret = 0;
-	char dir[10] = "aud_dev";
+	int ret;
 
-	ret = kobject_init_and_add(&pdata->aud_dev_kobj, &aud_dev_ktype,
-		      kernel_kobj, dir);
-	if (ret < 0) {
-		 pr_err("%s: Failed to add kobject %s, err = %d\n",
-			  __func__, dir, ret);
-		 goto done;
-	}
-
-	ret = sysfs_create_file(&pdata->aud_dev_kobj, &device_state_attr);
-	if (ret < 0) {
-		pr_err("%s: Failed to add wdsp_boot sysfs entry to %s\n",
-			__func__, dir);
-		goto fail_create_file;
-	}
-
-	return ret;
-
-fail_create_file:
-	kobject_put(&pdata->aud_dev_kobj);
-done:
+	ret = kobject_init_and_add(&pdata->aud_dev_kobj, &aud_dev_ktype, kernel_kobj, "aud_dev");
+	if (!ret)
+		ret = sysfs_create_file(&pdata->aud_dev_kobj, &device_state_attr);
+	if (ret)
+		kobject_put(&pdata->aud_dev_kobj);
 	return ret;
 }
 
 int snd_card_notify_user(snd_card_status_t card_status)
 {
-	snd_card_pdata->card_status = card_status;
-	sysfs_notify(&snd_card_pdata->snd_card_kobj, NULL, "card_state");
+	WRITE_ONCE(snd_card_state, card_status);
+	if (snd_card_kobj)
+		sysfs_notify(snd_card_kobj, NULL, "card_state");
 	if (card_status == 0) {
 		mutex_lock(&vote_against_sleep_lock);
 		vote_against_sleep_cnt = 0;
@@ -192,60 +165,54 @@ int snd_card_notify_user(snd_card_status_t card_status)
 
 int snd_card_set_card_status(snd_card_status_t card_status)
 {
-	snd_card_pdata->card_status = card_status;
+	WRITE_ONCE(snd_card_state, card_status);
 	return 0;
 }
 
 static ssize_t snd_card_sysfs_show(struct kobject *kobj,
-		struct attribute *attr, char *buf)
+		struct kobj_attribute *attr, char *buf)
 {
-	return snprintf(buf, BUF_SZ, "%d", snd_card_pdata->card_status);
+	return sysfs_emit(buf, "%d", READ_ONCE(snd_card_state));
 }
 
 static ssize_t snd_card_sysfs_store(struct kobject *kobj,
-		struct attribute *attr, const char *buf, size_t count)
+		struct kobj_attribute *attr, const char *buf, size_t count)
 {
-	sscanf(buf, "%d", &snd_card_pdata->card_status);
-	sysfs_notify(&snd_card_pdata->snd_card_kobj, NULL, "card_state");
-	return 0;
+	int status;
+
+	if (kstrtoint(buf, 10, &status) ||
+	    (status != SND_CARD_STATUS_OFFLINE && status != SND_CARD_STATUS_ONLINE))
+		return -EINVAL;
+	WRITE_ONCE(snd_card_state, status);
+	sysfs_notify(kobj, NULL, "card_state");
+	return count;
 }
 
-static const struct sysfs_ops snd_card_sysfs_ops = {
-	.show = snd_card_sysfs_show,
-	.store = snd_card_sysfs_store,
-};
-
-static struct kobj_type snd_card_ktype = {
-	.sysfs_ops = &snd_card_sysfs_ops,
-};
+static struct kobj_attribute card_state_attr =
+	__ATTR(card_state, 0660, snd_card_sysfs_show, snd_card_sysfs_store);
 
 int snd_card_sysfs_init(void)
 {
-	int ret = 0;
-	char dir[DIR_SZ] = "snd_card";
+	int ret;
 
-	snd_card_pdata = kcalloc(1, sizeof(struct snd_card_pdata), GFP_KERNEL);
-	ret = kobject_init_and_add(&snd_card_pdata->snd_card_kobj, &snd_card_ktype,
-		kernel_kobj, dir);
-	if (ret < 0) {
-		pr_err("%s: Failed to add kobject %s, err = %d\n",
-			__func__, dir, ret);
-		goto done;
+	snd_card_kobj = kobject_create_and_add("snd_card", kernel_kobj);
+	if (!snd_card_kobj)
+		return -ENOMEM;
+	ret = sysfs_create_file(snd_card_kobj, &card_state_attr.attr);
+	if (ret) {
+		kobject_put(snd_card_kobj);
+		snd_card_kobj = NULL;
 	}
-
-	ret = sysfs_create_file(&snd_card_pdata->snd_card_kobj, &card_state_attr);
-	if (ret < 0) {
-		pr_err("%s: Failed to add snd_card sysfs entry to %s\n",
-			__func__, dir);
-		goto fail_create_file;
-	}
-
 	return ret;
+}
 
-fail_create_file:
-	kobject_put(&snd_card_pdata->snd_card_kobj);
-done:
-	return ret;
+void snd_card_sysfs_exit(void)
+{
+	if (!snd_card_kobj)
+		return;
+	sysfs_remove_file(snd_card_kobj, &card_state_attr.attr);
+	kobject_put(snd_card_kobj);
+	snd_card_kobj = NULL;
 }
 
 static int get_mi2s_tdm_auxpcm_intf_index(const char *stream_name)
@@ -688,9 +655,15 @@ int msm_common_snd_init(struct platform_device *pdev, struct snd_soc_card *card)
 	int count, ret = 0;
 	uint32_t val_array[MI2S_TDM_AUXPCM_MAX] = {0};
 	struct clk *lpass_audio_hw_vote = NULL;
-	common_pdata = kcalloc(1, sizeof(struct msm_common_pdata), GFP_KERNEL);
+
+	common_pdata = kzalloc(sizeof(*common_pdata), GFP_KERNEL);
 	if (!common_pdata)
 		return -ENOMEM;
+	common_pdata->aud_dev_state = kcalloc(card->num_links, sizeof(u8), GFP_KERNEL);
+	if (!common_pdata->aud_dev_state) {
+		kfree(common_pdata);
+		return -ENOMEM;
+	}
 
 	for (count = 0; count < MI2S_TDM_AUXPCM_MAX; count++) {
 		mutex_init(&common_pdata->lock[count]);
@@ -780,38 +753,31 @@ int msm_common_snd_init(struct platform_device *pdev, struct snd_soc_card *card)
 			"qcom,sen-mi2s-gpios", 0);
 	common_pdata->mi2s_gpio_p[SEP_MI2S_TDM_AUXPCM] = of_parse_phandle(pdev->dev.of_node,
 			"qcom,sep-mi2s-gpios", 0);
-	common_pdata->aud_dev_state = devm_kcalloc(&pdev->dev, card->num_links,
-						sizeof(uint8_t), GFP_KERNEL);
 	dev_info(&pdev->dev, "num_links %d \n", card->num_links);
 	common_pdata->num_aud_devs = card->num_links;
 	mutex_init(&common_pdata->aud_dev_lock);
 
-	aud_dev_sysfs_init(common_pdata);
+	ret = aud_dev_sysfs_init(common_pdata);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "cannot register audio state\n");
 
 	msm_common_set_pdata(card, common_pdata);
 
 	/* Add QoS request for audio tasks */
 	msm_audio_add_qos_request();
 
-	mutex_init(&vote_against_sleep_lock);
-
 	return 0;
-};
+}
 
 void msm_common_snd_deinit(struct msm_common_pdata *common_pdata)
 {
-	int count;
-
 	if (!common_pdata)
 		return;
 
-	mutex_destroy(&vote_against_sleep_lock);
+	kregister_pm_qos_latency_controls = false;
 	msm_audio_remove_qos_request();
-
-	mutex_destroy(&common_pdata->aud_dev_lock);
-	for (count = 0; count < MI2S_TDM_AUXPCM_MAX; count++) {
-		mutex_destroy(&common_pdata->lock[count]);
-	}
+	kobject_del(&common_pdata->aud_dev_kobj);
+	kobject_put(&common_pdata->aud_dev_kobj);
 }
 
 int msm_channel_map_info(struct snd_kcontrol *kcontrol,

@@ -3044,7 +3044,11 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	}
 #endif /* CONFIG_SND_SOC_SIPA */
 
-	ret = devm_snd_soc_register_card(&pdev->dev, card);
+	ret = msm_common_snd_init(pdev, card);
+	if (ret)
+		goto err;
+
+	ret = snd_soc_register_card(card);
 	if (ret == -EPROBE_DEFER) {
 		if (codec_reg_done)
 			ret = -EINVAL;
@@ -3082,8 +3086,6 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	// add for dmic power supply
 	dmic_power_supply_init(pdev, pdata);
 #endif /* OPLUS_ARCH_EXTENDS */
-
-	msm_common_snd_init(pdev, card);
 
 	/* Register LPASS audio hw vote */
 	lpass_audio_hw_vote = devm_clk_get(&pdev->dev, "lpass_audio_hw_vote");
@@ -3124,7 +3126,13 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 
 	return 0;
 err:
-	devm_kfree(&pdev->dev, pdata);
+	of_node_put(pdata->wcd_usbss_handle);
+	of_node_put(pdata->fsa_handle);
+	msm_common_snd_deinit(pdata->common_pdata);
+	if (card) {
+		snd_soc_card_set_drvdata(card, NULL);
+		platform_set_drvdata(pdev, NULL);
+	}
 	return ret;
 }
 
@@ -3140,9 +3148,20 @@ static void msm_asoc_machine_remove(struct platform_device *pdev)
 	if (pdata)
 		common_pdata = pdata->common_pdata;
 
-	msm_common_snd_deinit(common_pdata);
 	snd_event_master_deregister(&pdev->dev);
 	snd_soc_unregister_card(card);
+	msm_common_snd_deinit(common_pdata);
+	if (pdata) {
+		of_node_put(pdata->wcd_usbss_handle);
+		of_node_put(pdata->fsa_handle);
+		of_node_put(pdata->dmic01_gpio_p);
+		of_node_put(pdata->dmic23_gpio_p);
+		of_node_put(pdata->dmic45_gpio_p);
+		of_node_put(pdata->dmic67_gpio_p);
+		pdata->common_pdata = NULL;
+	}
+	snd_soc_card_set_drvdata(card, NULL);
+	platform_set_drvdata(pdev, NULL);
 #ifdef OPLUS_ARCH_EXTENDS
 	// add for dmic power supply
 	if (pdata && pdata->config_dmic_regulator) {
@@ -3165,14 +3184,21 @@ static struct platform_driver sun_asoc_machine_driver = {
 
 static int __init msm_asoc_machine_init(void)
 {
-	snd_card_sysfs_init();
-	return platform_driver_register(&sun_asoc_machine_driver);
+	int ret = snd_card_sysfs_init();
+
+	if (ret)
+		return ret;
+	ret = platform_driver_register(&sun_asoc_machine_driver);
+	if (ret)
+		snd_card_sysfs_exit();
+	return ret;
 }
 module_init(msm_asoc_machine_init);
 
 static void __exit msm_asoc_machine_exit(void)
 {
 	platform_driver_unregister(&sun_asoc_machine_driver);
+	snd_card_sysfs_exit();
 }
 module_exit(msm_asoc_machine_exit);
 
