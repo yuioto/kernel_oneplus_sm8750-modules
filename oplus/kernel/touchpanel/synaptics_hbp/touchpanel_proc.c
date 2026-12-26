@@ -673,14 +673,14 @@ static ssize_t proc_daemon_state_write(struct file *file,
 {
 	struct syna_tcm *tcm = PDE_DATA(file_inode(file));
 	int pre_state, state = 0;
-	char buf[64] = {0};
+	char buf[65] = {};
 
 	if (!tcm) {
 		TPD_INFO("ts not exist!\n");
 		return count;
 	}
 
-	if (count > 64) {
+	if (count >= sizeof(buf)) {
 		TPD_INFO("%s:count > 64\n", __func__);
 		return count;
 	}
@@ -691,12 +691,13 @@ static ssize_t proc_daemon_state_write(struct file *file,
 		goto EXIT;
 	}
 
-	if (sscanf(buf, "%d", &state)) {
-		pre_state = tcm->daemon_state;
-		tcm->daemon_state = state;
-		TPD_INFO("%s: daemon state switch: %d --> %d.\n", __func__, pre_state, tcm->daemon_state);
+	if (!kstrtoint(strim(buf), 10, &state)) {
+		pre_state = READ_ONCE(tcm->daemon_state);
+		WRITE_ONCE(tcm->daemon_state, state);
+		if (state == STATE_RUN && pre_state != STATE_RUN)
+			wake_up_interruptible(&tcm->wait);
+		TPD_INFO("%s: daemon state switch: %d --> %d.\n", __func__, pre_state, state);
 	} else {
-		buf[63] = '\0';
 		TPD_INFO("%s: invalid content: '%s', length = %zd\n", __func__, buf, count);
 	}
 

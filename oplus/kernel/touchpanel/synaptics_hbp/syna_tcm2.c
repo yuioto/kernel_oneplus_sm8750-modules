@@ -95,8 +95,6 @@
 
 #include <linux/wait.h>
 
-static DECLARE_WAIT_QUEUE_HEAD(state_waiter);
-
 /**
  * @section: USE_CUSTOM_TOUCH_REPORT_CONFIG
  *           Open if willing to set up the format of touch report.
@@ -2418,14 +2416,15 @@ static int syna_dev_early_suspend(struct device *dev)
 		tcm->monitor_data.bus_not_ready_off_early_event_count++;
 	}
 
-	if (tcm->is_connected && tcm->daemon_state != STATE_RUN) {
-		LOGE("daemon state in %d, wait for exit...\n", tcm->daemon_state);
-		wait_event_interruptible_timeout(state_waiter,
-				             (tcm->daemon_state == STATE_RUN),
-				             msecs_to_jiffies(200));
-		if (tcm->daemon_state != STATE_RUN) {
-			LOGE("wait daemon state %d exit timeout...\n", tcm->daemon_state);
-		}
+	if (tcm->is_connected && READ_ONCE(tcm->daemon_state) != STATE_RUN) {
+		long ret = wait_event_interruptible_timeout(tcm->wait,
+				READ_ONCE(tcm->daemon_state) == STATE_RUN ||
+				READ_ONCE(tcm->driver_current_state) == IS_REMOVE,
+				msecs_to_jiffies(200));
+
+		if (!ret)
+			LOGE("wait daemon state %d exit timeout...\n",
+					READ_ONCE(tcm->daemon_state));
 	}
 	mutex_lock(&tcm->mutex);
 
@@ -3466,6 +3465,7 @@ static void syna_dev_teardown(struct syna_tcm *tcm)
 
 	WRITE_ONCE(tcm->driver_current_state, IS_REMOVE);
 	WRITE_ONCE(tcm->probe_done, 0);
+	wake_up_interruptible(&tcm->wait);
 #ifdef HAS_SYSFS_INTERFACE
 	syna_cdev_stop(tcm);
 #endif

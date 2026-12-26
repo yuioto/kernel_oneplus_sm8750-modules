@@ -25,6 +25,7 @@ PROBE = LOCKS + r"""
 #define INIT_BUFFER(buf,x) mutex_init(&(buf).buf_mutex)
 #define init_completion(m) mutex_init(m)
 #define init_waitqueue_head(m) mutex_init(m)
+#define wake_up_interruptible(m) assert(*(m) == 1)
 #define spin_lock_init(m) mutex_init(m)
 #define raw_spin_lock_init(m) mutex_init(m)
 #define syna_pal_mutex_alloc mutex_init
