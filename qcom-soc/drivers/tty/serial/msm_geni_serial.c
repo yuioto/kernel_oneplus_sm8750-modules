@@ -51,17 +51,9 @@ static bool con_enabled = IS_ENABLED(CONFIG_SERIAL_MSM_GENI_CONSOLE_DEFAULT_ENAB
 #define SE_UART_MANUAL_RFR		(0x2AC)
 #define SE_UART_IO_MACRO_CTRL		(0x240)
 #define SE_UART_IO3_VAL			(0x248)
-#define SE_UART_TX_TRANS_CFG		(0x25C)
 #define M_IRQ_ENABLE			(0x614)
-#define M_CMD_ERR_STATUS		(0x624)
-#define M_FW_ERR_STATUS			(0x628)
 #define M_GP_LENGTH			(0x910)
 #define S_GP_LENGTH			(0x914)
-#define SE_DMA_DEBUG_REG0		(0xE40)
-#define SE_DMA_IF_EN			(0x004)
-#define SE_GENI_GENERAL_CFG		(0x10)
-#define SE_DMA_TX_MAX_BURST		(0xC5C)
-#define SE_DMA_RX_MAX_BURST		(0xD5C)
 
 /* SE_UART_LOOPBACK_CFG */
 #define NO_LOOPBACK		(0)
@@ -562,7 +554,7 @@ void geni_se_dump_dbg_regs(struct uart_port *uport)
 	u32 rx_len_in = 0, m_gp_length  = 0, s_gp_length = 0;
 	u32 dma_tx_ptr_l = 0, dma_tx_ptr_h = 0, dma_tx_attr = 0;
 	u32 dma_tx_max_burst_size = 0, dma_rx_ptr_l = 0, dma_rx_ptr_h = 0;
-	u32 dma_rx_attr = 0, dma_rx_max_burst_size = 0, dma_if_en = 0;
+	u32 dma_rx_attr = 0, dma_rx_max_burst_size = 0, dma_if_en_ro = 0;
 	u32 geni_clk_ctrl_ro = 0, fifo_if_disable_ro = 0;
 
 
@@ -613,7 +605,7 @@ void geni_se_dump_dbg_regs(struct uart_port *uport)
 	tx_watermark = geni_read_reg(base, SE_GENI_TX_WATERMARK_REG);
 	rx_watermark = geni_read_reg(base, SE_GENI_RX_WATERMARK_REG);
 	rx_watermark_rfr = geni_read_reg(base, SE_GENI_RX_RFR_WATERMARK_REG);
-	se_geni_general_cfg = geni_read_reg(base, SE_GENI_GENERAL_CFG);
+	se_geni_general_cfg = geni_read_reg(base, GENI_GENERAL_CFG);
 	m_cmd_err = geni_read_reg(base, M_CMD_ERR_STATUS);
 	m_fw_err = geni_read_reg(base, M_FW_ERR_STATUS);
 	rx_len_in = geni_read_reg(base, SE_DMA_RX_LEN_IN);
@@ -627,7 +619,7 @@ void geni_se_dump_dbg_regs(struct uart_port *uport)
 	dma_rx_ptr_h = geni_read_reg(base, SE_DMA_RX_PTR_H);
 	dma_rx_attr = geni_read_reg(base, SE_DMA_RX_ATTR);
 	dma_rx_max_burst_size = geni_read_reg(base, SE_DMA_RX_MAX_BURST);
-	dma_if_en = geni_read_reg(base, SE_DMA_IF_EN);
+	dma_if_en_ro = geni_read_reg(base, DMA_IF_EN_RO);
 	geni_clk_ctrl_ro = geni_read_reg(base, GENI_CLK_CTRL_RO);
 	fifo_if_disable_ro = geni_read_reg(base, GENI_IF_DISABLE_RO);
 
@@ -680,8 +672,8 @@ void geni_se_dump_dbg_regs(struct uart_port *uport)
 		     dma_rx_ptr_l, dma_rx_ptr_h, dma_rx_attr,
 		     dma_rx_max_burst_size);
 	UART_LOG_DBG(port->ipc_log_misc, uport->dev,
-		     "dma_if_en:0x%x, geni_clk_ctrl:0x%x fifo_if_disable:0x%x\n",
-		     dma_if_en, geni_clk_ctrl_ro, fifo_if_disable_ro);
+		     "dma_if_en_ro:0x%x, geni_clk_ctrl:0x%x fifo_if_disable:0x%x\n",
+		     dma_if_en_ro, geni_clk_ctrl_ro, fifo_if_disable_ro);
 }
 
 int msm_geni_serial_resources_on(struct msm_geni_serial_port *port)
