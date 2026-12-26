@@ -2328,19 +2328,33 @@ void gen8_gmu_remove(struct kgsl_device *device)
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
 
+	if (gmu->hfi.irq > 0) {
+		devm_free_irq(GMU_PDEV_DEV(device), gmu->hfi.irq, device);
+		gmu->hfi.irq = 0;
+	}
+	if (gmu->irq > 0) {
+		devm_free_irq(GMU_PDEV_DEV(device), gmu->irq, device);
+		gmu->irq = 0;
+	}
+
+	if (gmu->stats_kobj.state_initialized)
+		kobject_put(&gmu->stats_kobj);
+	if (gmu->log_kobj.state_initialized)
+		kobject_put(&gmu->log_kobj);
+
+	clear_bit(GMU_ENABLED, &device->gmu_core.flags);
+	device->gmu_core.dev_ops = NULL;
+	adreno_dev->acd_enabled = false;
 	if (!IS_ERR_OR_NULL(gmu->qmp))
 		qmp_put(gmu->qmp);
+	gmu->qmp = NULL;
 
-	adreno_dev->acd_enabled = false;
-
-	if (gmu->fw_image)
-		release_firmware(gmu->fw_image);
+	release_firmware(gmu->fw_image);
+	gmu->fw_image = NULL;
 
 	gen8_free_gmu_globals(gmu);
-
 	vfree(gmu->itcm_shadow);
-	kobject_put(&gmu->log_kobj);
-	kobject_put(&gmu->stats_kobj);
+	gmu->itcm_shadow = NULL;
 }
 
 /* Default IFPC timer (300usec) value */
@@ -2359,6 +2373,8 @@ int gen8_gmu_probe(struct kgsl_device *device,
 	int ret, i;
 
 	device->gmu_core.pdev = pdev;
+	gmu->irq = 0;
+	gmu->hfi.irq = 0;
 
 	dma_set_coherent_mask(&device->gmu_core.pdev->dev, DMA_BIT_MASK(64));
 	device->gmu_core.pdev->dev.dma_mask =
@@ -2447,8 +2463,12 @@ int gen8_gmu_probe(struct kgsl_device *device,
 	gmu->stats_interval = HFI_FEATURE_GMU_STATS_INTERVAL;
 
 	/* GMU sysfs nodes setup */
-	(void) kobject_init_and_add(&gmu->log_kobj, &log_kobj_type, &dev->kobj, "log");
-	(void) kobject_init_and_add(&gmu->stats_kobj, &stats_kobj_type, &dev->kobj, "stats");
+	ret = kobject_init_and_add(&gmu->log_kobj, &log_kobj_type, &dev->kobj, "log");
+	if (ret)
+		dev_warn(dev, "Unable to create GMU log attributes: %d\n", ret);
+	ret = kobject_init_and_add(&gmu->stats_kobj, &stats_kobj_type, &dev->kobj, "stats");
+	if (ret)
+		dev_warn(dev, "Unable to create GMU stats attributes: %d\n", ret);
 
 	of_property_read_u32(GMU_PDEV(device)->dev.of_node,
 		"qcom,gmu-perf-ddr-bw", &gmu->perf_ddr_bw);
