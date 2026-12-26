@@ -82,8 +82,10 @@ struct msm_audio_ion_fd_list_private {
 	struct list_head fd_list;
 };
 
-static struct msm_audio_ion_fd_list_private msm_audio_ion_fd_list = {0,};
-static bool msm_audio_ion_fd_list_init = false;
+static struct msm_audio_ion_fd_list_private msm_audio_ion_fd_list = {
+	.list_mutex = __MUTEX_INITIALIZER(msm_audio_ion_fd_list.list_mutex),
+	.fd_list = LIST_HEAD_INIT(msm_audio_ion_fd_list.fd_list),
+};
 
 struct msm_audio_fd_data {
 	int fd;
@@ -652,10 +654,6 @@ void msm_audio_ion_crash_handler(void)
 	struct msm_audio_ion_private *ion_data = NULL;
 
 	pr_debug("Inside %s\n", __func__);
-	if(!msm_audio_ion_fd_list_init) {
-		pr_err("%s: list not initialized yet, hence returning .... ", __func__);
-		return;
-	}
 	mutex_lock(&(msm_audio_ion_fd_list.list_mutex));
 	list_for_each_entry(msm_audio_fd_data,
 		&msm_audio_ion_fd_list.fd_list, list) {
@@ -860,13 +858,14 @@ static int msm_audio_ion_reg_chrdev(struct msm_audio_ion_private *ion_data)
 	}
 	ion_data->chardev = device_create(ion_data->ion_class, NULL,
 				ion_data->ion_major, NULL,
-				ion_data->driver_name);
+				"%s", ion_data->driver_name);
 	if (IS_ERR(ion_data->chardev)) {
 		ret = PTR_ERR(ion_data->chardev);
 		pr_err("%s device create failed ret : %d\n", __func__, ret);
 		goto err_device;
 	}
 	cdev_init(&ion_data->cdev, &msm_audio_ion_fops);
+	ion_data->cdev.owner = THIS_MODULE;
 	ret = cdev_add(&ion_data->cdev, ion_data->ion_major, 1);
 	if (ret) {
 		pr_err("%s cdev add failed, ret : %d\n", __func__, ret);
@@ -882,7 +881,7 @@ err_cdev:
 err_device:
 	class_destroy(ion_data->ion_class);
 err_class:
-	unregister_chrdev_region(0, MINOR_NUMBER_COUNT);
+	unregister_chrdev_region(ion_data->ion_major, MINOR_NUMBER_COUNT);
 #ifdef OPLUS_ARCH_EXTENDS
 	pr_err("%s failed ret : %d\n", __func__, ret);
 #endif /* OPLUS_ARCH_EXTENDS */
@@ -894,7 +893,7 @@ static int msm_audio_ion_unreg_chrdev(struct msm_audio_ion_private *ion_data)
 	cdev_del(&ion_data->cdev);
 	device_destroy(ion_data->ion_class, ion_data->ion_major);
 	class_destroy(ion_data->ion_class);
-	unregister_chrdev_region(0, MINOR_NUMBER_COUNT);
+	unregister_chrdev_region(ion_data->ion_major, MINOR_NUMBER_COUNT);
 	return 0;
 }
 static int msm_audio_ion_probe(struct platform_device *pdev)
@@ -917,12 +916,8 @@ static int msm_audio_ion_probe(struct platform_device *pdev)
 #endif
 
 	dev_err(dev, "%s: msm_audio_ion_probe\n", __func__);
-	if (dev->of_node == NULL) {
-		dev_err(dev,
-			"%s: device tree is not found\n",
-			__func__);
-		return 0;
-	}
+	if (!dev->of_node)
+		return -ENODEV;
 
 	msm_audio_ion_data = devm_kzalloc(&pdev->dev, (sizeof(struct msm_audio_ion_private)),
                                           GFP_KERNEL);
@@ -977,11 +972,11 @@ static int msm_audio_ion_probe(struct platform_device *pdev)
 		rc = of_parse_phandle_with_args(dev->of_node, "iommus",
 						"#iommu-cells", 0, &iommuspec);
 		if (rc)
-			dev_err(dev, "%s: could not get smmu SID, ret = %d\n",
-				__func__, rc);
-		else
-			smmu_sid = (iommuspec.args[0] & smmu_sid_mask);
-
+			return dev_err_probe(dev, rc, "cannot get audio SID\n");
+		of_node_put(iommuspec.np);
+		if (!iommuspec.args_count)
+			return -EINVAL;
+		smmu_sid = iommuspec.args[0] & smmu_sid_mask;
 		msm_audio_ion_data->smmu_sid_bits =
 			smmu_sid << MSM_AUDIO_SMMU_SID_OFFSET;
 	} else {
@@ -991,20 +986,15 @@ static int msm_audio_ion_probe(struct platform_device *pdev)
 #endif /* OPLUS_ARCH_EXTENDS */
 	}
 
-	if (!rc)
-		msm_audio_ion_data->device_status |= MSM_AUDIO_ION_PROBED;
+	msm_audio_ion_data->device_status |= MSM_AUDIO_ION_PROBED;
 
 	msm_audio_ion_data->cb_dev = dev;
 	dev_set_drvdata(dev, msm_audio_ion_data);
-	if (!msm_audio_ion_fd_list_init) {
-		INIT_LIST_HEAD(&msm_audio_ion_fd_list.fd_list);
-		mutex_init(&(msm_audio_ion_fd_list.list_mutex));
-		msm_audio_ion_fd_list_init = true;
-	}
 	INIT_LIST_HEAD(&msm_audio_ion_data->alloc_list);
 	mutex_init(&(msm_audio_ion_data->list_mutex));
 	rc = msm_audio_ion_reg_chrdev(msm_audio_ion_data);
 	if (rc) {
+		dev_set_drvdata(dev, NULL);
 		pr_err("%s register char dev failed, rc : %d", __func__, rc);
 		return rc;
 	}
