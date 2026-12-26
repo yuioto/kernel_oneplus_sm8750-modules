@@ -711,35 +711,23 @@ static ssize_t proc_primary_timestamp_write(struct file *file,
 					const char __user *buffer, size_t count, loff_t *ppos)
 {
 	struct syna_tcm *tcm = PDE_DATA(file_inode(file));
-	int pre_state, state = 0;
-	char buf[64] = {0};
+	unsigned long flags;
+	int state, ret;
 
-	if (!tcm) {
-		TPD_INFO("ts not exist!\n");
-		return count;
-	}
-
-	if (count > 64) {
-		TPD_INFO("%s:count > 64\n", __func__);
-		return count;
-	}
+	if (!tcm)
+		return -ENODEV;
+	ret = kstrtoint_from_user(buffer, count, 10, &state);
+	if (ret)
+		return ret;
+	if (state < 0 || state > NSEC_PER_SEC)
+		return -EINVAL;
 
 	mutex_lock(&tcm->mutex);
-	if (copy_from_user(buf, buffer, count)) {
-		TPD_INFO("%s: read proc input error.\n", __func__);
-		goto EXIT;
-	}
-
-	if (sscanf(buf, "%d", &state)) {
-		pre_state = tcm->primary_timestamp_enabled;
-		tcm->primary_timestamp_enabled = state;
-		TPD_INFO("%s: primary timestamp enabled: %d --> %d.\n", __func__, pre_state, tcm->primary_timestamp_enabled);
-	} else {
-		buf[63] = '\0';
-		TPD_INFO("%s: invalid content: '%s', length = %zd\n", __func__, buf, count);
-	}
-
-EXIT:
+	raw_spin_lock_irqsave(&tcm->timestamp_lock, flags);
+	tcm->primary_timestamp_enabled = state;
+	raw_spin_unlock_irqrestore(&tcm->timestamp_lock, flags);
+	if (state <= 1)
+		hrtimer_cancel(&tcm->insert_timestamp_timer);
 	mutex_unlock(&tcm->mutex);
 	return count;
 }

@@ -715,6 +715,7 @@ struct syna_tcm {
 	bool hbp_enabled; /* report data to report_to_queue[] */
 	int daemon_state;
 	int boot_mode;                                      /*boot up mode */
+	raw_spinlock_t timestamp_lock;
 	int primary_timestamp_enabled;
 	int driver_current_state;
 	bool differ_read_every_frame;

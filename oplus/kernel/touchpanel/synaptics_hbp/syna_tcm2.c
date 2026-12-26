@@ -974,6 +974,7 @@ static int syna_dev_create_input_device(struct syna_tcm *tcm)
 	int retval = 0;
 	struct tcm_dev *tcm_dev = tcm->tcm_dev;
 	struct input_dev *input_dev = NULL;
+	unsigned long flags;
 
 	LOGI("%s is called.\n", __func__);
 #ifdef DEV_MANAGED_API
@@ -1059,7 +1060,9 @@ static int syna_dev_create_input_device(struct syna_tcm *tcm)
 	tcm->input_dev_params.max_x = tcm_dev->max_x;
 	tcm->input_dev_params.max_y = tcm_dev->max_y;
 	tcm->input_dev_params.max_objects = tcm_dev->max_objects;
+	raw_spin_lock_irqsave(&tcm->timestamp_lock, flags);
 	tcm->input_dev = input_dev;
+	raw_spin_unlock_irqrestore(&tcm->timestamp_lock, flags);
 
 	return 0;
 }
@@ -1077,13 +1080,17 @@ static int syna_dev_create_input_device(struct syna_tcm *tcm)
  */
 static void syna_dev_release_input_device(struct syna_tcm *tcm)
 {
-	if (!tcm->input_dev)
-		return;
+	struct input_dev *input_dev;
+	unsigned long flags;
 
-	input_unregister_device(tcm->input_dev);
-	/*input_free_device(tcm->input_dev);*/
-
+	raw_spin_lock_irqsave(&tcm->timestamp_lock, flags);
+	input_dev = tcm->input_dev;
 	tcm->input_dev = NULL;
+	raw_spin_unlock_irqrestore(&tcm->timestamp_lock, flags);
+
+	hrtimer_cancel(&tcm->insert_timestamp_timer);
+	if (input_dev)
+		input_unregister_device(input_dev);
 }
 
 /**
@@ -1160,24 +1167,31 @@ exit:
 static enum hrtimer_restart set_insert_timestamp(struct hrtimer *timer)
 {
 	struct syna_tcm *tcm = container_of(timer, struct syna_tcm, insert_timestamp_timer);
+	unsigned long flags;
 
-	if (tcm->input_dev && tcm->primary_timestamp_enabled > 1) {
+	raw_spin_lock_irqsave(&tcm->timestamp_lock, flags);
+	if (tcm->input_dev && tcm->primary_timestamp_enabled > 1)
 		input_set_timestamp(tcm->input_dev, ktime_get());
-	}
+	raw_spin_unlock_irqrestore(&tcm->timestamp_lock, flags);
+
 	return HRTIMER_NORESTART;
 }
 
 static irqreturn_t tp_top_irq_thread_fn(int irq, void *data)
 {
 	struct syna_tcm *tcm = data;
+	unsigned long flags;
+	int rate;
 
-	if (tcm->input_dev && tcm->primary_timestamp_enabled) {
+	raw_spin_lock_irqsave(&tcm->timestamp_lock, flags);
+	rate = tcm->primary_timestamp_enabled;
+	if (tcm->input_dev && rate > 0) {
 		input_set_timestamp(tcm->input_dev, ktime_get());
-		if (tcm->primary_timestamp_enabled > 1) {
-			hrtimer_start(&tcm->insert_timestamp_timer,
-					ktime_set(0, 1000 * 1000 * 1000 / tcm->primary_timestamp_enabled), HRTIMER_MODE_REL);
-		}
+		if (rate > 1)
+			hrtimer_start(&tcm->insert_timestamp_timer, ns_to_ktime(NSEC_PER_SEC / rate),
+				      HRTIMER_MODE_REL);
 	}
+	raw_spin_unlock_irqrestore(&tcm->timestamp_lock, flags);
 
 	return IRQ_WAKE_THREAD;
 }
@@ -3543,6 +3557,9 @@ static int syna_dev_probe(struct platform_device *pdev)
 	tcm->wait_for_ioctl_operation = 0;
 	tcm->waiting_frame = 0;
 	tcm->use_short_frame_waiting = 0;
+	raw_spin_lock_init(&tcm->timestamp_lock);
+	hrtimer_setup(&tcm->insert_timestamp_timer, set_insert_timestamp,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	tcm->primary_timestamp_enabled = 1;
 	tcm->differ_read_every_frame = false;
 
@@ -3685,7 +3702,6 @@ static int syna_dev_probe(struct platform_device *pdev)
 			create_singlethread_workqueue("sp_resume0");
 	INIT_WORK(&tcm->speed_up_work, syna_speedup_resume);
 
-	hrtimer_setup(&tcm->insert_timestamp_timer, set_insert_timestamp, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	/* syna_tcm_enable_predict_reading */
 	syna_tcm_enable_predict_reading(tcm->tcm_dev, true);
 
