@@ -9,7 +9,6 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/sched.h>
-#include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -25,8 +24,7 @@
 #endif
 
 #define TIMEOUT_MS 200
-#define MAX_RETRY_COUNT 3
-#define APM_READY_WAIT_DURATION 2
+#define PRM_READY_TIMEOUT_MS 1000
 #define PRM_ERROR_FB_COUNT 3
 #define PRM_ERROR_FB_LIMIT_MS 3000
 
@@ -72,7 +70,7 @@ static int prm_send(u32 param, bool enable, const void *request, size_t size)
 	struct gpr_pkt *pkt __free(kfree) = NULL;
 	apm_module_param_data_t *module;
 	apm_cmd_header_t *header;
-	int ret, retry;
+	int ret;
 
 	lockdep_assert_held(&prm_lock);
 	if (!prm_dev)
@@ -80,15 +78,12 @@ static int prm_send(u32 param, bool enable, const void *request, size_t size)
 	if (!adsp_up || gpr_get_q6_state() != GPR_SUBSYS_LOADED)
 		return -ENETRESET;
 
-	for (retry = 0; !apm_ready; retry++) {
-		apm_ready = spf_core_is_apm_ready(0);
-		if (apm_ready)
-			break;
+	if (!apm_ready) {
+		apm_ready = spf_core_is_apm_ready(PRM_READY_TIMEOUT_MS);
 		if (gpr_get_q6_state() != GPR_SUBSYS_LOADED)
 			return -ENETRESET;
-		if (retry == MAX_RETRY_COUNT)
+		if (!apm_ready)
 			return -EAGAIN;
-		msleep(APM_READY_WAIT_DURATION);
 	}
 
 	pkt = kzalloc(GPR_HDR_SIZE + size, GFP_KERNEL);
