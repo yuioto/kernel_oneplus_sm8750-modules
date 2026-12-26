@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#define BIT(n) (1UL << (n))
+
+/* @REGISTERS */
+
+typedef unsigned char u8;
+typedef unsigned u32;
+struct device_node {};
+struct device {
+    void *parent;
+    struct device_node *of_node;
+    void *private;
+};
+struct platform_device {
+    struct device dev;
+    char *name;
+};
+struct regmap {};
+struct iio_dev {
+    struct device dev;
+    const void *info;
+    char *name;
+    void *channels;
+    int num_channels, modes;
+};
+struct work_struct {
+    int init, depth, active;
+};
+struct adc5_chip {
+    void *regmap, *ipc_log, *device_list, *iio_chans;
+    struct device *dev;
+    int num_sdams, nchannels, n_tm_channels, debug_base, list, lock;
+    u8 *conv_err;
+    struct {
+        unsigned base_addr;
+        int irq;
+        char *irq_name;
+    } *base;
+    struct work_struct tm_handler_work, tm_err_handler_work;
+    struct {
+        int timer;
+        void *req_wq;
+        struct work_struct work;
+    } chan_props[14];
+};
+static int adc_tm_device_lock, adc_tm_device_list, adc5_gen3_info;
+static int which, step, no_log, nchan, irq_req[2], pending[2], log_on, live, registered, stopped, dirs,
+    irq_bad, queue_bad, deadlock, works, teardown;
+static int fail(void)
+{
+    return ++step == which;
+}
+static struct adc5_chip adc;
+static struct iio_dev ii;
+static struct platform_device pdev;
+static void unlock(int **lock)
+{
+    assert(**lock == 1);
+    **lock = 0;
+}
+static int *lock(int *m)
+{
+    assert((*m)++ == 0);
+    return m;
+}
+#define guard(type) int *gl __attribute__((cleanup(unlock))) = lock
+#define scoped_guard(type, x)                                                                           \
+    for (int once = 1, *gl __attribute__((cleanup(unlock))) = lock(x); once; once = 0)
+#define mutex_lock(m) lock(m)
+#define mutex_unlock(m)                                                                                 \
+    do {                                                                                                \
+        assert(--*(m) == 0);                                                                            \
+    } while (0)
+#define devm_mutex_init(d, m) (fail() ? -ENOMEM : 0)
+#define mutex_init(m) (*(m) = 0)
+#define mutex_destroy(m) assert(!*(m))
+#define spin_lock_init(a)
+#define init_completion(a)
+#define dev_get_regmap(...) (fail() ? NULL : (void *)&pdev)
+#define devm_iio_device_alloc(...) (fail() ? NULL : &ii)
+static struct adc5_chip *iio_priv(void *p)
+{
+    return &adc;
+}
+#define of_property_count_u32_elems(...) (fail() ? -EINVAL : 2)
+#define of_property_read_u32_index(n, p, i, r) (fail() ? -EINVAL : (*(r) = i + 1, 0))
+#define of_property_read_u32(n, p, r) (-ENOENT)
+#define of_irq_get_byname(n, s) (fail() ? -EAGAIN : (s[8] - '0' + 11))
+#define dev_err_probe(d, e, ...) (e)
+#define scnprintf snprintf
+#define platform_set_drvdata(p, a) ((p)->dev.private = (a))
+#define platform_get_drvdata(p) ((struct adc5_chip *)(p)->dev.private)
+#define dev_get_drvdata(d) ((struct adc5_chip *)(d)->private)
+#define pr_err(...)
+#define pr_warn(...)
+#define INDIO_DIRECT_MODE 1
+#define MEAS_INT_DISABLE 0
+#define GFP_KERNEL 0
+#define EPROBE_DEFER 517
+static struct {
+    void (*drop)(void *);
+    void *ptr;
+} devres[128];
+static int n;
+static int add(void (*drop)(void *), void *arg)
+{
+    devres[n++] = (typeof(*devres)){drop, arg};
+    return 0;
+}
+static int devm_add_action(struct device *d, void (*fn)(void *), void *arg)
+{
+    if (fail())
+        return -ENOMEM;
+    return add(fn, arg);
+}
+static int devm_add_action_or_reset(struct device *d, void (*fn)(void *), void *arg)
+{
+    int e = devm_add_action(d, fn, arg);
+    if (e)
+        fn(arg);
+    return e;
+}
+static void *devm_kcalloc(struct device *d, int count, size_t size, int flags)
+{
+    if (fail())
+        return NULL;
+    void *p = calloc(count, size);
+    assert(p);
+    add(free, p);
+    return p;
+}
+static char *devm_kstrdup(struct device *d, char *name, int flags)
+{
+    if (fail())
+        return NULL;
+    char *p = strdup(name);
+    assert(p);
+    add(free, p);
+    return p;
+}
+static void *ipc_log_context_create(int a, char *s, int b)
+{
+    if (no_log)
+        return NULL;
+    assert(!log_on);
+    log_on++;
+    return &log_on;
+}
+static void ipc_log_context_destroy(void *arg)
+{
+    if (!arg)
+        return;
+    if (irq_req[0] || irq_req[1])
+        irq_bad++;
+    assert(arg == &log_on && --log_on == 0);
+}
+static void list_add_tail(int *p, int *l)
+{
+    assert(!*p && !*l);
+    *p = 1;
+    *l = 1;
+}
+static void list_del(int *p)
+{
+    assert(*p == 1);
+    *p = adc_tm_device_list = 0;
+}
+static int adc5_get_dt_data(struct adc5_chip *a, void *n)
+{
+    if (fail())
+        return -EINVAL;
+    a->nchannels = 12;
+    a->n_tm_channels = nchan;
+    if (nchan) {
+        a->chan_props[9].req_wq = &adc;
+        a->chan_props[9].work.init = 1;
+    }
+    return 0;
+}
+static void queue(struct work_struct *w)
+{
+    if (!w->init) {
+        queue_bad++;
+        return;
+    }
+    if (!w->depth) {
+        w->active = 1;
+        if (!registered || live != nchan)
+            queue_bad++;
+    }
+}
+#define INIT_WORK(w, fn)                                                                                \
+    do {                                                                                                \
+        assert(!(w)->init);                                                                             \
+        (w)->init = 1;                                                                                  \
+    } while (0)
+static void disable_work(struct work_struct *w)
+{
+    assert(w->init);
+    w->depth++;
+    w->active = 0;
+}
+static void disable_work_sync(struct work_struct *w)
+{
+    assert(!adc.lock);
+    disable_work(w);
+}
+static void cancel_work_sync(struct work_struct *w)
+{
+    assert(!adc.lock);
+    w->active = 0;
+}
+#define system_percpu_wq NULL
+static void enable_and_queue_work(void *q, struct work_struct *w)
+{
+    assert(w->init && --w->depth == 0);
+    queue(w);
+    works++;
+}
+static void flush_work(struct work_struct *w)
+{
+    assert(!adc.lock && w->init);
+    w->active = 0;
+}
+static void destroy_workqueue(void *q)
+{
+    if (adc.lock)
+        deadlock++;
+}
+static void fake_irq(void)
+{
+    for (int i = 0; i < 2; i++)
+        if (irq_req[i] && !pending[i]) {
+            queue(&adc.tm_handler_work);
+            queue(&adc.tm_err_handler_work);
+        }
+}
+static void drop_irq(void *p)
+{
+    fake_irq();
+    int *i = p;
+    assert(*i == 1);
+    *i = 0;
+}
+static int req(int irq)
+{
+    int i = irq - 11;
+    assert(i >= 0 && i < 2);
+    if (fail())
+        return -EBUSY;
+    assert(!irq_req[i]++);
+    add(drop_irq, &irq_req[i]);
+    fake_irq();
+    return 0;
+}
+#define devm_request_irq(d, irq, ...) req(irq)
+static void disable_irq(int irq)
+{
+    int i = irq - 11;
+    assert(irq_req[i] && pending[i]++ == 0);
+}
+static void enable_irq(int irq)
+{
+    int i = irq - 11;
+    assert(irq_req[i] && --pending[i] == 0);
+    fake_irq();
+}
+static void devm_free_irq(struct device *d, int irq, void *p)
+{
+    irq_req[irq - 11] = 0;
+}
+static void unzone(void *p)
+{
+    assert(live > 0);
+    live--;
+    fake_irq();
+}
+static int adc_tm_register_tzd(struct adc5_chip *a)
+{
+    for (int i = 0; i < a->n_tm_channels; i++) {
+        if (fail())
+            return -ENODEV;
+        live++;
+        add(unzone, a);
+        fake_irq();
+    }
+    return 0;
+}
+static void unreg(void *p)
+{
+    assert(registered);
+    registered = 0;
+    fake_irq();
+}
+static int devm_iio_device_register(struct device *d, void *i)
+{
+    fake_irq();
+    if (fail())
+        return -EPROBE_DEFER;
+    registered = 1;
+    add(unreg, i);
+    return 0;
+}
+static int adc5_gen3_poll_wait_hs(struct adc5_chip *a, int s)
+{
+    assert(a->lock);
+    return 0;
+}
+static int adc5_write(struct adc5_chip *a, int s, int addr, u8 *v, int sz)
+{
+    assert(a->lock && s >= 0 && s < 2 && sz == 1);
+    if (addr == ADC5_GEN3_PERPH_CH) {
+        int ch = s * 8 + (*v & 7);
+        if (!ch || ch > nchan)
+            dirs++;
+        stopped |= 1 << ch;
+    }
+    return 0;
+}
+
+/* @adc5_gen3_destroy_log */
+
+/* @adc5_gen3_disable_channels */
+
+/* @adc5_gen3_start_tm */
+
+/* @adc5_gen3_stop_tm */
+
+/* @adc5_gen3_probe */
+
+/* @adc5_gen3_exit */
+
+/* @adc5_gen3_freeze */
+
+/* @adc5_gen3_restore */
+
+static int probe(void)
+{
+    memset(&adc, 0, sizeof adc);
+    memset(&ii, 0, sizeof ii);
+    pdev = (struct platform_device){.name = "adc"};
+    step = n = stopped = 0;
+    int r = adc5_gen3_probe(&pdev);
+    fake_irq();
+    return r;
+}
+static void teardown_device(void)
+{
+    while (n) {
+        n--;
+        devres[n].drop(devres[n].ptr);
+    }
+    assert(!irq_req[0] && !irq_req[1] && !live && !log_on && !registered);
+}
+int main(void)
+{
+    int paths = 0, cycles = 0;
+    for (nchan = 0; nchan <= 10; nchan += 10)
+        for (no_log = 0; no_log <= 1; no_log++) {
+            which = -1;
+            assert(!probe());
+            int last = step;
+            assert(adc_tm_device_list && registered);
+            for (int j = 0; j < 2048; j++) {
+                if (nchan)
+                    adc.chan_props[9].work.active = 1;
+                fake_irq();
+                assert(!adc5_gen3_freeze(&pdev.dev));
+                fake_irq();
+                assert(!adc.tm_handler_work.active && !adc.tm_err_handler_work.active);
+                assert(!adc.chan_props[9].work.active);
+                assert(!adc5_gen3_restore(&pdev.dev));
+                fake_irq();
+                assert(adc.tm_handler_work.active == !!nchan);
+                cycles++;
+            }
+            adc5_gen3_exit(&pdev);
+            fake_irq();
+            teardown_device();
+            assert(!adc_tm_device_list && !adc.lock && !adc_tm_device_lock &&
+                   !adc.tm_handler_work.active);
+            assert(stopped == ((2 << nchan) - 2));
+            for (which = 1; which <= last; which++) {
+                assert(probe() < 0);
+                assert(!adc_tm_device_list && !registered);
+                teardown_device();
+                assert(!adc.lock && !adc_tm_device_lock);
+                paths++;
+            }
+        }
+    printf("probe failures=%d suspend/resume=%d early/late work=%d IRQ cleanup=%d mutex drains=%d "
+           "unassigned channels=%d\n",
+           paths, cycles, queue_bad, irq_bad, deadlock, dirs);
+    return !!(queue_bad + irq_bad + deadlock + dirs);
+}

@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <errno.h>
+#include <string.h>
+#include <stdio.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+#define BIT(n) (1U << (n))
+#define READ_ONCE(n) (n)
+#define pr_debug(...)
+#define pr_err(...)
+#define ipc_log_string(...)
+#define adc5_gen3_dump_regs_debug(...)
+#define mutex_lock(m) assert((*m)++ == 0)
+#define mutex_unlock(m) assert(--(*m) == 0)
+#define spin_lock_irqsave(m, f)                                                                         \
+    do {                                                                                                \
+        (f) = 0;                                                                                        \
+        mutex_lock(m);                                                                                  \
+    } while (0)
+#define spin_unlock_irqrestore(m, f) mutex_unlock(m)
+#define jiffies_to_msecs(n) (n)
+#define msecs_to_jiffies(n) (n)
+
+/* @REGISTERS */
+
+struct adc5_chip {
+    int lock, tm_lock, complete;
+    u8 conv_err[2];
+};
+struct adc5_channel_prop {
+    int sdam_index, adc_tm, generation;
+};
+static struct adc5_chip adc;
+static u8 regs[256];
+static int err, mode, waits, reads, busy, configfail, datafail;
+static int adc5_gen3_poll_wait_hs(struct adc5_chip *a, int bank)
+{
+    assert(!bank && a->lock);
+    return busy;
+}
+static int adc5_gen3_configure(struct adc5_chip *a, struct adc5_channel_prop *p)
+{
+    assert(a->lock && !a->tm_lock);
+    return configfail;
+}
+static int wait_for_completion_timeout(int *w, int n)
+{
+    assert(n == 50 && adc.lock);
+    waits++;
+    if (mode & 2)
+        adc.conv_err[0] |= BIT(0);
+    return !!(mode & 1);
+}
+static int adc5_read(struct adc5_chip *a, int bank, int reg, u8 *b, int n)
+{
+    assert(!bank && n == 1 && a->lock);
+    if (reg == err)
+        return -EIO;
+    *b = regs[reg];
+    return 0;
+}
+static int adc5_write(struct adc5_chip *a, int bank, int reg, u8 *b, int n)
+{
+    assert(!bank && n == 1 && a->lock);
+    if (reg == err)
+        return -EIO;
+    if (reg == ADC5_GEN3_EOC_CLR)
+        regs[ADC5_GEN3_EOC_STS] &= ~*b;
+    if (reg == ADC5_GEN3_CONV_ERR_CLR)
+        regs[ADC5_GEN3_CONV_ERROR_STS] &= ~*b;
+    regs[reg] = *b;
+    return 0;
+}
+static int adc5_gen3_read_voltage_data(struct adc5_chip *a, u16 *v, int bank, int gen)
+{
+    assert(!bank && a->lock);
+    reads++;
+    if (datafail)
+        return datafail;
+    *v = 765;
+    return 0;
+}
+
+/* @adc5_gen3_do_conversion */
+
+static int read_test(int flags, int fault, int eoc)
+{
+    struct adc5_channel_prop p = {.sdam_index = 1, .adc_tm = 1};
+    adc.conv_err[0] = 0xfe;
+    regs[ADC5_GEN3_CONV_ERROR_STS] = fault;
+    regs[ADC5_GEN3_EOC_STS] = eoc;
+    mode = flags;
+    waits = reads = 0;
+    u16 v = 0;
+    int ret = adc5_gen3_do_conversion(&adc, &p, &v);
+    assert(adc.conv_err[0] >> 1 == 127 && !adc.lock && !adc.tm_lock);
+    if (!ret)
+        assert(v == 765);
+    return ret;
+}
+int main(void)
+{
+    int stale = 0, uncleared = 0;
+    for (int irq = 0; irq < 2; irq++)
+        for (int fault = 0; fault <= 255; fault++) {
+            int ret = read_test(irq * 2, fault, 1);
+            if (irq || (fault & 1)) {
+                stale += ret != -EIO || reads != 0;
+                uncleared += !!(regs[ADC5_GEN3_CONV_ERROR_STS] & 1);
+            } else
+                assert(!ret && reads == 1 && waits == 1);
+            assert(!(regs[ADC5_GEN3_EOC_STS] & 1));
+            assert((regs[ADC5_GEN3_CONV_ERROR_STS] & 254) == (fault & 254));
+        }
+    assert(read_test(0, 0, 0) == -ETIMEDOUT && waits == 10 && !reads);
+    assert(!read_test(1, 0, 1) && waits == 1);
+    datafail = -EINVAL;
+    assert(read_test(1, 0, 1) == -EINVAL);
+    uncleared += !!regs[ADC5_GEN3_EOC_STS];
+    datafail = 0;
+    printf("512 direct reads, stale=%d uncleared=%d\n", stale, uncleared);
+    if (stale || uncleared)
+        return 1;
+    int fail[] = {ADC5_GEN3_EOC_STS,  ADC5_GEN3_CONV_ERROR_STS, ADC5_GEN3_EOC_CLR,
+                  ADC5_GEN3_PERPH_CH, ADC5_GEN3_CONV_REQ,       ADC5_GEN3_CONV_ERR_CLR};
+    for (size_t i = 0; i < sizeof fail / sizeof *fail; i++) {
+        err = fail[i];
+        assert(read_test(0, 1, 1) == -EIO);
+    }
+    err = 0;
+    busy = -EBUSY;
+    assert(read_test(0, 0, 1) == -EBUSY);
+    busy = 0;
+    configfail = -EINVAL;
+    assert(read_test(0, 0, 1) == -EINVAL);
+    configfail = 0;
+    assert(read_test(3, 0, 1) == -EIO && !reads);
+    mode = 1;
+    assert(!adc5_gen3_do_conversion(&adc, &(struct adc5_channel_prop){0}, &(u16){0}));
+    return 0;
+}

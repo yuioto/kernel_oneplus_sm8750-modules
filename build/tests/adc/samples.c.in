@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <stdint.h>
+#include <stdio.h>
+#include <stdbool.h>
+#include <assert.h>
+#include <errno.h>
+#include <stddef.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+#define BIT(i) (1U << (i))
+#define pr_debug(...)
+#define pr_err(...)
+#define container_of(p, t, f) ((t *)((char *)(p) - offsetof(t, f)))
+#define THERMAL_TRIP_VIOLATED 1
+
+/* @REGISTERS */
+
+enum { ADC_TM_NONE, ADC_TM, ADC_TM_IIO, ADC_TM_NON_THERMAL };
+struct work_struct {
+    int count;
+};
+struct adc5_channel_prop {
+    struct adc5_chip *chip;
+    int adc_tm, tm_chan_index, sdam_index, low_thr_en, high_thr_en;
+    bool low_thr_triggered, high_thr_triggered, last_temp_set;
+    int last_temp, scale_fn_type, prescale, data;
+    struct thermal_zone_device *tzd;
+    void *req_wq;
+    struct work_struct work;
+};
+struct adc5_chip {
+    struct work_struct tm_handler_work;
+    struct adc5_channel_prop chan_props[17];
+    int nchannels, lock;
+};
+struct thermal_zone_device {
+    struct adc5_channel_prop *p;
+    int calls, reading;
+};
+static struct adc5_chip adc;
+static unsigned char regs[2][256];
+static int fail, ops, scale_errors, unlocked, conversions, queued;
+static int *lock(int *m)
+{
+    assert(!*m);
+    *m = 1;
+    return m;
+}
+static void unlock(int **m)
+{
+    assert(**m == 1);
+    **m = 0;
+}
+#define mutex_lock(m) lock(m)
+#define mutex_unlock(m)                                                                                 \
+    do {                                                                                                \
+        assert(--*(m) == 0);                                                                            \
+    } while (0)
+#define scoped_guard(type, x)                                                                           \
+    for (int once = 1, *gl __attribute__((cleanup(unlock))) = lock(x); once; once = 0)
+static int adc5_read(struct adc5_chip *a, int s, int r, u8 *b, int n)
+{
+    assert(a->lock && (unsigned)s < 2);
+    if (++ops == fail)
+        return -EIO;
+    memcpy(b, &regs[s][r], n);
+    return 0;
+}
+static int adc5_write(struct adc5_chip *a, int s, int r, u8 *b, int n)
+{
+    assert(a->lock && (unsigned)s < 2);
+    if (++ops == fail)
+        return -EIO;
+    if (r == ADC5_GEN3_TM_HIGH_STS_CLR) {
+        assert(n == 2);
+        for (int i = 0; i < n; i++)
+            regs[s][ADC5_GEN3_TM_HIGH_STS + i] &= ~b[i];
+    }
+    return 0;
+}
+static int qcom_adc5_hw_scale(int fn, int p, int d, u16 code, int *v)
+{
+    if (code != 5678 && !adc.lock)
+        unlocked++;
+    if (scale_errors)
+        return -EINVAL;
+    *v = code * 11;
+    return 0;
+}
+static void queue_work(void *q, struct work_struct *w)
+{
+    assert(q);
+    w->count++;
+    queued++;
+}
+static int adc5_gen3_do_conversion(struct adc5_chip *a, struct adc5_channel_prop *p, u16 *v)
+{
+    assert(!a->lock);
+    conversions++;
+    *v = 5678;
+    return 0;
+}
+#define thermal_zone_device_priv(x) ((x)->p)
+
+/* @adc_tm_gen3_get_temp */
+
+static void thermal_zone_device_update(struct thermal_zone_device *t, int reason)
+{
+    assert(reason == 1 && !adc.lock && t->p->last_temp_set);
+    int before = conversions;
+    assert(!adc_tm_gen3_get_temp(t, &t->reading));
+    assert(!adc.lock && !t->p->last_temp_set && before == conversions);
+    int value;
+    assert(!adc_tm_gen3_get_temp(t, &value) && value == 5678 * 11 && conversions == before + 1);
+    t->calls++;
+}
+static void adc_tm_latch_events(struct adc5_channel_prop *p, bool low, bool high)
+{
+    assert(p->chip->lock && (low || high));
+}
+
+/* @tm_handler_work */
+
+int main(void)
+{
+    int count = 0, dup = 0;
+    struct thermal_zone_device t[17];
+    for (int round = 0; round < 4096; round++) {
+        memset(regs, 0, sizeof regs);
+        memset(t, 0, sizeof t);
+        memset(&adc, 0, sizeof adc);
+        adc.nchannels = 17;
+        scale_errors = (round % 7 == 0);
+        ops = 0;
+        fail = 0;
+        for (int i = 1; i <= 15; i++) {
+            struct adc5_channel_prop *p = &adc.chan_props[i];
+            p->chip = &adc;
+            p->adc_tm = i == 8 ? ADC_TM_NON_THERMAL : ADC_TM;
+            p->req_wq = &adc;
+            p->tm_chan_index = i % 8;
+            p->sdam_index = i / 8;
+            t[i].p = p;
+            p->tzd = t + i;
+            p->low_thr_en = !!(round & 1);
+            p->high_thr_en = !!(round & 2);
+            int code = i * 32 + 256;
+            u8 *data = regs[i / 8] + ADC5_GEN3_CH0_DATA0 + 2 * (i % 8);
+            data[0] = code;
+            data[1] = code >> 8;
+            if ((round >> (i % 10 + 2)) & 1)
+                regs[i / 8][ADC5_GEN3_TM_HIGH_STS] |= BIT(i % 8);
+            if ((round >> ((i + 4) % 10 + 2)) & 1)
+                regs[i / 8][ADC5_GEN3_TM_HIGH_STS + 1] |= BIT(i % 8);
+        }
+        tm_handler_work(&adc.tm_handler_work);
+        assert(!adc.lock);
+        for (int i = 1; i <= 15; i++) {
+            struct adc5_channel_prop *p = &adc.chan_props[i];
+            bool upper = (round & 2) && ((round >> (i % 10 + 2)) & 1);
+            bool lower = (round & 1) && ((round >> ((i + 4) % 10 + 2)) & 1);
+            if (i == 8) {
+                assert(p->low_thr_triggered == lower && p->high_thr_triggered == upper);
+                dup += p->work.count - (upper || lower);
+                assert(!t[i].calls);
+            } else {
+                assert(t[i].calls == ((upper || lower) && !scale_errors));
+                if (t[i].calls) {
+                    assert(t[i].reading == 11 * (i * 32 + 256));
+                    count++;
+                }
+            }
+        }
+    }
+    for (int i = 1; i <= 10; i++) {
+        ops = 0;
+        fail = i;
+        for (int s = 0; s < 2; s++)
+            regs[s][ADC5_GEN3_TM_HIGH_STS] = 255;
+        tm_handler_work(&adc.tm_handler_work);
+        assert(!adc.lock);
+    }
+    printf("4096 status patterns, %d thermal samples, 10 I/O faults, unlocked=%d duplicate queues=%d\n",
+           count, unlocked, dup);
+    return !!(unlocked || dup);
+}

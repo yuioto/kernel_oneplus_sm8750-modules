@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <stdint.h>
+#include <errno.h>
+#include <assert.h>
+#include <stdbool.h>
+#include <limits.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof(*(x)))
+#define max(x, y) ((x) > (y) ? (x) : (y))
+#define min(x, y) ((x) < (y) ? (x) : (y))
+#define container_of(p, t, f) ((t *)((char *)(p) - offsetof(t, f)))
+#define pr_err(...)
+#define pr_debug(...)
+#define EXPORT_SYMBOL_GPL(a)
+#define V_CHAN(v) ((v).channel)
+#define GFP_KERNEL 0
+#define div64_s64(x, y) ((x) / (y))
+#define ATOMIC_LONG_INIT(i) (i)
+typedef long atomic_long_t;
+#define atomic_long_inc_return(x) (++*(x))
+struct list_head {
+    struct list_head *prev, *next;
+};
+#define list_entry container_of
+#define list_for_each(p, h) for ((p) = (h)->next; (p) != (h); (p) = (p)->next)
+#define list_for_each_entry(p, h, f)                                                                    \
+    for (struct list_head *node = (h)->next;                                                            \
+         node != (h) && ((p) = list_entry(node, __typeof__(*(p)), f)); node = node->next)
+static void list_add_tail(struct list_head *l, struct list_head *h)
+{
+    l->prev = h->prev;
+    l->next = h;
+    h->prev->next = l;
+    h->prev = l;
+}
+static void list_del(struct list_head *l)
+{
+    l->prev->next = l->next;
+    l->next->prev = l->prev;
+}
+
+/* @CLIENTS */
+
+/* @VADC:adc_tm_absolute_rthr_gen3 */
+
+static struct adc_tm_reverse_scale_fn adc_tm_rscale_fn[] = {{adc_tm_absolute_rthr_gen3}};
+enum { ADC_TM_NONE, ADC_TM, ADC_TM_IIO, ADC_TM_NON_THERMAL };
+struct work_struct {
+    int unused;
+};
+struct adc5_channel_prop {
+    struct adc5_chip *chip;
+    struct list_head thr_list;
+    struct work_struct work;
+    uint32_t channel, adc_rscale_fn;
+    int adc_tm, high_thr_en, low_thr_en;
+    bool high_thr_triggered, low_thr_triggered;
+    int64_t high_thr_voltage, low_thr_voltage;
+};
+struct adc5_chip {
+    void *dev;
+    int lock;
+    unsigned nchannels;
+    struct adc5_channel_prop chan_props[4];
+};
+static struct adc5_chip chip;
+static struct adc5_channel_prop *prop;
+static struct work_struct *current;
+static int live, fail_alloc, fail_hw, writes, flushes, callbacks;
+static int *lock(int *m)
+{
+    assert(!*m);
+    *m = 1;
+    return m;
+}
+static void unlock(int **m)
+{
+    assert(**m == 1);
+    **m = 0;
+}
+#define mutex_lock(m) lock(m)
+#define mutex_unlock(m)                                                                                 \
+    do {                                                                                                \
+        assert(--*(m) == 0);                                                                            \
+    } while (0)
+#define guard(type) int *gl __attribute__((cleanup(unlock))) = lock
+#define scoped_guard(type, x)                                                                           \
+    for (int once = 1, *gl __attribute__((cleanup(unlock))) = lock(x); once; once = 0)
+static void *devm_kzalloc(void *d, size_t n, int f)
+{
+    assert(chip.lock);
+    if (fail_alloc)
+        return NULL;
+    live++;
+    return calloc(1, n);
+}
+static void devm_kfree(void *d, void *p)
+{
+    assert(chip.lock && p);
+    live--;
+    free(p);
+}
+static struct work_struct *current_work(void)
+{
+    return current;
+}
+static void flush_work(struct work_struct *w)
+{
+    assert(w != current && !chip.lock);
+    flushes++;
+}
+static int adc_tm5_gen3_configure(struct adc5_channel_prop *p)
+{
+    assert(chip.lock);
+    writes++;
+    if (fail_hw) {
+        fail_hw--;
+        return -EIO;
+    }
+    return 0;
+}
+
+/* @CLIENT_TYPE */
+
+/* @adc_tm_latch_events */
+
+/* @CLIENT_OPS */
+
+#define arm(p) adc_tm_channel_measure_gen3(&chip, (p))
+#define disarm(p) adc_tm_disable_chan_meas_gen3(&chip, (p))
+struct watcher {
+    struct adc_tm_param p;
+    int action, low, high;
+};
+static void event(enum adc_tm_state state, void *ctx)
+{
+    assert(!chip.lock);
+    struct watcher *w = ctx;
+    if (state == ADC_TM_LOW_STATE)
+        w->low++;
+    else
+        w->high++;
+    callbacks++;
+    if (w->action == 1)
+        assert(!disarm(&w->p));
+    if (w->action == 2)
+        assert(!arm(&w->p));
+}
+static void init(struct watcher *w, int low, int high)
+{
+    *w = (struct watcher){.p = {.low_thr = low,
+                                .high_thr = high,
+                                .channel = 3,
+                                .state_request = ADC_TM_HIGH_LOW_THR_ENABLE,
+                                .threshold_notification = event,
+                                .btm_ctx = w}};
+}
+static void latch(int low, int high)
+{
+    mutex_lock(&chip.lock);
+    adc_tm_latch_events(prop, low, high);
+    prop->low_thr_triggered |= low;
+    prop->high_thr_triggered |= high;
+    if (low)
+        prop->low_thr_en = 0;
+    if (high)
+        prop->high_thr_en = 0;
+    mutex_unlock(&chip.lock);
+}
+static void run(void)
+{
+    current = &prop->work;
+    notify_adc_tm_fn(current);
+    current = NULL;
+    assert(!chip.lock);
+}
+int main(void)
+{
+    chip.nchannels = 4;
+    for (int i = 0; i < 4; i++) {
+        struct adc5_channel_prop *p = &chip.chan_props[i];
+        p->chip = &chip;
+        p->adc_tm = i;
+        p->channel = i;
+        p->thr_list.prev = p->thr_list.next = &p->thr_list;
+    }
+    prop = chip.chan_props + 3;
+    struct watcher a, b, c;
+    init(&a, 400000, 1100000);
+    init(&b, 300000, 900000);
+    init(&c, 300000, 900000);
+    fail_alloc = 1;
+    int ret = arm(&a.p);
+    int bad = 0;
+    for (int i = 0; i < 3; i++) {
+        a.p.channel = i;
+        bad += arm(&a.p) != -EINVAL;
+    }
+    a.p.channel = 3;
+    printf("allocation error %d (expected %d), accepted ineligible channels=%d, writes=%d\n", ret,
+           -ENOMEM, bad, writes);
+    if (ret != -ENOMEM || bad || writes)
+        return 1;
+    fail_alloc = 0;
+    assert(arm(NULL) == -EINVAL && disarm(NULL) == -EINVAL);
+    assert(adc_tm_channel_measure_gen3(NULL, &a.p) == -EINVAL);
+    assert(adc_tm_disable_chan_meas_gen3(NULL, &a.p) == -EINVAL);
+    prop->adc_rscale_fn = SCALE_RSCALE_NONE;
+    assert(arm(&a.p) == -EINVAL);
+    prop->adc_rscale_fn = SCALE_R_ABSOLUTE;
+    a.p.state_request = ADC_TM_THR_NUM;
+    assert(arm(&a.p) == -EINVAL);
+    a.p.state_request = ADC_TM_HIGH_LOW_THR_ENABLE;
+    a.p.threshold_notification = NULL;
+    assert(arm(&a.p) == -EINVAL);
+    a.p.threshold_notification = event;
+    a.p.high_thr = ADC_VDD_REF + 1;
+    assert(arm(&a.p) == -ERANGE);
+    a.p.high_thr = 1100000;
+    fail_hw = 1;
+    assert(arm(&a.p) == -EIO && !live && !a.p.id);
+    assert(!arm(&a.p) && a.p.id && live == 1);
+    int old = prop->high_thr_voltage;
+    int id = a.p.id;
+    a.p.high_thr = 880000;
+    fail_hw = 1;
+    assert(arm(&a.p) == -EIO && prop->high_thr_voltage == old && a.p.id == id && live == 1);
+    a.p.high_thr = 1100000;
+    assert(!arm(&a.p) && live == 1);
+    assert(!arm(&b.p) && live == 2 && a.p.id != b.p.id);
+    assert(prop->high_thr_voltage == (int64_t)900000 * ADC5_FULL_SCALE_CODE / ADC_VDD_REF);
+    assert(prop->low_thr_voltage == (int64_t)400000 * ADC5_FULL_SCALE_CODE / ADC_VDD_REF);
+    latch(1, 1);
+    assert(!arm(&c.p) && live == 3);
+    run();
+    assert(a.low == 1 && a.high == 0 && b.high == 1 && b.low == 0 && !c.high && !c.low);
+    assert(!arm(&b.p));
+    latch(0, 1);
+    b.action = 1;
+    run();
+    assert(!b.p.id && live == 2 && b.high == 2 && c.high == 1);
+    latch(1, 0);
+    assert(!disarm(&c.p));
+    run();
+    assert(c.low == 0);
+    assert(!arm(&a.p));
+    latch(1, 1);
+    run();
+    assert(a.high == 1 && a.low == 2 && !prop->high_thr_en && !prop->low_thr_en);
+    a.action = 2;
+    assert(!arm(&a.p));
+    for (int i = 0; i < 5000; i++) {
+        latch(i % 2, !(i % 2));
+        run();
+        assert(prop->low_thr_en && prop->high_thr_en && live == 1);
+    }
+    assert(a.low == 2502 && a.high == 2501);
+    fail_hw = 1;
+    assert(disarm(&a.p) == -EIO && !live && !a.p.id);
+    assert(!disarm(&a.p));
+    for (int i = 0; i < 4096; i++) {
+        assert(!arm(&c.p) && c.p.id);
+        assert(!disarm(&c.p) && !c.p.id && !live);
+    }
+    assert(!chip.lock && !live);
+    printf("callbacks=%d, rearm cycles=5000, releases=4096, flushes=%d live=%d\n", callbacks, flushes,
+           live);
+    return 0;
+}

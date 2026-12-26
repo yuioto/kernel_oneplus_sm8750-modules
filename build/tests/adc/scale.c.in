@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <stdio.h>
+#include <assert.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef int64_t s64;
+typedef int32_t s32;
+typedef uint32_t u32;
+typedef uint16_t u16;
+struct vadc_map_pt {
+    int x, y;
+};
+struct u32_fract {};
+struct adc5_data {
+    u32 full_scale_code_raw;
+};
+struct adc_tm_config {
+    int high_thr_temp, low_thr_temp;
+    int64_t high_thr_voltage, low_thr_voltage;
+};
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof(*(a)))
+#define R_PU_100K 100000
+#define div64_s64(a, b) ((a) / (b))
+
+/* @CALIB */
+
+/* @VADC:qcom_vadc_map_voltage_temp */
+
+/* @VADC:qcom_vadc_map_temp_voltage */
+
+/* @VADC:adc_code_to_resistance */
+
+/* @VADC:qcom_vadc7_scale_hw_calib_therm */
+
+/* @VADC:adc_tm_scale_therm_voltage_100k_gen3 */
+
+#define pr_debug(...)
+#define pr_err(...)
+#define mutex_lock(p) assert(!(*(p))++)
+#define mutex_unlock(p) assert(!--(*(p)))
+struct adc5_chip {
+    int lock;
+};
+struct adc5_channel_prop {
+    struct adc5_chip *chip;
+    const struct adc5_data *data;
+    int high_thr_en, low_thr_en, low_thr_voltage, high_thr_voltage;
+};
+struct thermal_zone_device {
+    struct adc5_channel_prop *prop;
+};
+#define thermal_zone_device_priv(t) ((t)->prop)
+static int adc_tm5_gen3_configure(struct adc5_channel_prop *p)
+{
+    assert(p->chip->lock);
+    return 0;
+}
+
+/* @adc_tm5_gen3_set_trip_temp */
+
+static int forward(const struct adc5_data *d, int raw)
+{
+    int val;
+    assert(!qcom_vadc7_scale_hw_calib_therm(NULL, d, raw, &val));
+    return val;
+}
+int main(void)
+{
+    struct adc5_chip a = {0};
+    struct adc5_data data = {0x4000};
+    struct adc5_channel_prop p = {&a, &data};
+    struct thermal_zone_device tz = {&p};
+    const int trip[] = {48000, 49000, 50000, 60000, 61000, 90000};
+    for (int i = 0; i < ARRAY_SIZE(trip); i++) {
+        int h = trip[i], l = h - 2001;
+        assert(!adc_tm5_gen3_set_trip_temp(&tz, l, h));
+        assert(p.high_thr_en && p.low_thr_en);
+        int u = forward(&data, p.low_thr_voltage), v = forward(&data, p.high_thr_voltage);
+        printf("skin %d -> %d (%d) release %d -> %d (%d)\n", h, u, p.low_thr_voltage, l, v,
+               p.high_thr_voltage);
+        assert(u >= h && v <= l && u - h < 200 && l - v < 200);
+    }
+    int low_err = 0, high_err = 0, bad_mono = 0, last = INT_MAX;
+    for (int code = 0; code < data.full_scale_code_raw; code++) {
+        int v = forward(&data, code);
+        bad_mono += v > last;
+        last = v;
+    }
+    for (int x = -40000; x <= 125000; x++) {
+        assert(!adc_tm5_gen3_set_trip_temp(&tz, x - 1, x));
+        low_err += forward(&data, p.high_thr_voltage) >= x;
+        high_err += forward(&data, p.low_thr_voltage) < x;
+    }
+    assert(!adc_tm5_gen3_set_trip_temp(&tz, -INT_MAX, 48000) && p.low_thr_en && !p.high_thr_en);
+    assert(!adc_tm5_gen3_set_trip_temp(&tz, 45999, INT_MAX) && p.high_thr_en && !p.low_thr_en);
+    assert(!adc_tm5_gen3_set_trip_temp(&tz, -INT_MAX, INT_MAX) && !p.high_thr_en && !p.low_thr_en);
+    printf("raw codes=16384 monotonic errors=%d windows=165001 low_err=%d high_err=%d\n", bad_mono,
+           low_err, high_err);
+    return !!(bad_mono + low_err + high_err);
+}

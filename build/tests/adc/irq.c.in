@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include <stdint.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <stddef.h>
+#include <stdbool.h>
+#define BIT(n) (1UL << (n))
+#define pr_err(...)
+#define pr_debug(...)
+#define pr_err_ratelimited(...)
+#define ipc_log_string(...)
+#define adc5_gen3_dump_regs_debug(...)
+#define IRQ_HANDLED 1
+#define IRQ_NONE 0
+#define spin_lock(k) assert((*(k))++ == 0)
+#define spin_unlock(k) assert(--(*(k)) == 0)
+#define spin_lock_irqsave(k, f)                                                                         \
+    do {                                                                                                \
+        (f) = 0;                                                                                        \
+        spin_lock(k);                                                                                   \
+    } while (0)
+#define spin_unlock_irqrestore(k, f) spin_unlock(k)
+#define mutex_lock spin_lock
+#define mutex_unlock spin_unlock
+#define container_of(p, t, f) ((t *)((char *)(p) - offsetof(t, f)))
+typedef int irqreturn_t;
+typedef uint8_t u8;
+
+/* @REGISTERS */
+
+struct work_struct {
+    int scheduled;
+};
+struct adc5_channel_prop {
+    int adc_tm, sdam_index, tm_chan_index, cfg;
+};
+enum { ADC_TM_NONE, ADC_TM, ADC_TM_IIO, ADC_TM_NON_THERMAL };
+struct adc5_chip {
+    int num_sdams, complete, tm_lock, lock, nchannels;
+    u8 conv_err[2];
+    struct {
+        int irq;
+    } base[2];
+    struct work_struct tm_err_handler_work, tm_handler_work;
+    struct adc5_channel_prop chan_props[14];
+};
+static u8 reg[2][256];
+static int op, fail;
+static void schedule_work(struct work_struct *w)
+{
+    w->scheduled++;
+}
+static void complete(int *n)
+{
+    ++*n;
+}
+static int adc5_read(struct adc5_chip *a, int s, int addr, u8 *val, int n)
+{
+    if (++op == fail)
+        return -EIO;
+    memcpy(val, reg[s] + addr, n);
+    return 0;
+}
+static int adc5_write(struct adc5_chip *a, int s, int addr, u8 *val, int n)
+{
+    if (++op == fail)
+        return -EIO;
+    memcpy(reg[s] + addr, val, n);
+    return 0;
+}
+static int adc_tm5_gen3_configure(struct adc5_channel_prop *p)
+{
+    ++p->cfg;
+    return 0;
+}
+
+/* @get_sdam_from_irq */
+
+/* @adc5_gen3_clear_conv_fault */
+
+/* @adc5_gen3_isr */
+
+/* @tm_err_handler_work */
+
+int main(void)
+{
+    struct adc5_chip a = {.num_sdams = 2, .base = {{12}, {13}}, .nchannels = 12};
+    int eoc = 0, tm = 0, fault = 0, rearmed = 0, total = 0;
+    for (int i = 0; i < 10; i++)
+        a.chan_props[i] = (struct adc5_channel_prop){ADC_TM, (i + 1) / 8, (i + 1) % 8};
+    a.chan_props[10].adc_tm = ADC_TM_IIO;
+    assert(adc5_gen3_isr(0, &a) == IRQ_NONE);
+    for (int s = 0; s < 2; s++)
+        for (int bit = 0; bit < 2; bit++)
+            for (int end = 0; end < 2; end++)
+                for (int err = 0; err < 256; err++)
+                    for (int alert = 0; alert < 4; alert++) {
+                        a.conv_err[0] = 0;
+                        a.complete = a.tm_handler_work.scheduled = a.tm_err_handler_work.scheduled = 0;
+                        for (int i = 0; i < 12; i++)
+                            a.chan_props[i].cfg = 0;
+                        reg[s][ADC5_GEN3_EOC_STS] = bit;
+                        reg[s][ADC5_GEN3_STATUS1] = end | (err ? ADC5_GEN3_STATUS1_CONV_FAULT : 0);
+                        reg[s][ADC5_GEN3_CONV_ERROR_STS] = err;
+                        reg[s][ADC5_GEN3_TM_HIGH_STS] = alert & 1 ? 4 : 0;
+                        reg[s][ADC5_GEN3_TM_HIGH_STS + 1] = alert & 2 ? 2 : 0;
+                        assert(adc5_gen3_isr(12 + s, &a) == IRQ_HANDLED);
+                        int valid = err & (s ? 255 : 254);
+                        eoc += (a.complete != (!s && end && bit && !(err & 1)));
+                        tm += (a.tm_handler_work.scheduled != !!alert);
+                        fault += (a.conv_err[s] != err || a.tm_err_handler_work.scheduled != !!valid);
+                        if (a.tm_err_handler_work.scheduled)
+                            tm_err_handler_work(&a.tm_err_handler_work);
+                        for (int i = 0; i < 12; i++)
+                            rearmed += (a.chan_props[i].cfg !=
+                                        (i < 10 && (i + 1) / 8 == s && (valid & BIT((i + 1) % 8))));
+                        assert(!a.lock && !a.tm_lock);
+                        assert(a.conv_err[s] == (err & (s ? 0 : 1)));
+                        total++;
+                    }
+    for (int i = 1; i <= 6; i++) {
+        op = 0;
+        fail = i;
+        assert(adc5_gen3_isr(13, &a) == IRQ_NONE);
+        assert(!a.lock && !a.tm_lock);
+    }
+    reg[1][ADC5_GEN3_STATUS1] = reg[1][ADC5_GEN3_CONV_ERROR_STS] = 0;
+    op = 0;
+    fail = 4;
+    assert(adc5_gen3_isr(13, &a) == IRQ_NONE);
+    printf("irq inputs=%d EOC mismatches=%d TM lost=%d fault lost=%d false/missed configure=%d\n", total,
+           eoc, tm, fault, rearmed);
+    return !!(eoc + tm + fault + rearmed);
+}
