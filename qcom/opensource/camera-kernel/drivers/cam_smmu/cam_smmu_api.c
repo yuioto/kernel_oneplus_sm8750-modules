@@ -5500,7 +5500,7 @@ static unsigned long cam_smmu_mini_dump_cb(void *dst, unsigned long len,
 			sizeof(struct cam_smmu_region_info));
 
 		for (j = 0; j < iommu_cb_set.cb_info[i].num_shared_hdl; j++)
-			scnprintf(cb_md->name[j], 16, cb->name[j]);
+			scnprintf(cb_md->name[j], 16, "%s", cb->name[j]);
 
 		cam_smmu_mini_dump_entries(cb_md, cb);
 		dumped_len += sizeof(*cb_md);

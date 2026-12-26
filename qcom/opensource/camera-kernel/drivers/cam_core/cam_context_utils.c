@@ -2129,7 +2129,7 @@ int cam_context_mini_dump(struct cam_context *ctx, void *args)
 	md->state = ctx->state;
 	md->session_hdl = ctx->session_hdl;
 	md->dev_hdl = ctx->dev_hdl;
-	scnprintf(md->name, CAM_HW_MINI_DUMP_DEV_NAME_LEN, ctx->dev_name);
+	scnprintf(md->name, CAM_HW_MINI_DUMP_DEV_NAME_LEN, "%s", ctx->dev_name);
 	bytes_written += sizeof(*md);
 
 	if (!list_empty(&ctx->active_req_list)) {

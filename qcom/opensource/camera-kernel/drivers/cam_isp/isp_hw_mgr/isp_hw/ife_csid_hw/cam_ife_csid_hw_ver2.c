@@ -8006,7 +8006,7 @@ static int cam_ife_csid_ver2_mini_dump(
 
 		md_res = &md->res[i];
 		md_res->res_id = res->res_id;
-		scnprintf(md_res->res_name, CAM_ISP_RES_NAME_LEN, res->res_name);
+		scnprintf(md_res->res_name, CAM_ISP_RES_NAME_LEN, "%s", res->res_name);
 		memcpy(&md_res->path_cfg, path_cfg, sizeof(*path_cfg));
 	}
 

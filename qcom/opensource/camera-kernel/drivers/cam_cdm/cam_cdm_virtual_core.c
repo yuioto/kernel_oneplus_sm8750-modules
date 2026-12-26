@@ -305,9 +305,9 @@ int cam_virtual_cdm_probe(struct platform_device *pdev)
 	cdm_core->id = CAM_CDM_VIRTUAL;
 	memcpy(cdm_core->name, CAM_CDM_VIRTUAL_NAME,
 		sizeof(CAM_CDM_VIRTUAL_NAME));
-	cdm_core->work_queue = alloc_workqueue(cdm_core->name,
+	cdm_core->work_queue = alloc_workqueue("%s",
 		WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_SYSFS,
-		CAM_CDM_INFLIGHT_WORKS);
+		CAM_CDM_INFLIGHT_WORKS, cdm_core->name);
 	cdm_core->ops = NULL;
 
 	cpas_parms.cam_cpas_client_cb = cam_cdm_cpas_cb;

@@ -2410,9 +2410,9 @@ static int cam_hw_cdm_component_bind(struct device *dev,
 		len = strscpy(work_q_name, cdm_hw->soc_info.label_name,
 				sizeof(work_q_name));
 		snprintf(work_q_name + len, sizeof(work_q_name) - len, "%d_%d", cdm_hw->soc_info.index, i);
-		cdm_core->bl_fifo[i].work_queue = alloc_workqueue(work_q_name,
+		cdm_core->bl_fifo[i].work_queue = alloc_workqueue("%s",
 				WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_SYSFS,
-				CAM_CDM_INFLIGHT_WORKS);
+				CAM_CDM_INFLIGHT_WORKS, work_q_name);
 		if (!cdm_core->bl_fifo[i].work_queue) {
 			CAM_ERR(CAM_CDM,
 				"Workqueue allocation failed for FIFO %d, cdm %s",
