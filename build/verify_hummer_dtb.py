@@ -267,6 +267,165 @@ def check_ddr(tree):
         raise ValueError(f"invalid DDR bandwidth {width} x {rates}")
 
 
+def check_props(tree, items, kind="u"):
+    values = tree.props([(node, key) for node, key, _ in items], kind)
+    for (node, key, expected), actual in zip(items, values):
+        if expected != actual:
+            raise ValueError(f"{node} {key} is {actual}, expected {expected}")
+
+
+def handles(tree, paths):
+    values = tree.props([(node, "phandle") for node in paths])
+    if len(set(values)) != len(paths) or any(len(row) != 1 or row[0] in (0, 0xffffffff) for row in values):
+        raise ValueError(f"invalid or duplicate phandles for {paths}")
+    return {node: value[0] for node, value in zip(paths, values)}
+
+
+def check_tsens(tree):
+    controllers = tree.symbols("tsens0", "tsens1", "tsens2", "tsens3")
+    ids = handles(tree, controllers)
+    sensors = []
+    for cluster, cores in enumerate((6, 2)):
+        cpu = [f"cpu-{cluster}-{i}-{j}" for i in range(cores) for j in range(2)]
+        sensors.append([f"aoss-{cluster}", *cpu, f"cpuss-{cluster}-0", f"cpuss-{cluster}-1"])
+    sensors += [["aoss-2", *(f"gpuss-{i}" for i in range(8)), *(f"mdmss-{i}" for i in range(4)),
+                 "camera-0", "camera-1", "video"], ["aoss-3"]]
+    (soc, revision), = tree.props([("/", "qcom,msm-id")])
+    if soc != 618 or revision < 0x10000:
+        raise ValueError(f"not a Sun thermal layout {soc, revision}")
+    # Sun v2 reroutes the DSP and DDR sensors from TSENS1 to TSENS3.
+    sensors[3 if revision >= 0x20000 else 1] += [
+        *(f"nsphvx-{i}" for i in range(3)), *(f"nsphmx-{i}" for i in range(4)), "ddr"]
+    cells, strings, zones = [], [], []
+    for i, (controller, names) in enumerate(zip(controllers, sensors)):
+        strings += [(controller, "compatible", "qcom,tsens-v2"),
+                    (controller, "interrupt-names", "uplow critical")]
+        cells += [(controller, "#qcom,sensors", (len(names),)), (controller, "#thermal-sensor-cells", (1,)),
+                  (controller, "interrupts", (0, 771 + i, 4, 0, 484 + i, 4))]
+        for channel, name in enumerate(names):
+            zone = "/soc/thermal-zones/" + name
+            zones.append(zone)
+            cells.append((zone, "thermal-sensors", (ids[controller], channel)))
+    tree.enabled(*controllers, *zones)
+    check_props(tree, strings, "s")
+    check_props(tree, cells)
+
+
+def check_cpu_cooling(tree):
+    cpus = tree.symbols(*(f"CPU{i}" for i in range(8)))
+    scmi, cpucp = tree.symbols("scmi_perf", "cpucp")
+    freq = "/soc/qcom,cpufreq-thermal"
+    hp, pause = "/soc/qcom,cpu-hotplug", "/soc/qcom,cpu-pause"
+    controls = {}
+    for cpu in range(8):
+        controls[f"{hp}/cpu{cpu}-hotplug"] = (f"cpu-hotplug{cpu}", [cpu])
+        controls[f"{pause}/cpu{cpu}-pause"] = (f"thermal-pause-{1 << cpu:X}", [cpu])
+    for i, group in enumerate(([2, 3, 4, 5], [6, 7])):
+        controls[f"{pause}/apc{i}-mx-cx-pause"] = (f"thermal-pause-{sum(1 << c for c in group):X}", group)
+    ids = handles(tree, [*cpus, scmi, cpucp, *controls])
+    cells = [(freq, "mboxes", (ids[cpucp], 5, ids[cpucp], 6)), (freq, "qcom,policy-cpus", (0, 6))]
+    strings = [(freq, "compatible", "qcom,cpufreq-thermal"), (hp, "compatible", "qcom,cpu-hotplug"),
+               (pause, "compatible", "qcom,thermal-pause")]
+    for path in controls:
+        cells.append((path, "#cooling-cells", (2,)))
+    for i, cpu in enumerate(cpus):
+        cluster, core = (0, i) if i < 6 else (1, i - 6)
+        cells.append((cpu, "clocks", (ids[scmi], cluster)))
+        cells.append((f"/cpus/cpu-map/cluster{cluster}/core{core}", "cpu", (ids[cpu],)))
+        controls[f"{pause}/pause-cpu{i}"] = (f"pause-cpu{i}", [i])
+    for path, (alias, members) in controls.items():
+        prop = "qcom,cpu" if path.startswith(hp + "/") else "qcom,cpus"
+        cells.append((path, prop, tuple(ids[cpus[i]] for i in members)))
+        strings.append((path, "qcom,cdev-alias", alias))
+    tree.enabled(*cpus, scmi, cpucp, freq, hp, pause, *controls)
+    check_props(tree, strings, "s")
+    check_props(tree, cells)
+
+    trips, maps, expected = [], [], []
+    for cpu in range(8):
+        cluster, core = (0, cpu) if cpu < 6 else (1, cpu - 6)
+        for channel in range(2):
+            zone = f"/soc/thermal-zones/cpu-{cluster}-{core}-{channel}"
+            trip = f"{zone}/trips/cpu{cpu}-emerg{channel}"
+            trips += [trip + "-cfg", trip + "-1-cfg", zone + "/trips/reset-mon-cfg"]
+            link = f"{zone}/cooling-maps/cpu{cluster}{core}{channel}_cdev"
+            maps += [link, link + "1"]
+            expected += [ids[f"{pause}/cpu{cpu}-pause"], ids[f"{hp}/cpu{cpu}-hotplug"]]
+    tree.enabled(*trips, *maps)
+    values = tree.props([(node, name) for node in trips for name in ("temperature", "hysteresis")])
+    for i in range(0, len(values), 6):
+        (limit,), (h1,), (offline,), (h2,), (reset,), _ = values[i:i + 6]
+        if not (0 < limit < offline < reset and 0 < h1 < limit and 0 < h2 < offline):
+            raise ValueError(f"invalid emergency trips for {trips[i // 2]}")
+    check_props(tree, [(trip, "type", "hot" if i % 3 == 2 else "passive")
+                       for i, trip in enumerate(trips)], "s")
+    targets = handles(tree, [trip for i, trip in enumerate(trips) if i % 3 != 2])
+    check_props(tree, [(link, "trip", (target,)) for link, target in zip(maps, targets.values())] +
+                [(link, "cooling-device", (target, 1, 1)) for link, target in zip(maps, expected)])
+
+
+def check_remote_cooling(tree):
+    sensor, display = tree.symbols("qmi_sensor", "display_fps")
+    tmd = "/soc/qmi-tmd-devices"
+    modem, cdsp = tmd + "/modem", tmd + "/cdsp"
+    remote = sensor + "/modem"
+    zone = "/soc/thermal-zones/"
+    names = {"sdr0_pa": 72, "sdr0": 38, "mmw0": 46, "mmw1": 47, "mmw2": 48, "mmw3": 49, "mmw_ific0": 50}
+    ids = handles(tree, [sensor, display])
+    tree.enabled(sensor, remote, tmd, modem, cdsp, display, display.rsplit("/", 1)[0],
+                 *(zone + name for name in names))
+    check_props(tree, [(sensor, "compatible", "qcom,qmi-sensors"), (tmd, "compatible", "qcom,qmi-cooling-devices"),
+                       (display.rsplit("/", 1)[0], "compatible", "qcom,userspace-cooling-devices")], "s")
+    available = tree.props([(remote, "qcom,qmi-sensor-names")], "s")[0].split()
+    if len(available) != len(set(available)) or not names.keys() <= set(available):
+        raise ValueError(f"invalid modem thermal sources {available}")
+    cells = [(sensor, "#thermal-sensor-cells", (1,)), (remote, "qcom,instance-id", (0,)),
+             (modem, "qcom,instance-id", (0,)), (cdsp, "qcom,instance-id", (67,)), (display, "#cooling-cells", (2,))]
+    cells += [(zone + name, "thermal-sensors", (ids[sensor], channel)) for name, channel in names.items()]
+    aliases = {"cdsp": "cdsp_sw", "modem_vdd": "cpuv_restriction_cold", "modem_bcl": "bcl"}
+    for provider, required in (
+        (cdsp, {"cdsp", "cdsp_sw_hvx", "cdsp_sw_hmx", "cdsp_hw"}),
+        (modem, {"modem_vdd", "modem_bcl", "modem_lte_dsc", "modem_nr_dsc", "modem_nr_scg_dsc"}),
+    ):
+        children = tree.children(provider)
+        missing = required - {path.rsplit("/", 1)[1] for path in children}
+        if missing:
+            raise ValueError(f"{provider} missing cooling devices {sorted(missing)}")
+        tree.enabled(*children)
+        strings = tree.props([(child, "qcom,qmi-dev-name") for child in children], "s")
+        if not strings or len({s.lower() for s in strings}) != len(strings):
+            raise ValueError(f"missing or duplicate QMI device names at {provider}")
+        for child, actual in zip(children, strings):
+            label = child.rsplit("/", 1)[1]
+            if not 0 < len(actual) <= 32 or (label in required and actual != aliases.get(label, label)):
+                raise ValueError(f"{child} invalid remote device name {actual}")
+            cells.append((child, "#cooling-cells", (2,)))
+    system = zone + "sys-therm-0"
+    mapping = system + "/cooling-maps/"
+    controls = {"apc0_cdev": "/soc/qcom,cpu-pause/apc0-mx-cx-pause",
+                "apc1_cdev": "/soc/qcom,cpu-pause/apc1-mx-cx-pause",
+                "cdsp_cdev": cdsp + "/cdsp", "lte_cdev": modem + "/modem_lte_dsc",
+                "nr_cdev": modem + "/modem_nr_scg_dsc"}
+    controls.update({f"cpu{i}_hot_cdev": f"/soc/qcom,cpu-hotplug/cpu{i}-hotplug" for i in range(3, 8)})
+    targets = handles(tree, list(controls.values()))
+    tree.enabled(system, *(mapping + key for key in controls))
+    links = tree.props([(mapping + key, "cooling-device") for key in controls])
+    for path, (target, lower, upper) in zip(controls.values(), links):
+        if target != targets[path] or lower > upper:
+            raise ValueError(f"{path} inconsistent cooling map {target, lower, upper}")
+
+    (maximum,), = tree.props([(display, "qcom,max-level")])
+    levels = range(1, 4)
+    trips = handles(tree, [system + f"/trips/display-test-config{i}" for i in levels])
+    tree.enabled(*trips, *(mapping + f"display_cdev{i}" for i in levels))
+    for i, trip in zip(levels, trips.values()):
+        link = mapping + f"display_cdev{i}"
+        cells += [(link, "cooling-device", (ids[display], i, i)), (link, "trip", (trip,))]
+        if i > maximum:
+            raise ValueError(f"display cooling state {i} exceeds {maximum}")
+    check_props(tree, cells)
+
+
 def check(tree):
     check_bcl(tree)
     check_sdam(tree)
@@ -330,8 +489,11 @@ def check(tree):
         if initial >= len(levels):
             raise ValueError(f"{path} initial GPU level {initial} is out of range")
         counts.append(f"{len(freqs)}/{len(set(freqs))}")
+    check_tsens(tree)
+    check_cpu_cooling(tree)
+    check_remote_cooling(tree)
     print(f"{tree.path.name} CPU 6+2, GPU levels/OPPs {', '.join(counts)}, "
-          "IOMMU, PDC, dual BCL, UFS and speaker GPIOs OK")
+          "IOMMU, PDC, dual BCL, TSENS, CPU cooling, QMI, display, UFS and speaker GPIOs OK")
 
 
 def main():

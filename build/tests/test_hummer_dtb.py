@@ -38,6 +38,57 @@ class AppliedTreeTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         verify(dt.Tree(self.tree.fdtget, path))
 
+    def test_tsens(self):
+        t0, t1, t2, t3 = self.tree.symbols("tsens0", "tsens1", "tsens2", "tsens3")
+        (first,), (second,) = self.tree.props([(t1, "phandle"), (t2, "phandle")])
+        self.reject(dt.check_tsens, [
+            ("/", "qcom,msm-id", 618, 0x10000),
+            (t0, "status", "disabled"), (t1, "#qcom,sensors", 15),
+            (t2, "interrupts", 0, 773, 4, 0, 485, 4), (t3, "interrupt-names", "critical", "uplow"),
+            (t3, "phandle", first), (t3, "#thermal-sensor-cells", 0),
+            ("/soc/thermal-zones/ddr", "thermal-sensors", first, 14),
+            ("/soc/thermal-zones/gpuss-6", "thermal-sensors", second, 8),
+            ("/soc/thermal-zones/camera-1", "status", "disabled"),
+        ])
+
+    def test_cpu_cooling(self):
+        cpu6, cpu7, scmi = self.tree.symbols("CPU6", "CPU7", "scmi_perf")
+        (peer,), (clock,) = self.tree.props([(cpu7, "phandle"), (scmi, "phandle")])
+        zone = "/soc/thermal-zones/cpu-1-0-1"
+        threshold = zone + "/trips/cpu6-emerg1"
+        link = zone + "/cooling-maps/cpu101_cdev"
+        pause = "/soc/qcom,cpu-pause/"
+        self.reject(dt.check_cpu_cooling, [
+            ("/cpus/cpu-map/cluster1/core0", "cpu", peer),
+            (cpu6, "clocks", clock, 0), ("/soc/qcom,cpufreq-thermal", "qcom,policy-cpus", 0, 4),
+            (pause + "apc1-mx-cx-pause", "qcom,cpus", peer, peer),
+            (pause + "cpu1-pause", "qcom,cdev-alias", "thermal-pause-4"),
+            (pause + "pause-cpu6", "qcom,cpus", peer),
+            ("/soc/qcom,cpu-hotplug/cpu6-hotplug", "qcom,cpu", peer),
+            (threshold + "-cfg", "temperature", 110000), (threshold + "-1-cfg", "hysteresis", 0),
+            (threshold + "-1-cfg", "type", "hot"), (link, "trip", 1),
+            (link + "1", "cooling-device", peer, 1, 1), (link + "1", "status", "disabled"),
+        ])
+
+    def test_remote_cooling(self):
+        qmi, display = self.tree.symbols("qmi_sensor", "display_fps")
+        (sensor,), (panel,) = self.tree.props([(qmi, "phandle"), (display, "phandle")])
+        link = "/soc/thermal-zones/sys-therm-0/cooling-maps/"
+        dsp = "/soc/qmi-tmd-devices/cdsp"
+        modem = "/soc/qmi-tmd-devices/modem"
+        self.reject(dt.check_remote_cooling, [
+            (qmi + "/modem", "qcom,qmi-sensor-names", "mmw0", "mmw0"),
+            (dsp, "qcom,instance-id", 0), (modem + "/modem_bcl", "qcom,qmi-dev-name", "modem_bcl"),
+            (dsp + "/cdsp", "qcom,qmi-dev-name", "cdsp_sw_hvx"),
+            (modem + "/mmw0_dsc", "qcom,qmi-dev-name", "a" * 33),
+            ("/soc/thermal-zones/sdr0_pa", "thermal-sensors", sensor, 38),
+            (link + "nr_cdev", "cooling-device", panel, 1, 1),
+            (link + "cdsp_cdev", "cooling-device", 0, 7, 5),
+            (display, "qcom,max-level", 2), (display, "status", "disabled"),
+            (link + "display_cdev3", "cooling-device", panel, 3, 4),
+            (link + "display_cdev1", "trip", 0),
+        ])
+
     def test_ddr(self):
         ddr, table = self.tree.symbols("ddr_cdev", "thermal_ddr_freq_table")
         link = "/soc/thermal-zones/ddr/cooling-maps/ddr_cdev"
