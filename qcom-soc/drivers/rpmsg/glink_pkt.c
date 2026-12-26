@@ -81,7 +81,6 @@ static DEFINE_IDA(glink_pkt_minor_ida);
  * @ch_name:	glink channel to match to
  * @edge:	glink edge to match to
  * @open_tout:	timeout for open syscall, configurable in sysfs
- * @rskb_read_lock: Lock to protect rskb during read syscalls
  * @rskb:       current skb being read
  * @rdata:      data pointer in current skb
  * @rdata_len:  remaining data to be read from skb
@@ -113,7 +112,6 @@ struct glink_pkt_device {
 	const char *edge;
 	int open_tout;
 
-	struct mutex rskb_read_lock;
 	struct sk_buff *rskb;
 	unsigned char *rdata;
 	size_t rdata_len;
@@ -182,23 +180,26 @@ static void glink_pkt_kfree_skb(struct glink_pkt_device *gpdev, struct sk_buff *
 
 static void glink_pkt_clear_queues(struct glink_pkt_device *gpdev)
 {
+	struct sk_buff_head release;
 	struct sk_buff *skb;
 	unsigned long flags;
 
+	lockdep_assert_held(&gpdev->lock);
+	__skb_queue_head_init(&release);
 	spin_lock_irqsave(&gpdev->queue_lock, flags);
 	if (gpdev->rskb) {
-		glink_pkt_kfree_skb(gpdev, gpdev->rskb);
-		gpdev->rskb = NULL;
+		__skb_queue_tail(&release, gpdev->rskb);
+		WRITE_ONCE(gpdev->rskb, NULL);
 		gpdev->rdata = NULL;
 		gpdev->rdata_len = 0;
 	}
-
-	while ((skb = skb_dequeue(&gpdev->queue)))
-		glink_pkt_kfree_skb(gpdev, skb);
-	while ((skb = skb_dequeue(&gpdev->pending)))
-		glink_pkt_kfree_skb(gpdev, skb);
-
+	skb_queue_splice_tail_init(&gpdev->queue, &release);
+	skb_queue_splice_tail_init(&gpdev->pending, &release);
 	spin_unlock_irqrestore(&gpdev->queue_lock, flags);
+
+	/* A deferred RX_DONE can sleep while waiting for FIFO space. */
+	while ((skb = __skb_dequeue(&release)))
+		glink_pkt_kfree_skb(gpdev, skb);
 }
 
 static int glink_pkt_rpdev_no_copy_cb(struct rpmsg_device *rpdev, void *buf,
@@ -329,12 +330,9 @@ static void glink_pkt_rpdev_remove(struct rpmsg_device *rpdev)
 	mutex_lock(&gpdev->lock);
 	glink_pkt_clear_queues(gpdev);
 	gpdev->rpdev = NULL;
-	mutex_unlock(&gpdev->lock);
-
 	dev_set_drvdata(&rpdev->dev, NULL);
-
-	/* wake up any blocked readers */
 	reinit_completion(&gpdev->ch_open);
+	mutex_unlock(&gpdev->lock);
 	wake_up_interruptible(&gpdev->readq);
 }
 
@@ -430,7 +428,9 @@ static int glink_pkt_release(struct inode *inode, struct file *file)
 
 	refcount_dec(&gpdev->refcount);
 	if (refcount_read(&gpdev->refcount) == 1) {
+		mutex_lock(&gpdev->lock);
 		glink_pkt_clear_queues(gpdev);
+		mutex_unlock(&gpdev->lock);
 
 		spin_lock_irqsave(&gpdev->queue_lock, flags);
 		gpdev->sig_change = false;
@@ -456,102 +456,65 @@ static int glink_pkt_release(struct inode *inode, struct file *file)
  * userspace client do a read() system call. All input arguments are
  * validated by the virtual file system before calling this function.
  */
-static ssize_t glink_pkt_read(struct file *file,
-			char __user *buf, size_t count, loff_t *ppos)
+static ssize_t glink_pkt_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
 	struct glink_pkt_device *gpdev = file->private_data;
 	struct sk_buff *skb = NULL;
-	int ret = 0;
-	int use;
+	ssize_t ret;
+	size_t use;
 
-	if (!gpdev || refcount_read(&gpdev->refcount) == 1) {
-		GLINK_PKT_ERR("invalid device handle\n");
-		return -EINVAL;
-	}
+	if (!count)
+		return 0;
 
-	if (mutex_lock_interruptible(&gpdev->lock))
-		return -ERESTARTSYS;
-
-	if (!completion_done(&gpdev->ch_open)) {
-		GLINK_PKT_ERR("%s channel in reset\n", gpdev->ch_name);
-		mutex_unlock(&gpdev->lock);
-		return -ENETRESET;
-	}
-
-	GLINK_PKT_INFO("begin for %s by %s:%d ref_cnt[%d], remaining[%lu], count[%lu]\n",
-		       gpdev->ch_name, current->comm,
-		       task_pid_nr(current), refcount_read(&gpdev->refcount),
-			   gpdev->rdata_len, count);
-
-	mutex_unlock(&gpdev->lock);
-
-	/* Wait for data in the queue */
-	spin_lock_irq(&gpdev->queue_lock);
-	if (skb_queue_empty(&gpdev->queue) && !gpdev->rskb) {
-		if (file->f_flags & O_NONBLOCK) {
-			spin_unlock_irq(&gpdev->queue_lock);
-			mutex_unlock(&gpdev->lock);
-			return -EAGAIN;
+	for (;;) {
+		if (mutex_lock_interruptible(&gpdev->lock))
+			return -ERESTARTSYS;
+		if (!gpdev->rpdev || !completion_done(&gpdev->ch_open)) {
+			ret = -ENETRESET;
+			goto unlock;
 		}
 
-		/* Wait until we get data or the endpoint goes away */
-		ret = wait_event_interruptible_lock_irq(gpdev->readq,
-							!skb_queue_empty(&gpdev->queue) ||
-							!completion_done(&gpdev->ch_open),
-							gpdev->queue_lock);
-	}
-	spin_unlock_irq(&gpdev->queue_lock);
-
-	if (ret)
-		return -ERESTARTSYS;
-
-	if (!completion_done(&gpdev->ch_open))
-		return -ENETRESET;
-
-	if (mutex_lock_interruptible(&gpdev->lock))
-		return -ERESTARTSYS;
-
-	mutex_lock(&gpdev->rskb_read_lock);
-	spin_lock_irq(&gpdev->queue_lock);
-	if (!gpdev->rskb) {
-		gpdev->rskb = skb_dequeue(&gpdev->queue);
+		spin_lock_irq(&gpdev->queue_lock);
 		if (!gpdev->rskb) {
-			spin_unlock_irq(&gpdev->queue_lock);
-			mutex_unlock(&gpdev->rskb_read_lock);
-			mutex_unlock(&gpdev->lock);
-			return 0;
+			WRITE_ONCE(gpdev->rskb, skb_dequeue(&gpdev->queue));
+			if (gpdev->rskb) {
+				gpdev->rdata = gpdev->rskb->data;
+				gpdev->rdata_len = gpdev->rskb->len;
+			}
 		}
-		gpdev->rdata = gpdev->rskb->data;
-		gpdev->rdata_len = gpdev->rskb->len;
+		spin_unlock_irq(&gpdev->queue_lock);
+		if (gpdev->rskb)
+			break;
+
+		mutex_unlock(&gpdev->lock);
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+
+		ret = wait_event_interruptible(gpdev->readq,
+					       !skb_queue_empty_lockless(&gpdev->queue) ||
+					       READ_ONCE(gpdev->rskb) ||
+					       !completion_done(&gpdev->ch_open));
+		if (ret)
+			return ret;
 	}
-	spin_unlock_irq(&gpdev->queue_lock);
 
-	use = min_t(size_t, count, gpdev->rdata_len);
-
-	if (copy_to_user(buf, gpdev->rdata, use))
+	use = min(count, gpdev->rdata_len);
+	if (copy_to_user(buf, gpdev->rdata, use)) {
 		ret = -EFAULT;
+		goto unlock;
+	}
 
-	spin_lock_irq(&gpdev->queue_lock);
 	gpdev->rdata += use;
 	gpdev->rdata_len -= use;
-
 	if (!gpdev->fragmented_read || !gpdev->rdata_len) {
 		skb = gpdev->rskb;
-
-		gpdev->rskb = NULL;
+		WRITE_ONCE(gpdev->rskb, NULL);
 		gpdev->rdata = NULL;
 		gpdev->rdata_len = 0;
-	}
-	spin_unlock_irq(&gpdev->queue_lock);
-
-	if (skb)
 		glink_pkt_kfree_skb(gpdev, skb);
-	mutex_unlock(&gpdev->rskb_read_lock);
-
-	ret = (ret < 0) ? ret : use;
-	GLINK_PKT_INFO("end for %s by %s:%d ret[%d], remaining[%lu]\n", gpdev->ch_name,
-		       current->comm, task_pid_nr(current), ret, gpdev->rdata_len);
-
+	}
+	ret = use;
+unlock:
 	mutex_unlock(&gpdev->lock);
 	return ret;
 }
@@ -581,6 +544,8 @@ static ssize_t glink_pkt_write(struct file *file,
 	}
 
 	GLINK_PKT_INFO("begin to %s buffer_size %zu\n", gpdev->ch_name, count);
+	if (count > INT_MAX)
+		return -EMSGSIZE;
 	kbuf = vmemdup_user(buf, count);
 	if (IS_ERR(kbuf))
 		return PTR_ERR(kbuf);
@@ -606,7 +571,7 @@ unlock_ch:
 free_kbuf:
 	kvfree(kbuf);
 	GLINK_PKT_INFO("finish to %s ret %d\n", gpdev->ch_name, ret);
-	return ret < 0 ? ret : count;
+	return ret < 0 ? ret : (ssize_t)count;
 }
 
 /**
@@ -997,7 +962,7 @@ static long glink_pkt_ioctl(struct file *file, unsigned int cmd,
 	if (mutex_lock_interruptible(&gpdev->lock))
 		return -ERESTARTSYS;
 
-	if (!completion_done(&gpdev->ch_open)) {
+	if (!gpdev->rpdev || !completion_done(&gpdev->ch_open)) {
 		GLINK_PKT_ERR("%s channel in reset\n", gpdev->ch_name);
 		mutex_unlock(&gpdev->lock);
 		return -ENETRESET;
@@ -1199,7 +1164,6 @@ static int glink_pkt_create_device(struct device *parent,
 
 	mutex_init(&gpdev->lock);
 	mutex_init(&gpdev->drv_lock);
-	mutex_init(&gpdev->rskb_read_lock);
 	refcount_set(&gpdev->refcount, 1);
 	init_completion(&gpdev->ch_open);
 
