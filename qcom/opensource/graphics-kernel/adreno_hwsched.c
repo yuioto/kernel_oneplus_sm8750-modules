@@ -1320,17 +1320,22 @@ static void adreno_hwsched_dispatcher_close(struct adreno_device *adreno_dev)
 	struct adreno_hwsched *hwsched = &adreno_dev->hwsched;
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
-	if (!IS_ERR_OR_NULL(adreno_dev->scheduler_worker))
-		kthread_destroy_worker(adreno_dev->scheduler_worker);
+	sysfs_remove_files(&device->dev->kobj, _hwsched_attr_list);
+	if (ADRENO_FEATURE(adreno_dev, ADRENO_LSR)) {
+		timer_shutdown_sync(&hwsched->lsr_timer);
+		cancel_work_sync(&hwsched->lsr_check_ws);
+	}
 
+	kthread_destroy_worker(adreno_dev->scheduler_worker);
+	adreno_dev->scheduler_worker = NULL;
 	adreno_set_dispatch_ops(adreno_dev, NULL);
 
 	kmem_cache_destroy(jobs_cache);
 	kmem_cache_destroy(obj_cache);
-
-	sysfs_remove_files(&device->dev->kobj, _hwsched_attr_list);
-
+	jobs_cache = NULL;
+	obj_cache = NULL;
 	kfree(hwsched->ctxt_bad);
+	hwsched->ctxt_bad = NULL;
 
 	adreno_hwsched_deregister_hw_fence(adreno_dev);
 
@@ -2003,11 +2008,12 @@ static void hwsched_lsr_check(struct work_struct *work)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
 	mutex_lock(&device->mutex);
-	kgsl_pwrscale_update_stats(device);
-	kgsl_pwrscale_update(device);
+	if (hwsched->recurring_cmdobj) {
+		kgsl_pwrscale_update_stats(device);
+		kgsl_pwrscale_update(device);
+		mod_timer(&hwsched->lsr_timer, jiffies + msecs_to_jiffies(10));
+	}
 	mutex_unlock(&device->mutex);
-
-	mod_timer(&hwsched->lsr_timer, jiffies + msecs_to_jiffies(10));
 }
 
 static void hwsched_lsr_timer(struct timer_list *t)
@@ -2023,7 +2029,7 @@ int adreno_hwsched_init(struct adreno_device *adreno_dev,
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_hwsched *hwsched = &adreno_dev->hwsched;
-	int i;
+	int i, ret = -ENOMEM;
 
 	memset(hwsched, 0, sizeof(*hwsched));
 
@@ -2033,8 +2039,9 @@ int adreno_hwsched_init(struct adreno_device *adreno_dev,
 
 	adreno_dev->scheduler_worker = kthread_create_worker(0, "kgsl_hwsched");
 	if (IS_ERR(adreno_dev->scheduler_worker)) {
-		kfree(hwsched->ctxt_bad);
-		return PTR_ERR(adreno_dev->scheduler_worker);
+		ret = PTR_ERR(adreno_dev->scheduler_worker);
+		adreno_dev->scheduler_worker = NULL;
+		goto free_ctxt;
 	}
 
 	mutex_init(&hwsched->mutex);
@@ -2042,7 +2049,11 @@ int adreno_hwsched_init(struct adreno_device *adreno_dev,
 	kthread_init_work(&adreno_dev->scheduler_work, adreno_hwsched_work);
 
 	jobs_cache = KMEM_CACHE(adreno_dispatch_job, 0);
+	if (!jobs_cache)
+		goto destroy_worker;
 	obj_cache = KMEM_CACHE(cmd_list_obj, 0);
+	if (!obj_cache)
+		goto destroy_jobs;
 
 	INIT_LIST_HEAD(&hwsched->cmd_list);
 
@@ -2053,8 +2064,6 @@ int adreno_hwsched_init(struct adreno_device *adreno_dev,
 
 	sched_set_fifo(adreno_dev->scheduler_worker->task);
 
-	WARN_ON(sysfs_create_files(&device->dev->kobj, _hwsched_attr_list));
-	adreno_set_dispatch_ops(adreno_dev, &hwsched_ops);
 	hwsched->hwsched_ops = target_hwsched_ops;
 	init_completion(&hwsched->idle_gate);
 	complete_all(&hwsched->idle_gate);
@@ -2064,7 +2073,22 @@ int adreno_hwsched_init(struct adreno_device *adreno_dev,
 		timer_setup(&hwsched->lsr_timer, hwsched_lsr_timer, 0);
 	}
 
+	adreno_set_dispatch_ops(adreno_dev, &hwsched_ops);
+	ret = sysfs_create_files(&device->dev->kobj, _hwsched_attr_list);
+	if (ret)
+		dev_warn(device->dev, "Unable to publish GPU scheduler attributes: %d\n", ret);
 	return 0;
+
+destroy_jobs:
+	kmem_cache_destroy(jobs_cache);
+	jobs_cache = NULL;
+destroy_worker:
+	kthread_destroy_worker(adreno_dev->scheduler_worker);
+	adreno_dev->scheduler_worker = NULL;
+free_ctxt:
+	kfree(hwsched->ctxt_bad);
+	hwsched->ctxt_bad = NULL;
+	return ret;
 }
 
 void adreno_hwsched_parse_fault_cmdobj(struct adreno_device *adreno_dev,
