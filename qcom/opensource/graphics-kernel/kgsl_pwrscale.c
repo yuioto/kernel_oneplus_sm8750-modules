@@ -74,6 +74,7 @@ void kgsl_pwrscale_wake(struct kgsl_device *device)
 	/* clear old stats before waking */
 	memset(&psc->accum_stats, 0, sizeof(psc->accum_stats));
 	memset(&last_xstats, 0, sizeof(last_xstats));
+	last_status = (struct devfreq_dev_status) { .private_data = &last_xstats };
 
 	/* and any hw activity from waking up*/
 	device->ftbl->power_stats(device, &stats);
@@ -223,14 +224,15 @@ static int kgsl_devfreq_target(struct device *dev, unsigned long *freq, u32 flag
 	int level;
 	unsigned int i;
 	unsigned long cur_freq, rec_freq;
-	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
+	struct kgsl_pwrscale *pwrscale;
 
 	if (device == NULL)
 		return -ENODEV;
 	if (freq == NULL)
 		return -EINVAL;
 
-	if (!pwrscale->devfreq_enabled) {
+	pwrscale = &device->pwrscale;
+	if (!READ_ONCE(pwrscale->devfreq_enabled)) {
 		/*
 		 * When we try to use performance governor, this function
 		 * will called by devfreq driver, while adding governor using
@@ -239,8 +241,10 @@ static int kgsl_devfreq_target(struct device *dev, unsigned long *freq, u32 flag
 		 * probe, return 0 when we reach here. pwrscale->enabled will
 		 * be set to true after successfully starting the governor.
 		 */
-		if (!pwrscale->enabled)
+		if (!READ_ONCE(pwrscale->enabled)) {
+			*freq = kgsl_pwrctrl_active_freq(&device->pwrctrl);
 			return 0;
+		}
 		return -EPROTO;
 	}
 	pwr = &device->pwrctrl;
@@ -252,7 +256,7 @@ static int kgsl_devfreq_target(struct device *dev, unsigned long *freq, u32 flag
 	level = pwr->active_pwrlevel;
 
 	/* If the governor recommends a new frequency, update it here */
-	if (rec_freq != cur_freq) {
+	if (pwrscale->enabled && rec_freq != cur_freq) {
 		for (i = 0; i < pwr->num_pwrlevels; i++)
 			if (rec_freq == pwr->pwrlevels[i].gpu_freq) {
 				level = i;
@@ -282,13 +286,13 @@ static int kgsl_devfreq_get_dev_status(struct device *dev,
 	struct kgsl_device *device = dev_get_drvdata(dev);
 	struct kgsl_pwrctrl *pwrctrl;
 	struct kgsl_pwrscale *pwrscale;
-	ktime_t tmp1, tmp2;
+	ktime_t now;
 
 	if (device == NULL)
 		return -ENODEV;
 	if (stat == NULL)
 		return -EINVAL;
-	if (!device->pwrscale.devfreq_enabled)
+	if (!READ_ONCE(device->pwrscale.devfreq_enabled))
 		return -EPROTO;
 
 	pwrscale = &device->pwrscale;
@@ -296,7 +300,6 @@ static int kgsl_devfreq_get_dev_status(struct device *dev,
 
 	mutex_lock(&device->mutex);
 
-	tmp1 = ktime_get();
 	/*
 	 * If the GPU clock is on grab the latest power counter
 	 * values.  Otherwise the most recent ACTIVE values will
@@ -304,9 +307,9 @@ static int kgsl_devfreq_get_dev_status(struct device *dev,
 	 */
 	kgsl_pwrscale_update_stats(device);
 
-	tmp2 = ktime_get();
-	stat->total_time = ktime_us_delta(tmp2, pwrscale->time);
-	pwrscale->time = tmp1;
+	now = ktime_get();
+	stat->total_time = ktime_us_delta(now, pwrscale->time);
+	pwrscale->time = now;
 
 	stat->busy_time = pwrscale->accum_stats.busy_time;
 
@@ -357,14 +360,15 @@ static int kgsl_devfreq_get_dev_status(struct device *dev,
 static int kgsl_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 {
 	struct kgsl_device *device = dev_get_drvdata(dev);
-	struct kgsl_pwrscale *pwrscale = &device->pwrscale;
+	struct kgsl_pwrscale *pwrscale;
 
 	if (device == NULL)
 		return -ENODEV;
 	if (freq == NULL)
 		return -EINVAL;
 
-	if (!pwrscale->devfreq_enabled) {
+	pwrscale = &device->pwrscale;
+	if (!READ_ONCE(pwrscale->devfreq_enabled)) {
 		/*
 		 * When we try to use performance governor, this function
 		 * will called by devfreq driver, while adding governor using
@@ -373,8 +377,10 @@ static int kgsl_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 		 * probe, return 0 when we reach here. pwrscale->enabled will
 		 * be set to true after successfully starting the governor.
 		 */
-		if (!pwrscale->enabled)
+		if (!READ_ONCE(pwrscale->enabled)) {
+			*freq = kgsl_pwrctrl_active_freq(&device->pwrctrl);
 			return 0;
+		}
 		return -EPROTO;
 	}
 
@@ -396,25 +402,22 @@ static int kgsl_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 static int kgsl_busmon_get_dev_status(struct device *dev,
 			struct devfreq_dev_status *stat)
 {
-	struct xstats *b;
 	struct kgsl_device *device = dev_get_drvdata(dev);
 
-	if (!device->pwrscale.devfreq_enabled)
+	if (!device)
+		return -ENODEV;
+	if (!stat)
+		return -EINVAL;
+	if (!READ_ONCE(device->pwrscale.devfreq_enabled))
 		return -EPROTO;
 
+	mutex_lock(&device->mutex);
 	stat->total_time = last_status.total_time;
 	stat->busy_time = last_status.busy_time;
 	stat->current_frequency = last_status.current_frequency;
-
-	if (stat->private_data) {
-		struct xstats *last_b =
-			(struct xstats *)last_status.private_data;
-		b = (struct xstats *)stat->private_data;
-		b->ram_time = last_b->ram_time;
-		b->ram_wait = last_b->ram_wait;
-		b->buslevel = last_b->buslevel;
-		b->gpu_minfreq = last_b->gpu_minfreq;
-	}
+	if (stat->private_data)
+		*(struct xstats *)stat->private_data = last_xstats;
+	mutex_unlock(&device->mutex);
 	return 0;
 }
 
@@ -444,73 +447,63 @@ static int kgsl_busmon_target(struct device *dev, unsigned long *freq, u32 flags
 {
 	struct kgsl_device *device = dev_get_drvdata(dev);
 	struct kgsl_pwrctrl *pwr;
-	struct kgsl_pwrlevel *pwr_level;
-	int  level, b;
-	u32 bus_flag;
-	unsigned long ab_mbytes;
+	struct kgsl_pwrlevel *level;
+	struct msm_busmon_extended_profile *profile;
+	unsigned long ab, old_ab;
+	u32 hint, old_percent, old_dcvs;
+	int old_mod, next, ret = 0;
 
-	if (device == NULL)
+	if (!device)
 		return -ENODEV;
-	if (freq == NULL)
+	if (!freq)
 		return -EINVAL;
-	if (!device->pwrscale.enabled)
+	if (!READ_ONCE(device->pwrscale.enabled))
 		return 0;
-	if (!device->pwrscale.devfreq_enabled)
+	if (!READ_ONCE(device->pwrscale.devfreq_enabled))
 		return -EPROTO;
 
 	pwr = &device->pwrctrl;
-
-	if (!pwr->bus_control)
-		return 0;
-
+	profile = &device->pwrscale.bus_profile;
 	mutex_lock(&device->mutex);
-	level = pwr->active_pwrlevel;
-	pwr_level = &pwr->pwrlevels[level];
-	bus_flag = device->pwrscale.bus_profile.flag;
-	device->pwrscale.bus_profile.flag = 0;
-	ab_mbytes = device->pwrscale.bus_profile.ab_mbytes;
+	level = &pwr->pwrlevels[pwr->active_pwrlevel];
+	hint = profile->flag;
+	profile->flag = 0;
 
-	/*
-	 * Bus devfreq governor has calculated its recomendations
-	 * when gpu was running with *freq frequency.
-	 * If the gpu frequency is different now it's better to
-	 * ignore the call
-	 */
-	if (pwr_level->gpu_freq != *freq) {
-		mutex_unlock(&device->mutex);
-		return 0;
+	if (!pwr->bus_control || !device->pwrscale.enabled || level->gpu_freq != *freq)
+		goto unlock;
+
+	old_mod = pwr->bus_mod;
+	old_ab = pwr->bus_ab_mbytes;
+	old_percent = pwr->bus_percent_ab;
+	old_dcvs = pwr->cur_dcvs_buslevel;
+	next = clamp_t(s64, (s64)level->bus_freq + old_mod + _read_hint(hint),
+		       level->bus_min, level->bus_max);
+	next -= (int)level->bus_freq;
+
+	/* Drop the override at the thermal floor before comparing effective votes. */
+	ab = profile->ab_mbytes;
+	if (pwr->num_pwrlevels > 1 &&
+	    (pwr->thermal_pwrlevel == pwr->num_pwrlevels - 1 ||
+	     pwr->pmqos_max_pwrlevel == pwr->num_pwrlevels - 1))
+		ab = 0;
+
+	if (old_mod == next && old_ab == ab && old_percent == profile->percent_ab)
+		goto unlock;
+
+	pwr->bus_mod = next;
+	pwr->bus_ab_mbytes = ab;
+	pwr->bus_percent_ab = profile->percent_ab;
+	ret = kgsl_bus_update(device, KGSL_BUS_VOTE_ON);
+	if (ret) {
+		pwr->bus_mod = old_mod;
+		pwr->bus_ab_mbytes = old_ab;
+		pwr->bus_percent_ab = old_percent;
+		pwr->cur_dcvs_buslevel = old_dcvs;
+		profile->flag = hint;
 	}
-
-	b = pwr->bus_mod;
-	pwr->bus_mod += _read_hint(bus_flag);
-
-	/* trim calculated change to fit range */
-	if (pwr_level->bus_freq + pwr->bus_mod < pwr_level->bus_min)
-		pwr->bus_mod = -(pwr_level->bus_freq - pwr_level->bus_min);
-	else if (pwr_level->bus_freq + pwr->bus_mod > pwr_level->bus_max)
-		pwr->bus_mod = pwr_level->bus_max - pwr_level->bus_freq;
-
-	/* Update bus vote if AB or IB is modified */
-	if ((pwr->bus_mod != b) || (pwr->bus_ab_mbytes != ab_mbytes)) {
-		pwr->bus_percent_ab = device->pwrscale.bus_profile.percent_ab;
-		/*
-		 * When gpu is thermally throttled to its lowest power level,
-		 * drop GPU's AB vote as a last resort to lower CX voltage and
-		 * to prevent thermal reset.
-		 * Ignore this check when only single power level in use to
-		 * avoid setting default AB vote in normal situations too.
-		 */
-		if ((pwr->thermal_pwrlevel != pwr->num_pwrlevels - 1 &&
-			pwr->pmqos_max_pwrlevel != pwr->num_pwrlevels - 1) ||
-			pwr->num_pwrlevels == 1)
-			pwr->bus_ab_mbytes = ab_mbytes;
-		else
-			pwr->bus_ab_mbytes = 0;
-		kgsl_bus_update(device, KGSL_BUS_VOTE_ON);
-	}
-
+unlock:
 	mutex_unlock(&device->mutex);
-	return 0;
+	return ret;
 }
 
 static void busmon_dev_release(struct device *dev)
@@ -745,6 +738,8 @@ int kgsl_pwrscale_init(struct kgsl_device *device, struct platform_device *pdev,
 	pwrscale->devfreqptr = devfreq;
 	pwrscale->devfreq_notify_worker = worker;
 	pwrscale->suspended = false;
+	memset(&last_xstats, 0, sizeof(last_xstats));
+	last_status = (struct devfreq_dev_status) { .private_data = &last_xstats };
 	pwrscale->time = ktime_get();
 	pwrscale->next_governor_call = ktime_add_us(pwrscale->time,
 			KGSL_GOVERNOR_CALL_INTERVAL);
@@ -769,6 +764,7 @@ void kgsl_pwrscale_close(struct kgsl_device *device)
 	WRITE_ONCE(psc->devfreq_enabled, false);
 	worker = psc->devfreq_notify_worker;
 	psc->devfreq_notify_worker = NULL;
+	psc->asleep = false;
 	mutex_unlock(&device->mutex);
 
 	if (!worker)
