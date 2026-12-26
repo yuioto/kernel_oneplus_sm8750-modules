@@ -3461,7 +3461,7 @@ static int syna_dev_probe(struct platform_device *pdev)
 		goto err_allocate_cdev;
 	}
 
-	retval = tp_healthinfo_init(&pdev->dev, &tcm->monitor_data);
+	retval = tp_healthinfo_init(parent, &tcm->monitor_data);
 
 	if (retval < 0) {
 		TP_INFO(tcm->tp_index, "health info init failed.\n");

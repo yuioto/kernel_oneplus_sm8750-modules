@@ -17,6 +17,8 @@
 #include "../touch_comon_api/touch_comon_api.h"
 #include "touchpanel_healthinfo.h"
 
+static DEFINE_MUTEX(syna_health_lock);
+
 #ifdef CONFIG_OPLUS_KEVENT_UPLOAD_DELETE
 #include <linux/oplus_kevent.h>
 
@@ -219,19 +221,9 @@ int clear_value_count_list(struct list_head *list)
 		pos = list->next;
 		list_del(pos);
 		vc = list_entry(pos, struct health_value_count, head);
-		if (vc->value_type == TYPE_RECORD_STR) {
-			kfree(vc->value);
-		} else {
-			kfree(vc->value);
-		}
+		kfree(vc->value);
 		kfree(vc);
 	}
-	if (list_empty(list)) {
-		TPD_INFO("list is cleared success.\n");
-	} else {
-		TPD_INFO("list is cleared fail.\n");
-	}
-
 	return 0;
 }
 
@@ -903,6 +895,7 @@ int tp_healthinfo_report(void *tp_monitor_data, healthinfo_type type,
 	u64 *value_u64 = (u64 *)value;
 	struct monitor_data *monitor_data = (struct monitor_data *)tp_monitor_data;
 
+	guard(mutex)(&syna_health_lock);
 	if (!monitor_data || !monitor_data->health_monitor_support) {
 		return 0;
 	}
@@ -998,6 +991,7 @@ int tp_healthinfo_read(struct seq_file *s, void *tp_monitor_data)
 	int *vc_value = NULL;
 	u64 screenon_time = 0;
 
+	guard(mutex)(&syna_health_lock);
 	if (!monitor_data->health_monitor_support) {
 		seq_printf(s, "health monitor not supported\n");
 		return 0;
@@ -1260,16 +1254,31 @@ int tp_healthinfo_read(struct seq_file *s, void *tp_monitor_data)
 	return 0;
 }
 
+static void syna_clear_health_lists(struct monitor_data *monitor_data)
+{
+	clear_value_count_list(&monitor_data->fw_update_result_list);
+	clear_value_count_list(&monitor_data->bus_errs_list);
+	clear_value_count_list(&monitor_data->bus_errs_buff_list);
+	clear_value_count_list(&monitor_data->alloc_err_funcs_list);
+	clear_value_count_list(&monitor_data->health_report_list);
+	clear_value_count_list(&monitor_data->gesture_values_list);
+	clear_value_count_list(&monitor_data->invalid_gesture_values_list);
+	clear_value_count_list(&monitor_data->fp_area_rate_list);
+	clear_value_count_list(&monitor_data->fd_values_list);
+}
+
 int tp_healthinfo_clear(void *tp_monitor_data)
 {
 	struct monitor_data *monitor_data = (struct monitor_data *)tp_monitor_data;
 	int i = 0;
 
+	guard(mutex)(&syna_health_lock);
 	if (!monitor_data->health_monitor_support) {
 		return 0;
 	}
 
 	TPD_INFO("Clear health info Now!\n");
+	syna_clear_health_lists(monitor_data);
 
 	reset_healthinfo_time_counter(&monitor_data->stat_time);
 	monitor_data->max_resume_time = 0;
@@ -1279,7 +1288,7 @@ int tp_healthinfo_clear(void *tp_monitor_data)
 	reset_healthinfo_time_counter(&monitor_data->screenon_timer);
 	monitor_data->total_screenon_time = 0;
 	monitor_data->total_touch_time = 0;
-	for (i = 0; i <= 10; i++) {
+	for (i = 0; i <= monitor_data->max_finger_support; i++) {
 		monitor_data->total_touch_time_in_game[i] = 0;
 	}
 	monitor_data->max_holding_touch_time = 0;
@@ -1292,21 +1301,10 @@ int tp_healthinfo_clear(void *tp_monitor_data)
 
 	monitor_data->max_fw_update_time = 0;
 
-	clear_value_count_list(&monitor_data->fw_update_result_list);
-
-	/*bus transfer*/
-	clear_value_count_list(&monitor_data->bus_errs_list);
-	clear_value_count_list(&monitor_data->bus_errs_buff_list);
-
 	monitor_data->min_alloc_err_size = 0;
 	monitor_data->max_alloc_err_size = 0;
-	clear_value_count_list(&monitor_data->alloc_err_funcs_list);
-
-	/*debug info*/
-	clear_value_count_list(&monitor_data->health_report_list);
 
 	/*abnormal touch and swipe*/
-
 	monitor_data->max_jumping_times = 0;
 
 	clear_delta_data(monitor_data->jumping_points_count_array, monitor_data->rx_num / 2, monitor_data->tx_num / 2);
@@ -1320,15 +1318,6 @@ int tp_healthinfo_clear(void *tp_monitor_data)
 
 	monitor_data->smooth_level_chosen = 0;
 	monitor_data->sensitive_level_chosen = 0;
-
-	clear_value_count_list(&monitor_data->gesture_values_list);
-	clear_value_count_list(&monitor_data->invalid_gesture_values_list);
-
-	/*fingerprint area rate*/
-	clear_value_count_list(&monitor_data->fp_area_rate_list);
-
-	/*face detect*/
-	clear_value_count_list(&monitor_data->fd_values_list);
 
 	/*auto test*/
 	monitor_data->auto_test_failed_times = 0;
@@ -1367,12 +1356,23 @@ int tp_healthinfo_init(struct device *dev, void *tp_monitor_data)
 		return -1;
 	}
 
+	/*values list init*/
+	INIT_LIST_HEAD(&monitor_data->gesture_values_list);
+	INIT_LIST_HEAD(&monitor_data->invalid_gesture_values_list);
+	INIT_LIST_HEAD(&monitor_data->fp_area_rate_list);
+	INIT_LIST_HEAD(&monitor_data->fd_values_list);
+	INIT_LIST_HEAD(&monitor_data->health_report_list);
+	INIT_LIST_HEAD(&monitor_data->bus_errs_list);
+	INIT_LIST_HEAD(&monitor_data->bus_errs_buff_list);
+	INIT_LIST_HEAD(&monitor_data->alloc_err_funcs_list);
+	INIT_LIST_HEAD(&monitor_data->fw_update_result_list);
+
 	ret = of_property_read_u32(dev->of_node, "touchpanel,max-num-support",
 				   &monitor_data->max_finger_support);
 
 	if (ret) {
 		TPD_INFO("monitor_data->max_finger_support not specified\n");
-		monitor_data->max_finger_support = 10;
+		monitor_data->max_finger_support = MAX_FINGER_NUM;
 	}
 
 	ret = of_property_read_u32_array(dev->of_node, "touchpanel,tx-rx-num",
@@ -1387,6 +1387,12 @@ int tp_healthinfo_init(struct device *dev, void *tp_monitor_data)
 		monitor_data->tx_num =  temp_array[0];
 		monitor_data->rx_num =  temp_array[1];
 	}
+
+	if (monitor_data->max_finger_support < 1 ||
+	    monitor_data->max_finger_support > MAX_FINGER_NUM ||
+	    monitor_data->tx_num < 2 || monitor_data->rx_num < 2 ||
+	    monitor_data->tx_num > INT_MAX / monitor_data->rx_num)
+		return -EINVAL;
 
 	ret = of_property_read_u32_array(dev->of_node, "touchpanel,panel-coords",
 					 temp_array, 2);
@@ -1512,31 +1518,28 @@ int tp_healthinfo_init(struct device *dev, void *tp_monitor_data)
 		goto err;
 	}
 
-	/*values list init*/
-	INIT_LIST_HEAD(&monitor_data->gesture_values_list);
-	INIT_LIST_HEAD(&monitor_data->invalid_gesture_values_list);
-	INIT_LIST_HEAD(&monitor_data->fp_area_rate_list);
-	INIT_LIST_HEAD(&monitor_data->fd_values_list);
-	INIT_LIST_HEAD(&monitor_data->health_report_list);
-	INIT_LIST_HEAD(&monitor_data->bus_errs_list);
-	INIT_LIST_HEAD(&monitor_data->bus_errs_buff_list);
-	INIT_LIST_HEAD(&monitor_data->alloc_err_funcs_list);
-	INIT_LIST_HEAD(&monitor_data->fw_update_result_list);
-
 	monitor_data->avdd = VOLTAGE_STATE_DEFAULT;
 	monitor_data->vddi = VOLTAGE_STATE_DEFAULT;
 
 	return 0;
 err:
+	tp_healthinfo_release(monitor_data);
+	return ret;
+}
+
+void tp_healthinfo_release(void *tp_monitor_data)
+{
+	struct monitor_data *monitor_data = tp_monitor_data;
+
+	guard(mutex)(&syna_health_lock);
+	monitor_data->health_monitor_support = false;
+	syna_clear_health_lists(monitor_data);
 	tp_kfree((void **)&monitor_data->fw_version);
 	tp_kfree((void **)&monitor_data->jumping_point_delta_data);
 	tp_kfree((void **)&monitor_data->stuck_point_delta_data);
-	/*tp_kfree((void **)&monitor_data->click_count_array);*/
 	tp_kfree((void **)&monitor_data->jumping_points_count_array);
 	tp_kfree((void **)&monitor_data->stuck_points_count_array);
 	tp_kfree((void **)&monitor_data->lanscape_stuck_points_count_array);
 	tp_kfree((void **)&monitor_data->broken_swipes_count_array);
 	tp_kfree((void **)&monitor_data->total_touch_time_in_game);
-
-	return ret;
 }

@@ -101,5 +101,6 @@ int tp_healthinfo_read(struct seq_file *s, void *tp_monitor_data);
 int tp_healthinfo_clear(void *tp_monitor_data);
 
 int tp_healthinfo_init(struct device *dev, void *tp_monitor_data);
+void tp_healthinfo_release(void *tp_monitor_data);
 
 #endif /* _TOUCHPANEL_HEALTHONFO_ */
