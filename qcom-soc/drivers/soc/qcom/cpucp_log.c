@@ -17,6 +17,7 @@
 #include <linux/scmi_protocol.h>
 #include <linux/qcom_scmi_vendor.h>
 #include <linux/debugfs.h>
+#include <linux/seq_file.h>
 #include <linux/mutex.h>
 #include <linux/workqueue.h>
 
@@ -146,76 +147,65 @@ static int get_log_level(void *data, u64 *val)
 	return 0;
 }
 
-static ssize_t get_module_ids(struct file *file, char __user *user_buf,
-			     size_t count, loff_t *ppos)
+static int avbl_module_show(struct seq_file *s, void *unused)
 {
-	struct cpucp_log_info *info = file->private_data;
+	struct cpucp_log_info *info = s->private;
+	u32 id = 0, remaining = U32_MAX;
 	int ret;
-	struct scmi_module_log_data_t  rx_value;
-	ssize_t r = 0, bytes = 0;
-	char *kern_buf;
-	u32 module_id = 0;
 
-	module_id = 0;
-	kern_buf = kzalloc(2048, GFP_KERNEL);
-	if (!kern_buf)
-		return -ENOMEM;
-	bytes = scnprintf(kern_buf, 30, "Module ID Module Name\n");
-
+	seq_puts(s, "Module ID Module Name\n");
 	do {
-		rx_value.module_id = module_id;
-		ret = info->ops->get_param(info->ph, &rx_value, CPUCP_CTRL_ALGO_STR,
-				MODULE_LOG_LEVEL, sizeof(module_id),
-				sizeof(struct scmi_module_log_data_t));
-		if (!ret) {
-			bytes += scnprintf(kern_buf + bytes, 2048 - bytes, "%9d %s\n",
-					 rx_value.module_id,
-					 rx_value.module_name);
-			module_id++;
-		} else
-			pr_err("Failed to get supported module list %d\n", ret);
+		struct scmi_module_log_data_t reply = { .module_id = id++ };
 
-	} while ((rx_value.remaining_modules != 0) && (!ret));
+		ret = info->ops->get_param(info->ph, &reply, CPUCP_CTRL_ALGO_STR,
+					   MODULE_LOG_LEVEL, sizeof(id), sizeof(reply));
+		if (ret)
+			return ret;
+		if (reply.remaining_modules >= remaining)
+			return -EPROTO;
 
-	r = simple_read_from_buffer(user_buf, count, ppos, kern_buf, bytes);
-	kfree(kern_buf);
-	return r;
+		remaining = reply.remaining_modules;
+		seq_printf(s, "%9u %.*s\n", reply.module_id, LOG_NAME_MAX_LENGTH,
+			   reply.module_name);
+	} while (remaining && !seq_has_overflowed(s));
+
+	return 0;
 }
+DEFINE_SHOW_ATTRIBUTE(avbl_module);
 
 static ssize_t set_module_log_level(struct file *file,
 	const char __user *user_buf, size_t count, loff_t *ppos)
 {
 	struct cpucp_log_info *info = file->private_data;
 	struct scmi_module_log_level_t log_cfg;
-	void *kern_buf;
+	char buf[64], *value, *id;
+	u32 module_id, level;
 	int ret;
 
-	/* Copy the user space buf */
-	kern_buf = memdup_user(user_buf, count);
-	if (IS_ERR(kern_buf))
-		return PTR_ERR(kern_buf);
-	ret = sscanf(kern_buf, "%u %u", &log_cfg.module_id, &log_cfg.log_level);
-	if (ret < 0)
-		return ret;
+	if (!count || count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, user_buf, count))
+		return -EFAULT;
+	if (memchr(buf, '\0', count))
+		return -EINVAL;
+	buf[count] = '\0';
+	value = strim(buf);
+	id = strsep(&value, " \t");
+	if (!value || kstrtou32(id, 10, &module_id) ||
+	    kstrtou32(skip_spaces(value), 10, &level))
+		return -EINVAL;
+
+	log_cfg.module_id = module_id;
+	log_cfg.log_level = level;
 	ret = info->ops->set_param(info->ph, &log_cfg, CPUCP_CTRL_ALGO_STR,
-			MODULE_LOG_LEVEL, sizeof(log_cfg));
-	if (ret < 0) {
-		pr_err("failed to set module log level, ret = %d\n", ret);
-		kfree(kern_buf);
+				   MODULE_LOG_LEVEL, sizeof(log_cfg));
+	if (ret)
 		return ret;
-	}
-	kfree(kern_buf);
 	return count;
 }
 
 DEFINE_DEBUGFS_ATTRIBUTE(log_level_ops, get_log_level, set_log_level, "%llu\n");
 DEFINE_DEBUGFS_ATTRIBUTE(flush_log_ops, NULL, flush_cpucp_log, "%llu\n");
-
-static const struct file_operations avbl_module_ops = {
-	.read = get_module_ids,
-	.open = simple_open,
-	.llseek = default_llseek,
-};
 
 static const struct file_operations set_module_log_level_fops = {
 	.open = simple_open,
@@ -274,7 +264,7 @@ static void scmi_cpucp_log_create_fs_entries(struct cpucp_log_info *info)
 	debugfs_create_file("log_level", 0644, dir, info, &log_level_ops);
 	debugfs_create_file("flush_log", 0200, dir, info, &flush_log_ops);
 	debugfs_create_file("module_log_level", 0200, dir, info, &set_module_log_level_fops);
-	debugfs_create_file("available_modules", 0400, dir, info, &avbl_module_ops);
+	debugfs_create_file("available_modules", 0400, dir, info, &avbl_module_fops);
 }
 #endif
 
@@ -569,8 +559,9 @@ static int cpucp_log_probe(struct platform_device *pdev)
 #if IS_ENABLED(CONFIG_QTI_SCMI_VENDOR_PROTOCOL)
 	if (log_type == CPUCP && IS_ENABLED(CONFIG_DEBUG_FS)) {
 		sdev = get_qcom_scmi_device();
-		if (IS_ERR(sdev))
-			return dev_err_probe(dev, PTR_ERR(sdev), "cannot get SCMI device\n");
+		if (IS_ERR_OR_NULL(sdev))
+			return dev_err_probe(dev, sdev ? PTR_ERR(sdev) : -ENODEV,
+					     "cannot get SCMI device\n");
 		if (!device_link_add(dev, &sdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
 			return dev_err_probe(dev, -EINVAL, "cannot link SCMI device\n");
 	}
