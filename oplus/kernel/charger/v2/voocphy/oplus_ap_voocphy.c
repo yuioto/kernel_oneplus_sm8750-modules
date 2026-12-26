@@ -152,8 +152,6 @@ static struct pm_qos_request pm_qos_req;
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0))
 static struct freq_qos_request freq_qos_req;
 #endif
-#else
-static struct pm_qos_request pm_qos_req;
 #endif
 static int disable_sub_cp_count = 0;
 static int slave_trouble_count = 0;
@@ -233,6 +231,7 @@ static int oplus_voocphy_slave_get_chg_enable(struct oplus_voocphy_manager *chip
 #define MAX_SUPPORT_CLUSTER 8
 #define MAX_BOOST_TIME	    15000
 struct oplus_voocphy_qos {
+	struct pm_qos_request latency;
 	struct mutex lock;
 	struct cpufreq_policy *policy[MAX_SUPPORT_CLUSTER];
 	struct freq_qos_request request[MAX_SUPPORT_CLUSTER];
@@ -357,6 +356,8 @@ static void voocphy_stop_boost(void *data)
 	mutex_lock(&qos->lock);
 	qos->stopping = true;
 	voocphy_drop_policies(qos);
+	if (cpu_latency_qos_request_active(&qos->latency))
+		cpu_latency_qos_remove_request(&qos->latency);
 	mutex_unlock(&qos->lock);
 }
 #endif
@@ -387,7 +388,7 @@ static void oplus_voocphy_modify_cpufeq_work(struct work_struct *work)
 #endif
 }
 
-static void oplus_voocphy_pm_qos_update(int new_value)
+static void oplus_voocphy_pm_qos_update(struct oplus_voocphy_manager *chip, int new_value)
 {
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0))
 	static int last_value = 0;
@@ -406,23 +407,23 @@ static void oplus_voocphy_pm_qos_update(int new_value)
 			voocphy_info("oplus_voocphy_pm_qos_update value =%d \n", new_value);
 	}
 #else
-	static int last_value = -1;
-	int value = 0;
+	struct oplus_voocphy_qos *qos;
+	int value;
 
-	if (new_value == PM_QOS_DEFAULT_VALUE)
-		value = PM_QOS_DEFAULT_VALUE;
-	if (!cpu_latency_qos_request_active(&pm_qos_req))
-		cpu_latency_qos_add_request(&pm_qos_req, value);
-	else
-		cpu_latency_qos_update_request(&pm_qos_req, value);
+	if (!chip || !chip->qos)
+		return;
+	qos = chip->qos;
 
-	if (last_value != new_value) {
-		last_value = new_value;
-		if (new_value ==  PM_QOS_DEFAULT_VALUE)
-			voocphy_info("oplus_voocphy_pm_qos_update PM_QOS_DEFAULT_VALUE \n");
-		else
-			voocphy_info("oplus_voocphy_pm_qos_update value = %d \n", new_value);
+	/* Keep the vendor handshake latency and release it on every normal-mode transition. */
+	value = new_value == PM_QOS_DEFAULT_VALUE ? PM_QOS_DEFAULT_VALUE : 0;
+	mutex_lock(&qos->lock);
+	if (!qos->stopping) {
+		if (cpu_latency_qos_request_active(&qos->latency))
+			cpu_latency_qos_update_request(&qos->latency, value);
+		else if (value != PM_QOS_DEFAULT_VALUE)
+			cpu_latency_qos_add_request(&qos->latency, value);
 	}
+	mutex_unlock(&qos->lock);
 #endif
 }
 
@@ -1678,7 +1679,7 @@ static int oplus_voocphy_get_adapter_info(struct oplus_voocphy_manager *chip)
 	}
 
 	if (chip->ops && chip->ops->get_adapter_info) {
-		oplus_voocphy_pm_qos_update(400);
+		oplus_voocphy_pm_qos_update(chip, 400);
 		rc = chip->ops->get_adapter_info(chip);
 	}
 
@@ -1726,7 +1727,7 @@ static u8 oplus_voocphy_get_int_value(struct oplus_voocphy_manager *chip)
 	}
 
 	if (chip->ops && chip->ops->get_int_value) {
-		oplus_voocphy_pm_qos_update(400);
+		oplus_voocphy_pm_qos_update(chip, 400);
 		value = chip->ops->get_int_value(chip);
 	}
 
@@ -1791,7 +1792,7 @@ static void oplus_voocphy_update_data(struct oplus_voocphy_manager *chip)
 	}
 
 	if (chip->ops && chip->ops->update_data) {
-		oplus_voocphy_pm_qos_update(400);
+		oplus_voocphy_pm_qos_update(chip, 400);
 		chip->ops->update_data(chip);
 
 		if (chip->voocphy_dual_cp_support) {
@@ -3508,7 +3509,7 @@ static int oplus_voocphy_non_vooc20_handle_get_batt_vol_cmd(struct oplus_voocphy
 		data_temp_h = 0x3; //bit 11
 		chip->ap_need_change_current--;
 		voocphy_cpufreq_update(chip, CPU_CHG_FREQ_STAT_UP);
-		oplus_voocphy_pm_qos_update(400);
+		oplus_voocphy_pm_qos_update(chip, 400);
 		trace_oplus_tp_sched_change_ux(1, task_cpu(current));
 		trace_oplus_tp_sched_change_ux(0, task_cpu(current));
 		chip->adjust_curr = ADJ_CUR_STEP_REPLY_VBATT;
@@ -3966,7 +3967,7 @@ static int oplus_voocphy_set_predata(struct oplus_voocphy_manager *chip, u16 val
 	}
 
 	if (chip->ops && chip->ops->set_predata) {
-		oplus_voocphy_pm_qos_update(400);
+		oplus_voocphy_pm_qos_update(chip, 400);
 		rc = chip->ops->set_predata(chip, val);
 		if (rc < 0) {
 			voocphy_info("oplus_voocphy_set_predata fail, rc=%d.\n", rc);
@@ -4037,7 +4038,7 @@ static int oplus_voocphy_set_txbuff(struct oplus_voocphy_manager *chip)
 	if (chip->ops && chip->ops->set_txbuff) {
 		//write txbuff //0x2c
 		val = (chip->voocphy_tx_buff[0] << VOOCPHY_DATA_H_SHIFT) | chip->voocphy_tx_buff[1];
-		oplus_voocphy_pm_qos_update(400);
+		oplus_voocphy_pm_qos_update(chip, 400);
 		rc = chip->ops->set_txbuff(chip, val);
 		if (rc < 0) {
 			voocphy_info("oplus_vooc_set_txbuff failed, rc=%d.\n", rc);
@@ -5354,7 +5355,7 @@ static void oplus_voocphy_handle_adapter_copycat_status(struct oplus_voocphy_man
 		chip->fastchg_notify_status = fastchg_notify_status;
 		oplus_voocphy_set_fastchg_state(chip, OPLUS_FASTCHG_STAGE_2);
 		voocphy_cpufreq_update(chip, CPU_CHG_FREQ_STAT_AUTO);
-		oplus_voocphy_pm_qos_update(PM_QOS_DEFAULT_VALUE);
+		oplus_voocphy_pm_qos_update(chip, PM_QOS_DEFAULT_VALUE);
 	}
 	voocphy_err("FAST_NOTIFY_ADAPTER_COPYCAT");
 }
@@ -6503,10 +6504,7 @@ static void oplus_voocphy_reset_fastchg_after_usbout(struct oplus_voocphy_manage
 		voocphy_info("pm_qos_remove_request after usbout");
 	}
 #else
-	if (cpu_latency_qos_request_active(&pm_qos_req)) {
-		cpu_latency_qos_update_request(&pm_qos_req, PM_QOS_DEFAULT_VALUE);
-		voocphy_info("pm_qos_remove_request after usbout");
-	}
+	oplus_voocphy_pm_qos_update(chip, PM_QOS_DEFAULT_VALUE);
 #endif
 	voocphy_info("reset fastchg after usbout");
 }
@@ -7905,7 +7903,7 @@ static void oplus_apvphy_switch_chg_mode(struct device *dev, int mode)
 				     chip->fastchg_dummy_start,
 				     chip->user_exit_fastchg);
 			voocphy_cpufreq_update(chip, CPU_CHG_FREQ_STAT_AUTO);
-			oplus_voocphy_pm_qos_update(PM_QOS_DEFAULT_VALUE);
+			oplus_voocphy_pm_qos_update(chip, PM_QOS_DEFAULT_VALUE);
 			return;
 		}
 
@@ -7919,9 +7917,10 @@ static void oplus_apvphy_switch_chg_mode(struct device *dev, int mode)
 			pm_qos_add_request(&pm_qos_req, PM_QOS_CPU_DMA_LATENCY, 1000);
 		}
 #else
-		if (!cpu_latency_qos_request_active(&pm_qos_req)) {
-			cpu_latency_qos_add_request(&pm_qos_req, 1000);
-		}
+		mutex_lock(&chip->qos->lock);
+		if (!chip->qos->stopping && !cpu_latency_qos_request_active(&chip->qos->latency))
+			cpu_latency_qos_add_request(&chip->qos->latency, 1000);
+		mutex_unlock(&chip->qos->lock);
 #endif
 
 		chip->fastchg_notify_status = FAST_NOTIFY_LOW_TEMP_FULL;
@@ -7935,7 +7934,7 @@ static void oplus_apvphy_switch_chg_mode(struct device *dev, int mode)
 
 		oplus_voocphy_basetimer_monitor_start(chip);
 		voocphy_cpufreq_init(chip);
-		oplus_voocphy_pm_qos_update(400);
+		oplus_voocphy_pm_qos_update(chip, 400);
 		chip->vbus_adjust_cnt = 0;
 		chip->eis_status = EIS_STATUS_DISABLE;
 		chip->eis_copycat_detect_cnt = 0;
@@ -7956,7 +7955,7 @@ static void oplus_apvphy_switch_chg_mode(struct device *dev, int mode)
 		}
 
 		voocphy_cpufreq_release(chip);
-		oplus_voocphy_pm_qos_update(PM_QOS_DEFAULT_VALUE);
+		oplus_voocphy_pm_qos_update(chip, PM_QOS_DEFAULT_VALUE);
 	} else {
 		/* not need handle */
 	}
@@ -8158,10 +8157,9 @@ int oplus_is_voocphy_charging(struct device *dev)
 		return false;
 }
 
-void oplus_voocphy_clear_variables(void)
+static void oplus_voocphy_clear_variables(void)
 {
-	chg_err("release qos\n");
-	oplus_voocphy_pm_qos_update(PM_QOS_DEFAULT_VALUE);
+	oplus_voocphy_pm_qos_update(g_voocphy_chip, PM_QOS_DEFAULT_VALUE);
 }
 
 int oplus_voocphy_set_bcc_current(struct device *dev, int val)
