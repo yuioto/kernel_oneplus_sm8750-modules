@@ -439,8 +439,8 @@ static void oplus_mms_notify_caller(struct oplus_mms *mms, struct mms_msg *msg)
 
 static int __oplus_mms_publish_msg(struct oplus_mms *mms, struct mms_msg *msg)
 {
-	struct mms_msg *temp_msg = NULL;
-	struct list_head *temp_list = NULL;
+	struct mms_msg *queued;
+	struct list_head *pos;
 	bool update = true;
 
 	if (mms == NULL) {
@@ -473,36 +473,34 @@ static int __oplus_mms_publish_msg(struct oplus_mms *mms, struct mms_msg *msg)
 	/* sync msg need to be processed directly here */
 	if (msg->sync) {
 		mutex_lock(&mms->sync_msg_lock);
-		oplus_mms_notify_caller(mms, msg);
+		if (!mms->removing)
+			oplus_mms_notify_caller(mms, msg);
 		mutex_unlock(&mms->sync_msg_lock);
 		return (int)update;
 	}
 
 	mutex_lock(&mms->msg_lock);
-	if (list_empty(&mms->msg_list)) {
-		list_add_tail_rcu(&msg->list, &mms->msg_list);
-	} else {
-		list_for_each_entry_rcu(temp_msg, &mms->msg_list, list) {
-			if (temp_msg->prio > msg->prio) {
-				temp_list = &temp_msg->list;
-				break;
-			}
-		}
-		list_add_tail_rcu(&msg->list,
-				  !temp_list ? &mms->msg_list : temp_list);
+	if (mms->removing) {
+		mutex_unlock(&mms->msg_lock);
+		kfree(msg);
+		return 0;
 	}
-	synchronize_rcu();
-	mutex_unlock(&mms->msg_lock);
 
-	/* All messages are processed before the device is allowed to sleep */
-	spin_lock(&mms->changed_lock);
+	/* Keep FIFO order within a priority, scanning from the usual insertion point. */
+	pos = &mms->msg_list;
+	list_for_each_entry_reverse(queued, &mms->msg_list, list) {
+		if (queued->prio <= msg->prio) {
+			pos = &queued->list;
+			break;
+		}
+	}
+	list_add(&msg->list, pos);
 	if (!mms->changed) {
 		mms->changed = true;
 		pm_stay_awake(&mms->dev);
+		queue_delayed_work(mms_wq, &mms->msg_work, 0);
 	}
-	spin_unlock(&mms->changed_lock);
-
-	queue_delayed_work(mms_wq, &mms->msg_work, 0);
+	mutex_unlock(&mms->msg_lock);
 
 	return (int)update;
 }
@@ -1253,32 +1251,54 @@ static void oplus_mms_update_work(struct work_struct *work)
 
 static void oplus_mms_msg_work(struct work_struct *work)
 {
-	struct oplus_mms *mms = container_of(work, struct oplus_mms,
-					msg_work.work);
+	struct oplus_mms *mms = container_of(work, struct oplus_mms, msg_work.work);
 	struct mms_msg *msg;
 
-	rcu_read_lock();
-	if (list_empty(&mms->msg_list)) {
-		rcu_read_unlock();
-		spin_lock(&mms->changed_lock);
-		if (likely(mms->changed)) {
-			mms->changed = false;
-			pm_relax(&mms->dev);
-		}
-		spin_unlock(&mms->changed_lock);
+	mutex_lock(&mms->msg_lock);
+	if (mms->removing || list_empty(&mms->msg_list)) {
+		mutex_unlock(&mms->msg_lock);
 		return;
 	}
-	msg = list_entry_rcu(mms->msg_list.next, struct mms_msg, list);
-	rcu_read_unlock();
-	oplus_mms_notify_caller(mms, msg);
-
-	mutex_lock(&mms->msg_lock);
-	list_del_rcu(&msg->list);
+	msg = list_first_entry(&mms->msg_list, struct mms_msg, list);
+	list_del(&msg->list);
 	mutex_unlock(&mms->msg_lock);
-	synchronize_rcu();
+
+	oplus_mms_notify_caller(mms, msg);
 	kfree(msg);
 
-	queue_delayed_work(mms_wq, &mms->msg_work, 0);
+	/* Publishers may have queued more messages while callbacks ran. */
+	mutex_lock(&mms->msg_lock);
+	if (list_empty(&mms->msg_list)) {
+		mms->changed = false;
+		pm_relax(&mms->dev);
+	} else if (!mms->removing) {
+		queue_delayed_work(mms_wq, &mms->msg_work, 0);
+	}
+	mutex_unlock(&mms->msg_lock);
+}
+
+static void oplus_mms_stop_messages(struct oplus_mms *mms)
+{
+	struct mms_msg *msg, *tmp;
+
+	mutex_lock(&mms->sync_msg_lock);
+	mutex_lock(&mms->msg_lock);
+	mms->removing = true;
+	mutex_unlock(&mms->msg_lock);
+	mutex_unlock(&mms->sync_msg_lock);
+
+	cancel_delayed_work_sync(&mms->update_work);
+	cancel_delayed_work_sync(&mms->msg_work);
+	mutex_lock(&mms->msg_lock);
+	list_for_each_entry_safe(msg, tmp, &mms->msg_list, list) {
+		list_del(&msg->list);
+		kfree(msg);
+	}
+	if (mms->changed) {
+		mms->changed = false;
+		pm_relax(&mms->dev);
+	}
+	mutex_unlock(&mms->msg_lock);
 }
 
 static void oplus_mms_callback_work(struct work_struct *work)
@@ -1517,9 +1537,7 @@ void oplus_mms_unregister(struct oplus_mms *mms)
 #endif /* CONFIG_OPLUS_CHG_MMS_DEBUG */
 
 	WARN_ON(atomic_dec_return(&mms->use_cnt));
-	mms->removing = true;
-	cancel_delayed_work_sync(&mms->update_work);
-	cancel_delayed_work_sync(&mms->msg_work);
+	oplus_mms_stop_messages(mms);
 	cancel_work_sync(&mms->callback_work);
 	sysfs_remove_link(&mms->dev.kobj, "powers");
 #if IS_ENABLED(CONFIG_OPLUS_CHG_MMS_PUBLISH_USERSPACE)
