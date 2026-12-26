@@ -590,6 +590,7 @@ struct dwc3_msm {
 #define MDWC3_POWER_COLLAPSE		BIT(2)
 
 	struct extcon_nb	*extcon;
+	unsigned int		num_extcons;
 	int			ext_idx;
 	struct notifier_block	host_nb;
 
@@ -4974,7 +4975,6 @@ static int dwc3_msm_get_clk_gdsc(struct dwc3_msm *mdwc)
 static int dwc3_msm_id_notifier(struct notifier_block *nb,
 	unsigned long event, void *ptr)
 {
-	struct dwc3 *dwc;
 	struct extcon_dev *edev = ptr;
 	struct extcon_nb *enb = container_of(nb, struct extcon_nb, id_nb);
 	struct dwc3_msm *mdwc = enb->mdwc;
@@ -4982,8 +4982,6 @@ static int dwc3_msm_id_notifier(struct notifier_block *nb,
 
 	if (!edev || !mdwc)
 		return NOTIFY_DONE;
-
-	dwc = platform_get_drvdata(mdwc->dwc3);
 
 	dbg_event(0xFF, "extcon idx", enb->idx);
 
@@ -5070,95 +5068,88 @@ static int dwc3_msm_vbus_notifier(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
-static int dwc3_msm_extcon_is_valid_source(struct dwc3_msm *mdwc)
+static bool dwc3_msm_extcon_is_valid_source(struct dwc3_msm *mdwc)
 {
-	struct device_node *node = mdwc->dev->of_node;
-	int idx;
-	int count;
+	unsigned int i;
 
-	count = of_count_phandle_with_args(node, "extcon", NULL);
-	if (count < 0) {
-		dev_err(mdwc->dev, "of_count_phandle_with_args failed\n");
-		return 0;
+	for (i = 0; i < mdwc->num_extcons; i++) {
+		struct extcon_nb *nb = &mdwc->extcon[i];
+
+		if (!nb->is_eud && (nb->vbus_nb.notifier_call || nb->id_nb.notifier_call))
+			return true;
 	}
+	return false;
+}
 
-	for (idx = 0; idx < count; idx++) {
-		if (!mdwc->extcon[idx].is_eud)
-			return 1;
+static void dwc3_msm_extcon_unregister(struct dwc3_msm *mdwc)
+{
+	while (mdwc->num_extcons) {
+		struct extcon_nb *nb = &mdwc->extcon[--mdwc->num_extcons];
+
+		if (nb->id_nb.notifier_call)
+			extcon_unregister_notifier(nb->edev, EXTCON_USB_HOST, &nb->id_nb);
+		if (nb->vbus_nb.notifier_call)
+			extcon_unregister_notifier(nb->edev, EXTCON_USB, &nb->vbus_nb);
 	}
-
-	return 0;
 }
 
 static int dwc3_msm_extcon_register(struct dwc3_msm *mdwc)
 {
 	struct device_node *node = mdwc->dev->of_node;
-	struct extcon_dev *edev;
-	int idx, extcon_cnt, ret = 0;
-	bool check_vbus_state, check_id_state, phandle_found = false;
-	char *eud_str;
-	const char *edev_name;
+	int i, count, ret;
+	bool registered = false;
 
-	extcon_cnt = of_count_phandle_with_args(node, "extcon", NULL);
-	if (extcon_cnt < 0) {
-		dev_err(mdwc->dev, "of_count_phandle_with_args failed\n");
-		return -ENODEV;
-	}
+	count = of_count_phandle_with_args(node, "extcon", NULL);
+	if (count <= 0)
+		return count ?: -ENODEV;
 
-	mdwc->extcon = devm_kcalloc(mdwc->dev, extcon_cnt,
-					sizeof(*mdwc->extcon), GFP_KERNEL);
+	mdwc->extcon = devm_kcalloc(mdwc->dev, count, sizeof(*mdwc->extcon), GFP_KERNEL);
 	if (!mdwc->extcon)
 		return -ENOMEM;
 
-	for (idx = 0; idx < extcon_cnt; idx++) {
-		edev = extcon_get_edev_by_phandle(mdwc->dev, idx);
+	/* Resolve every provider before a cable event can start the child. */
+	for (i = 0; i < count; i++) {
+		struct extcon_nb *nb = &mdwc->extcon[i];
+		struct extcon_dev *edev = extcon_get_edev_by_phandle(mdwc->dev, i);
+		const char *name;
+
 		if (IS_ERR(edev) && PTR_ERR(edev) != -ENODEV)
 			return PTR_ERR(edev);
-
 		if (IS_ERR_OR_NULL(edev))
 			continue;
-
-		check_vbus_state = check_id_state = true;
-		phandle_found = true;
-
-		mdwc->extcon[idx].mdwc = mdwc;
-		mdwc->extcon[idx].edev = edev;
-		mdwc->extcon[idx].idx = idx;
-
-		edev_name = extcon_get_edev_name(edev);
-		eud_str = strnstr(edev_name, "eud", strlen(edev_name));
-		if (eud_str)
-			mdwc->extcon[idx].is_eud = true;
-
-		mdwc->extcon[idx].vbus_nb.notifier_call =
-						dwc3_msm_vbus_notifier;
-		ret = extcon_register_notifier(edev, EXTCON_USB,
-						&mdwc->extcon[idx].vbus_nb);
-		if (ret < 0)
-			check_vbus_state = false;
-
-		mdwc->extcon[idx].id_nb.notifier_call = dwc3_msm_id_notifier;
-		ret = extcon_register_notifier(edev, EXTCON_USB_HOST,
-						&mdwc->extcon[idx].id_nb);
-		if (ret < 0)
-			check_id_state = false;
-
-		/* Update initial VBUS/ID state */
-		if (check_vbus_state && extcon_get_state(edev, EXTCON_USB))
-			dwc3_msm_vbus_notifier(&mdwc->extcon[idx].vbus_nb,
-						true, edev);
-		else  if (check_id_state &&
-				extcon_get_state(edev, EXTCON_USB_HOST))
-			dwc3_msm_id_notifier(&mdwc->extcon[idx].id_nb,
-						true, edev);
+		nb->mdwc = mdwc;
+		nb->edev = edev;
+		nb->idx = i;
+		name = extcon_get_edev_name(edev);
+		nb->is_eud = name && strstr(name, "eud");
 	}
 
-	if (!phandle_found) {
-		dev_err(mdwc->dev, "no extcon device found\n");
-		return -ENODEV;
+	mdwc->num_extcons = count;
+	for (i = 0; i < count; i++) {
+		struct extcon_nb *nb = &mdwc->extcon[i];
+
+		if (!nb->edev)
+			continue;
+		nb->vbus_nb.notifier_call = dwc3_msm_vbus_notifier;
+		ret = extcon_register_notifier(nb->edev, EXTCON_USB, &nb->vbus_nb);
+		if (ret < 0)
+			nb->vbus_nb.notifier_call = NULL;
+		nb->id_nb.notifier_call = dwc3_msm_id_notifier;
+		ret = extcon_register_notifier(nb->edev, EXTCON_USB_HOST, &nb->id_nb);
+		if (ret < 0)
+			nb->id_nb.notifier_call = NULL;
+
+		if (!nb->vbus_nb.notifier_call && !nb->id_nb.notifier_call)
+			continue;
+		registered = true;
+		if (nb->vbus_nb.notifier_call && extcon_get_state(nb->edev, EXTCON_USB) > 0)
+			dwc3_msm_vbus_notifier(&nb->vbus_nb, true, nb->edev);
+		else if (nb->id_nb.notifier_call &&
+			 extcon_get_state(nb->edev, EXTCON_USB_HOST) > 0)
+			dwc3_msm_id_notifier(&nb->id_nb, true, nb->edev);
 	}
 
-	return 0;
+	return registered ? 0 : -ENODEV;
 }
 
 static inline const char *dwc3_msm_usb_role_string(enum usb_role role)
@@ -6312,6 +6303,8 @@ static int dwc3_msm_parse_params(struct platform_device *pdev, struct device_nod
 		mdwc->wakeup_irq[i].irq = platform_get_irq_byname(pdev,
 					usb_irq_info[i].name);
 		if (mdwc->wakeup_irq[i].irq < 0) {
+			if (mdwc->wakeup_irq[i].irq == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
 			/* pwr_evnt_irq is only mandatory irq */
 			if (usb_irq_info[i].required) {
 				dev_err(&pdev->dev, "get_irq for %s failed\n\n",
@@ -6521,8 +6514,10 @@ static int dwc3_msm_check_extcon_prop(struct platform_device *pdev)
 		if (!mdwc->vbus_active && mdwc->dpdm_reg &&
 				regulator_is_enabled(mdwc->dpdm_reg)) {
 			mdwc->dpdm_nb.notifier_call = dwc_dpdm_cb;
-			regulator_register_notifier(mdwc->dpdm_reg,
-					&mdwc->dpdm_nb);
+			if (regulator_register_notifier(mdwc->dpdm_reg, &mdwc->dpdm_nb)) {
+				mdwc->dpdm_nb.notifier_call = NULL;
+				dwc3_ext_event_notify(mdwc);
+			}
 		} else {
 			if (!mdwc->role_switch &&
 			    dwc3_msm_extcon_is_valid_source(mdwc))
@@ -6564,6 +6559,24 @@ static int dwc3_msm_check_extcon_prop(struct platform_device *pdev)
 	}
 
 	return ret;
+}
+
+static void dwc3_msm_stop_events(struct dwc3_msm *mdwc)
+{
+	WRITE_ONCE(mdwc->removing, true);
+	dwc3_msm_extcon_unregister(mdwc);
+	disable_work_sync(&mdwc->sm_work);
+	cancel_delayed_work_sync(&mdwc->core_retry);
+	if (mdwc->host_nb.notifier_call) {
+		usb_unregister_notify(&mdwc->host_nb);
+		mdwc->host_nb.notifier_call = NULL;
+	}
+	if (mdwc->dpdm_nb.notifier_call) {
+		regulator_unregister_notifier(mdwc->dpdm_reg, &mdwc->dpdm_nb);
+		mdwc->dpdm_nb.notifier_call = NULL;
+	}
+	disable_work_sync(&mdwc->restart_usb_work);
+	disable_work_sync(&mdwc->resume_work);
 }
 
 static int dwc3_msm_probe(struct platform_device *pdev)
@@ -6693,9 +6706,7 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	return 0;
 
 put_dwc3:
-	WRITE_ONCE(mdwc->removing, true);
-	disable_work_sync(&mdwc->sm_work);
-	cancel_delayed_work_sync(&mdwc->core_retry);
+	dwc3_msm_stop_events(mdwc);
 	usb_role_switch_unregister(mdwc->role_switch);
 	for (i = 0; i < ARRAY_SIZE(mdwc->icc_paths); i++)
 		icc_put(mdwc->icc_paths[i]);
@@ -6715,19 +6726,12 @@ static void dwc3_msm_remove(struct platform_device *pdev)
 	struct dwc3 *dwc;
 	int i, ret_pm;
 
-	WRITE_ONCE(mdwc->removing, true);
-	disable_work_sync(&mdwc->sm_work);
-	cancel_delayed_work_sync(&mdwc->core_retry);
+	dwc3_msm_stop_events(mdwc);
 	dwc = mdwc->dwc3 ? platform_get_drvdata(mdwc->dwc3) : NULL;
 
 	if (diag_dload)
 		iounmap(diag_dload);
 	usb_role_switch_unregister(mdwc->role_switch);
-
-	if (mdwc->dpdm_nb.notifier_call) {
-		regulator_unregister_notifier(mdwc->dpdm_reg, &mdwc->dpdm_nb);
-		mdwc->dpdm_nb.notifier_call = NULL;
-	}
 
 	/*
 	 * In case of system suspend, pm_runtime_get_sync fails.
@@ -7325,6 +7329,7 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 		dwc3_msm_switch_utmi(mdwc, false);
 		dwc3_msm_clear_usbphy_flags(mdwc->hs_phy, PHY_HOST_MODE);
 		usb_unregister_notify(&mdwc->host_nb);
+		mdwc->host_nb.notifier_call = NULL;
 
 		dwc3_msm_write_reg_field(mdwc->base, DWC3_GUSB3PIPECTL(0),
 				DWC3_GUSB3PIPECTL_SUSPHY, 0);
