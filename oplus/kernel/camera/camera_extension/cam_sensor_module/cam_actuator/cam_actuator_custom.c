@@ -304,7 +304,13 @@ void cam_actuator_init(struct cam_actuator_ctrl_t *a_ctrl)
 	if (a_ctrl->is_update_pid)
 	{
 		CAM_EXT_INFO(CAM_EXT_ACTUATOR, "create af download fw thread");
-		a_ctrl->actuator_update_pid_thread = kthread_run(oplus_cam_actuator_update_pid, a_ctrl, a_ctrl->device_name);
+		a_ctrl->actuator_update_pid_thread = kthread_run(oplus_cam_actuator_update_pid,
+								a_ctrl, "%s", a_ctrl->device_name);
+		if (IS_ERR(a_ctrl->actuator_update_pid_thread)) {
+			rc = PTR_ERR(a_ctrl->actuator_update_pid_thread);
+			a_ctrl->actuator_update_pid_thread = NULL;
+			CAM_EXT_ERR(CAM_EXT_ACTUATOR, "cannot start PID update: %d", rc);
+		}
 	}
 	else
 	{
@@ -1036,7 +1042,7 @@ int oplus_cam_actuator_ram_read(struct cam_actuator_ctrl_t *a_ctrl, uint32_t add
 	return rc;
 }
 
-int oplus_cam_apply_dtsetting_util(
+static int oplus_cam_apply_dtsetting_util(
 	struct cam_actuator_ctrl_t *a_ctrl,
 	const char *propname,
 	enum camera_sensor_i2c_type addr_type,

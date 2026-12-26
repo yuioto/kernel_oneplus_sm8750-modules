@@ -47,7 +47,8 @@ extern int32_t camera_io_dev_write_continuous(struct camera_io_master *io_master
 #define MAX_DATA_NUM 64
 #define MAX_SEM1217S_DATA_NUM 128
 
-struct mutex ois_mutex;
+static DEFINE_MUTEX(ois_mutex);
+static DEFINE_MUTEX(ois_node_lock);
 struct cam_ois_ctrl_t *sem1217s_ois_ctrl = NULL;
 struct cam_ois_ctrl_t *ois_ctrls[CAM_OIS_TYPE_MAX] = {NULL};
 struct proc_dir_entry *face_common_dir = NULL;
@@ -249,7 +250,7 @@ static const struct proc_ops proc_file_fops_tele = {
 	.proc_write = ois_write_tele,
 };
 
-int ois_start_read(void *arg, bool start)
+static int ois_start_read(void *arg, bool start)
 {
 	struct cam_ois_ctrl_t *o_ctrl = (struct cam_ois_ctrl_t *)arg;
 
@@ -268,11 +269,12 @@ int ois_start_read(void *arg, bool start)
 	return 0;
 }
 
-int ois_read_thread(void *arg)
+static int ois_read_thread(void *arg)
 {
 	int rc = 0;
 	int i;
-	char buf[OIS_REGISTER_SIZE*2*4 + 1] = {0};  // Add one more bytes to prevent out-of-bounds access
+	char buf[OIS_REGISTER_SIZE * 8 + 1];
+	size_t used;
 	struct cam_ois_ctrl_t *o_ctrl = (struct cam_ois_ctrl_t *)arg;
 	int ois_reg_type = 0;
 
@@ -288,7 +290,8 @@ int ois_read_thread(void *arg)
 
 	while (!kthread_should_stop())
 	{
-		memset(buf, 0, sizeof(buf));
+		used = 0;
+		buf[0] = 0;
 		mutex_lock(&(o_ctrl->ois_read_mutex));
 		if (o_ctrl->ois_read_thread_start_to_read)
 		{
@@ -311,14 +314,16 @@ int ois_read_thread(void *arg)
 							IsOISReady(o_ctrl);
 						}
 						if(rc < 0) {
-							CAM_EXT_ERR(CAM_EXT_OIS, " ois name:%s rc: %s", o_ctrl->ois_name, rc);
+							CAM_EXT_ERR(CAM_EXT_OIS, "ois name:%s rc: %d", o_ctrl->ois_name, rc);
 						}
 					}
 				}
 
 				for (i = 0; i < OIS_REGISTER_SIZE; i++) {
 					if (ois_registers_bu24721[i][0]) {
-						snprintf(buf+strlen(buf), sizeof(buf), "0x%x,0x%x,", ois_registers_bu24721[i][0], ois_registers_bu24721[i][1]);
+						used += scnprintf(buf + used, sizeof(buf) - used,
+								  "0x%x,0x%x,", ois_registers_bu24721[i][0],
+								  ois_registers_bu24721[i][1]);
 					}
 				}
 			}
@@ -334,50 +339,32 @@ int ois_read_thread(void *arg)
 	return rc;
 }
 
-int ois_start_read_thread(void *arg, bool start)
+static int ois_start_read_thread(void *arg, bool start)
 {
-	struct cam_ois_ctrl_t *o_ctrl = (struct cam_ois_ctrl_t *)arg;
+	struct cam_ois_ctrl_t *o_ctrl = arg;
+	struct task_struct *task = NULL;
+	int ret = 0;
 
 	if (!o_ctrl)
-	{
-		CAM_EXT_ERR(CAM_EXT_OIS, "o_ctrl is NULL");
-		return -1;
-	}
+		return -EINVAL;
 
-	if (start)
-	{
-		if (o_ctrl->ois_read_thread)
-		{
-			CAM_EXT_INFO(CAM_EXT_OIS, "ois_read_thread is already created, no need to create again.");
-		}
+	mutex_lock(&o_ctrl->ois_read_mutex);
+	if (start && !o_ctrl->ois_read_thread) {
+		task = kthread_run(ois_read_thread, o_ctrl, "%s", o_ctrl->ois_name);
+		if (IS_ERR(task))
+			ret = PTR_ERR(task);
 		else
-		{
-			o_ctrl->ois_read_thread = kthread_run(ois_read_thread, o_ctrl, o_ctrl->ois_name);
-			if (!o_ctrl->ois_read_thread)
-			{
-				CAM_EXT_ERR(CAM_EXT_OIS, "create ois read thread failed");
-				mutex_unlock(&(o_ctrl->ois_read_mutex));
-				return -2;
-			}
-		}
+			o_ctrl->ois_read_thread = task;
+	} else if (!start) {
+		task = o_ctrl->ois_read_thread;
+		o_ctrl->ois_read_thread = NULL;
+		o_ctrl->ois_read_thread_start_to_read = false;
 	}
-	else
-	{
-		if (o_ctrl->ois_read_thread)
-		{
-			mutex_lock(&(o_ctrl->ois_read_mutex));
-			o_ctrl->ois_read_thread_start_to_read = 0;
-			mutex_unlock(&(o_ctrl->ois_read_mutex));
-			kthread_stop(o_ctrl->ois_read_thread);
-			o_ctrl->ois_read_thread = NULL;
-		}
-		else
-		{
-			CAM_EXT_INFO(CAM_EXT_OIS, "ois_read_thread is already stopped, no need to stop again.");
-		}
-	}
+	mutex_unlock(&o_ctrl->ois_read_mutex);
 
-	return 0;
+	if (!start && task)
+		kthread_stop(task);
+	return ret;
 }
 
 #define OIS_ATTR(_name, _mode, _show, _store) \
@@ -897,17 +884,9 @@ bool IsOISReady(struct cam_ois_ctrl_t *o_ctrl)
 void DeinitOIS(struct cam_ois_ctrl_t *o_ctrl)
 {
 	if (o_ctrl)
-	{
-		if(o_ctrl->ois_read_thread_start_to_read)
-		{
-			ois_start_read_thread(o_ctrl, 0);
-		}
-	}
-	else
-	{
-		CAM_EXT_ERR(CAM_EXT_OIS, "o_ctrl is NULL");
-	}
+		ois_start_read_thread(o_ctrl, false);
 }
+
 int update_ois_firmware_1217s(void *arg)
 {
 	struct cam_ois_ctrl_t *o_ctrl = (struct cam_ois_ctrl_t *)arg;
@@ -1007,46 +986,39 @@ int update_ois_firmware_dw9786(void *arg)
 
 void InitOISResource(struct cam_ois_ctrl_t *o_ctrl)
 {
+	int (*update)(void *) = NULL;
+	struct task_struct *task;
 	int rc;
-	mutex_init(&ois_mutex);
-	if (o_ctrl)
-	{
-		if (strstr(o_ctrl->ois_name, "bu24721"))
-		{
-			CAM_EXT_INFO(CAM_EXT_OIS, "create bu24721 ois download fw thread");
-			o_ctrl->ois_downloadfw_thread = kthread_run(update_ois_firmware_bu24721, o_ctrl, o_ctrl->ois_name);
-		}
 
-		if (strstr(o_ctrl->ois_name, "sem1217s"))
-		{
-			CAM_EXT_ERR(CAM_EXT_OIS, "create sem1217s ois download fw thread for sem1217");
-			o_ctrl->ois_downloadfw_thread = kthread_run(update_ois_firmware_1217s, o_ctrl, o_ctrl->ois_name);
-		}
+	if (!o_ctrl)
+		return;
+	if (strstr(o_ctrl->ois_name, "bu24721"))
+		update = update_ois_firmware_bu24721;
+	else if (strstr(o_ctrl->ois_name, "sem1217s"))
+		update = update_ois_firmware_1217s;
+	else if (strstr(o_ctrl->ois_name, "dw9786"))
+		update = update_ois_firmware_dw9786;
 
-		if (strstr(o_ctrl->ois_name, "dw9786"))
-		{
-			CAM_EXT_ERR(CAM_EXT_OIS, "create dw9786 ois download fw thread for dw9786");
-			o_ctrl->ois_downloadfw_thread = kthread_run(update_ois_firmware_dw9786, o_ctrl, o_ctrl->ois_name);
+	if (update) {
+		task = kthread_run(update, o_ctrl, "%s", o_ctrl->ois_name);
+		if (IS_ERR(task)) {
+			CAM_EXT_ERR(CAM_EXT_OIS, "cannot start firmware update: %ld", PTR_ERR(task));
+			task = NULL;
 		}
+		o_ctrl->ois_downloadfw_thread = task;
+	}
 
-		if(!cam_ois_kobj)
-		{
-			cam_ois_kobj = kobject_create_and_add("ois_control", kernel_kobj);
+	guard(mutex)(&ois_node_lock);
+	if (!cam_ois_kobj) {
+		cam_ois_kobj = kobject_create_and_add("ois_control", kernel_kobj);
+		if (cam_ois_kobj) {
 			rc = sysfs_create_groups(cam_ois_kobj, ois_groups);
-			if (rc != 0)
-			{
-				CAM_EXT_ERR(CAM_EXT_OIS,"Error creating sysfs ois group");
-				sysfs_remove_groups(cam_ois_kobj, ois_groups);
+			if (rc) {
+				kobject_put(cam_ois_kobj);
+				cam_ois_kobj = NULL;
+				CAM_EXT_ERR(CAM_EXT_OIS, "cannot create OIS group: %d", rc);
 			}
 		}
-		else
-		{
-			CAM_EXT_INFO(CAM_EXT_OIS, "ois_control node exist");
-		}
-	}
-	else
-	{
-		CAM_EXT_ERR(CAM_EXT_OIS, "o_ctrl is NULL");
 	}
 
 	//Create OIS control node
@@ -1055,8 +1027,8 @@ void InitOISResource(struct cam_ois_ctrl_t *o_ctrl)
 		face_common_dir =  proc_mkdir("OIS", NULL);
 		if(!face_common_dir)
 		{
-			CAM_EXT_ERR(CAM_EXT_OIS, "create dir fail CAM_EXT_ERROR API");
-			//return FACE_ERROR_GENERAL;
+			CAM_EXT_ERR(CAM_EXT_OIS, "cannot create OIS directory");
+			return;
 		}
 	}
 
@@ -1485,13 +1457,14 @@ int cam_ois_download_start(struct cam_ois_ctrl_t *o_ctrl)
 	else
 	{
 		CAM_EXT_INFO(CAM_EXT_OIS, "create ois download fw thread");
-		o_ctrl->ois_downloadfw_thread = kthread_run(ois_download_fw_thread, o_ctrl, o_ctrl->ois_name);
-		if (!o_ctrl->ois_downloadfw_thread)
-		{
-			CAM_EXT_ERR(CAM_EXT_OIS, "create ois download fw thread failed");
+		o_ctrl->ois_downloadfw_thread = kthread_run(ois_download_fw_thread, o_ctrl, "%s", o_ctrl->ois_name);
+		if (IS_ERR(o_ctrl->ois_downloadfw_thread)) {
+			rc = PTR_ERR(o_ctrl->ois_downloadfw_thread);
+			o_ctrl->ois_downloadfw_thread = NULL;
+			CAM_EXT_ERR(CAM_EXT_OIS, "cannot start firmware download: %d", rc);
 			mutex_unlock(&(o_ctrl->ois_power_down_mutex));
 			mutex_unlock(&(o_ctrl->ois_mutex));
-			return -1;
+			return rc;
 		}
 	}
 	mutex_unlock(&(o_ctrl->ois_power_down_mutex));
