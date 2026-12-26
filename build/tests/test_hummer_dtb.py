@@ -38,6 +38,36 @@ class AppliedTreeTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         verify(dt.Tree(self.tree.fdtget, path))
 
+    def test_skin_sensor(self):
+        adc, skip, gpu = self.tree.symbols("pmk8550_vadc", "sys_therm2_config0", "gpu_dump_skip_cdev")
+        zone = "/soc/thermal-zones/sys-therm-2"
+        sensor = adc + "/pm8550_skin_therm"
+        link = zone + "/cooling-maps/gpu_dump_skip"
+        self.reject(dt.check_skin_sensor, [
+            (adc, "interrupt-names", "adc-sdam0"), (adc, "reg", 0x9000),
+            (adc, "interrupts", 0, 144, 1, 1, 0, 144, 1, 1),
+            (sensor, "status", "disabled"), (sensor, "qcom,adc-tm-type", 2), (sensor, "reg", 0x145),
+            (zone, "thermal-sensors", 1, 0x144), (zone, "polling-delay", 1000),
+            (skip, "hysteresis", 2000), (skip, "temperature", 48000), (gpu, "status", "disabled"),
+            (link, "trip", 0), (link, "cooling-device", 0, 1, 1),
+            (zone + "/trips/active-config0", "temperature", 48000),
+            (zone + "/trips/active-config1", "hysteresis", 2000),
+        ])
+
+    def test_skin_profile(self):
+        zone = "/soc/thermal-zones/sys-therm-2"
+        has_events = len(self.tree.children(zone + "/trips")) > 3
+        dt.check_skin_sensor(self.tree, "qcom" if has_events else "board")
+        with self.assertRaisesRegex(ValueError, "unexpected skin trips"):
+            dt.check_skin_sensor(self.tree, "board" if has_events else "qcom")
+        if not has_events:
+            return
+        self.reject(dt.check_skin_sensor, [
+            (zone + "/trips/skin-light", "type", "hot"), (zone + "/trips/skin-moderate", "status", "disabled"),
+            (zone + "/trips/skin-severe", "temperature", 50001), (zone + "/trips/skin-critical", "hysteresis", 0),
+            (zone + "/trips/skin-emergency", "temperature", 60000), (zone + "/trips/skin-shutdown", "type", "critical"),
+        ])
+
     def test_tsens(self):
         t0, t1, t2, t3 = self.tree.symbols("tsens0", "tsens1", "tsens2", "tsens3")
         (first,), (second,) = self.tree.props([(t1, "phandle"), (t2, "phandle")])

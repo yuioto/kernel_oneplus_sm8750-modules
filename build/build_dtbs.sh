@@ -22,6 +22,14 @@ fi
 echo "==> Vendor DTS compiler: $VENDOR_DTC"
 "$VENDOR_DTC" -v
 
+thermal_profile="${HUMMER_THERMAL_PROFILE:-board}"
+case "$thermal_profile" in
+  board) board_src=hummer-24811-sun-overlay.dts ;;
+  qcom) board_src=hummer-24811-sun-qcom-thermal.dts ;;
+  *) echo "ERROR: invalid HUMMER_THERMAL_PROFILE: $thermal_profile" >&2; exit 1 ;;
+esac
+echo "==> Hummer thermal profile: $thermal_profile"
+
 mkdir -p "$DTBOUT/base" "$DTBOUT/soc" "$DTBOUT/board" "$DTBOUT/merged"
 
 INC_FLAGS=(
@@ -104,7 +112,7 @@ echo "==> [3/5] Compiling hummer-24811 board overlays (T0/retail & EVB)"
 # properties always take precedence; hummer-24811-sun-overlay.dtbo is passed as the
 # fdtoverlaymerge base (-i) so root metadata (model, compatible, board-id, project-id)
 # stays authoritative for Qualcomm ABL DTBO selection.
-BOARD_BASE_OVERLAY="$DT/oplus/hummer-24811-sun-overlay.dts:hummer-24811-sun-overlay.dtbo"
+BOARD_BASE_OVERLAY="$DT/oplus/$board_src:hummer-24811-sun-overlay.dtbo"
 BOARD_QCOM_OVERLAYS=(
   "$MODS/qcom/opensource/bt-devicetree/sun-peach-bt-v8.dts:sun-peach-bt-v8.dtbo"
   "$MODS/qcom/opensource/mm-devicetree/sun-mm-mtp-v8-overlay.dts:sun-mm-mtp-v8-overlay.dtbo"
@@ -207,7 +215,7 @@ done
 wait_for_overlays
 (( failed == 0 )) || { echo "ERROR: failed to apply a hummer DTBO" >&2; exit 1; }
 
-python3 "$BUILD_DIR/verify_hummer_dtb.py" --fdtget "$FDTGET" \
+python3 "$BUILD_DIR/verify_hummer_dtb.py" --fdtget "$FDTGET" --thermal-profile "$thermal_profile" \
   "$DTBOUT"/merged/{sun,sun-v2}-hummer-24811{,-evb}.dtb
 
 echo "==> [5/5] Packing Android dtbo.img (page_size=4096)"

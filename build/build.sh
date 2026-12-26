@@ -10,6 +10,9 @@
 #   ./build/build.sh --modules   # Rebuild all 32 OOT module stages only
 #   ./build/build.sh --dtbs      # Rebuild sun/sun-v2 DTBs & hummer-24811 DTBOs only
 #   ./build/build.sh --dist      # Repack out/dist only
+#
+# HUMMER_THERMAL_PROFILE=board keeps the board trips. Select qcom for the
+# Sun AIDL thermal service when building DTBs. Repacking reuses existing DTBs.
 set -euo pipefail
 umask 022
 

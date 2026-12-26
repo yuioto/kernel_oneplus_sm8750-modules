@@ -281,6 +281,41 @@ def handles(tree, paths):
     return {node: value[0] for node, value in zip(paths, values)}
 
 
+def check_skin_sensor(tree, profile=None):
+    adc, skip, gpu = tree.symbols("pmk8550_vadc", "sys_therm2_config0", "gpu_dump_skip_cdev")
+    ids = handles(tree, (adc, skip, gpu))
+    skin = adc + "/pm8550_skin_therm"
+    zone = "/soc/thermal-zones/sys-therm-2"
+    link = zone + "/cooling-maps/gpu_dump_skip"
+    trips = tree.children(zone + "/trips")
+    if [Path(node).name for node in trips[:3]] != ["active-config0", "active-config1", "sys-therm2-config0"]:
+        raise ValueError("changed vendor skin trip indices")
+    # These passive trips generate samples when ACK keeps hysteresis read-only.
+    levels = {"light": 48, "moderate": 49, "severe": 50, "critical": 60, "emergency": 61, "shutdown": 90}
+    points = {zone + "/trips/skin-" + name: level * 1000 for name, level in levels.items()}
+    if profile == "board" or (profile is None and len(trips) == 3):
+        points.clear()
+    if trips[2] != skip or set(trips[3:]) != points.keys():
+        raise ValueError(f"unexpected skin trips for {profile or 'auto'} profile")
+    tree.enabled(adc, skin, zone, gpu, link, *trips)
+    check_props(tree, [(adc, "compatible", "qcom,spmi-adc5-gen3"),
+                       (adc, "interrupt-names", "adc-sdam0 adc-sdam1"),
+                       (skin, "label", "pm8550_skin_therm"),
+                       *((trip, "type", "passive") for trip in trips)], "s")
+    cells = [(adc, "reg", (0x9000, 0x9100)), (adc, "#thermal-sensor-cells", (1,)),
+             (adc, "interrupts", (0, 0x90, 1, 1, 0, 0x91, 1, 1)),
+             (skin, "reg", (0x144,)), (skin, "qcom,adc-tm-type", (1,)),
+             (zone, "thermal-sensors", (ids[adc], 0x144)),
+             (zone, "polling-delay", (0,)), (zone, "polling-delay-passive", (0,)),
+             (skip, "temperature", (60000,)), (skip, "hysteresis", (10000,)),
+             (link, "trip", (ids[skip],)), (link, "cooling-device", (ids[gpu], 1, 1))]
+    for trip in trips[:2]:
+        cells += [(trip, "temperature", (125000,)), (trip, "hysteresis", (1000,))]
+    for trip, temp in points.items():
+        cells += [(trip, "temperature", (temp,)), (trip, "hysteresis", (2000,))]
+    check_props(tree, cells)
+
+
 def check_tsens(tree):
     controllers = tree.symbols("tsens0", "tsens1", "tsens2", "tsens3")
     ids = handles(tree, controllers)
@@ -426,7 +461,7 @@ def check_remote_cooling(tree):
     check_props(tree, cells)
 
 
-def check(tree):
+def check(tree, thermal_profile=None):
     check_bcl(tree)
     check_sdam(tree)
     check_ddr(tree)
@@ -489,21 +524,23 @@ def check(tree):
         if initial >= len(levels):
             raise ValueError(f"{path} initial GPU level {initial} is out of range")
         counts.append(f"{len(freqs)}/{len(set(freqs))}")
+    check_skin_sensor(tree, thermal_profile)
     check_tsens(tree)
     check_cpu_cooling(tree)
     check_remote_cooling(tree)
     print(f"{tree.path.name} CPU 6+2, GPU levels/OPPs {', '.join(counts)}, "
-          "IOMMU, PDC, dual BCL, TSENS, CPU cooling, QMI, display, UFS and speaker GPIOs OK")
+          "IOMMU, PDC, dual BCL, skin, TSENS, CPU cooling, QMI, display, UFS and speaker GPIOs OK")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fdtget", default="fdtget")
+    parser.add_argument("--thermal-profile", choices=("board", "qcom"))
     parser.add_argument("trees", nargs="+", type=Path)
     args = parser.parse_args()
     for path in args.trees:
         try:
-            check(Tree(args.fdtget, path))
+            check(Tree(args.fdtget, path), args.thermal_profile)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             parser.error(f"{path}: {error}")
 
