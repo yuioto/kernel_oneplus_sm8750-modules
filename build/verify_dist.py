@@ -286,20 +286,33 @@ def stock_comparison(root, dist, release):
     return report
 
 
+def soft_edges(mod):
+    for line in mod.softdeps:
+        kind = None
+        for token in line.replace(":", ": ").split():
+            if token in ("pre:", "post:"):
+                kind = token
+            else:
+                require(kind and ":" not in token, f"{mod.name}: malformed softdep {line}")
+                yield kind, module_name(token)
+
+
+def local_softdeps(modules, own):
+    """Android matches canonical owner names and expects a space after pre:/post:."""
+    for name in sorted(own):
+        for kind, target in soft_edges(modules[name]):
+            if target in own:
+                yield f"softdep {name} {kind} {target}"
+
+
 def dependencies(modules):
     """Hard dependencies plus soft ordering constraints for drivers present on this board."""
     graph = {name: mod.depends.copy() for name, mod in modules.items()}
     for name, mod in modules.items():
-        for line in mod.softdeps:
-            pre = True
-            for token in line.replace(":", ": ").split():
-                if token in ("pre:", "post:"):
-                    pre = token == "pre:"
-                else:
-                    other = module_name(token)
-                    if other in modules:
-                        before, after = (other, name) if pre else (name, other)
-                        graph[after].add(before)
+        for kind, other in soft_edges(mod):
+            if other in modules:
+                before, after = (other, name) if kind == "pre:" else (name, other)
+                graph[after].add(before)
     return graph
 
 
@@ -380,14 +393,20 @@ def check_load_lists(dist, modules):
             require(name in own and paths[name] == path and name not in seen,
                     f"{part}: bad modules.dep entry {path}")
             seen.add(name)
-            expected = {paths[dep] for dep in closure(modules, name)}
-            require(set(rest.split()) == expected, f"{part}: bad dependency paths for {name}")
+            # Separate modprobe invocations have separate dependency maps.
+            required = closure(modules, name)
+            for dep in required - own:
+                require(dep in loaded and PARTS.index(owners[dep]) < PARTS.index(part),
+                        f"{part}: no earlier provider for {name} -> {dep}")
+            expected = {paths[dep] for dep in required & own}
+            require(set(rest.split()) == expected and len(rest.split()) == len(expected),
+                    f"{part}: bad dependency paths for {name}")
         require(own == seen, f"{part}: missing modules.dep entries {sorted(own - seen)}")
-        for filename in ("modules.alias", "modules.softdep"):
-            for line in lines(directory / filename):
-                tokens = line.split()
-                name = module_name(tokens[-1] if filename == "modules.alias" else tokens[1])
-                require(name in own, f"{part}: foreign {filename} entry {name}")
+        require(lines(directory / "modules.softdep") == list(local_softdeps(modules, own)),
+                f"{part}: invalid local modules.softdep")
+        for line in lines(directory / "modules.alias"):
+            name = module_name(line.split()[-1])
+            require(name in own, f"{part}: foreign modules.alias entry {name}")
     return counts
 
 

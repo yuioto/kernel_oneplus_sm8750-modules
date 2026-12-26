@@ -22,6 +22,7 @@ from verify_dist import (
     dependencies,
     image_size,
     lines,
+    local_softdeps,
     module_name,
     read_modules,
     require,
@@ -152,12 +153,11 @@ def depmod_paths(root, installed):
     return dep
 
 
-def install_modules(dist, stage, sources, order):
+def install_modules(dist, stage, sources, order, modules):
     installed = {sources[n].name: MOUNTS[part] + sources[n].name
                  for part in PARTS for n in order[part]}
     dep = depmod_paths(stage, installed)
     aliases = lines(stage / "modules.alias")
-    softdeps = lines(stage / "modules.softdep")
     for part in PARTS:
         target = dist / part / "lib/modules"
         target.mkdir(parents=True)
@@ -170,10 +170,12 @@ def install_modules(dist, stage, sources, order):
         write_lines(target / "modules.load", load)
         write_lines(target / "modules.order", files)
         write_lines(target / "modules.blocklist", (f"blocklist {n}" for n in blocked))
+        # Providers loaded by earlier Android phases have no entry in this modprobe process.
+        local = {installed[f] for f in files}
         write_lines(target / "modules.dep",
-                    (f"{installed[f]}: {' '.join(dep[f])}".rstrip() for f in files))
+                    (f"{installed[f]}: {' '.join(d for d in dep[f] if d in local)}".rstrip() for f in files))
         write_lines(target / "modules.alias", (a for a in aliases if module_name(a.split()[-1]) in own))
-        write_lines(target / "modules.softdep", (s for s in softdeps if module_name(s.split()[1]) in own))
+        write_lines(target / "modules.softdep", local_softdeps(modules, own))
         write_lines(dist / part / "modules.load", load)
 
 
@@ -211,7 +213,7 @@ def assemble(args, dist, staging):
         shutil.copy2(args.kout / name, stage)
     subprocess.run([args.depmod, "-a", "-e", "-b", str(staging), "-F", str(dist / "System.map"),
                     release], check=True)
-    install_modules(dist, stage, sources, order)
+    install_modules(dist, stage, sources, order, modules)
     (dist / CHECKSUMS).write_text(checksums(dist))
     return verify(dist)
 

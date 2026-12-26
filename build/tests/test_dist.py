@@ -77,6 +77,8 @@ class DistTests(unittest.TestCase):
         groups = order()
         self.assertEqual(groups["vendor_boot"], ["qcom_gki_compat", "gpio_shared_proxy", "bus", "x"])
         self.assertEqual(groups["vendor_dlkm"], ["gov", "gpu", "end"])
+        self.assertEqual(list(check.local_softdeps(modules, groups["vendor_dlkm"])),
+                         ["softdep gpu pre: gov", "softdep gpu post: end"])
         seeds.append("stale.ko")
         with self.assertRaisesRegex(ValueError, "missing vendor_boot"):
             order()
@@ -189,6 +191,20 @@ class PayloadTests(unittest.TestCase):
                     (root / part / "lib/modules" / module.name).touch()
             modules = check.read_modules(sorted(self.dist.glob("*/lib/modules/*.ko")))
             check.check_load_lists(root, modules)
+            late = root / "vendor_dlkm/lib/modules"
+            dep = late / "modules.dep"
+            pristine = dep.read_text()
+            dep.write_text(pristine.replace("q6_pdr_dlkm.ko:",
+                                            "q6_pdr_dlkm.ko: /lib/modules/pdr_interface.ko", 1))
+            with self.assertRaisesRegex(ValueError, "bad dependency paths"):
+                check.check_load_lists(root, modules)
+            dep.write_text(pristine)
+            soft = late / "modules.softdep"
+            pristine = soft.read_text()
+            soft.write_text(pristine + "softdep oplus_bsp_uff_fp_driver pre:mtk_disp_notify\n")
+            with self.assertRaisesRegex(ValueError, "invalid local modules.softdep"):
+                check.check_load_lists(root, modules)
+            soft.write_text(pristine)
             index = root / "vendor_boot/lib/modules/modules.dep"
             index.write_text(index.read_text().replace("/lib/modules/", "/wrong/", 1))
             with self.assertRaisesRegex(ValueError, "bad modules.dep"):
