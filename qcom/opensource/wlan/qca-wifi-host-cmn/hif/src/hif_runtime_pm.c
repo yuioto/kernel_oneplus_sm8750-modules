@@ -50,6 +50,16 @@
 static struct hif_rtpm_ctx g_hif_rtpm_ctx;
 static struct hif_rtpm_ctx *gp_hif_rtpm_ctx;
 
+static struct hif_rtpm_client *hif_rtpm_client_by_id(uint32_t id)
+{
+	struct hif_rtpm_ctx *rtpm = gp_hif_rtpm_ctx;
+
+	if (!rtpm || id >= HIF_RTPM_ID_MAX ||
+	    atomic_read_acquire(&rtpm->clients[id].active_count) < 0)
+		return NULL;
+	return &rtpm->clients[id];
+}
+
 /**
  * hif_rtpm_id_to_string() - Convert dbgid to respective string
  * @id: debug id
@@ -125,8 +135,14 @@ int hif_rtpm_log_debug_stats(void *s, enum hif_rtpm_fill_type type)
 	int index = 0;
 	struct hif_rtpm_client *client = NULL;
 	struct hif_pm_runtime_lock *ctx;
-	static const char * const autopm_state[] = {"NONE", "ON", "RESUMING",
-			"RESUMING_LINKUP", "SUSPENDING", "SUSPENDED"};
+	static const char * const autopm_state[] = {
+		[HIF_RTPM_STATE_NONE] = "NONE",
+		[HIF_RTPM_STATE_ON] = "ON",
+		[HIF_RTPM_STATE_RESUMING_LINKUP] = "RESUMING_LINKUP",
+		[HIF_RTPM_STATE_RESUMING] = "RESUMING",
+		[HIF_RTPM_STATE_SUSPENDING] = "SUSPENDING",
+		[HIF_RTPM_STATE_SUSPENDED] = "SUSPENDED",
+	};
 	int pm_state = qdf_atomic_read(&gp_hif_rtpm_ctx->pm_state);
 	int i;
 
@@ -150,15 +166,15 @@ int hif_rtpm_log_debug_stats(void *s, enum hif_rtpm_fill_type type)
 		       gp_hif_rtpm_ctx->stats.last_busy_marker);
 
 	hif_rtpm_print(type, &index, s, "Rx busy marker counts:\n");
-	hif_rtpm_print(type, &index, s, "%30s: %u %llu\n",
-		       hif_rtpm_id_to_string(HIF_RTPM_ID_DP),
-		       gp_hif_rtpm_ctx->clients[HIF_RTPM_ID_DP]->last_busy_cnt,
-		       gp_hif_rtpm_ctx->clients[HIF_RTPM_ID_DP]->last_busy_ts);
-
-	hif_rtpm_print(type, &index, s, "%30s: %u %llu\n",
-		       hif_rtpm_id_to_string(HIF_RTPM_ID_CE),
-		       gp_hif_rtpm_ctx->clients[HIF_RTPM_ID_CE]->last_busy_cnt,
-		       gp_hif_rtpm_ctx->clients[HIF_RTPM_ID_CE]->last_busy_ts);
+	for (i = 0; i < HIF_RTPM_ID_MAX; i++) {
+		if (i != HIF_RTPM_ID_DP && i != HIF_RTPM_ID_CE)
+			continue;
+		client = hif_rtpm_client_by_id(i);
+		if (client)
+			hif_rtpm_print(type, &index, s, "%30s: %u %llu\n",
+				       hif_rtpm_id_to_string(i),
+				       client->last_busy_cnt, client->last_busy_ts);
+	}
 
 	HIF_RTPM_STATS(type, &index, s, gp_hif_rtpm_ctx, last_busy_id);
 
@@ -178,7 +194,7 @@ int hif_rtpm_log_debug_stats(void *s, enum hif_rtpm_fill_type type)
 	hif_rtpm_print(type, &index, s,
 		       "get  put  get-timestamp put-timestamp :DBGID_NAME\n");
 	for (i = 0; i < HIF_RTPM_ID_MAX; i++) {
-		client = gp_hif_rtpm_ctx->clients[i];
+		client = hif_rtpm_client_by_id(i);
 		if (!client)
 			continue;
 		hif_rtpm_print(type, &index, s, "%-10d ",
@@ -336,6 +352,10 @@ static void hif_rtpm_free_last_busy_hist(void)
 
 void hif_rtpm_open(struct hif_softc *scn)
 {
+	int i;
+
+	for (i = 0; i < HIF_RTPM_ID_MAX; i++)
+		qdf_atomic_set(&g_hif_rtpm_ctx.clients[i].active_count, -1);
 	gp_hif_rtpm_ctx = &g_hif_rtpm_ctx;
 	gp_hif_rtpm_ctx->dev = scn->qdf_dev->dev;
 	qdf_spinlock_create(&gp_hif_rtpm_ctx->runtime_lock);
@@ -345,7 +365,6 @@ void hif_rtpm_open(struct hif_softc *scn)
 	qdf_atomic_set(&gp_hif_rtpm_ctx->pm_state, HIF_RTPM_STATE_NONE);
 	qdf_atomic_init(&gp_hif_rtpm_ctx->monitor_wake_intr);
 	INIT_LIST_HEAD(&gp_hif_rtpm_ctx->prevent_list);
-	gp_hif_rtpm_ctx->client_count = 0;
 	gp_hif_rtpm_ctx->pending_job = 0;
 	hif_rtpm_register(HIF_RTPM_ID_CE, NULL);
 	hif_rtpm_register(HIF_RTPM_ID_FORCE_WAKE, NULL);
@@ -354,6 +373,8 @@ void hif_rtpm_open(struct hif_softc *scn)
 }
 
 static int __hif_pm_runtime_allow_suspend(struct hif_pm_runtime_lock *lock);
+
+static QDF_STATUS hif_rtpm_drop_client(uint32_t id, bool recovery);
 
 static void hif_rtpm_remove_lock(struct hif_pm_runtime_lock *lock)
 {
@@ -365,55 +386,38 @@ static void hif_rtpm_remove_lock(struct hif_pm_runtime_lock *lock)
 static void hif_rtpm_sanitize_exit(bool recovery)
 {
 	struct hif_pm_runtime_lock *ctx, *tmp;
-	struct hif_rtpm_client *client;
 	LIST_HEAD(retired);
-	int i, active_count;
+	int i;
 
 	qdf_spin_lock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
 	list_for_each_entry_safe(ctx, tmp,
 				 &gp_hif_rtpm_ctx->prevent_list, list) {
 		hif_rtpm_remove_lock(ctx);
 		__hif_rtpm_put_noidle(gp_hif_rtpm_ctx->dev);
+		/* Protocol owners reuse their locks after a restart. */
 		if (!recovery)
 			list_add_tail(&ctx->list, &retired);
 	}
 	qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->prevent_list_lock);
 
-	/* Protocol owners reuse their locks after a subsystem restart. */
-	if (recovery)
-		return;
 	list_for_each_entry_safe(ctx, tmp, &retired, list) {
 		list_del(&ctx->list);
 		qdf_mem_free(ctx);
 	}
 
-	/* check if get and put out of sync for all clients */
 	for (i = 0; i < HIF_RTPM_ID_MAX; i++) {
-		client = gp_hif_rtpm_ctx->clients[i];
-		if (client) {
-			if (qdf_atomic_read(&client->active_count)) {
-				active_count =
-					qdf_atomic_read(&client->active_count);
-				hif_err("Client active: %u- %s", i,
-					hif_rtpm_id_to_string(i));
-				QDF_DEBUG_PANIC("Client active on exit!");
-				while (active_count--)
-					__hif_rtpm_put_noidle(
-							gp_hif_rtpm_ctx->dev);
-			}
+		if (!hif_rtpm_client_by_id(i))
+			continue;
+		if (!recovery && i != HIF_RTPM_ID_CE &&
+		    i != HIF_RTPM_ID_FORCE_WAKE)
 			QDF_DEBUG_PANIC("Client not deinitialized");
-			qdf_mem_free(client);
-			gp_hif_rtpm_ctx->clients[i] = NULL;
-		}
+		hif_rtpm_drop_client(i, recovery);
 	}
 }
 
 void hif_rtpm_close(struct hif_softc *scn)
 {
 	hif_rtpm_free_last_busy_hist();
-	hif_rtpm_deregister(HIF_RTPM_ID_CE);
-	hif_rtpm_deregister(HIF_RTPM_ID_FORCE_WAKE);
-
 	hif_rtpm_sanitize_exit(hif_is_recovery_in_progress(scn));
 
 	qdf_mem_set(gp_hif_rtpm_ctx, sizeof(*gp_hif_rtpm_ctx), 0);
@@ -486,58 +490,64 @@ QDF_STATUS hif_rtpm_register(uint32_t id, void (*hif_rtpm_cbk)(void))
 		return QDF_STATUS_E_FAILURE;
 	}
 
-	if (id >= HIF_RTPM_ID_MAX || gp_hif_rtpm_ctx->clients[id]) {
-		hif_err("Invalid client %d", id);
+	if (id >= HIF_RTPM_ID_MAX)
+		return QDF_STATUS_E_INVAL;
+
+	qdf_spin_lock_bh(&gp_hif_rtpm_ctx->runtime_lock);
+	if (hif_rtpm_client_by_id(id)) {
+		qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->runtime_lock);
 		return QDF_STATUS_E_INVAL;
 	}
 
-	client = qdf_mem_malloc(sizeof(struct hif_rtpm_client));
-	if (!client)
-		return QDF_STATUS_E_NOMEM;
-
+	client = &gp_hif_rtpm_ctx->clients[id];
 	client->hif_rtpm_cbk = hif_rtpm_cbk;
-	qdf_atomic_init(&client->active_count);
+	client->last_busy_cnt = 0;
+	client->last_busy_ts = 0;
+	client->get_ts = 0;
+	client->put_ts = 0;
 	qdf_atomic_init(&client->get_count);
 	qdf_atomic_init(&client->put_count);
+	atomic_set_release(&client->active_count, 0);
+	qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->runtime_lock);
 
-	gp_hif_rtpm_ctx->clients[id] = client;
-	gp_hif_rtpm_ctx->client_count++;
+	return QDF_STATUS_SUCCESS;
+}
+
+static QDF_STATUS hif_rtpm_drop_client(uint32_t id, bool recovery)
+{
+	struct hif_rtpm_client *client;
+	int active_count;
+
+	if (qdf_unlikely(!gp_hif_rtpm_ctx))
+		return QDF_STATUS_E_FAILURE;
+
+	qdf_spin_lock_bh(&gp_hif_rtpm_ctx->runtime_lock);
+	client = hif_rtpm_client_by_id(id);
+	if (!client) {
+		qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->runtime_lock);
+		return QDF_STATUS_E_INVAL;
+	}
+
+	qdf_clear_bit(id, &gp_hif_rtpm_ctx->pending_job);
+	client->hif_rtpm_cbk = NULL;
+	active_count = atomic_xchg(&client->active_count, -1);
+	qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->runtime_lock);
+
+	if (active_count) {
+		hif_err("Client: %u-%s Runtime PM active: %d", id,
+			hif_rtpm_id_to_string(id), active_count);
+		if (!recovery)
+			QDF_DEBUG_PANIC("Get and PUT call out of sync!");
+		while (active_count-- > 0)
+			__hif_rtpm_put_noidle(gp_hif_rtpm_ctx->dev);
+	}
 
 	return QDF_STATUS_SUCCESS;
 }
 
 QDF_STATUS hif_rtpm_deregister(uint32_t id)
 {
-	struct hif_rtpm_client *client;
-	int active_count;
-
-	if (qdf_unlikely(!gp_hif_rtpm_ctx)) {
-		hif_err("Runtime PM context NULL");
-		return QDF_STATUS_E_FAILURE;
-	}
-
-	if (id >= HIF_RTPM_ID_MAX || !gp_hif_rtpm_ctx->clients[id]) {
-		hif_err("invalid client, id: %u", id);
-		return QDF_STATUS_E_INVAL;
-	}
-
-	client = gp_hif_rtpm_ctx->clients[id];
-	if (qdf_atomic_read(&client->active_count)) {
-		active_count = qdf_atomic_read(&client->active_count);
-		hif_err("Client: %u-%s Runtime PM active",
-			id, hif_rtpm_id_to_string(id));
-		hif_err("last get called: 0x%llx, get count: %d, put count: %d",
-			client->get_ts, qdf_atomic_read(&client->get_count),
-			qdf_atomic_read(&client->put_count));
-		QDF_DEBUG_PANIC("Get and PUT call out of sync!");
-		while (active_count--)
-			__hif_rtpm_put_noidle(gp_hif_rtpm_ctx->dev);
-	}
-
-	qdf_mem_free(client);
-	gp_hif_rtpm_ctx->clients[id] = NULL;
-
-	return QDF_STATUS_SUCCESS;
+	return hif_rtpm_drop_client(id, false);
 }
 
 QDF_STATUS hif_rtpm_set_autosuspend_delay(int delay)
@@ -642,12 +652,11 @@ QDF_STATUS hif_rtpm_get(uint8_t type, uint32_t id)
 	if (!hif_rtpm_enabled())
 		return QDF_STATUS_SUCCESS;
 
-	if (id >= HIF_RTPM_ID_MAX || !gp_hif_rtpm_ctx->clients[id]) {
+	client = hif_rtpm_client_by_id(id);
+	if (!client) {
 		QDF_DEBUG_PANIC("Invalid client, id: %u", id);
-		return -QDF_STATUS_E_INVAL;
+		return QDF_STATUS_E_INVAL;
 	}
-
-	client = gp_hif_rtpm_ctx->clients[id];
 
 	if (type != HIF_RTPM_GET_ASYNC) {
 		switch (type) {
@@ -718,7 +727,10 @@ QDF_STATUS hif_rtpm_get(uint8_t type, uint32_t id)
 
 out:
 	if (QDF_IS_STATUS_SUCCESS(ret)) {
-		qdf_atomic_inc(&client->active_count);
+		if (!atomic_inc_unless_negative(&client->active_count)) {
+			__hif_rtpm_put_noidle(gp_hif_rtpm_ctx->dev);
+			return QDF_STATUS_E_CANCELED;
+		}
 		qdf_atomic_inc(&client->get_count);
 		client->get_ts = qdf_get_log_timestamp();
 	}
@@ -734,19 +746,24 @@ QDF_STATUS hif_rtpm_put(uint8_t type, uint32_t id)
 	if (!hif_rtpm_enabled())
 		return QDF_STATUS_SUCCESS;
 
-	if (id >= HIF_RTPM_ID_MAX || !gp_hif_rtpm_ctx->clients[id]) {
+	client = hif_rtpm_client_by_id(id);
+	if (!client) {
 		hif_err("Invalid client, id: %u", id);
 		return QDF_STATUS_E_INVAL;
 	}
-
-	client = gp_hif_rtpm_ctx->clients[id];
+	if (type != HIF_RTPM_PUT_ASYNC && type != HIF_RTPM_PUT_NOIDLE &&
+	    type != HIF_RTPM_PUT_SYNC_SUSPEND) {
+		QDF_DEBUG_PANIC("Invalid call type");
+		return QDF_STATUS_E_BADMSG;
+	}
 
 	usage_count = hif_rtpm_read_usage_count();
 	if (usage_count == 2 && !gp_hif_rtpm_ctx->enable_rpm) {
 		hif_err("Unexpected PUT when runtime PM is disabled");
 		QDF_BUG(0);
 		return QDF_STATUS_E_CANCELED;
-	} else if (!usage_count || !qdf_atomic_read(&client->active_count)) {
+	} else if (!usage_count ||
+		   qdf_atomic_dec_if_positive(&client->active_count) < 0) {
 		hif_info_high("Put without a Get operation, %u-%s",
 			      id, hif_rtpm_id_to_string(id));
 		return QDF_STATUS_E_CANCELED;
@@ -762,13 +779,9 @@ QDF_STATUS hif_rtpm_put(uint8_t type, uint32_t id)
 	case HIF_RTPM_PUT_SYNC_SUSPEND:
 		__hif_rtpm_put_sync_suspend(gp_hif_rtpm_ctx->dev);
 		break;
-	default:
-		QDF_DEBUG_PANIC("Invalid call type");
-		return QDF_STATUS_E_BADMSG;
 	}
 
 	__hif_rtpm_mark_last_busy(gp_hif_rtpm_ctx->dev);
-	qdf_atomic_dec(&client->active_count);
 	qdf_atomic_inc(&client->put_count);
 	client->put_ts = qdf_get_log_timestamp();
 	gp_hif_rtpm_ctx->stats.last_busy_ts = client->put_ts;
@@ -974,12 +987,13 @@ void hif_rtpm_display_last_busy_hist(struct hif_opaque_softc *hif_ctx)
 {
 	struct hif_softc *scn;
 	struct hif_rtpm_ctx *rtpm_ctx = gp_hif_rtpm_ctx;
+	struct hif_rtpm_client *client;
 	struct hif_rtpm_last_busy_hist *hist;
 	unsigned long cur_idx;
 	int i;
 
 	scn = HIF_GET_SOFTC(hif_ctx);
-	if (!scn)
+	if (!scn || !rtpm_ctx)
 		return;
 
 	hif_info_high("RTPM last busy ts:%llu client:%s from:%ps",
@@ -989,16 +1003,16 @@ void hif_rtpm_display_last_busy_hist(struct hif_opaque_softc *hif_ctx)
 
 	/*Display CE and DP clients RTPM stats*/
 	for (i = 0; i < HIF_RTPM_ID_MAX; i++) {
-		if (!rtpm_ctx->clients[i] ||
-		    (i != HIF_RTPM_ID_CE && i != HIF_RTPM_ID_DP))
+		client = hif_rtpm_client_by_id(i);
+		if (!client || (i != HIF_RTPM_ID_CE && i != HIF_RTPM_ID_DP))
 			continue;
 		hif_info_high("RTPM client:%s busy_ts:%llu get_ts:%llu put_ts:%llu get_cnt:%d put_cnt:%d",
 			      hif_rtpm_id_to_string(i),
-			      rtpm_ctx->clients[i]->last_busy_ts,
-			      rtpm_ctx->clients[i]->get_ts,
-			      rtpm_ctx->clients[i]->put_ts,
-			      qdf_atomic_read(&rtpm_ctx->clients[i]->get_count),
-			      qdf_atomic_read(&rtpm_ctx->clients[i]->put_count));
+			      client->last_busy_ts,
+			      client->get_ts,
+			      client->put_ts,
+			      qdf_atomic_read(&client->get_count),
+			      qdf_atomic_read(&client->put_count));
 	}
 
 	for (i = 0; i < CE_COUNT_MAX; i++) {
@@ -1022,7 +1036,8 @@ void hif_rtpm_record_ce_last_busy_evt(struct hif_softc *scn,
 	struct hif_rtpm_last_busy_hist *hist;
 	unsigned long idx;
 
-	if (!scn || !gp_hif_rtpm_ctx->busy_hist[ce_id])
+	if (!scn || !gp_hif_rtpm_ctx || ce_id >= CE_COUNT_MAX ||
+	    !gp_hif_rtpm_ctx->busy_hist[ce_id])
 		return;
 
 	hist = gp_hif_rtpm_ctx->busy_hist[ce_id];
@@ -1034,50 +1049,63 @@ void hif_rtpm_record_ce_last_busy_evt(struct hif_softc *scn,
 
 void hif_rtpm_mark_last_busy(uint32_t id)
 {
+	struct hif_rtpm_client *client;
+
+	if (!gp_hif_rtpm_ctx || id >= HIF_RTPM_ID_MAX)
+		return;
 	__hif_rtpm_mark_last_busy(gp_hif_rtpm_ctx->dev);
 	gp_hif_rtpm_ctx->stats.last_busy_ts = qdf_get_log_timestamp();
 	gp_hif_rtpm_ctx->stats.last_busy_id = id;
 	gp_hif_rtpm_ctx->stats.last_busy_marker = (void *)_RET_IP_;
-	if (gp_hif_rtpm_ctx->clients[id]) {
-		gp_hif_rtpm_ctx->clients[id]->last_busy_cnt++;
-		gp_hif_rtpm_ctx->clients[id]->last_busy_ts =
+	client = hif_rtpm_client_by_id(id);
+	if (client) {
+		client->last_busy_cnt++;
+		client->last_busy_ts =
 					gp_hif_rtpm_ctx->stats.last_busy_ts;
 	}
 }
 
 void hif_rtpm_set_client_job(uint32_t client_id)
 {
-	int pm_state;
+	struct hif_rtpm_client *client;
+	void (*job)(void) = NULL;
 
-	if (!gp_hif_rtpm_ctx->clients[client_id])
+	if (!gp_hif_rtpm_ctx)
 		return;
 
 	qdf_spin_lock_bh(&gp_hif_rtpm_ctx->runtime_lock);
-	pm_state = qdf_atomic_read(&gp_hif_rtpm_ctx->pm_state);
-	if (pm_state <= HIF_RTPM_STATE_RESUMING_LINKUP &&
-	    gp_hif_rtpm_ctx->clients[client_id]->hif_rtpm_cbk)
-		gp_hif_rtpm_ctx->clients[client_id]->hif_rtpm_cbk();
-	else
-		qdf_set_bit(client_id, &gp_hif_rtpm_ctx->pending_job);
+	client = hif_rtpm_client_by_id(client_id);
+	if (client && client->hif_rtpm_cbk) {
+		if (qdf_atomic_read(&gp_hif_rtpm_ctx->pm_state) <=
+		    HIF_RTPM_STATE_RESUMING_LINKUP)
+			job = client->hif_rtpm_cbk;
+		else
+			qdf_set_bit(client_id, &gp_hif_rtpm_ctx->pending_job);
+	}
 	qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->runtime_lock);
+	if (job)
+		job();
 }
 
-/**
- * hif_rtpm_pending_job() - continue jobs when bus resumed
- *
- * Return: Void
- */
 static void hif_rtpm_pending_job(void)
 {
+	struct hif_rtpm_client *client;
+	void (*job)(void);
 	int i;
 
-	for (i = 0; i < gp_hif_rtpm_ctx->client_count; i++) {
-		if (qdf_test_and_clear_bit(i, &gp_hif_rtpm_ctx->pending_job)) {
-			qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->runtime_lock);
-			if (gp_hif_rtpm_ctx->clients[i]->hif_rtpm_cbk)
-				gp_hif_rtpm_ctx->clients[i]->hif_rtpm_cbk();
-			qdf_spin_lock_bh(&gp_hif_rtpm_ctx->runtime_lock);
-		}
+	if (!gp_hif_rtpm_ctx->pending_job)
+		return;
+
+	for (i = 0; i < HIF_RTPM_ID_MAX; i++) {
+		if (!qdf_test_and_clear_bit(i, &gp_hif_rtpm_ctx->pending_job))
+			continue;
+		client = hif_rtpm_client_by_id(i);
+		if (!client || !client->hif_rtpm_cbk)
+			continue;
+		job = client->hif_rtpm_cbk;
+		qdf_spin_unlock_bh(&gp_hif_rtpm_ctx->runtime_lock);
+		job();
+		qdf_spin_lock_bh(&gp_hif_rtpm_ctx->runtime_lock);
 	}
 }
 
@@ -1111,7 +1139,7 @@ void hif_rtpm_print_prevent_list(void)
 	qdf_mem_free(str_buf);
 
 	for (i = 0; i < HIF_RTPM_ID_MAX; i++) {
-		client = gp_hif_rtpm_ctx->clients[i];
+		client = hif_rtpm_client_by_id(i);
 		if (client && qdf_atomic_read(&client->active_count))
 			hif_info_high("client: %d: %s- active count: %d", i,
 				      hif_rtpm_id_to_string(i),

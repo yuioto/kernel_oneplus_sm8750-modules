@@ -103,7 +103,7 @@ struct hif_rtpm_last_busy_hist {
 /**
  * struct hif_rtpm_client - Runtime PM client structure
  * @hif_rtpm_cbk: Callback during resume if get called at suspend and failed
- * @active_count: current active status of client
+ * @active_count: owned PM references, -1 for an unregistered slot
  * @get_count: count of get calls by this client
  * @put_count: count of put calls by this client
  * @last_busy_cnt:
@@ -128,7 +128,6 @@ struct hif_rtpm_client {
  * @dev:
  * @runtime_lock: Lock to sync state changes with get calls
  * @runtime_suspend_lock: Suspend lock
- * @client_count: Number of clients currently registered
  * @clients: clients registered to use runtime PM module
  * @prevent_list_lock:
  * @prevent_list:
@@ -147,8 +146,7 @@ struct hif_rtpm_ctx {
 	struct device *dev;
 	qdf_spinlock_t runtime_lock;
 	qdf_spinlock_t runtime_suspend_lock;
-	unsigned int client_count;
-	struct hif_rtpm_client *clients[HIF_RTPM_ID_MAX];
+	struct hif_rtpm_client clients[HIF_RTPM_ID_MAX];
 	qdf_spinlock_t prevent_list_lock;
 	struct list_head prevent_list;
 	uint32_t prevent_cnt;
