@@ -1443,7 +1443,10 @@ static int tsens_probe_common(struct platform_device *pdev)
 	if (np)
 		of_property_read_u32(np, "#qcom,sensors", &num_sensors);
 
-	if (num_sensors <= 0) {
+	/* Reject sensor counts beyond the hardware or ID table. */
+	/* https://git.kernel.org/linus/80d02b7bafa245773c9faca01598fea27826bd4d */
+	if (!num_sensors || num_sensors > data->feat->max_sensors ||
+	    (data->hw_ids && num_sensors > data->num_sensors)) {
 		dev_err(dev, "%s: invalid number of sensors\n", __func__);
 		return -EINVAL;
 	}

@@ -185,6 +185,95 @@ int main(void) {
 """
 
 
+PROBE = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+typedef uint32_t u32;
+struct device_node { int count; };
+struct device { struct device_node *of_node; struct device *parent; };
+struct platform_device { struct device dev; struct tsens_priv *data; };
+struct tsens_ops {
+    int (*init)(struct tsens_priv *p);
+    int (*calibrate)(struct tsens_priv *p);
+    int (*get_temp)(struct tsens_priv *p);
+    void (*disable)(struct tsens_priv *p);
+};
+struct tsens_features { unsigned max_sensors; };
+struct tsens_plat_data {
+    unsigned num_sensors, *hw_ids;
+    struct tsens_features *feat;
+    const struct tsens_ops *ops;
+    void *fields;
+};
+struct tsens_priv {
+    struct device *dev;
+    int num_sensors;
+    const struct tsens_ops *ops;
+    struct { int hw_id; } sensor[16];
+    struct tsens_features *feat;
+    void *fields;
+};
+static struct tsens_priv bank;
+static int allocs, fail, enabled, disabled, ready;
+static int start(struct tsens_priv *p) {
+    assert(p==&bank && !enabled);
+    if (fail==2) return -EIO;
+    enabled=1;
+    return 0;
+}
+static int calibrate(struct tsens_priv *p) {
+    assert(enabled);
+    return fail==3 ? -517 : 0;
+}
+static void stop(struct tsens_priv *p) { assert(!enabled && !disabled); disabled++; }
+static void tsens_disable_irq(struct tsens_priv *p) { assert(enabled); enabled=0; }
+static const struct tsens_ops ops={start,calibrate,start,stop};
+static struct tsens_features feat={16};
+static struct tsens_plat_data data_8960={.num_sensors=11,.feat=&feat,.ops=&ops};
+static struct of_device_id { struct tsens_plat_data *data; } match={&data_8960};
+#define of_match_node(tab,np) (&match)
+#define of_property_read_u32(np,key,out) do { if ((np)->count>=0) *(out)=(np)->count; } while (0)
+#define devm_kzalloc(dev,size,flag) (allocs++,fail==1 ? NULL : &bank)
+#define platform_set_drvdata(p,d) ((p)->data=d)
+#define dev_err(...)
+#define dev_err_probe(d,rc,...) (rc)
+static int tsens_register(struct tsens_priv *p) { return fail==4 ? -EIO : 0; }
+static void tsens_debug_init(struct platform_device *p) { assert(enabled); ready=1; }
+"""
+
+PROBE_MAIN = r"""
+int main(void) {
+    unsigned ids[]={0,1,2,4,5};
+    struct device_node np;
+    struct platform_device p={.dev={.of_node=&np}};
+    for (int sparse=0;sparse<=1;sparse++) {
+        data_8960.hw_ids=sparse ? ids : NULL;
+        data_8960.num_sensors=sparse ? 5 : 11;
+        for (int n=-1;n<=128;n++) {
+            np.count=n;
+            int limit=sparse ? 5 : 16;
+            int expected=n<0 ? data_8960.num_sensors : n;
+            allocs=enabled=ready=disabled=0;
+            int rc=tsens_probe_common(&p);
+            if (!expected || expected>limit) {
+                assert(rc==-EINVAL && !allocs && !enabled && !ready);
+            } else {
+                assert(!rc && allocs==1 && enabled && ready);
+                assert(p.data->num_sensors==expected);
+                for (int i=0;i<expected;i++)
+                    assert(p.data->sensor[i].hw_id==(sparse ? ids[i] : i));
+            }
+        }
+    }
+    return 0;
+}
+"""
+
+
 class TsensTests(unittest.TestCase):
     def exercise(self, *parts):
         with tempfile.TemporaryDirectory() as folder:
@@ -194,6 +283,9 @@ class TsensTests(unittest.TestCase):
                             "-x", "c", "-", "-o", binary],
                            input="\n".join(parts), text=True, timeout=30, check=True)
             subprocess.run([binary], cwd=folder, timeout=10, check=True)
+
+    def test_probe(self):
+        self.exercise(PROBE, functions(CODE, "tsens_probe_common"), PROBE_MAIN)
 
     def test_parent_resources(self):
         self.exercise(PARENT, functions(CODE, "tsens_release_resources", "tsens_probe"),
