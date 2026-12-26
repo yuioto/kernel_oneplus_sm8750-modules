@@ -8516,7 +8516,6 @@ static void cnss_remove(struct platform_device *plat_dev)
 	oplus_wifi_deinit();
 	#endif  /* OPLUS_FEATURE_WIFI_BDF */
 
-	cnss_genl_exit();
 	cnss_pm_notifier_deinit(plat_priv);
 	cnss_unregister_ims_service(plat_priv);
 	cnss_unregister_coex_service(plat_priv);
@@ -8593,20 +8592,6 @@ static struct platform_driver cnss_platform_driver = {
 	},
 };
 
-static bool cnss_check_compatible_node(void)
-{
-	struct device_node *dn = NULL;
-
-	for_each_matching_node(dn, cnss_of_match_table) {
-		if (of_device_is_available(dn)) {
-			cnss_allow_driver_loading = true;
-			return true;
-		}
-	}
-
-	return false;
-}
-
 /**
  * cnss_is_valid_dt_node_found - Check if valid device tree node present
  *
@@ -8620,12 +8605,11 @@ static bool cnss_is_valid_dt_node_found(void)
 	struct device_node *dn = NULL;
 
 	for_each_matching_node(dn, cnss_of_match_table) {
-		if (of_device_is_available(dn))
-			break;
+		if (of_device_is_available(dn)) {
+			of_node_put(dn);
+			return true;
+		}
 	}
-
-	if (dn)
-		return true;
 
 	return false;
 }
@@ -8657,23 +8641,29 @@ static void icnss_create_device_id_kobj(void)
 #endif /* OPLUS_FEATURE_WIFI_FTM */
 static int __init cnss_initialize(void)
 {
-	int ret = 0;
+	int ret;
+
 	if (!cnss_is_valid_dt_node_found())
 		return -ENODEV;
 
-	if (!cnss_check_compatible_node())
-		return ret;
-
+	cnss_allow_driver_loading = true;
+	cnss_init_plat_env_count();
 	cnss_debug_init();
 	ret = platform_driver_register(&cnss_platform_driver);
 	if (ret)
-		cnss_debug_deinit();
+		goto deinit_debug;
 
 	ret = cnss_genl_init();
-	if (ret < 0)
+	if (ret < 0) {
 		cnss_pr_err("CNSS genl init failed %d\n", ret);
+		platform_driver_unregister(&cnss_platform_driver);
+		goto deinit_debug;
+	}
 
-	cnss_init_plat_env_count();
+	return 0;
+
+deinit_debug:
+	cnss_debug_deinit();
 	return ret;
 }
 

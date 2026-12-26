@@ -1513,6 +1513,7 @@ static int cnss_ipc_logging_init(void)
 	if (!cnss_ipc_log_long_context) {
 		cnss_pr_err("Unable to create IPC long log context\n");
 		ipc_log_context_destroy(cnss_ipc_log_context);
+		cnss_ipc_log_context = NULL;
 		return -EINVAL;
 	}
 
