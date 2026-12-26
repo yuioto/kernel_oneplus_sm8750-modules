@@ -598,22 +598,6 @@ static inline void cnss_stack_track_deinit(struct cnss_pool *cnss_pool)
 #endif
 
 /**
- * cnss_mempool_alloc() - Allocate memory from mempool or slab.
- * @gfp_mask: GFP flags for the allocation.
- * @pool_data: Pointer to the underlying slab cache (kmem_cache).
- *
- * Return: Pointer to allocated memory, or NULL if prealloc pool is active.
- */
-static void *cnss_mempool_alloc(gfp_t gfp_mask, void *pool_data)
-{
-	if (!mempool_initialization_done || !cnss_force_prealloc_pool)
-		return mempool_alloc_slab(gfp_mask, pool_data);
-	else
-		return NULL;
-
-}
-
-/**
  * cnss_pool_init() - Initialize memory pools.
  *
  * Create cnss pools as configured by cnss_pools[]. It is the responsibility of
@@ -641,9 +625,8 @@ static int cnss_pool_init(void)
 		}
 
 		/* Create the pool and associate to slab cache */
-		cnss_pools[i].mp =
-		    mempool_create(cnss_pools[i].min, cnss_mempool_alloc,
-				   mempool_free_slab, cnss_pools[i].cache);
+		cnss_pools[i].mp = mempool_create_slab_pool(cnss_pools[i].min,
+							   cnss_pools[i].cache);
 
 		if (!cnss_pools[i].mp) {
 			pr_err("cnss_prealloc: mempool %s failed\n",
@@ -1048,94 +1031,69 @@ void wcnss_check_pool_lists(void)
 }
 EXPORT_SYMBOL(wcnss_check_pool_lists);
 
-static int wcnss_find_pool_table_slot(int pool, void *mem, size_t requested_size)
+static int wcnss_find_pool_table_slot(int index, void *mem, size_t requested_size)
 {
-	void **pool_table;
-	struct cnss_alloc_info *alloc_info;
-	size_t ptr_idx;
-	int new_capacity;
+	struct cnss_pool *pool = &cnss_pools[index];
+	struct cnss_alloc_info *info;
+	void **ptrs;
+	int i;
 
-	pool_table = cnss_pools[pool].pool_ptrs;
-	alloc_info = cnss_pools[pool].alloc_info;
+	if (!pool->pool_ptrs)
+		return -ENOMEM;
+	for (i = 0; i < pool->table_capacity; i++)
+		if (!pool->pool_ptrs[i])
+			goto record;
 
-	for (ptr_idx = 0; ptr_idx < cnss_pools[pool].table_capacity; ptr_idx++) {
-		if (!pool_table[ptr_idx]) {
-			pool_table[ptr_idx] = mem;
-			/* Record stack trace for this allocation */
-			if (alloc_info) {
-				alloc_info[ptr_idx].requested_size = requested_size;
-				cnss_record_stack_trace(&alloc_info[ptr_idx],
-							mem,
-							cnss_pools[pool].name);
-			}
-			return ptr_idx;
-		}
+	if (i == INT_MAX)
+		return -EOVERFLOW;
+	ptrs = krealloc_array(pool->pool_ptrs, i + 1, sizeof(*ptrs), GFP_ATOMIC);
+	if (!ptrs)
+		return -ENOMEM;
+	pool->pool_ptrs = ptrs;
+
+	if (pool->alloc_info) {
+		info = krealloc_array(pool->alloc_info, i + 1, sizeof(*info), GFP_ATOMIC);
+		if (!info)
+			return -ENOMEM;
+		pool->alloc_info = info;
+		memset(&info[i], 0, sizeof(*info));
 	}
+	pool->table_capacity++;
 
-	new_capacity = cnss_pools[pool].table_capacity + 1;
-
-	cnss_pools[pool].pool_ptrs = krealloc(cnss_pools[pool].pool_ptrs,
-					      new_capacity * sizeof(void *),
-					      GFP_ATOMIC);
-
-	if (!cnss_pools[pool].pool_ptrs) {
-		pr_debug("%s pool is full, failed to increase table size to %d\n",
-			 cnss_pools[pool].name, cnss_pools[pool].table_capacity);
-		return -EPERM;
+record:
+	pool->pool_ptrs[i] = mem;
+	if (pool->alloc_info) {
+		info = &pool->alloc_info[i];
+		info->requested_size = requested_size;
+		cnss_record_stack_trace(info, mem, pool->name);
 	}
-
-	cnss_pools[pool].pool_ptrs[ptr_idx] = mem;
-
-	if (alloc_info) {
-		cnss_pools[pool].alloc_info = krealloc(
-				cnss_pools[pool].alloc_info,
-				new_capacity * sizeof(struct cnss_alloc_info),
-				GFP_ATOMIC);
-		if (cnss_pools[pool].alloc_info) {
-			/* Initialize the new alloc_info slot */
-			memset(&cnss_pools[pool].alloc_info[ptr_idx], 0,
-			       sizeof(struct cnss_alloc_info));
-			cnss_pools[pool].alloc_info[ptr_idx].requested_size = requested_size;
-			/* Record stack trace for this allocation */
-			cnss_record_stack_trace(
-				&cnss_pools[pool].alloc_info[ptr_idx],
-				mem, cnss_pools[pool].name);
-		} else {
-			pr_info("Failed to increase alloc_info size for %s\n",
-				cnss_pools[pool].name);
-		}
-	}
-
-	cnss_pools[pool].table_capacity += 1;
-
-	pr_debug("%s pool is full, increasing table size to %d\n",
-		 cnss_pools[pool].name, cnss_pools[pool].table_capacity);
-
-	return ptr_idx;
+	return i;
 }
 
-static int wcnss_free_pool_table_slot(struct cnss_pool mempool, void *mem)
+static int wcnss_free_pool_table_slot(struct cnss_pool *pool, void *mem)
 {
 	void **pool_table;
 	struct cnss_alloc_info *alloc_info;
 	size_t ptr_idx;
 
-	pool_table = mempool.pool_ptrs;
-	alloc_info = mempool.alloc_info;
+	pool_table = pool->pool_ptrs;
+	if (!pool_table)
+		return -ENOENT;
+	alloc_info = pool->alloc_info;
 
-	for (ptr_idx = 0; ptr_idx < mempool.table_capacity; ptr_idx++) {
+	for (ptr_idx = 0; ptr_idx < pool->table_capacity; ptr_idx++) {
 		if (pool_table[ptr_idx] == mem) {
 			pool_table[ptr_idx] = NULL;
 			/* Clear stack trace for this deallocation */
 			if (alloc_info)
 				cnss_clear_stack_trace(&alloc_info[ptr_idx],
-						       mempool.name);
+						       pool->name);
 			return ptr_idx;
 		}
 	}
 
 	pr_debug("wcnss prealloc put ptr %p not found in %s pool mem addr %p\n",
-		 mem, mempool.name, mempool.pool_ptrs);
+		 mem, pool->name, pool->pool_ptrs);
 
 	return -EPERM;
 }
@@ -1151,60 +1109,50 @@ static int wcnss_free_pool_table_slot(struct cnss_pool mempool, void *mem)
  */
 void *wcnss_prealloc_get(size_t size)
 {
-
-	void *mem = NULL;
-	gfp_t gfp_mask = __GFP_ZERO;
-	unsigned long irq_flags;
+	gfp_t mask = GFP_KERNEL;
 	int i;
-	int ret = 0;
 
-	if (!cnss_pools || !mempool_initialization_done)
-		return mem;
+	if (!cnss_pools || !mempool_initialization_done ||
+	    size <= cnss_pool_alloc_threshold())
+		return NULL;
 
-	if (in_interrupt() || !preemptible() || rcu_preempt_depth())
-		gfp_mask |= GFP_ATOMIC;
-	else {
-		gfp_mask |= GFP_KERNEL;
+	if (!cnss_force_prealloc_pool &&
+	    (in_interrupt() || !preemptible() || rcu_preempt_depth()))
+		mask = GFP_ATOMIC;
+
+	for (i = 0; i < cnss_prealloc_pool_size; i++) {
+		struct cnss_pool *pool = &cnss_pools[i];
+		void *mem;
+		int ret;
+
+		if (pool->size < size || !pool->mp)
+			continue;
+
 		if (cnss_force_prealloc_pool)
-			gfp_mask &= ~__GFP_DIRECT_RECLAIM;
-	}
+			mem = mempool_alloc_preallocated(pool->mp);
+		else
+			mem = mempool_alloc(pool->mp, mask);
+		if (!mem)
+			continue;
 
-	if (size > cnss_pool_alloc_threshold()) {
-
-		for (i = 0; i < cnss_prealloc_pool_size; i++) {
-			if (cnss_pools[i].size >= size && cnss_pools[i].mp) {
-				if (!cnss_pools[i].pool_ptrs) {
-					pr_err("%s mempool table is null\n",
-					       cnss_pools[i].name);
-					mem = NULL;
-					break;
-				}
-				mem = mempool_alloc(cnss_pools[i].mp, gfp_mask);
-				if (mem) {
-					spin_lock_irqsave(&pool_table_lock,
-							  irq_flags);
-					ret = wcnss_find_pool_table_slot(i, mem, size);
-					if (ret >= 0 && cnss_prealloc_sysfs_stats)
-						cnss_pool_update_stats(&cnss_pools[i], size);
-
-					spin_unlock_irqrestore(&pool_table_lock,
-							       irq_flags);
-					break;
-				}
-			}
+		scoped_guard(spinlock_irqsave, &pool_table_lock) {
+			ret = wcnss_find_pool_table_slot(i, mem, size);
+			if (ret >= 0 && cnss_prealloc_sysfs_stats)
+				cnss_pool_update_stats(pool, size);
 		}
-	}
-	if (ret < 0) {
-		mempool_free(mem, cnss_pools[i].mp);
-		mem = NULL;
+		if (ret < 0) {
+			mempool_free(mem, pool->mp);
+			return NULL;
+		}
+
+		/* The slab fallback cannot request __GFP_ZERO from mempool_alloc(). */
+		if (!cnss_force_prealloc_pool)
+			memset(mem, 0, size);
+		return mem;
 	}
 
-	if (!mem && size > cnss_pool_alloc_threshold()) {
-		pr_err("cnss_prealloc: not available for size %zu, flag %x\n",
-		       size, gfp_mask);
-	}
-
-	return mem;
+	pr_err_ratelimited("cnss_prealloc: not available for size %zu\n", size);
+	return NULL;
 }
 EXPORT_SYMBOL(wcnss_prealloc_get);
 
@@ -1230,14 +1178,8 @@ int wcnss_prealloc_put(void *mem)
 
 	for (i = 0; i < cnss_prealloc_pool_size; i++) {
 		if (cnss_pools[i].mp) {
-			if (!cnss_pools[i].pool_ptrs) {
-				pr_err("%s mempool table is null\n",
-				       cnss_pools[i].name);
-				break;
-			}
 			spin_lock_irqsave(&pool_table_lock, irq_flags);
-			ret = wcnss_free_pool_table_slot(cnss_pools[i],
-							 mem);
+			ret = wcnss_free_pool_table_slot(&cnss_pools[i], mem);
 			if (ret >= 0 && cnss_prealloc_sysfs_stats)
 				cnss_pool_update_free_stats(&cnss_pools[i]);
 
@@ -1309,7 +1251,7 @@ int wcnss_prealloc_put(void *mem)
 			return 0;
 		}
 		spin_lock_irqsave(&pool_table_lock, irq_flags);
-		ret = wcnss_free_pool_table_slot(cnss_pools[i], mem);
+		ret = wcnss_free_pool_table_slot(&cnss_pools[i], mem);
 		if (ret >= 0 && cnss_prealloc_sysfs_stats)
 			cnss_pool_update_free_stats(&cnss_pools[i]);
 
