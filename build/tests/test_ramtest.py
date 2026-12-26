@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Offline checks for the PKR110 RAM test tools."""
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -173,6 +175,24 @@ class PlatformTests(unittest.TestCase):
                 with self.subTest(missing=missing), self.assertRaises(ValueError):
                     check_image.run_guest(work, work, image)
 
+            with self.assertRaises(ValueError):
+                check_image.run_guest(work, work, image, art=True)
+            runtime = [f"PKR110_VM APEX com.android.{name} read_only=1" for name in
+                       ("runtime", "art", "i18n", "tzdata", "os.statsd", "tethering", "conscrypt")]
+            runtime.append("PKR110_VM ART uid=65534 bits=64 icu=zh-CN tz=Asia/Shanghai thread=ok tmp=ok")
+            run.return_value.stdout = "\n".join(lines + runtime)
+            check_image.run_guest(work, work, image, art=True)
+            command = run.call_args.args[0]
+            self.assertEqual(command[command.index("-nic") + 1], "none")
+            self.assertEqual(command.count("-blockdev"), 1)
+            disk = json.loads(command[command.index("-blockdev") + 1])
+            self.assertTrue(disk["read-only"] and disk["file"]["read-only"])
+            self.assertEqual(disk["file"]["filename"], str(image))
+            for missing in runtime:
+                run.return_value.stdout = "\n".join(lines + [line for line in runtime if line != missing])
+                with self.subTest(missing=missing), self.assertRaises(ValueError):
+                    check_image.run_guest(work, work, image, art=True)
+
             report = "\n".join(lines).replace("drivers=modules", "drivers=builtin")
             run.return_value.stdout = report.replace("latency_sensitive=1", "latency_sensitive=absent")
             check_image.run_guest(work, work, image, upstream=True)
@@ -183,6 +203,19 @@ class PlatformTests(unittest.TestCase):
                 check_image.run_guest(work, work, image)
             with self.assertRaises(ValueError):
                 check_image.run_guest(work, work, image, upstream=True)
+
+    def test_guest_timeout(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch("subprocess.run") as run, \
+                mock.patch("builtins.print") as log:
+            root = Path(directory)
+            image = root / "system.img"
+            image.write_bytes(bytes(1024))
+            for art, limit in ((False, 90), (True, 240)):
+                run.side_effect = subprocess.TimeoutExpired("qemu", limit, output=b"last line \xff")
+                with self.assertRaisesRegex(ValueError, f"system.img: guest timeout after {limit}s"):
+                    check_image.run_guest(root, root, image, art=art)
+                self.assertEqual(run.call_args.kwargs["timeout"], limit)
+                log.assert_called_with("last line \ufffd", file=sys.stderr)
 
     def test_cpio_paths(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -207,6 +240,25 @@ class PlatformTests(unittest.TestCase):
                 check_image.make_ramdisk(args, out, upstream=True)
             self.assertNotIn(".ko", (out / "initramfs.list").read_text())
             self.assertEqual(list(out.glob("*.ko")), [])
+
+    def test_runtime_is_optional(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch("subprocess.run"), \
+                mock.patch.object(check_image, "cpio_tool"), \
+                mock.patch.object(check_image.android_cc, "build") as cc, \
+                mock.patch.object(check_image, "build_probe") as probe:
+            work = Path(directory)
+            args = mock.Mock(kout=work, dist=None)
+            entries = work / "initramfs.list"
+            check_image.make_ramdisk(args, work, upstream=True)
+            probe.assert_not_called()
+            self.assertNotIn("probe.dex", entries.read_text())
+            self.assertNotIn("-DPKR110_VM_ART", cc.call_args.kwargs["cflags"])
+            check_image.make_ramdisk(args, work, upstream=True, art=True)
+            probe.assert_called_once_with(work)
+            self.assertIn("file /probe.dex classes.dex 444 0 0", entries.read_text())
+            self.assertIn("-DPKR110_VM_ART", cc.call_args.kwargs["cflags"])
+            self.assertIn("-DPKR110_VM_MAINLINE", cc.call_args.kwargs["cflags"])
+            self.assertNotIn(".ko", entries.read_text())
 
     def test_nonraw_input(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch("subprocess.run") as run:

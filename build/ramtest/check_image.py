@@ -41,11 +41,13 @@ def cpio_tool(kout):
     raise ValueError(f"missing gen_init_cpio in {kout}")
 
 
-def upstream_image(kout):
+def upstream_image(kout, *, art=False):
     config = set((kout / ".config").read_text().splitlines())
     required = ("ARM64_4K_PAGES", "VIRTIO_PCI", "VIRTIO_BLK", "BLK_DEV_INITRD",
                 "ZSMALLOC", "ZRAM", "ZRAM_BACKEND_LZ4", "ANDROID_BINDER_IPC_RUST",
                 "CPUSETS_V1", "UCLAMP_TASK_GROUP", "BLK_CGROUP", "MEMCG", "PSI")
+    if art:
+        required += ("BLK_DEV_LOOP", "TMPFS")
     missing = [name for name in required if f"CONFIG_{name}=y" not in config]
     if missing:
         raise ValueError(f"upstream VM requires built-in options: {', '.join(missing)}")
@@ -56,13 +58,26 @@ def upstream_image(kout):
     return image, release
 
 
-def make_ramdisk(args, work, *, upstream=False):
+def build_probe(work):
+    source = BASE / "HummerProbe.java"
+    subprocess.run(["javac", "--release", "11", "-g:source,lines", "-d", work, source],
+                   check=True, timeout=60)
+    subprocess.run(["d8", "--min-api", "35", "--output", work, work / "HummerProbe.class"],
+                   check=True, timeout=90)
+
+
+def make_ramdisk(args, work, *, upstream=False, art=False):
     flags = ("-DPKR110_VM_MAINLINE",) if upstream else ()
+    if art:
+        flags += ("-DPKR110_VM_ART",)
     android_cc.build(BASE / "virt_init.c", work / "init", ndk=args.ndk, prebuilts=args.prebuilts,
                      cflags=flags)
     entries = ["file /init init 755 0 0", "dir /dev 755 0 0", "dir /dev/binderfs 755 0 0",
                "dir /proc 755 0 0", "dir /sys 755 0 0", "dir /image 755 0 0",
                "nod /dev/console 600 0 0 c 5 1"]
+    if art:
+        build_probe(work)
+        entries.append("file /probe.dex classes.dex 444 0 0")
     for name in (() if upstream else DRIVERS):
         filename = name + ".ko"
         (work / filename).symlink_to(args.dist / "system_dlkm/lib/modules" / filename)
@@ -73,7 +88,7 @@ def make_ramdisk(args, work, *, upstream=False):
     return work / "init.cpio"
 
 
-def run_guest(dist, ramdisk, image, *, upstream=False):
+def run_guest(dist, ramdisk, image, *, upstream=False, art=False):
     if not image.is_file():
         raise ValueError(f"expected a regular raw image: {image}")
     with image.open("rb") as stream:
@@ -87,8 +102,14 @@ def run_guest(dist, ramdisk, image, *, upstream=False):
                "-append", "console=ttyAMA0 panic=-1 loglevel=5", "-display", "none",
                "-nic", "none", "-no-reboot", "-serial", "stdio", "-monitor", "none",
                "-blockdev", json.dumps(disk), "-device", "virtio-blk-pci,drive=testdisk,disable-legacy=on"]
-    result = subprocess.run(command, timeout=90, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", check=False)
+    try:
+        result = subprocess.run(command, timeout=240 if art else 90, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+                                errors="replace", check=False)
+    except subprocess.TimeoutExpired as exc:
+        if exc.stdout:
+            print(exc.stdout.decode("utf-8", errors="replace"), file=sys.stderr)
+        raise ValueError(f"{image.name}: guest timeout after {exc.timeout}s") from exc
     release = (dist / "kernel.release").read_text().strip()
     expected = {RESULT, f"PKR110_VM release={release} arch=aarch64 page=4096",
                 "PKR110_VM Android init libraries resolved", "PKR110_VM Android shell uid=65534",
@@ -96,6 +117,10 @@ def run_guest(dist, ramdisk, image, *, upstream=False):
                 "PKR110_VM zram=lz4 bytes=4294967296 verified_pages=32",
                 *(f"PKR110_VM binder={name} protocol=8" for name in BINDERS),
                 *(f"PKR110_VM ipc={name} rounds=32" for name in BINDERS)}
+    if art:
+        expected.update(f"PKR110_VM APEX com.android.{name} read_only=1"
+                        for name in ("runtime", "art", "i18n", "tzdata", "os.statsd", "tethering", "conscrypt"))
+        expected.add("PKR110_VM ART uid=65534 bits=64 icu=zh-CN tz=Asia/Shanghai thread=ok tmp=ok")
     expected.add("PKR110_VM drivers=builtin" if upstream else "PKR110_VM drivers=modules")
     try:
         lines = guest_lines(result.stdout)
@@ -125,6 +150,8 @@ def main():
     os.umask(0o022)
     root = BASE.parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--art", action="store_true",
+                        help="run a Java probe using the image's ART, ICU and time zones (needs javac and d8)")
     parser.add_argument("--dist", type=Path)
     parser.add_argument("--kout", type=Path)
     parser.add_argument("--upstream-out", type=Path,
@@ -141,7 +168,7 @@ def main():
         work = Path(tmp)
         if upstream:
             args.kout = args.upstream_out.resolve()
-            kernel, release = upstream_image(args.kout)
+            kernel, release = upstream_image(args.kout, art=args.art)
             args.dist = work
             (work / "Image").symlink_to(kernel)
             (work / "kernel.release").symlink_to(release)
@@ -149,9 +176,9 @@ def main():
             args.dist = (args.dist or root / "out/dist").resolve()
             args.kout = (args.kout or root / "out/ack-7.3").resolve()
             verify_dist.verify(args.dist)
-        ramdisk = make_ramdisk(args, work, upstream=upstream)
+        ramdisk = make_ramdisk(args, work, upstream=upstream, art=args.art)
         for image in args.image:
-            run_guest(args.dist, ramdisk, image.resolve(), upstream=upstream)
+            run_guest(args.dist, ramdisk, image.resolve(), upstream=upstream, art=args.art)
 
 
 if __name__ == "__main__":

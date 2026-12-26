@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <linux/android/binder.h>
 #include <linux/fs.h>
 #include <linux/reboot.h>
@@ -15,6 +16,8 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -415,8 +418,18 @@ static void check_android(void)
 		"/image/system/bin/init", "/image/system/bin/sh", "/image/system/bin/bootstrap/linker64",
 		"/image/system/etc/init/hw/init.rc", "/image/system/build.prop",
 	};
+	static const char *const dirs[] = {
+		"/image/proc",
+#ifdef PKR110_VM_ART
+		"/image/data", "/image/dev", "/image/linkerconfig", "/image/apex",
+#endif
+	};
 	struct stat st;
 
+	for (unsigned int i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		if (lstat(dirs[i], &st) || !S_ISDIR(st.st_mode))
+			fail(dirs[i]);
+	}
 	for (unsigned int i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
 		if (lstat(files[i], &st) ||
 		    !S_ISREG(st.st_mode) || !st.st_size)
@@ -425,19 +438,21 @@ static void check_android(void)
 	}
 }
 
-/* Execute only the image's linker and an unprivileged, non-interactive shell. */
-static void run_android(char *const argv[], bool bootstrap)
+/* Keep every program from the guest image unprivileged. */
+static void image_exec(char *const argv[], char *const env[], int output)
 {
-	char *const env[] = {
-		"PATH=", bootstrap ? "LD_LIBRARY_PATH=/system/lib64/bootstrap" : NULL, NULL
-	};
+	static const struct rlimit limit = { 192 << 20, 192 << 20 };
 	int status = 0;
 	pid_t child = fork();
 
 	if (child < 0)
 		fail("fork");
 	if (!child) {
-		if (chroot("/image") || chdir("/") || setgid(65534) || setuid(65534))
+		if (setrlimit(RLIMIT_FSIZE, &limit) ||
+		    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+		    (output >= 0 && dup2(output, STDOUT_FILENO) < 0) ||
+		    chroot("/image") || chdir("/") || setgroups(0, NULL) ||
+		    setgid(65534) || setuid(65534))
 			_exit(125);
 		execve("/system/bin/bootstrap/linker64", argv, env);
 		_exit(126);
@@ -448,6 +463,10 @@ static void run_android(char *const argv[], bool bootstrap)
 		fail("Android userspace check");
 	}
 }
+
+#ifdef PKR110_VM_ART
+#include "virt_art.h"
+#endif
 
 static void check_userspace(void)
 {
@@ -461,10 +480,16 @@ static void check_userspace(void)
 		"done </proc/self/status; exit 2", NULL,
 	};
 
+	static char *const env[] = { "PATH=", NULL };
+	static char *const bootstrap[] = { "PATH=", "LD_LIBRARY_PATH=/system/lib64/bootstrap", NULL };
+
 	mount_fs("proc", "/image/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV | MS_RDONLY, "");
-	run_android(deps, false);
+	image_exec(deps, env, -1);
 	puts("PKR110_VM Android init libraries resolved");
-	run_android(shell, true);
+	image_exec(shell, bootstrap, -1);
+#ifdef PKR110_VM_ART
+	check_art();
+#endif
 	if (umount("/image/proc"))
 		fail("unmount /image/proc");
 }
