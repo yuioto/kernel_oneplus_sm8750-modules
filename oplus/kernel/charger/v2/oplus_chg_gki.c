@@ -356,43 +356,36 @@ static const struct power_supply_desc wls_psy_desc = {
 };
 
 
-static int oplus_to_psy_usb_type[] = {
-	POWER_SUPPLY_USB_TYPE_UNKNOWN,
-	POWER_SUPPLY_USB_TYPE_SDP,
-	POWER_SUPPLY_USB_TYPE_DCP,
-	POWER_SUPPLY_USB_TYPE_CDP,
-	POWER_SUPPLY_USB_TYPE_ACA,
-	POWER_SUPPLY_USB_TYPE_C,
-	POWER_SUPPLY_USB_TYPE_PD,
-	POWER_SUPPLY_USB_TYPE_PD_DRP,
-	POWER_SUPPLY_USB_TYPE_PD_PPS,
-	POWER_SUPPLY_USB_TYPE_SDP,
-	POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID,
-	POWER_SUPPLY_USB_TYPE_DCP,
-	POWER_SUPPLY_USB_TYPE_DCP,
-	POWER_SUPPLY_USB_TYPE_DCP,
-	POWER_SUPPLY_USB_TYPE_DCP,
-	POWER_SUPPLY_TYPE_USB_DCP,
+struct oplus_supply_type {
+	enum power_supply_type supply;
+	enum power_supply_usb_type usb;
 };
 
-static int oplus_to_power_supply_type[] = {
-	POWER_SUPPLY_TYPE_UNKNOWN,
-	POWER_SUPPLY_TYPE_USB,
-	POWER_SUPPLY_TYPE_USB_DCP,
-	POWER_SUPPLY_TYPE_USB_CDP,
-	POWER_SUPPLY_TYPE_USB_ACA,
-	POWER_SUPPLY_TYPE_USB_TYPE_C,
-	POWER_SUPPLY_TYPE_USB_PD,
-	POWER_SUPPLY_TYPE_USB_PD_DRP,
-	POWER_SUPPLY_TYPE_USB_PD,
-	POWER_SUPPLY_TYPE_USB,
-	POWER_SUPPLY_TYPE_USB_DCP,
-	POWER_SUPPLY_TYPE_USB_DCP,
-	POWER_SUPPLY_TYPE_USB_DCP,
-	POWER_SUPPLY_TYPE_USB_DCP,
-	POWER_SUPPLY_TYPE_USB_DCP,
-	POWER_SUPPLY_TYPE_USB_DCP,
-};
+static struct oplus_supply_type oplus_gki_supply_type(unsigned int type)
+{
+	static const struct oplus_supply_type types[OPLUS_CHG_USB_TYPE_MAX] = {
+		[OPLUS_CHG_USB_TYPE_UNKNOWN] = { POWER_SUPPLY_TYPE_UNKNOWN, POWER_SUPPLY_USB_TYPE_UNKNOWN },
+		[OPLUS_CHG_USB_TYPE_SDP] = { POWER_SUPPLY_TYPE_USB, POWER_SUPPLY_USB_TYPE_SDP },
+		[OPLUS_CHG_USB_TYPE_DCP] = { POWER_SUPPLY_TYPE_USB_DCP, POWER_SUPPLY_USB_TYPE_DCP },
+		[OPLUS_CHG_USB_TYPE_CDP] = { POWER_SUPPLY_TYPE_USB_CDP, POWER_SUPPLY_USB_TYPE_CDP },
+		[OPLUS_CHG_USB_TYPE_ACA] = { POWER_SUPPLY_TYPE_USB_ACA, POWER_SUPPLY_USB_TYPE_ACA },
+		[OPLUS_CHG_USB_TYPE_C] = { POWER_SUPPLY_TYPE_USB_TYPE_C, POWER_SUPPLY_USB_TYPE_C },
+		[OPLUS_CHG_USB_TYPE_PD] = { POWER_SUPPLY_TYPE_USB_PD, POWER_SUPPLY_USB_TYPE_PD },
+		[OPLUS_CHG_USB_TYPE_PD_DRP] = { POWER_SUPPLY_TYPE_USB_PD_DRP, POWER_SUPPLY_USB_TYPE_PD_DRP },
+		[OPLUS_CHG_USB_TYPE_PD_PPS] = { POWER_SUPPLY_TYPE_USB_PD, POWER_SUPPLY_USB_TYPE_PD_PPS },
+		[OPLUS_CHG_USB_TYPE_PD_SDP] = { POWER_SUPPLY_TYPE_USB, POWER_SUPPLY_USB_TYPE_SDP },
+		[OPLUS_CHG_USB_TYPE_APPLE_BRICK_ID] = { POWER_SUPPLY_TYPE_USB_DCP, POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID },
+		[OPLUS_CHG_USB_TYPE_QC2] = { POWER_SUPPLY_TYPE_USB_DCP, POWER_SUPPLY_USB_TYPE_DCP },
+		[OPLUS_CHG_USB_TYPE_QC3] = { POWER_SUPPLY_TYPE_USB_DCP, POWER_SUPPLY_USB_TYPE_DCP },
+		[OPLUS_CHG_USB_TYPE_VOOC] = { POWER_SUPPLY_TYPE_USB_DCP, POWER_SUPPLY_USB_TYPE_DCP },
+		[OPLUS_CHG_USB_TYPE_SVOOC] = { POWER_SUPPLY_TYPE_USB_DCP, POWER_SUPPLY_USB_TYPE_DCP },
+		[OPLUS_CHG_USB_TYPE_UFCS] = { POWER_SUPPLY_TYPE_USB_DCP, POWER_SUPPLY_USB_TYPE_DCP },
+	};
+
+	if (type >= ARRAY_SIZE(types))
+		type = OPLUS_CHG_USB_TYPE_UNKNOWN;
+	return types[type];
+}
 
 static int usb_psy_get_prop(struct power_supply *psy,
 		enum power_supply_property prop,
@@ -401,6 +394,7 @@ static int usb_psy_get_prop(struct power_supply *psy,
 	struct oplus_gki_device *chip = power_supply_get_drvdata(psy);
 	union mms_msg_data data = { 0 };
 	int usb_temp_l, usb_temp_r;
+	int wired_type;
 	int rc = 0;
 
 	switch (prop) {
@@ -448,13 +442,14 @@ static int usb_psy_get_prop(struct power_supply *psy,
 			oplus_mms_get_item_data(chip->wired_topic, WIRED_ITEM_CHG_TYPE, &data, false);
 			chip->wired_type = data.intval;
 		}
-		pval->intval = oplus_to_psy_usb_type[chip->wired_type];
+		wired_type = chip->wired_type;
 #if IS_ENABLED(CONFIG_OPLUS_CHG_STATE_KEEP)
 		if (chip->keep_topic)
-			pval->intval = oplus_to_psy_usb_type[chip->keep.wired_type];
+			wired_type = chip->keep.wired_type;
 #endif
 		if (chip->retention_state)
-			pval->intval = oplus_to_power_supply_type[chip->last_wired_type];
+			wired_type = chip->last_wired_type;
+		pval->intval = oplus_gki_supply_type(wired_type).usb;
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		oplus_mms_get_item_data(chip->wired_topic,
@@ -1255,7 +1250,7 @@ static void oplus_gki_wired_online_update_work(struct work_struct *work)
 	if (!!chip->retention_topic) {
 		chip->cc_detect = oplus_wired_get_hw_detect_recheck();
 		if ((!wired_online || chip->wired_type ==
-			POWER_SUPPLY_TYPE_UNKNOWN) && chip->cc_detect != CC_DETECT_NOTPLUG) {
+			OPLUS_CHG_USB_TYPE_UNKNOWN) && chip->cc_detect != CC_DETECT_NOTPLUG) {
 			oplus_mms_get_item_data(chip->retention_topic, RETENTION_ITEM_CONNECT_STATUS,
 						&data, false);
 			chip->retention_state = data.intval;
@@ -1283,19 +1278,19 @@ static void oplus_gki_wired_online_update_work(struct work_struct *work)
 
 	if (!chip->wired_online) {
 		if (chip->retention_state) {
-			if (chip->last_wired_type == POWER_SUPPLY_TYPE_UNKNOWN)
+			if (chip->last_wired_type == OPLUS_CHG_USB_TYPE_UNKNOWN)
 				usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_DCP;
 			else
-				usb_psy_desc.type = oplus_to_power_supply_type[chip->last_wired_type];
+				usb_psy_desc.type = oplus_gki_supply_type(chip->last_wired_type).supply;
 		} else {
 			chip->pre_retention_state = 0;
 			chip->retention_connect_state = 0;
-			chip->last_wired_type = POWER_SUPPLY_TYPE_UNKNOWN;
+			chip->last_wired_type = OPLUS_CHG_USB_TYPE_UNKNOWN;
 			usb_psy_desc.type = POWER_SUPPLY_TYPE_UNKNOWN;
 		}
 #if IS_ENABLED(CONFIG_OPLUS_CHG_STATE_KEEP)
 		if (chip->keep_topic != NULL)
-			usb_psy_desc.type = oplus_to_power_supply_type[chip->keep.wired_type];
+			usb_psy_desc.type = oplus_gki_supply_type(chip->keep.wired_type).supply;
 #endif
 		if (oplus_chg_get_common_charge_icl_support_flags() &&
 			is_wired_suspend_votable_available(chip))
@@ -1304,16 +1299,16 @@ static void oplus_gki_wired_online_update_work(struct work_struct *work)
 		if (!chip->retention_state && chip->wired_type)
 			chip->last_wired_type = chip->wired_type;
 		if (chip->retention_state) {
-			if (chip->last_wired_type == POWER_SUPPLY_TYPE_UNKNOWN)
+			if (chip->last_wired_type == OPLUS_CHG_USB_TYPE_UNKNOWN)
 				usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_DCP;
 			else
-				usb_psy_desc.type = oplus_to_power_supply_type[chip->last_wired_type];
+				usb_psy_desc.type = oplus_gki_supply_type(chip->last_wired_type).supply;
 		} else {
-			usb_psy_desc.type = oplus_to_power_supply_type[chip->wired_type];
+			usb_psy_desc.type = oplus_gki_supply_type(chip->wired_type).supply;
 		}
 #if IS_ENABLED(CONFIG_OPLUS_CHG_STATE_KEEP)
 		if (chip->keep_topic != NULL)
-			usb_psy_desc.type = oplus_to_power_supply_type[chip->keep.wired_type];
+			usb_psy_desc.type = oplus_gki_supply_type(chip->keep.wired_type).supply;
 #endif
 		if ((usb_psy_desc.type == POWER_SUPPLY_TYPE_UNKNOWN) &&
 			oplus_gki_bc12_is_completed(chip))
@@ -1416,26 +1411,26 @@ static void oplus_gki_subscribe_wired_topic(struct oplus_mms *topic, void *prv_d
 		if (!chip->retention_state && chip->wired_type)
 			chip->last_wired_type = chip->wired_type;
 		if (chip->retention_state) {
-			if (chip->last_wired_type == POWER_SUPPLY_TYPE_UNKNOWN)
+			if (chip->last_wired_type == OPLUS_CHG_USB_TYPE_UNKNOWN)
 				usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_DCP;
 			else
-				usb_psy_desc.type = oplus_to_power_supply_type[chip->last_wired_type];
+				usb_psy_desc.type = oplus_gki_supply_type(chip->last_wired_type).supply;
 		} else {
-			usb_psy_desc.type = oplus_to_power_supply_type[chip->wired_type];
+			usb_psy_desc.type = oplus_gki_supply_type(chip->wired_type).supply;
 		}
 		if ((usb_psy_desc.type == POWER_SUPPLY_TYPE_UNKNOWN) &&
 		    oplus_gki_bc12_is_completed(chip))
 			usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_DCP;
 	} else {
 		if (chip->retention_state) {
-			if (chip->last_wired_type == POWER_SUPPLY_TYPE_UNKNOWN)
+			if (chip->last_wired_type == OPLUS_CHG_USB_TYPE_UNKNOWN)
 				usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_DCP;
 			else
-				usb_psy_desc.type = oplus_to_power_supply_type[chip->last_wired_type];
+				usb_psy_desc.type = oplus_gki_supply_type(chip->last_wired_type).supply;
 		} else {
 			chip->pre_retention_state = 0;
 			chip->retention_connect_state = 0;
-			chip->last_wired_type = POWER_SUPPLY_TYPE_UNKNOWN;
+			chip->last_wired_type = OPLUS_CHG_USB_TYPE_UNKNOWN;
 			usb_psy_desc.type = POWER_SUPPLY_TYPE_UNKNOWN;
 		}
 	}
@@ -1816,7 +1811,7 @@ static void oplus_gki_retention_checkout_work(struct work_struct *work)
 		return;
 	chip->pre_retention_state = 0;
 	chip->retention_connect_state = 0;
-	chip->last_wired_type = POWER_SUPPLY_TYPE_UNKNOWN;
+	chip->last_wired_type = OPLUS_CHG_USB_TYPE_UNKNOWN;
 	chip->retention_state = 0;
 	usb_psy_desc.type = POWER_SUPPLY_TYPE_UNKNOWN;
 	if (!IS_ERR_OR_NULL(chip->batt_psy))
@@ -1932,7 +1927,7 @@ static void oplus_gki_keep_wired_online_update_work(struct work_struct *work)
 		    is_wired_suspend_votable_available(chip))
 			vote(chip->wired_suspend_votable, USB_PSY_VOTER, false, 0, false);
 	} else {
-		usb_psy_desc.type = oplus_to_power_supply_type[chip->keep.wired_type];
+		usb_psy_desc.type = oplus_gki_supply_type(chip->keep.wired_type).supply;
 		if ((usb_psy_desc.type == POWER_SUPPLY_TYPE_UNKNOWN) &&
 		    oplus_gki_bc12_is_completed(chip))
 			usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_DCP;
@@ -1945,7 +1940,7 @@ static void oplus_gki_keep_wired_online_update_work(struct work_struct *work)
 static void oplus_gki_keep_wired_type_check(struct oplus_gki_device *chip)
 {
 	if (chip->keep.wired_online) {
-		usb_psy_desc.type = oplus_to_power_supply_type[chip->keep.wired_type];
+		usb_psy_desc.type = oplus_gki_supply_type(chip->keep.wired_type).supply;
 		if ((usb_psy_desc.type == POWER_SUPPLY_TYPE_UNKNOWN) &&
 		    oplus_gki_bc12_is_completed(chip))
 			usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_DCP;
