@@ -204,6 +204,7 @@ unsigned int g_sysfs_io_polling_interval;
  */
 static int g_sysfs_extra_bytes_read;
 
+static bool syna_cdev_stopping;
 static int g_sysfs_has_remove = 0;
 
 void syna_cdev_update_doze_state_report_queue(struct syna_tcm *tcm);
@@ -225,13 +226,8 @@ void syna_cdev_update_doze_state_report_queue(struct syna_tcm *tcm);
 /* Define a data structure that contains a list_head */
 struct fifo_queue {
 	struct list_head next;
-	unsigned char *fifo_data;
 	unsigned int data_length;
-#ifdef REPLACE_KTIME
-	struct timespec64 timestamp;
-#else
-	struct timeval timestamp;
-#endif
+	unsigned char fifo_data[];
 };
 
 /* Define a data structure for driver parameters configurations
@@ -1049,101 +1045,89 @@ void syna_sysfs_remove_dir(struct syna_tcm *tcm)
 
 }
 #ifdef ENABLE_EXTERNAL_FRAME_PROCESS
-/**
- * syna_cdev_insert_fifo()
- *
- * Insert/Push the data to the queue.
- *
- * This function is called by syna_cdev_update_report_queue(),
- * where the event data will be placed as the below format in byte
- * and use this function to store the data in queue.
- *     [0        ] : status / report code
- *     [1 :   2  ] : length of data frame
- *     [3 : N + 3] : N bytes of data payload
- *
- * @param
- *    [ in] tcm:      the driver handle
- *    [ in] buf_ptr:  points to a data going to push
- *    [ in] length:   data length
- *
- * @return
- *    on success, 0; otherwise, negative value on error.
- */
-static int syna_cdev_insert_fifo(struct syna_tcm *tcm,
-		unsigned char *buf_ptr, unsigned int length)
+/* Build the complete wire frame before an insertion can evict the oldest one. */
+static void syna_cdev_insert_fifo(struct syna_tcm *tcm, unsigned char code,
+		const void *payload, unsigned int length, unsigned int extra,
+		bool wakeup)
 {
-	int retval = 0;
-	struct fifo_queue *pfifo_data;
-	struct fifo_queue *pfifo_data_temp;
-	static int pre_remaining_frames = -1;
+	static bool at_limit;
+	struct fifo_queue *frame, *oldest = NULL;
+	unsigned int frames, size;
+	unsigned char *tail;
+	unsigned short crc;
+
+	if (READ_ONCE(syna_cdev_stopping))
+		return;
+	if (length > U16_MAX || extra > U8_MAX || (length && !payload))
+		return;
+
+	size = SEND_MESSAGE_HEADER_LENGTH + length + extra;
+	frame = kmalloc(struct_size(frame, fifo_data, size), GFP_KERNEL);
+	if (!frame) {
+		LOGE("Failed to allocate FIFO frame, size: %u\n", size);
+		return;
+	}
+
+	frame->data_length = size;
+	frame->fifo_data[0] = code;
+	frame->fifo_data[1] = (unsigned char)length;
+	frame->fifo_data[2] = (unsigned char)(length >> 8);
+	if (length)
+		memcpy(frame->fifo_data + SEND_MESSAGE_HEADER_LENGTH, payload, length);
+
+	if (extra) {
+		tail = frame->fifo_data + SEND_MESSAGE_HEADER_LENGTH + length;
+		memset(tail, 0, extra);
+		if (extra >= TCM_MSG_CRC_LENGTH) {
+			crc = syna_tcm_get_message_crc(tcm->tcm_dev);
+			tail[0] = (unsigned char)crc;
+			tail[1] = (unsigned char)(crc >> 8);
+		}
+		if (extra >= TCM_MSG_CRC_LENGTH + TCM_EXTRA_RC_LENGTH)
+			tail[2] = syna_tcm_get_extra_rc_byte(tcm->tcm_dev);
+	}
 
 	syna_pal_mutex_lock(&g_fifo_queue_mutex);
-
-	if (tcm->fifo_remaining_frame < 4) {
-		tcm->frame_over_cnt_report_en = 1;
+	if (READ_ONCE(syna_cdev_stopping)) {
+		syna_pal_mutex_unlock(&g_fifo_queue_mutex);
+		kfree(frame);
+		return;
 	}
-	if ((tcm->fifo_remaining_frame > 4) && (tcm->health_monitor_support)
-		    && (tcm->frame_over_cnt_report_en == 1)) {
+
+	frames = tcm->fifo_remaining_frame;
+	if (frames < 4)
+		tcm->frame_over_cnt_report_en = 1;
+	if (frames > 4 && tcm->health_monitor_support &&
+	    tcm->frame_over_cnt_report_en == 1) {
 		tcm->frame_over_cnt_report_en = 0;
 		LOGE("fifo_remaining_frame_over.\n");
-		tp_healthinfo_report(&tcm->monitor_data, HEALTH_REPORT, "fifo_remaining_frame_over_cnt");
+		tp_healthinfo_report(&tcm->monitor_data, HEALTH_REPORT,
+				     "fifo_remaining_frame_over_cnt");
 	}
 
-	/* check queue buffer limit */
-	if (tcm->fifo_remaining_frame >= FIFO_QUEUE_MAX_FRAMES) {
-		if (tcm->fifo_remaining_frame != pre_remaining_frames)
-			LOGE("Reached %d and drop FIFO first frame\n",
-				tcm->fifo_remaining_frame);
-
-		pfifo_data_temp = list_first_entry(&tcm->frame_fifo_queue,
-						struct fifo_queue, next);
-
-		list_del(&pfifo_data_temp->next);
-		kfree(pfifo_data_temp->fifo_data);
-		mb();/* memory barrier */
-		kfree(pfifo_data_temp);
-		pre_remaining_frames = tcm->fifo_remaining_frame;
-		tcm->fifo_remaining_frame--;
-		if (tcm->health_monitor_support) {
-			tp_healthinfo_report(&tcm->monitor_data, HEALTH_REPORT, "FIFO_QUEUE_MAX_CNT");
-		}
-	} else if (pre_remaining_frames >= FIFO_QUEUE_MAX_FRAMES) {
-		LOGE("Reached limit, dropped oldest frame, remaining:%d\n",
-			tcm->fifo_remaining_frame);
-		pre_remaining_frames = tcm->fifo_remaining_frame;
+	if (frames >= FIFO_QUEUE_MAX_FRAMES) {
+		if (!at_limit)
+			LOGE("Reached %u and drop FIFO first frame\n", frames);
+		at_limit = true;
+		oldest = list_first_entry(&tcm->frame_fifo_queue,
+					  struct fifo_queue, next);
+		list_del(&oldest->next);
+		frames--;
+		if (tcm->health_monitor_support)
+			tp_healthinfo_report(&tcm->monitor_data, HEALTH_REPORT,
+					     "FIFO_QUEUE_MAX_CNT");
+	} else if (at_limit) {
+		LOGE("Reached limit, dropped oldest frame, remaining:%u\n", frames);
+		at_limit = false;
 	}
 
-	pfifo_data = kmalloc(sizeof(*pfifo_data), GFP_KERNEL);
-	if (!(pfifo_data)) {
-		LOGE("Failed to allocate memory\n");
-		LOGE("Allocation size = %zu\n", (sizeof(*pfifo_data)));
-		retval = -ENOMEM;
-		goto exit;
-	}
-
-	pfifo_data->fifo_data = kmalloc(length, GFP_KERNEL);
-	if (!(pfifo_data->fifo_data)) {
-		LOGE("Failed to allocate memory, size = %d\n", length);
-		retval = -ENOMEM;
-		goto exit;
-	}
-
-	pfifo_data->data_length = length;
-
-	memcpy((void *)pfifo_data->fifo_data, (void *)buf_ptr, length);
-#ifdef REPLACE_KTIME
-	ktime_get_real_ts64(&(pfifo_data->timestamp));
-#else
-	do_gettimeofday(&(pfifo_data->timestamp));
-#endif
-	/* append the data to the tail for FIFO queueing */
-	list_add_tail(&pfifo_data->next, &tcm->frame_fifo_queue);
-	tcm->fifo_remaining_frame++;
-	retval = 0;
-
-exit:
+	list_add_tail(&frame->next, &tcm->frame_fifo_queue);
+	WRITE_ONCE(tcm->fifo_remaining_frame, frames + 1);
 	syna_pal_mutex_unlock(&g_fifo_queue_mutex);
-	return retval;
+
+	kfree(oldest);
+	if (wakeup)
+		wake_up_interruptible(&tcm->wait_frame);
 }
 #endif
 /**
@@ -1303,91 +1287,71 @@ exit:
 	return retval;
 }
 
-/**
- * syna_cdev_ioctl_check_frame()
- *
- * Check the queuing status and wait for the data if it's empty.
- *
- * @param
- *    [ in] tcm:       the driver handle
- *    [ in/out] ubuf_ptr:  points to a memory space from userspace
- *    [ in] buf_size:  size of given space
- *    [ in] data_size: timeout value for queue waiting
- *
- * @return
- *    on success, 0; otherwise, negative value on error.
- */
+/* On success the caller owns g_fifo_queue_mutex and the queue is nonempty. */
+static int syna_cdev_lock_frame(struct syna_tcm *tcm,
+		const unsigned char *ubuf_ptr, unsigned int buf_size)
+{
+	unsigned char data[4];
+	unsigned int timeout;
+	unsigned long deadline;
+	long remaining, ret;
+
+	if (READ_ONCE(syna_cdev_stopping))
+		return -ENODEV;
+	if (!READ_ONCE(tcm->is_connected) || buf_size < sizeof(data))
+		return -EINVAL;
+	if (copy_from_user(data, ubuf_ptr, sizeof(data)))
+		return -EBADE;
+
+	timeout = syna_pal_le4_to_uint(data);
+	if (READ_ONCE(tcm->use_short_frame_waiting))
+		timeout = MINIMUM_WAITING_TIME;
+	deadline = jiffies + msecs_to_jiffies(timeout);
+
+	for (;;) {
+		syna_pal_mutex_lock(&g_fifo_queue_mutex);
+		if (READ_ONCE(syna_cdev_stopping)) {
+			syna_pal_mutex_unlock(&g_fifo_queue_mutex);
+			return -ENODEV;
+		}
+		if (!list_empty(&tcm->frame_fifo_queue))
+			return 0;
+		syna_pal_mutex_unlock(&g_fifo_queue_mutex);
+
+		remaining = (long)(deadline - jiffies);
+		if (remaining <= 0)
+			return -ETIMEDOUT;
+		ret = wait_event_interruptible_timeout(tcm->wait_frame,
+				READ_ONCE(syna_cdev_stopping) ||
+				READ_ONCE(tcm->fifo_remaining_frame), remaining);
+		if (READ_ONCE(syna_cdev_stopping))
+			return -ENODEV;
+		if (ret < 0)
+			return ret;
+		if (!ret)
+			return -ETIMEDOUT;
+	}
+}
+
 static int syna_cdev_ioctl_check_frame(struct syna_tcm *tcm,
 		const unsigned char *ubuf_ptr, unsigned int buf_size,
 		unsigned int data_size)
 {
-	int retval = 0;
-	int result = 0;
-	unsigned int timeout = 0;
-	unsigned int frames = 0;
-	unsigned char data[4] = {0};
+	__le32 frames;
+	int ret;
 
-	if (!tcm->is_connected) {
-		LOGE("Not connected\n");
-		return _EINVAL;
-	}
+	if (data_size < sizeof(frames) || data_size > INT_MAX)
+		return -EINVAL;
 
-	if (buf_size < sizeof(data) || data_size < sizeof(data)) {
-		LOGE("Invalid sync data size, buf_size: %u\n", buf_size);
-		retval = -EINVAL;
-		goto exit;
-	}
+	ret = syna_cdev_lock_frame(tcm, ubuf_ptr, buf_size);
+	if (ret)
+		return ret;
+	frames = cpu_to_le32(tcm->fifo_remaining_frame);
+	syna_pal_mutex_unlock(&g_fifo_queue_mutex);
 
-	result = copy_from_user(data, ubuf_ptr,
-			sizeof(data));
-	if (result) {
-		LOGE("Fail to copy data from user space\n");
-		retval = -EBADE;
-		goto exit;
-	}
-
-	/* Store the waiting duration length */
-	timeout = syna_pal_le4_to_uint(&data[0]);
-	LOGD("Time out: %d\n", timeout);
-
-	if (tcm->use_short_frame_waiting != 0) {
-		timeout = MINIMUM_WAITING_TIME;
-		LOGE("Updated the frame waiting to %dms\n", timeout);
-	}
-
-	if (list_empty(&tcm->frame_fifo_queue)) {
-		LOGD("The queue is empty, wait for the frames\n");
-		result = wait_event_interruptible_timeout(tcm->wait_frame,
-				(tcm->fifo_remaining_frame > 0),
-				msecs_to_jiffies(timeout));
-		if (result == 0) {
-			LOGD("Queue waiting timed out after %dms\n", timeout);
-			retval = -ETIMEDOUT;
-			goto exit;
-		}
-		LOGD("Data queued\n");
-		retval = data_size;
-	} else {
-		LOGD("Queue is not empty\n");
-		retval = data_size;
-	}
-
-exit:
-	if (retval > 0) {
-		frames = tcm->fifo_remaining_frame;
-		data[0] = (unsigned char)(frames & 0xff);
-		data[1] = (unsigned char)((frames >> 8) & 0xff);
-		data[2] = (unsigned char)((frames >> 16) & 0xff);
-		data[3] = (unsigned char)((frames >> 24) & 0xff);
-		result = copy_to_user((void *)ubuf_ptr,
-				data, sizeof(data));
-		if (result) {
-			LOGE("Fail to copy data to user space\n");
-			retval = -EBADE;
-		}
-	}
-
-	return retval;
+	if (copy_to_user((void *)ubuf_ptr, &frames, sizeof(frames)))
+		return -EBADE;
+	return data_size;
 }
 
 /**
@@ -1405,159 +1369,53 @@ exit:
  */
 static void syna_cdev_clean_queue(struct syna_tcm *tcm)
 {
-	struct fifo_queue *pfifo_data;
+	struct fifo_queue *frame, *tmp;
+	LIST_HEAD(discard);
 
 	syna_pal_mutex_lock(&g_fifo_queue_mutex);
-
-	while (!list_empty(&tcm->frame_fifo_queue)) {
-		pfifo_data = list_first_entry(&tcm->frame_fifo_queue,
-				struct fifo_queue, next);
-		if (!pfifo_data) {
-			LOGE("pfifo_data is NULL, break.\n");
-			break;
-		}
-		list_del(&pfifo_data->next);
-		kfree(pfifo_data->fifo_data);
-		mb();/* memory barrier */
-		kfree(pfifo_data);
-		if (tcm->fifo_remaining_frame != 0)
-			tcm->fifo_remaining_frame--;
-	}
-
-	LOGD("Queue cleaned, frame: %d\n", tcm->fifo_remaining_frame);
-
+	list_splice_init(&tcm->frame_fifo_queue, &discard);
+	WRITE_ONCE(tcm->fifo_remaining_frame, 0);
 	syna_pal_mutex_unlock(&g_fifo_queue_mutex);
+
+	list_for_each_entry_safe(frame, tmp, &discard, next)
+		kfree(frame);
 }
-/**
- * syna_cdev_ioctl_get_frame()
- *
- * Read the data from the queue and return to userspace if data is
- * copied or the specified timeout is expired.
- *
- * Please be noted that the retried data is formatted as follows.
- *     [0        ] : status / report code
- *     [1 :   2  ] : length of data frame
- *     [3 : N + 3] : N bytes of data payload
- *
- * @param
- *    [ in] tcm:           the driver handle
- *    [in/out] ubuf_ptr:   points to a memory space from userspace
- *    [ in] buf_size:      size of given space
- *    [out] frame_size:    frame size returned
- *
- * @return
- *    on success, 0; otherwise, negative value on error.
- */
+
 static int syna_cdev_ioctl_get_frame(struct syna_tcm *tcm,
 		const unsigned char *ubuf_ptr, unsigned int buf_size,
 		unsigned int *frame_size)
 {
-	int retval = 0;
-	int timeout = 0;
-	unsigned char timeout_data[4] = {0};
-	struct fifo_queue *pfifo_data;
+	struct fifo_queue *frame;
+	int ret;
 
-	if (!tcm->is_connected) {
-		LOGE("Not connected\n");
-		return _EINVAL;
-	}
-
-	if (buf_size < sizeof(timeout_data)) {
-		LOGE("Invalid sync data size, buf_size:%d\n", buf_size);
-		retval = -EINVAL;
-		goto exit;
-	}
-
+	*frame_size = 0;
 #if !defined(ENABLE_EXTERNAL_FRAME_PROCESS)
-	LOGE("ENABLE_EXTERNAL_FRAME_PROCESS is not enabled\n");
 	return -EFAULT;
 #endif
+	ret = syna_cdev_lock_frame(tcm, ubuf_ptr, buf_size);
+	if (ret)
+		return ret;
 
-	retval = copy_from_user(timeout_data, ubuf_ptr, sizeof(timeout_data));
-	if (retval) {
-		LOGE("Fail to copy data from user space, size:%d\n", retval);
-		retval = -EBADE;
-		goto exit;
+	frame = list_first_entry(&tcm->frame_fifo_queue, struct fifo_queue, next);
+	if (buf_size < frame->data_length) {
+		ret = -EOVERFLOW;
+		goto unlock;
+	}
+	if (copy_to_user((void *)ubuf_ptr, frame->fifo_data, frame->data_length)) {
+		ret = -EBADE;
+		goto unlock;
 	}
 
-	/* get the waiting duration */
-	timeout = syna_pal_le4_to_uint(&timeout_data[0]);
-	LOGD("Wait time: %dms\n", timeout);
-
-	if (tcm->use_short_frame_waiting != 0) {
-		timeout = MINIMUM_WAITING_TIME;
-		LOGE("Updated the frame waiting to %dms\n", timeout);
-	}
-
-	if (list_empty(&tcm->frame_fifo_queue)) {
-		LOGD("The queue is empty, wait for the frame\n");
-		retval = wait_event_interruptible_timeout(tcm->wait_frame,
-				(tcm->fifo_remaining_frame > 0),
-				msecs_to_jiffies(timeout));
-		if (retval == 0) {
-			LOGD("Queue waiting timed out after %dms\n", timeout);
-			retval = -ETIMEDOUT;
-			*frame_size = 0;
-			goto exit;
-		}
-		LOGD("Data queued\n");
-	}
-
-    /* confirm the queue status */
-	if (list_empty(&tcm->frame_fifo_queue)) {
-		LOGD("Is queue empty? The remaining frame = %d\n",
-			tcm->fifo_remaining_frame);
-		retval = -ENODATA;
-		goto exit;
-	}
-
-	syna_pal_mutex_lock(&g_fifo_queue_mutex);
-
-	pfifo_data = list_first_entry(&tcm->frame_fifo_queue,
-			struct fifo_queue, next);
-
-	LOGD("Pop data from the queue, data length = %d\n",
-		pfifo_data->data_length);
-
-	if (buf_size >= pfifo_data->data_length) {
-		retval = copy_to_user((void *)ubuf_ptr,
-				pfifo_data->fifo_data,
-				pfifo_data->data_length);
-		if (retval) {
-			LOGE("Fail to copy data to user space, size:%d\n",
-				retval);
-			retval = -EBADE;
-		}
-
-		*frame_size = pfifo_data->data_length;
-
-	} else {
-		LOGE("No enough space for data copy, buf_size:%d data:%d\n",
-			buf_size, pfifo_data->data_length);
-		syna_pal_mutex_unlock(&g_fifo_queue_mutex);
-		retval = -EOVERFLOW;
-		goto exit;
-	}
-
-	LOGD("Pop data: 0x%02x, 0x%02x, 0x%02x ...\n",
-		pfifo_data->fifo_data[0], pfifo_data->fifo_data[1],
-		pfifo_data->fifo_data[2]);
-
-	list_del(&pfifo_data->next);
-
-	if (retval >= 0)
-		retval = pfifo_data->data_length;
-
-	kfree(pfifo_data->fifo_data);
-	mb();/* memory barrier */
-	kfree(pfifo_data);
-	if (tcm->fifo_remaining_frame != 0)
-		tcm->fifo_remaining_frame--;
-
+	*frame_size = frame->data_length;
+	list_del(&frame->next);
+	WRITE_ONCE(tcm->fifo_remaining_frame, tcm->fifo_remaining_frame - 1);
 	syna_pal_mutex_unlock(&g_fifo_queue_mutex);
+	kfree(frame);
+	return *frame_size;
 
-exit:
-	return retval;
+unlock:
+	syna_pal_mutex_unlock(&g_fifo_queue_mutex);
+	return ret;
 }
 
 /**
@@ -3373,232 +3231,39 @@ void syna_cdev_redirect_attn(struct syna_tcm *tcm)
 void syna_cdev_update_report_queue(struct syna_tcm *tcm,
 		unsigned char code, struct tcm_buffer *pevent_data)
 {
-	int retval;
-	unsigned char *frame_buffer = NULL;
-	unsigned int size = 0;
-	unsigned short val;
-	unsigned char *extrabytes = NULL;
-	unsigned char *extraptr = NULL;
-	const int header_size = 3;
-
-	if (pevent_data == NULL) {
-		LOGE("Returned, invalid event data pointer\n");
+	if (!pevent_data || pevent_data->data_length > pevent_data->buf_size)
 		return;
-	}
 
-	size = pevent_data->data_length + header_size;
-	if (g_sysfs_extra_bytes_read > 0)
-		size += g_sysfs_extra_bytes_read;
-
-	LOGD("Length of queuing data = %d\n", pevent_data->data_length);
-	LOGD("Total size = %d\n", size);
-
-	frame_buffer = (unsigned char *)syna_pal_mem_alloc(size,
-					sizeof(unsigned char));
-	if (!frame_buffer) {
-		LOGE("Fail to allocate buffer, size: %d, data_length: %d\n",
-			size, pevent_data->data_length);
-		return;
-	}
-
-	if (g_sysfs_extra_bytes_read > 0) {
-		extrabytes = (unsigned char *)syna_pal_mem_alloc(
-					g_sysfs_extra_bytes_read,
-					sizeof(unsigned char));
-		if (!extrabytes) {
-			syna_pal_mem_free((void *)frame_buffer);
-
-			LOGE("Fail to allocate extra buffer, size: %d\n",
-				g_sysfs_extra_bytes_read);
-			return;
-		}
-	}
-
-	frame_buffer[0] = code;
-	frame_buffer[1] = (unsigned char)pevent_data->data_length;
-	frame_buffer[2] = (unsigned char)(pevent_data->data_length >> 8);
-
-	if (pevent_data->data_length > 0) {
-		retval = syna_pal_mem_cpy(&frame_buffer[header_size],
-				(size - header_size),
-				pevent_data->buf,
-				pevent_data->data_length,
-				pevent_data->data_length);
-		if (retval < 0) {
-			LOGE("Fail to copy data to buffer, size: %d\n",
-				pevent_data->data_length);
-			goto exit;
-		}
-	}
-
-	if (g_sysfs_extra_bytes_read >= TCM_MSG_CRC_LENGTH) {
-		val = syna_tcm_get_message_crc(tcm->tcm_dev);
-		extrabytes[0] = (unsigned char)val;
-		extrabytes[1] = (unsigned char)(val >> 8);
-
-		val = g_sysfs_extra_bytes_read - TCM_MSG_CRC_LENGTH;
-		if (val >= TCM_EXTRA_RC_LENGTH)
-			extrabytes[2] = syna_tcm_get_extra_rc_byte(tcm->tcm_dev);
-
-		extraptr = &frame_buffer[pevent_data->data_length + header_size];
-		retval = syna_pal_mem_cpy(extraptr,
-				(size - header_size - pevent_data->data_length),
-				extrabytes,
-				g_sysfs_extra_bytes_read,
-				g_sysfs_extra_bytes_read);
-		if (retval < 0) {
-			LOGE("Fail to copy extra bytes to buffer\n");
-			goto exit;
-		}
-	}
-
-	retval = syna_cdev_insert_fifo(tcm, frame_buffer, size);
-	if (retval < 0) {
-		LOGE("Fail to push data to fifo\n");
-		goto exit;
-	}
-
-	wake_up_interruptible(&(tcm->wait_frame));
-
-exit:
-	syna_pal_mem_free((void *)extrabytes);
-
-	syna_pal_mem_free((void *)frame_buffer);
+	syna_cdev_insert_fifo(tcm, code, pevent_data->buf, pevent_data->data_length,
+			      READ_ONCE(g_sysfs_extra_bytes_read), true);
 }
 
-/**
- * syna_cdev_update_power_state_report_queue()
- *
- * Push the driver state info to the queue.
- *
- * @param
- *    [ in] tcm:         the driver handle
- *    [ in] wakeup:      wake up wait_frame or not
- *
- * @return
- *    none.
- */
+static void syna_cdev_queue_power_state(struct syna_tcm *tcm,
+		bool doze, bool wakeup)
+{
+	struct tcm_power_state_info info = {
+		.power_state = READ_ONCE(tcm->pwr_state),
+		.driver_req_mode = DRIVER_REQ_MODE_NONE,
+		.lpwg_enabled = READ_ONCE(tcm->lpwg_enabled),
+	};
+
+	if (!doze && (info.power_state == LOW_PWR || info.power_state == PWR_OFF))
+		info.driver_req_mode = DRIVER_REQ_MODE_SUSPEND;
+	if (tcm->tcm_dev && tcm->tcm_dev->hw_if)
+		info.irq_enabled = READ_ONCE(tcm->tcm_dev->hw_if->bdata_attn.irq_enabled);
+
+	syna_cdev_insert_fifo(tcm, REPORT_POWER_STATE_INFO, &info, sizeof(info),
+			      0, wakeup);
+}
+
 void syna_cdev_update_power_state_report_queue(struct syna_tcm *tcm, bool wakeup)
 {
-	int retval;
-	unsigned char *frame_buffer = NULL;
-	unsigned int frame_length = 0;
-	struct tcm_power_state_info info;
-	unsigned int data_length = sizeof(info);
-
-	info.power_state     = tcm->pwr_state;
-	info.driver_req_mode = ((tcm->pwr_state == LOW_PWR) || (tcm->pwr_state == PWR_OFF)) ?
-			DRIVER_REQ_MODE_SUSPEND : DRIVER_REQ_MODE_NONE;
-
-	info.lpwg_enabled    = tcm->lpwg_enabled;
-	if((tcm->tcm_dev != NULL) && (tcm->tcm_dev->hw_if != NULL)) {
-		info.irq_enabled = tcm->tcm_dev->hw_if->bdata_attn.irq_enabled;
-	} else {
-		info.irq_enabled = 0;
-	}
-
-	frame_length = data_length + 3;
-	LOGD("The overall queuing data length = %d\n", frame_length);
-	frame_buffer = (unsigned char *)syna_pal_mem_alloc(frame_length,
-					sizeof(unsigned char));
-	if (!frame_buffer) {
-		LOGE("Fail to allocate buffer, size: %d, data_length: %d\n",
-			data_length + 3, data_length);
-		return;
-	}
-
-	frame_buffer[0] = REPORT_POWER_STATE_INFO;
-	frame_buffer[1] = (unsigned char)data_length;
-	frame_buffer[2] = (unsigned char)(data_length >> 8);
-
-	if (data_length > 0) {
-		retval = syna_pal_mem_cpy(&frame_buffer[3],
-				(frame_length - 3),
-				&info,
-				data_length,
-				data_length);
-		if (retval < 0) {
-			LOGE("Fail to copy data to buffer, size: %d\n", data_length);
-			goto exit;
-		}
-	}
-	retval = syna_cdev_insert_fifo(tcm, frame_buffer, frame_length);
-	if (retval < 0) {
-		LOGE("Fail to insert data to fifo\n");
-		goto exit;
-	}
-
-	if(wakeup)
-	{
-		wake_up_interruptible(&(tcm->wait_frame));
-	}
-
-exit:
-	syna_pal_mem_free((void *)frame_buffer);
+	syna_cdev_queue_power_state(tcm, false, wakeup);
 }
 
-/**
- * syna_cdev_update_doze_state_report_queue()
- *
- * Push the driver doze info to the queue.
- *
- * @param
- *    [ in] tcm:         the driver handle
- *
- * @return
- *    none.
- */
 void syna_cdev_update_doze_state_report_queue(struct syna_tcm *tcm)
 {
-	int retval;
-	unsigned char *frame_buffer = NULL;
-	unsigned int frame_length = 0;
-	struct tcm_power_state_info info;
-	unsigned int data_length = sizeof(info);
-
-	info.power_state     = tcm->pwr_state;
-	info.driver_req_mode = DRIVER_REQ_MODE_NONE;
-
-	info.lpwg_enabled    = tcm->lpwg_enabled;
-	if((tcm->tcm_dev != NULL) && (tcm->tcm_dev->hw_if != NULL)) {
-		info.irq_enabled = tcm->tcm_dev->hw_if->bdata_attn.irq_enabled;
-	} else {
-		info.irq_enabled = 0;
-	}
-
-	frame_length = data_length + 3;
-	LOGD("The queuing data length = %d\n", frame_length);
-	frame_buffer = (unsigned char *)syna_pal_mem_alloc(frame_length,
-					sizeof(unsigned char));
-	if (!frame_buffer) {
-		LOGE("Fail to allocate buffer for the report, size: %d, data_length: %d\n",
-			data_length + 3, data_length);
-		return;
-	}
-
-	frame_buffer[0] = REPORT_POWER_STATE_INFO;
-	frame_buffer[1] = (unsigned char)data_length;
-	frame_buffer[2] = (unsigned char)(data_length >> 8);
-
-	if (data_length > 0) {
-		retval = syna_pal_mem_cpy(&frame_buffer[3],
-				(frame_length - 3),
-				&info,
-				data_length,
-				data_length);
-		if (retval < 0) {
-			LOGE("Fail to copy data to the report buffer, size: %d\n", data_length);
-			goto exit;
-		}
-	}
-	retval = syna_cdev_insert_fifo(tcm, frame_buffer, frame_length);
-	if (retval < 0) {
-		LOGE("Fail to insert the report data to fifo\n");
-		goto exit;
-	}
-	wake_up_interruptible(&(tcm->wait_frame));
-exit:
-	syna_pal_mem_free((void *)frame_buffer);
+	syna_cdev_queue_power_state(tcm, true, true);
 }
 
 #endif
