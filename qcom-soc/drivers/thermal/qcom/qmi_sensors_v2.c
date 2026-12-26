@@ -4,647 +4,480 @@
  * Copyright (c) 2021-2024, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
-#define pr_fmt(fmt) "%s:%s " fmt, KBUILD_MODNAME, __func__
-
-#include <linux/err.h>
-#include <linux/kernel.h>
+#include <linux/completion.h>
 #include <linux/module.h>
-#include <linux/net.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
-#include <linux/soc/qcom/qmi.h>
-#include <linux/suspend.h>
 #include <linux/thermal.h>
 
+#include "thermal_qmi.h"
 #include "thermal_sensor_service_v02.h"
 #include "qmi_sensors.h"
 #include "thermal_zone_internal.h"
 
-#define QMI_SENS_DRIVER		"qmi-therm-sensors-v2"
-#define QMI_TS_RESP_TOUT	msecs_to_jiffies(100)
-
 struct qmi_sensor {
-	struct device			*dev;
-	char				qmi_name[QMI_CLIENT_NAME_LENGTH];
-	bool                            connection_active;
-	struct list_head		ts_node;
-	struct thermal_zone_device	*tz_dev;
-	int32_t				last_reading;
-	int32_t				high_thresh;
-	int32_t				low_thresh;
-	struct qmi_ts_instance		*ts;
-	enum qmi_ts_sensor		sens_type;
-	struct work_struct		therm_notify_work;
+	struct qmi_ts_instance *ts;
+	struct list_head node;
+	enum qmi_ts_sensor id;
+	struct mutex request_lock;
+	struct thermal_zone_device *tz;
+	struct work_struct notify;
+	struct completion sample;
+	u32 generation;
+	u32 sequence;
+	int temp;
+	int low;
+	int high;
+	bool armed;
 };
 
 struct qmi_ts_instance {
-	struct device			*dev;
-	struct qmi_handle		handle;
-	struct mutex			mutex;
-	uint32_t			inst_id;
-	struct list_head		ts_sensor_list;
-	struct work_struct		svc_arrive_work;
+	struct device *dev;
+	struct thermal_qmi_client client;
+	struct list_head node;
+	struct list_head sensors;
+	u32 instance;
+	bool suspended;
+	bool deferred;
 };
 
-static struct qmi_ts_instance *ts_instances;
-static int ts_inst_cnt;
-static atomic_t in_suspend;
-
-static int qmi_sensor_pm_notify(struct notifier_block *nb,
-				unsigned long mode, void *_unused)
+static void qmi_ts_notify(struct work_struct *work)
 {
-	switch (mode) {
-	case PM_HIBERNATION_PREPARE:
-	case PM_RESTORE_PREPARE:
-	case PM_SUSPEND_PREPARE:
-		atomic_set(&in_suspend, 1);
-		break;
-	case PM_POST_HIBERNATION:
-	case PM_POST_RESTORE:
-	case PM_POST_SUSPEND:
-		atomic_set(&in_suspend, 0);
-		break;
-	default:
-		break;
-	}
-	return 0;
+	struct qmi_sensor *sensor = container_of(work, struct qmi_sensor, notify);
+
+	thermal_zone_device_update(sensor->tz, THERMAL_TRIP_VIOLATED);
 }
 
-static struct notifier_block qmi_sensor_pm_nb = {
-	.notifier_call = qmi_sensor_pm_notify,
-};
-
-static void qmi_ts_thresh_notify(struct work_struct *work)
+static struct qmi_sensor *qmi_ts_find(struct qmi_ts_instance *ts, const char *name)
 {
-	struct qmi_sensor *qmi_sens = container_of(work,
-						struct qmi_sensor,
-						therm_notify_work);
+	struct qmi_sensor *sensor;
 
-	thermal_zone_device_update(qmi_sens->tz_dev, THERMAL_TRIP_VIOLATED);
-};
+	list_for_each_entry(sensor, &ts->sensors, node)
+		if (!strcasecmp(sensor_clients[sensor->id], name))
+			return sensor;
+	return NULL;
+}
 
-static void qmi_ts_update_temperature(struct qmi_ts_instance *ts,
-		const struct ts_temp_report_ind_msg_v02 *ind_msg,
-		uint8_t notify)
+static void qmi_ts_indication(struct qmi_handle *handle, struct sockaddr_qrtr *sq,
+			      struct qmi_txn *txn, const void *decoded)
 {
-	struct qmi_sensor *qmi_sens;
+	struct qmi_ts_instance *ts = container_of(handle, struct qmi_ts_instance, client.handle);
+	const struct ts_temp_report_ind_msg_v02 *report = decoded;
+	struct thermal_qmi_client *client = &ts->client;
+	struct qmi_sensor *sensor;
+	bool requested;
 
-	list_for_each_entry(qmi_sens, &ts->ts_sensor_list,
-					ts_node) {
-		if ((strncasecmp(qmi_sens->qmi_name,
-			ind_msg->sensor_id.sensor_id,
-			QMI_TS_SENSOR_ID_LENGTH_MAX_V02)))
-			continue;
-
-		qmi_sens->last_reading = ind_msg->temp;
-
-		pr_debug("sensor:%s temperature:%d\n",
-				qmi_sens->qmi_name, qmi_sens->last_reading);
-		if (!qmi_sens->tz_dev)
-			return;
-		if (notify &&
-			(qmi_sens->last_reading >= qmi_sens->high_thresh ||
-			 qmi_sens->last_reading <= qmi_sens->low_thresh)) {
-			pr_debug("Sensor:%s Notify. temp:%d\n",
-				ind_msg->sensor_id.sensor_id,
-				qmi_sens->last_reading);
-			queue_work(system_highpri_wq,
-				&qmi_sens->therm_notify_work);
-		}
+	if (!report->temp_valid || report->temp <= THERMAL_TEMP_INVALID)
 		return;
-	}
-}
-
-void qmi_ts_ind_cb_v02(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
-				   struct qmi_txn *txn, const void *decoded)
-{
-	const struct ts_temp_report_ind_msg_v02 *ind_msg = decoded;
-	uint8_t notify = 0;
-	struct qmi_ts_instance *ts = container_of(qmi, struct qmi_ts_instance,
-							handle);
-
-	if (!txn) {
-		pr_err("Invalid transaction\n");
+	sensor = qmi_ts_find(ts, report->sensor_id.sensor_id);
+	if (!sensor)
 		return;
-	}
 
-	if ((ind_msg->report_type != QMI_TS_TEMP_REPORT_CURRENT_TEMP_V02) ||
-		ind_msg->seq_num_valid)
-		notify = 1;
+	guard(mutex)(&client->lock);
+	if (!client->server || sensor->generation != client->generation ||
+	    sq->sq_node != client->server->node || sq->sq_port != client->server->port)
+		return;
+	requested = report->report_type == QMI_TS_TEMP_REPORT_CURRENT_TEMP_V02;
+	if (requested && report->seq_num_valid && report->seq_num != sensor->sequence)
+		return;
 
-	if (ind_msg->temp_valid)
-		qmi_ts_update_temperature(ts, ind_msg, notify);
-	else
-		pr_err("Error invalid temperature field.\n");
+	sensor->temp = report->temp;
+	if (requested)
+		complete(&sensor->sample);
+	if (sensor->tz && (!requested || report->temp >= sensor->high || report->temp <= sensor->low))
+		queue_work(system_highpri_wq, &sensor->notify);
 }
 
-static int qmi_ts_send_request(struct qmi_ts_instance *ts, int msg_id,
-				size_t len, struct qmi_elem_info *req_ei,
-				struct qmi_elem_info *resp_ei,
-				void *req, void *resp,
-				struct qmi_response_type_v01 *resp_data)
+static const struct qmi_msg_handler handlers[] = {
+	{
+		.type = QMI_INDICATION,
+		.msg_id = QMI_TS_TEMP_REPORT_IND_V02,
+		.ei = ts_temp_report_ind_msg_v02_ei,
+		.decoded_size = sizeof(struct ts_temp_report_ind_msg_v02),
+		.fn = qmi_ts_indication,
+	},
+	{}
+};
+
+static int qmi_ts_request(struct qmi_sensor *sensor, bool measure)
 {
-	int ret = 0;
-	struct qmi_txn txn;
+	struct ts_register_notification_temp_req_msg_v02 req = {};
+	struct ts_register_notification_temp_resp_msg_v02 resp = {};
+	struct thermal_qmi_client *client = &sensor->ts->client;
+	int ret;
 
-	mutex_lock(&ts->mutex);
-	ret = qmi_txn_init(&ts->handle, &txn, resp_ei, resp);
-	if (ret < 0) {
-		pr_err("qmi txn init failed for msg id:0x%x ret:%d\n",
-			msg_id, ret);
-		goto qmi_ts_send_exit;
-	}
-
-	ret = qmi_send_request(&ts->handle, NULL, &txn, msg_id, len,
-				req_ei, req);
-	if (ret < 0) {
-		pr_err("qmi txn send failed for msg id:0x%x ret:%d\n",
-			msg_id, ret);
-		qmi_txn_cancel(&txn);
-		goto qmi_ts_send_exit;
-	}
-
-	ret = qmi_txn_wait(&txn, QMI_TS_RESP_TOUT);
-	if (ret < 0) {
-		pr_err("qmi txn wait failed for msg id:0x%x ret:%d\n",
-			msg_id, ret);
-		goto qmi_ts_send_exit;
-	}
-	if (resp_data->result != QMI_RESULT_SUCCESS_V01) {
-		ret = resp_data->result;
-		pr_err("qmi NOT success for msg id:0x%x ret:%d\n",
-			msg_id, ret);
-		goto qmi_ts_send_exit;
-	}
-	ret = 0;
-
-qmi_ts_send_exit:
-	mutex_unlock(&ts->mutex);
-	return ret;
-}
-
-static int qmi_ts_request(struct qmi_sensor *qmi_sens,
-				bool send_current_temp_report)
-{
-	int ret = 0;
-	struct ts_register_notification_temp_resp_msg_v02 resp;
-	struct ts_register_notification_temp_req_msg_v02 req;
-	struct qmi_ts_instance *ts = qmi_sens->ts;
-
-	memset(&req, 0, sizeof(req));
-	memset(&resp, 0, sizeof(resp));
-
-	strscpy(req.sensor_id.sensor_id, qmi_sens->qmi_name,
-		QMI_TS_SENSOR_ID_LENGTH_MAX_V02);
-	req.seq_num = 0;
-	if (send_current_temp_report) {
-		req.send_current_temp_report = 1;
+	lockdep_assert_held(&sensor->request_lock);
+	strscpy(req.sensor_id.sensor_id, sensor_clients[sensor->id]);
+	if (measure) {
+		guard(mutex)(&client->lock);
+		reinit_completion(&sensor->sample);
+		req.send_current_temp_report = true;
 		req.seq_num_valid = true;
+		req.seq_num = ++sensor->sequence;
 	} else {
-		req.seq_num_valid = false;
-		req.temp_threshold_high_valid =
-			qmi_sens->high_thresh != INT_MAX;
-		req.temp_threshold_high = qmi_sens->high_thresh;
-		req.temp_threshold_low_valid =
-			qmi_sens->low_thresh != (-INT_MAX);
-		req.temp_threshold_low = qmi_sens->low_thresh;
-		pr_debug("sensor:%s high_valid:%d high:%d low_valid:%d low:%d\n",
-				req.sensor_id.sensor_id, req.temp_threshold_high_valid,
-				req.temp_threshold_high, req.temp_threshold_low_valid,
-				req.temp_threshold_low);
+		req.temp_threshold_high_valid = sensor->high != INT_MAX;
+		req.temp_threshold_high = sensor->high;
+		req.temp_threshold_low_valid = sensor->low != -INT_MAX;
+		req.temp_threshold_low = sensor->low;
 	}
 
-	ret = qmi_ts_send_request(ts, QMI_TS_REGISTER_NOTIFICATION_TEMP_REQ_V02,
-			TS_REGISTER_NOTIFICATION_TEMP_REQ_MSG_V02_MAX_MSG_LEN,
-			ts_register_notification_temp_req_msg_v02_ei,
-			ts_register_notification_temp_resp_msg_v02_ei,
-			&req, &resp, &resp.resp);
-	if (ret < 0)
-		pr_err("qmi ts txn failed for %s ret:%d\n",
-			qmi_sens->qmi_name, ret);
+	ret = thermal_qmi_request(client, sensor->generation,
+				  QMI_TS_REGISTER_NOTIFICATION_TEMP_REQ_V02,
+				  TS_REGISTER_NOTIFICATION_TEMP_REQ_MSG_V02_MAX_MSG_LEN,
+				  ts_register_notification_temp_req_msg_v02_ei, &req,
+				  ts_register_notification_temp_resp_msg_v02_ei, &resp, &resp.resp);
+	if (!measure)
+		sensor->armed = !ret;
+	if (ret || !measure)
+		return ret;
 
-	return ret;
+	/* The RPC acknowledges the request. Only the indication contains a temperature. */
+	if (!wait_for_completion_timeout(&sensor->sample, msecs_to_jiffies(100)))
+		return -ETIMEDOUT;
+	return sensor->generation == thermal_qmi_generation(client) ? 0 : -ENETRESET;
 }
 
 static int qmi_sensor_read(struct thermal_zone_device *tz, int *temp)
 {
-	struct qmi_sensor *qmi_sens = (struct qmi_sensor *)tz->devdata;
+	struct qmi_sensor *sensor = tz->devdata;
+	struct thermal_qmi_client *client = &sensor->ts->client;
 
-	if (qmi_sens->connection_active && !atomic_read(&in_suspend))
-		qmi_ts_request(qmi_sens, true);
-	*temp = qmi_sens->last_reading;
+	*temp = THERMAL_TEMP_INVALID;
+	guard(mutex)(&sensor->request_lock);
+	scoped_guard(mutex, &client->lock) {
+		if (!client->server || sensor->generation != client->generation)
+			return 0;
+		if (!sensor->tz || sensor->ts->suspended || current_work() == &sensor->notify) {
+			*temp = sensor->temp;
+			return 0;
+		}
+	}
 
+	if (qmi_ts_request(sensor, true)) {
+		thermal_qmi_retry(client, sensor->generation);
+		return 0;
+	}
+	scoped_guard(mutex, &client->lock) {
+		if (client->server && sensor->generation == client->generation)
+			*temp = sensor->temp;
+	}
 	return 0;
 }
 
 static int qmi_sensor_set_trips(struct thermal_zone_device *tz, int low, int high)
 {
-	struct qmi_sensor *qmi_sens = (struct qmi_sensor *)tz->devdata;
-	int ret = 0;
+	struct qmi_sensor *sensor = tz->devdata;
+	struct thermal_qmi_client *client = &sensor->ts->client;
+	int ret;
 
-	if (qmi_sens->high_thresh == high &&
-		qmi_sens->low_thresh == low)
-		return ret;
-	qmi_sens->high_thresh = high;
-	qmi_sens->low_thresh = low;
-	if (!qmi_sens->connection_active)
-		return ret;
-	ret = qmi_ts_request(qmi_sens, false);
-	if (ret < 0)
-		pr_err("Sensor:%s set high trip:%d low trip:%d error%d\n",
-				qmi_sens->qmi_name,
-				qmi_sens->high_thresh,
-				qmi_sens->low_thresh,
-				ret);
+	guard(mutex)(&sensor->request_lock);
+	scoped_guard(mutex, &client->lock) {
+		if (sensor->armed && sensor->high == high && sensor->low == low)
+			return 0;
+		sensor->high = high;
+		sensor->low = low;
+		sensor->armed = false;
+		if (!client->server || sensor->generation != client->generation)
+			return 0;
+		if (sensor->ts->suspended) {
+			sensor->ts->deferred = true;
+			return 0;
+		}
+	}
 
+	ret = qmi_ts_request(sensor, false);
+	if (ret)
+		thermal_qmi_retry(client, sensor->generation);
 	return ret;
 }
 
-static struct thermal_zone_device_ops qmi_sensor_ops = {
+static const struct thermal_zone_device_ops qmi_sensor_ops = {
 	.get_temp = qmi_sensor_read,
 	.set_trips = qmi_sensor_set_trips,
 	.change_mode = qti_tz_change_mode,
 	.get_trend = qti_tz_get_trend,
 };
 
-static struct qmi_msg_handler handlers[] = {
-	{
-		.type = QMI_INDICATION,
-		.msg_id = QMI_TS_TEMP_REPORT_IND_V02,
-		.ei = ts_temp_report_ind_msg_v02_ei,
-		.decoded_size = sizeof(struct ts_temp_report_ind_msg_v02),
-		.fn = qmi_ts_ind_cb_v02
-	},
-	{}
-};
-
-static int qmi_register_sensor_device(struct qmi_sensor *qmi_sens)
+static int qmi_ts_sync_sensor(struct qmi_sensor *sensor, u32 generation)
 {
-	int ret = 0;
+	struct qmi_ts_instance *ts = sensor->ts;
+	struct thermal_qmi_client *client = &ts->client;
+	struct thermal_zone_device *tz;
+	int ret;
 
-	qmi_sens->tz_dev = devm_thermal_of_zone_register(
-				qmi_sens->dev,
-				qmi_sens->sens_type + qmi_sens->ts->inst_id,
-				qmi_sens, &qmi_sensor_ops);
-	if (IS_ERR(qmi_sens->tz_dev)) {
-		ret = PTR_ERR(qmi_sens->tz_dev);
-		if (ret != -ENODEV)
-			pr_err("sensor register failed for %s, ret:%d\n",
-				qmi_sens->qmi_name, ret);
-		qmi_sens->tz_dev = NULL;
-		return ret;
+	scoped_guard(mutex, &sensor->request_lock) {
+		scoped_guard(mutex, &client->lock) {
+			if (!client->server || generation != client->generation)
+				return -ENETRESET;
+			if (ts->suspended) {
+				ts->deferred = true;
+				return -EAGAIN;
+			}
+			if (sensor->generation != generation) {
+				sensor->generation = generation;
+				sensor->temp = THERMAL_TEMP_INVALID;
+				sensor->armed = false;
+			}
+		}
+		ret = qmi_ts_request(sensor, true);
+		if (sensor->tz) {
+			if (!sensor->armed) {
+				int err = qmi_ts_request(sensor, false);
+
+				if (err)
+					return err;
+			}
+			if (!ret)
+				queue_work(system_highpri_wq, &sensor->notify);
+			return ret;
+		}
+		if (ret)
+			return ret;
 	}
 
-	pr_debug("Sensor register success for %s\n", qmi_sens->qmi_name);
+	/* Registration can call get_temp and set_trips synchronously. */
+	tz = devm_thermal_of_zone_register(ts->dev, ts->instance + sensor->id, sensor,
+					  &qmi_sensor_ops);
+	if (IS_ERR(tz))
+		return PTR_ERR(tz) == -ENODEV ? 0 : PTR_ERR(tz);
+	scoped_guard(mutex, &client->lock) {
+		sensor->tz = tz;
+		if (sensor->temp >= sensor->high || sensor->temp <= sensor->low)
+			queue_work(system_highpri_wq, &sensor->notify);
+	}
 	return 0;
 }
 
-static int verify_sensor_and_register(struct qmi_ts_instance *ts)
+static int qmi_ts_discover(struct qmi_ts_instance *ts, u32 generation)
 {
-	struct ts_get_sensor_list_req_msg_v02 list_req;
-	struct ts_get_sensor_list_resp_msg_v02 *list_resp;
-	struct ts_get_total_num_of_sensors_req_msg_v02 tot_req;
-	struct ts_get_total_num_of_sensors_resp_msg_v02 tot_resp;
-	int ret = 0, i, j, sensor_list_itr;
+	struct ts_get_total_num_of_sensors_req_msg_v02 req = {};
+	struct ts_get_total_num_of_sensors_resp_msg_v02 resp = {};
+	struct ts_get_sensor_list_resp_msg_v02 *list __free(kfree) = NULL;
+	unsigned int total, page, i;
+	int ret, err = 0;
 
-	memset(&tot_resp, 0, sizeof(tot_resp));
-	memset(&tot_req, 0, sizeof(tot_req));
-	/* size of list_resp is very high, use heap memory rather than stack */
-	list_resp = kzalloc(sizeof(*list_resp), GFP_KERNEL);
-	if (!list_resp)
+	ret = thermal_qmi_request(&ts->client, generation, QMI_TS_GET_TOTAL_NUM_OF_SENSORS_REQ_V02,
+				  TS_GET_TOTAL_NUM_OF_SENSORS_REQ_MSG_V02_MAX_MSG_LEN,
+				  ts_get_total_num_of_sensors_req_msg_v02_ei, &req,
+				  ts_get_total_num_of_sensors_resp_msg_v02_ei, &resp, &resp.resp);
+	if (ret)
+		return ret;
+	total = resp.total_num_sensors;
+	if (!total)
+		return -ENODATA;
+	if (total > U16_MAX)
+		return -EPROTO;
+
+	list = kzalloc_obj(*list);
+	if (!list)
 		return -ENOMEM;
+	for (page = 0; page < DIV_ROUND_UP(total, QMI_TS_SENSOR_LIST_MAX_V02); page++) {
+		struct ts_get_sensor_list_req_msg_v02 query = { .list_index = page };
 
-	ret = qmi_ts_send_request(ts, QMI_TS_GET_TOTAL_NUM_OF_SENSORS_REQ_V02,
-			TS_GET_TOTAL_NUM_OF_SENSORS_REQ_MSG_V02_MAX_MSG_LEN,
-			ts_get_total_num_of_sensors_req_msg_v02_ei,
-			ts_get_total_num_of_sensors_resp_msg_v02_ei,
-			&tot_req, &tot_resp, &tot_resp.resp);
-	if (ret < 0) {
-		pr_err("qmi ts txn failed, inst_id:%d ret:%d\n",
-			ts->inst_id, ret);
-		goto reg_exit;
-	}
+		memset(list, 0, sizeof(*list));
+		ret = thermal_qmi_request(&ts->client, generation, QMI_TS_GET_SENSOR_LIST_REQ_V02,
+					  TS_GET_SENSOR_LIST_REQ_MSG_V02_MAX_MSG_LEN,
+					  ts_get_sensor_list_req_msg_v02_ei, &query,
+					  ts_get_sensor_list_resp_msg_v02_ei, list, &list->resp);
+		if (ret)
+			return ret;
+		if (!list->sensor_list_valid || !list->sensor_list_len ||
+		    list->sensor_list_len > ARRAY_SIZE(list->sensor_list) ||
+		    list->sensor_list_len > total - page * QMI_TS_SENSOR_LIST_MAX_V02)
+			return -EPROTO;
 
-	sensor_list_itr = (tot_resp.total_num_sensors /
-				QMI_TS_SENSOR_LIST_MAX_V02 +
-			(tot_resp.total_num_sensors %
-				QMI_TS_SENSOR_LIST_MAX_V02 ? 1 : 0));
+		for (i = 0; i < list->sensor_list_len; i++) {
+			struct qmi_sensor *sensor;
 
-	pr_debug("Total QMI sensors cnt:%d list iteration cnt:%d inst_id:%d\n",
-		tot_resp.total_num_sensors, sensor_list_itr, ts->inst_id);
-
-	for (i = 0; i < sensor_list_itr; i++) {
-		memset(&list_req, 0, sizeof(list_req));
-		memset(list_resp, 0, sizeof(*list_resp));
-
-		list_req.list_index = i;
-
-		ret = qmi_ts_send_request(ts, QMI_TS_GET_SENSOR_LIST_REQ_V02,
-				TS_GET_SENSOR_LIST_REQ_MSG_V02_MAX_MSG_LEN,
-				ts_get_sensor_list_req_msg_v02_ei,
-				ts_get_sensor_list_resp_msg_v02_ei,
-				&list_req, list_resp, &list_resp->resp);
-		if (ret < 0) {
-			pr_err("qmi ts txn failed, inst_id:%d itr:%d ret:%d\n",
-			ts->inst_id, i, ret);
-			goto reg_exit;
-		}
-
-		for (j = 0; j < list_resp->sensor_list_len; j++) {
-			struct qmi_sensor *qmi_sens = NULL;
-
-			pr_debug("QMI TS sensor[%d][%d]: %s\n", i, j,
-				list_resp->sensor_list[j].sensor_id);
-
-			list_for_each_entry(qmi_sens, &ts->ts_sensor_list,
-						ts_node) {
-				if ((strncasecmp(qmi_sens->qmi_name,
-					list_resp->sensor_list[j].sensor_id,
-					QMI_TS_SENSOR_ID_LENGTH_MAX_V02)))
-					continue;
-
-				qmi_sens->connection_active = true;
-				/*
-				 * Send a temperature request notification.
-				 */
-				qmi_ts_request(qmi_sens, true);
-				if (!qmi_sens->tz_dev) {
-					ret = qmi_register_sensor_device(qmi_sens);
-				} else {
-					ret = qmi_ts_request(qmi_sens, false);
-					if (ret)
-						pr_err(
-						"sensor:%s trips:%d %d err%d\n",
-							qmi_sens->tz_dev->type,
-							qmi_sens->high_thresh,
-							qmi_sens->low_thresh,
-							ret);
-				}
-				break;
-			}
+			sensor = qmi_ts_find(ts, list->sensor_list[i].sensor_id);
+			if (!sensor)
+				continue;
+			ret = qmi_ts_sync_sensor(sensor, generation);
+			if (ret == -ENETRESET || ret == -EAGAIN)
+				return ret;
+			if (ret)
+				err = ret;
 		}
 	}
-
-reg_exit:
-	kfree(list_resp);
-	return ret;
+	return err;
 }
 
 static void qmi_ts_svc_arrive(struct work_struct *work)
 {
-	struct qmi_ts_instance *ts = container_of(work,
-						struct qmi_ts_instance,
-						svc_arrive_work);
-
-	verify_sensor_and_register(ts);
-}
-
-static void thermal_qmi_net_reset(struct qmi_handle *qmi)
-{
-	struct qmi_ts_instance *ts = container_of(qmi,
-						struct qmi_ts_instance,
-						handle);
-	struct qmi_sensor *qmi_sens = NULL;
+	struct qmi_ts_instance *ts = container_of(to_delayed_work(work), struct qmi_ts_instance,
+						 client.discover);
+	struct thermal_qmi_client *client = &ts->client;
+	u32 generation;
 	int ret;
 
-	pr_debug("reset QMI server\n");
-	list_for_each_entry(qmi_sens, &ts->ts_sensor_list,
-					ts_node) {
-		if (!qmi_sens->connection_active)
-			continue;
-		qmi_ts_request(qmi_sens, true);
-		ret = qmi_ts_request(qmi_sens, false);
-		if (ret)
-			pr_err("Sensor:%s set high trip:%d low trip:%d err%d\n",
-				qmi_sens->tz_dev->type,
-				qmi_sens->high_thresh,
-				qmi_sens->low_thresh,
-				ret);
+	scoped_guard(mutex, &client->lock) {
+		if (!client->server)
+			return;
+		if (ts->suspended) {
+			ts->deferred = true;
+			return;
+		}
+		generation = client->generation;
+	}
+	ret = qmi_ts_discover(ts, generation);
+	if (ret) {
+		dev_warn_ratelimited(ts->dev, "cannot sync thermal sensors: %d\n", ret);
+		thermal_qmi_retry(client, generation);
+	} else {
+		thermal_qmi_synced(client, generation);
 	}
 }
 
-static void thermal_qmi_del_server(struct qmi_handle *qmi,
-				    struct qmi_service *service)
+static int qmi_ts_prepare(struct device *dev)
 {
-	struct qmi_ts_instance *ts = container_of(qmi,
-						struct qmi_ts_instance,
-						handle);
-	struct qmi_sensor *qmi_sens = NULL;
+	struct list_head *instances = dev_get_drvdata(dev);
+	struct qmi_ts_instance *ts;
 
-	pr_debug("QMI server deleted\n");
-	list_for_each_entry(qmi_sens, &ts->ts_sensor_list, ts_node)
-		qmi_sens->connection_active = false;
-}
+	list_for_each_entry(ts, instances, node) {
+		struct qmi_sensor *sensor;
 
-static int thermal_qmi_new_server(struct qmi_handle *qmi,
-				    struct qmi_service *service)
-{
-	struct qmi_ts_instance *ts = container_of(qmi,
-						struct qmi_ts_instance,
-						handle);
-	struct sockaddr_qrtr sq = {AF_QIPCRTR, service->node, service->port};
-
-	mutex_lock(&ts->mutex);
-	pr_debug("new QMI server is up, connecting..\n");
-	kernel_connect(qmi->sock, (struct sockaddr_unsized *)&sq, sizeof(sq), 0);
-	mutex_unlock(&ts->mutex);
-	queue_work(system_highpri_wq, &ts->svc_arrive_work);
-
+		scoped_guard(mutex, &ts->client.lock)
+			ts->suspended = true;
+		if (cancel_delayed_work_sync(&ts->client.discover)) {
+			guard(mutex)(&ts->client.lock);
+			ts->deferred = true;
+		}
+		list_for_each_entry(sensor, &ts->sensors, node) {
+			guard(mutex)(&sensor->request_lock);
+			/* Drain any request issued before suspend. */
+		}
+	}
 	return 0;
 }
 
-static struct qmi_ops thermal_qmi_event_ops = {
-	.new_server = thermal_qmi_new_server,
-	.del_server = thermal_qmi_del_server,
-	.net_reset = thermal_qmi_net_reset,
+static void qmi_ts_complete(struct device *dev)
+{
+	struct list_head *instances = dev_get_drvdata(dev);
+	struct qmi_ts_instance *ts;
+
+	list_for_each_entry(ts, instances, node) {
+		guard(mutex)(&ts->client.lock);
+		ts->suspended = false;
+		if (ts->deferred && ts->client.server)
+			mod_delayed_work(system_dfl_wq, &ts->client.discover, 0);
+		ts->deferred = false;
+	}
+}
+
+static const struct dev_pm_ops qmi_ts_pm_ops = {
+	.prepare = qmi_ts_prepare,
+	.complete = qmi_ts_complete,
 };
 
-static void qmi_ts_cleanup(void)
+static void qmi_sens_device_remove(struct platform_device *pdev)
 {
+	struct list_head *instances = platform_get_drvdata(pdev);
 	struct qmi_ts_instance *ts;
-	struct qmi_sensor *qmi_sens, *c_next;
-	int idx = 0;
 
-	for (; idx < ts_inst_cnt; idx++) {
-		ts = &ts_instances[idx];
-		mutex_lock(&ts->mutex);
-		list_for_each_entry_safe(qmi_sens, c_next,
-			&ts->ts_sensor_list, ts_node) {
-			qmi_sens->connection_active = false;
+	list_for_each_entry(ts, instances, node) {
+		struct qmi_sensor *sensor;
 
-			list_del(&qmi_sens->ts_node);
+		thermal_qmi_stop(&ts->client);
+		list_for_each_entry(sensor, &ts->sensors, node) {
+			disable_work_sync(&sensor->notify);
+			if (sensor->tz)
+				devm_thermal_of_zone_unregister(ts->dev, sensor->tz);
 		}
-		qmi_handle_release(&ts->handle);
-
-		mutex_unlock(&ts->mutex);
+		qmi_handle_release(&ts->client.handle);
 	}
-	ts_inst_cnt = 0;
 }
 
-static int of_get_qmi_ts_platform_data(struct device *dev)
+static int qmi_ts_probe(struct device *dev, struct device_node *np)
 {
-	int ret = 0, i = 0, idx = 0;
-	struct device_node *np = dev->of_node;
-	struct device_node *subsys_np = NULL;
 	struct qmi_ts_instance *ts;
-	struct qmi_sensor *qmi_sens;
-	int sens_name_max = 0, sens_idx = 0, subsys_cnt = 0;
+	int count, ret, i;
 
-	subsys_cnt = of_get_available_child_count(np);
-	if (!subsys_cnt) {
-		dev_err(dev, "No child node to process\n");
-		return -EFAULT;
-	}
-
-	ts = devm_kcalloc(dev, subsys_cnt, sizeof(*ts), GFP_KERNEL);
+	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
 	if (!ts)
 		return -ENOMEM;
+	ts->dev = dev;
+	INIT_LIST_HEAD(&ts->sensors);
+	ret = of_property_read_u32(np, "qcom,instance-id", &ts->instance);
+	if (ret || ts->instance > INT_MAX - QMI_TS_MAX_NR)
+		return -EINVAL;
+	count = of_property_count_strings(np, "qcom,qmi-sensor-names");
+	if (count <= 0 || count > QMI_TS_MAX_NR)
+		return -EINVAL;
+	for (i = 0; i < count; i++) {
+		struct qmi_sensor *sensor;
+		const char *name;
+		int id;
 
-	for_each_available_child_of_node(np, subsys_np) {
-		if (idx >= subsys_cnt)
-			break;
+		ret = of_property_read_string_index(np, "qcom,qmi-sensor-names", i, &name);
+		if (ret || qmi_ts_find(ts, name))
+			return -EINVAL;
+		for (id = 0; id < QMI_TS_MAX_NR; id++)
+			if (!strcmp(sensor_clients[id], name))
+				break;
+		if (id == QMI_TS_MAX_NR)
+			return -EINVAL;
 
-		ret = of_property_read_u32(subsys_np, "qcom,instance-id",
-					&ts[idx].inst_id);
-		if (ret) {
-			dev_err(dev, "error reading qcom,insance-id. ret:%d\n",
-					ret);
-			goto data_fetch_err;
-		}
-
-		ts[idx].dev = dev;
-		mutex_init(&ts[idx].mutex);
-		INIT_LIST_HEAD(&ts[idx].ts_sensor_list);
-		INIT_WORK(&ts[idx].svc_arrive_work, qmi_ts_svc_arrive);
-
-		sens_name_max = of_property_count_strings(subsys_np,
-					"qcom,qmi-sensor-names");
-		if (sens_name_max <= 0) {
-			dev_err(dev, "Invalid or no sensor. err:%d\n",
-					sens_name_max);
-			ret = -EINVAL;
-			goto data_fetch_err;
-		}
-
-		for (sens_idx = 0; sens_idx < sens_name_max; sens_idx++) {
-			const char *qmi_name;
-
-			qmi_sens = devm_kzalloc(dev, sizeof(*qmi_sens),
-							GFP_KERNEL);
-			if (!qmi_sens) {
-				ret = -ENOMEM;
-				goto data_fetch_err;
-			}
-
-			of_property_read_string_index(subsys_np,
-					"qcom,qmi-sensor-names", sens_idx,
-					&qmi_name);
-			strscpy(qmi_sens->qmi_name, qmi_name,
-						QMI_CLIENT_NAME_LENGTH);
-			/* Check for supported qmi sensors */
-			for (i = 0; i < QMI_TS_MAX_NR; i++) {
-				if (!strcmp(sensor_clients[i],
-							qmi_sens->qmi_name))
-					break;
-			}
-
-			if (i >= QMI_TS_MAX_NR) {
-				dev_err(dev, "Unknown sensor:%s\n",
-					qmi_sens->qmi_name);
-				ret = -EINVAL;
-				goto data_fetch_err;
-			}
-			dev_dbg(dev, "QMI sensor:%s available\n", qmi_name);
-			qmi_sens->sens_type = i;
-			qmi_sens->ts = &ts[idx];
-			qmi_sens->dev = dev;
-			qmi_sens->last_reading = 0;
-			qmi_sens->high_thresh = INT_MAX;
-			qmi_sens->low_thresh = -INT_MAX;
-			INIT_WORK(&qmi_sens->therm_notify_work,
-					qmi_ts_thresh_notify);
-			list_add(&qmi_sens->ts_node, &ts[idx].ts_sensor_list);
-		}
-		idx++;
+		sensor = devm_kzalloc(dev, sizeof(*sensor), GFP_KERNEL);
+		if (!sensor)
+			return -ENOMEM;
+		sensor->ts = ts;
+		sensor->id = id;
+		sensor->temp = THERMAL_TEMP_INVALID;
+		sensor->high = INT_MAX;
+		sensor->low = -INT_MAX;
+		mutex_init(&sensor->request_lock);
+		init_completion(&sensor->sample);
+		INIT_WORK(&sensor->notify, qmi_ts_notify);
+		list_add_tail(&sensor->node, &ts->sensors);
 	}
-	ts_instances = ts;
-	ts_inst_cnt = subsys_cnt;
 
-	return 0;
-data_fetch_err:
-	of_node_put(subsys_np);
-	return ret;
+	ret = thermal_qmi_init(&ts->client, qmi_ts_svc_arrive,
+			       TS_GET_SENSOR_LIST_RESP_MSG_V02_MAX_MSG_LEN, handlers);
+	if (ret)
+		return ret;
+	list_add_tail(&ts->node, dev_get_drvdata(dev));
+	return qmi_add_lookup(&ts->client.handle, TS_SERVICE_ID_V02,
+			      TS_SERVICE_VERS_V02, ts->instance);
 }
 
 static int qmi_sens_device_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	int ret = 0, idx = 0;
-	struct qmi_ts_instance *ts;
+	struct list_head *instances;
 
-	ret = of_get_qmi_ts_platform_data(dev);
-	if (ret)
-		goto probe_err;
+	instances = devm_kzalloc(dev, sizeof(*instances), GFP_KERNEL);
+	if (!instances)
+		return -ENOMEM;
+	INIT_LIST_HEAD(instances);
+	platform_set_drvdata(pdev, instances);
+	for_each_available_child_of_node_scoped(dev->of_node, child) {
+		int ret = qmi_ts_probe(dev, child);
 
-	if (!ts_instances || !ts_inst_cnt) {
-		dev_err(dev, "Empty ts instances\n");
-		return -EINVAL;
-	}
-
-	for (; idx < ts_inst_cnt; idx++) {
-		ts = &ts_instances[idx];
-		if (list_empty(&ts->ts_sensor_list)) {
-			ret = -ENODEV;
-			goto probe_err;
-		}
-		ret = qmi_handle_init(&ts->handle,
-			TS_GET_SENSOR_LIST_RESP_MSG_V02_MAX_MSG_LEN,
-			&thermal_qmi_event_ops, handlers);
-		if (ret < 0) {
-			dev_err(dev, "QMI[0x%x] handle init failed. err:%d\n",
-					ts->inst_id, ret);
-			ts_inst_cnt = idx;
-			ret = -EPROBE_DEFER;
-			goto probe_err;
-		}
-		ret = qmi_add_lookup(&ts->handle, TS_SERVICE_ID_V02,
-				TS_SERVICE_VERS_V02, ts->inst_id);
-		if (ret < 0) {
-			dev_err(dev, "QMI register failed for 0x%x, ret:%d\n",
-				ts->inst_id, ret);
-			ret = -EPROBE_DEFER;
-			goto probe_err;
+		if (ret) {
+			qmi_sens_device_remove(pdev);
+			return dev_err_probe(dev, ret, "cannot initialize %pOF\n", child);
 		}
 	}
-	atomic_set(&in_suspend, 0);
-	register_pm_notifier(&qmi_sensor_pm_nb);
-	return 0;
-
-probe_err:
-	qmi_ts_cleanup();
-	return ret;
-}
-
-static void qmi_sens_device_remove(struct platform_device *pdev)
-{
-	qmi_ts_cleanup();
-	unregister_pm_notifier(&qmi_sensor_pm_nb);
+	return list_empty(instances) ? -ENODEV : 0;
 }
 
 static const struct of_device_id qmi_sens_device_match[] = {
-	{.compatible = "qcom,qmi-sensors"},
+	{ .compatible = "qcom,qmi-sensors" },
 	{}
 };
+MODULE_DEVICE_TABLE(of, qmi_sens_device_match);
 
 static struct platform_driver qmi_sens_device_driver = {
-	.probe          = qmi_sens_device_probe,
-	.remove         = qmi_sens_device_remove,
-	.driver         = {
-		.name   = QMI_SENS_DRIVER,
+	.probe = qmi_sens_device_probe,
+	.remove = qmi_sens_device_remove,
+	.driver = {
+		.name = "qmi-therm-sensors-v2",
 		.of_match_table = qmi_sens_device_match,
+		.pm = pm_sleep_ptr(&qmi_ts_pm_ops),
 	},
 };
-
 module_platform_driver(qmi_sens_device_driver);
+
 MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("QTI QMI thermal sensor driver");

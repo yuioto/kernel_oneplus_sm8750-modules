@@ -96,7 +96,7 @@ enum qmi_ts_sensor {
 	QMI_TS_MAX_NR
 };
 
-static char sensor_clients[QMI_TS_MAX_NR][QMI_CLIENT_NAME_LENGTH] = {
+static const char sensor_clients[QMI_TS_MAX_NR][QMI_CLIENT_NAME_LENGTH] = {
 	{"pa"},
 	{"pa_1"},
 	{"pa_2"},

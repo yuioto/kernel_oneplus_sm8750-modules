@@ -374,5 +374,161 @@ int main(void) {
 """)
 
 
+    def test_sensor_reading(self):
+        code = (BASE / "qmi_sensors_v2.c").read_text()
+        exercise(TRANSPORT, client(), PEER, protocol("thermal_sensor_service_v02.h"),
+                 protocol("qmi_sensors.h"), r"""
+#define U16_MAX UINT16_MAX
+#define DIV_ROUND_UP(a,b) (((a)+(b)-1)/(b))
+#define kzalloc_obj(obj) calloc(1,sizeof(obj))
+#define THERMAL_TEMP_INVALID -274000
+struct completion {int done;};
+#define complete(c) ((c)->done++)
+#define reinit_completion(c) ((c)->done=0)
+#define wait_for_completion_timeout(c,t) (assert((t)==100 && !active->lock.depth), (c)->done)
+struct platform_device {struct device dev;};
+struct thermal_zone_device { void *devdata; };
+static struct list_head mock_instances;
+static int queued,disabled,removed,registrations,measurements,trips,updates;
+static struct work_struct *running;
+#define current_work() running
+#define dev_get_drvdata(d) (&mock_instances)
+#define platform_get_drvdata(d) (&mock_instances)
+#define cancel_delayed_work_sync(w) ((w)->delay>=0 ? ((w)->delay=-1,1) : 0)
+#define queue_work(q,w) do {assert(!disabled);queued++;} while (0)
+#define disable_work_sync(w) do {assert(!disabled++ && active->discover.stopped);} while (0)
+static void qmi_handle_release(struct qmi_handle *h) {assert(removed==1);h->closed++;}
+static struct thermal_zone_device zone;
+#define thermal_zone_device_update(tz,reason) update(tz)
+static void update(struct thermal_zone_device *);
+""", code[code.index("struct qmi_sensor {"):code.index("static const struct qmi_msg_handler")],
+                 functions(code, "qmi_ts_request", "qmi_sensor_read", "qmi_sensor_set_trips"), r"""
+static int reading=32450,mode,names=97,invalid_list,fail_register;
+static int last_low,last_high;
+static void update(struct thermal_zone_device *tz) {
+    int temp,old=sends;updates++;
+    assert(!qmi_sensor_read(tz,&temp) && temp==reading && sends==old);
+}
+#define devm_thermal_of_zone_register(dev,id,data,ops) attach(id,data)
+static struct thermal_zone_device *attach(u32 id,struct qmi_sensor *s) {
+    int temp;registrations++;
+    assert(!s->request_lock.depth && !active->lock.depth && id==72);
+    if (fail_register) return (void *)(intptr_t)-ENOMEM;
+    zone.devdata=s;
+    assert(!qmi_sensor_read(&zone,&temp) && temp==reading);
+    assert(!qmi_sensor_set_trips(&zone,-1000,50000));
+    return &zone;
+}
+static void devm_thermal_of_zone_unregister(struct device *dev,struct thermal_zone_device *tz) {
+    int temp;
+    assert(disabled==1 && active->stopping && !active->handle.closed);
+    assert(!qmi_sensor_read(tz,&temp) && temp==THERMAL_TEMP_INVALID);
+    assert(!removed++);
+}
+static void emit(struct qmi_txn *t,int type,u32 sequence,int valid,int port,bool tag) {
+    struct sockaddr_qrtr peer={AF_QIPCRTR,active->server->node,port};
+    struct ts_temp_report_ind_msg_v02 report={
+        .sensor_id.sensor_id="SDR0_PA",.temp=reading,.temp_valid=valid,
+        .report_type=type,.seq_num_valid=tag,.seq_num=sequence
+    };
+    qmi_ts_indication(&active->handle,&peer,t,&report);
+}
+static void reply(struct qmi_txn *t) {
+    if (t->msg==QMI_TS_GET_TOTAL_NUM_OF_SENSORS_REQ_V02) {
+        ((struct ts_get_total_num_of_sensors_resp_msg_v02 *)t->response)->total_num_sensors=names;
+    } else if (t->msg==QMI_TS_GET_SENSOR_LIST_REQ_V02) {
+        const struct ts_get_sensor_list_req_msg_v02 *req=t->req;
+        struct ts_get_sensor_list_resp_msg_v02 *r=t->response;
+        r->sensor_list_len=req->list_index==0 ? 96 : 1;
+        if (invalid_list==1) r->sensor_list_len++;
+        if (invalid_list==2 && req->list_index) r->sensor_list_len=2;
+        r->sensor_list_valid=invalid_list!=3;
+        if (req->list_index==1)
+            strcpy(r->sensor_list[0].sensor_id,"sdr0_pa");
+    } else {
+        const struct ts_register_notification_temp_req_msg_v02 *req=t->req;
+        assert(t->msg==QMI_TS_REGISTER_NOTIFICATION_TEMP_REQ_V02);
+        assert(!strcmp(req->sensor_id.sensor_id,"sdr0_pa"));
+        if (req->send_current_temp_report) {
+            assert(req->seq_num_valid);measurements++;
+            if (mode!=1)
+                emit(t,QMI_TS_TEMP_REPORT_CURRENT_TEMP_V02,req->seq_num-(mode==2),
+                     mode!=3,active->server->port+(mode==4),mode!=5);
+        } else {
+            assert(!req->seq_num_valid);trips++;
+            last_high=req->temp_threshold_high_valid ? req->temp_threshold_high : INT_MAX;
+            last_low=req->temp_threshold_low_valid ? req->temp_threshold_low : -INT_MAX;
+        }
+    }
+}
+""", functions(code, "qmi_ts_sync_sensor", "qmi_ts_discover", "qmi_ts_svc_arrive",
+               "qmi_ts_prepare", "qmi_ts_complete", "qmi_sens_device_remove"), r"""
+int main(void) {
+    struct platform_device fake={0};
+    struct qmi_ts_instance ts={.dev=&fake.dev};
+    struct qmi_sensor s={.ts=&ts,.id=QMI_TS_SDR0_PA,.low=-INT_MAX,.high=INT_MAX};
+    int temp;
+    mock_instances.first=&ts;ts.sensors.first=&s;
+    active=&ts.client;
+    assert(!thermal_qmi_init(active,qmi_ts_svc_arrive,0,NULL));
+    assert(!thermal_qmi_new_server(&active->handle,&servers[0]));
+    names=0;assert(qmi_ts_discover(&ts,1)==-ENODATA);
+    names=INT_MAX;assert(qmi_ts_discover(&ts,1)==-EPROTO);
+    names=97;
+    for (invalid_list=1; invalid_list<=3; invalid_list++)
+        assert(qmi_ts_discover(&ts,1)==-EPROTO);
+    invalid_list=0;
+    assert(!registrations && !measurements);
+    for (mode=1; mode<=4; mode++) {
+        assert(qmi_ts_discover(&ts,1)==-ETIMEDOUT);
+        assert(!registrations && s.temp==THERMAL_TEMP_INVALID);
+    }
+    fail_register=1;
+    assert(qmi_ts_discover(&ts,1)==-ENOMEM && !s.tz);
+    fail_register=0;mode=0;
+    assert(!qmi_ts_discover(&ts,1) && s.tz==&zone && s.armed);
+    assert(trips==1 && last_high==50000 && last_low==-1000 && !queued);
+    reading=-250;assert(!qmi_sensor_read(&zone,&temp) && temp==-250);
+    for (mode=1; mode<=4; mode++)
+        assert(!qmi_sensor_read(&zone,&temp) && temp==THERMAL_TEMP_INVALID);
+    reading=0;assert(!qmi_sensor_read(&zone,&temp) && temp==0);
+    mode=0;reading=56000;
+    emit(NULL,QMI_TS_TEMP_REPORT_THRESHOLD_HIGH_V02,0,1,servers[0].port,false);
+    assert(queued==1);
+    running=&s.notify;qmi_ts_notify(running);running=NULL;
+    assert(updates==1 && queued==1);
+    fail=4;
+    assert(qmi_sensor_set_trips(&zone,45000,INT_MAX)==-EREMOTEIO && !s.armed);
+    fail=0;
+    assert(!qmi_sensor_set_trips(&zone,45000,INT_MAX) && s.armed && last_low==45000);
+    assert(!qmi_sensor_set_trips(&zone,45000,INT_MAX) && trips==2);
+    int old=sends;
+    assert(!qmi_ts_prepare(ts.dev) && ts.suspended);
+    assert(!qmi_sensor_read(&zone,&temp) && temp==56000);
+    assert(!qmi_sensor_set_trips(&zone,-INT_MAX,70000) && !s.armed && ts.deferred);
+    assert(!thermal_qmi_new_server(&active->handle,&servers[1]));
+    qmi_ts_svc_arrive(&active->discover.work);
+    assert(!qmi_sensor_read(&zone,&temp) && temp==THERMAL_TEMP_INVALID && sends==old);
+    qmi_ts_complete(ts.dev);
+    assert(!ts.suspended && !ts.deferred && active->discover.delay==0);
+    reading=34120;active->discover.delay=-1;
+    qmi_ts_svc_arrive(&active->discover.work);
+    assert(s.generation==2 && registrations==2 && s.armed && trips==3 && last_high==70000);
+    assert(s.temp==34120 && last_low==-INT_MAX);
+    assert(!qmi_ts_prepare(ts.dev));qmi_ts_complete(ts.dev);
+    assert(active->discover.delay==-1);
+    fail=5;
+    assert(!qmi_sensor_read(&zone,&temp) && temp==THERMAL_TEMP_INVALID);
+    fail=0;
+    thermal_qmi_del_server(&active->handle,active->server);
+    assert(!qmi_sensor_read(&zone,&temp) && temp==THERMAL_TEMP_INVALID);
+    assert(!qmi_sensor_set_trips(&zone,10,50000) && !s.armed);
+    qmi_sens_device_remove(&fake);
+    assert(active->handle.closed==1 && !waiting);
+    return 0;
+}
+""")
+
+
 if __name__ == "__main__":
     unittest.main()
