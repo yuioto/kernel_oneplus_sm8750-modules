@@ -2924,6 +2924,7 @@ static int syna_cdev_open(struct inode *inp, struct file *filp)
 
 	syna_set_signal_pid(tcm, 0);
 	filp->private_data = inp->i_cdev;
+	WRITE_ONCE(tcm->use_short_frame_waiting, 0);
 	WRITE_ONCE(tcm->char_dev_ref_count, 1);
 	g_sysfs_io_polling_interval = 0;
 	WRITE_ONCE(g_sysfs_extra_bytes_read, 0);

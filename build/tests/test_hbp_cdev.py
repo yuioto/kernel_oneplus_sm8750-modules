@@ -38,7 +38,10 @@ STUBS = LOCKS + r"""
 #define list_empty(p) (!*(p))
 #define cpu_to_le32(x) (x)
 #define jiffies (100UL)
-#define msecs_to_jiffies(m) (m)
+static _Thread_local unsigned requested_ms;
+#define msecs_to_jiffies(m) (requested_ms = (m))
+#define kmalloc(n,flags) malloc(n)
+#define kfree free
 #define syna_pal_mem_set memset
 #define syna_pal_mem_free free
 #undef READ_ONCE
@@ -292,7 +295,8 @@ static int syna_cdev_ioctl_dispatch(struct syna_tcm *t, unsigned cmd, const unsi
     }
     if (cmd == STD_SET_PID_ID)
         return syna_cdev_ioctl_store_pid(t,ptr,size,*length);
-    if (cmd == CUS_SET_DRIVER_STATUS_ID) return 0;
+    if (cmd == CUS_SET_DRIVER_STATUS_ID)
+        return syna_cdev_ioctl_set_driver_status(t,ptr,size,*length);
     return -EINVAL;
 }
 """
@@ -387,6 +391,33 @@ static void drop(struct file *fp, struct inode *ino) {
 static long invoke(struct file *fp, unsigned cmd, bool compat_call) {
     if (compat_call) return syna_cdev_compat_ioctls(fp,cmd,(unsigned long)&compat);
     return syna_cdev_ioctls(fp,cmd,(unsigned long)&native);
+}
+static long set_short(struct file *fp, bool compat_call) {
+    static hbp_driver_info_t info = { .short_frame_waiting = 1 };
+    struct syna_ioctl_data arg = {sizeof(info),sizeof(info),(unsigned char *)&info};
+    struct syna_tcm_ioctl_data_compat arg32 = {sizeof(info),sizeof(info),(compat_uptr_t)(uintptr_t)&info};
+    assert((uintptr_t)&info <= UINT32_MAX);
+    if (compat_call)
+        return syna_cdev_compat_ioctls(fp,CUS_SET_DRIVER_STATUS_ID,(unsigned long)&arg32);
+    return syna_cdev_ioctls(fp,CUS_SET_DRIVER_STATUS_ID,(unsigned long)&arg);
+}
+static void restart(bool abi) {
+    struct syna_tcm t;
+    struct file fp={0},busy={0};
+    struct inode ino;
+    publish(&t); pin(&fp,&ino);
+    assert(!set_short(&fp,abi));
+    assert(syna_cdev_open(&ino,&busy)==-EBUSY);
+    payload=60000;
+    assert(!invoke(&fp,STD_CHECK_FRAMES_ID,abi) && requested_ms==MINIMUM_WAITING_TIME);
+    drop(&fp,&ino);
+    pin(&fp,&ino);
+    t.frame_fifo_queue=1;
+    WRITE_ONCE(t.fifo_remaining_frame,1);
+    payload=60000;
+    assert(!invoke(&fp,STD_CHECK_FRAMES_ID,abi));
+    assert(requested_ms==60000);
+    drop(&fp,&ino); finish(&t); assert(!cdevs);
 }
 static void normal(void) {
     struct syna_tcm t;
@@ -504,7 +535,7 @@ static void wait_race(bool use_compat, bool stop) {
     if (stop)
         syna_cdev_stop(&t);
     else
-        assert(!invoke(&active,CUS_SET_DRIVER_STATUS_ID,!use_compat));
+        assert(!set_short(&active,!use_compat));
     assert(!pthread_join(reader,NULL));
     assert(wait_rc==(stop ? -ENODEV : 0));
     assert(!waiters && (woke==before+1) && !t.waiting_frame);
@@ -564,7 +595,7 @@ int main(void) {
     _Static_assert(sizeof(native)==16,"64-bit ioctl data");
     assert((uintptr_t)&payload<=UINT32_MAX);
     compat=(struct syna_tcm_ioctl_data_compat){4,4,(compat_uptr_t)(uintptr_t)&payload};
-    faults(); normal();
+    faults(); normal(); restart(false); restart(true);
     for (int n=0;n<32;++n) {
         rebind();
         wait_race(n&1,true);
@@ -573,7 +604,7 @@ int main(void) {
         close_race();
     }
     assert(!cdevs && !locks && !buffers && !current);
-    printf("cdev errors=8 publish=2 rebind=32 waits=64 drain=32 close=32 refs=0\n");
+    printf("cdev errors=8 publish=2 restart=2 rebind=32 waits=64 drain=32 close=32 refs=0\n");
 }
 """
 
@@ -586,12 +617,15 @@ def cdev_source():
                       SOURCE.index("static bool syna_cdev_stopping = true;") + len("static bool syna_cdev_stopping = true;")]
     native = SOURCE[SOURCE.index("#ifdef USE_UNLOCKED_IOCTL\nstatic long syna_cdev_ioctls"):
                     SOURCE.index("#ifdef USE_COMPAT_IOCTL\n/**\n * syna_cdev_compat_ioctls")]
-    return "\n".join([STUBS, constants, globals_, declaration(SOURCE, "struct syna_ioctl_data"),
+    info = SOURCE[SOURCE.index("typedef struct hbp_driver_info_s {"):
+                  SOURCE.index("} hbp_driver_info_t;") + len("} hbp_driver_info_t;")]
+    return "\n".join([STUBS, constants, globals_, info, declaration(SOURCE, "struct syna_ioctl_data"),
                       declaration(SOURCE, "struct syna_tcm_ioctl_data_compat"), WAIT,
                       functions(RUNTIME, "syna_pal_le4_to_uint"),
                       functions(SOURCE, "syna_cdev_begin", "syna_cdev_end", "syna_sysfs_pwr_store",
                                 "syna_sysfs_create_dir", "syna_sysfs_remove_dir", "syna_cdev_lock_frame",
-                                "syna_cdev_ioctl_check_frame", "syna_cdev_ioctl_store_pid"),
+                                "syna_cdev_ioctl_check_frame", "syna_cdev_ioctl_store_pid",
+                                "syna_cdev_ioctl_set_driver_status"),
                       DISPATCH, native,
                       functions(SOURCE, "syna_cdev_compat_ioctls", "syna_cdev_read", "syna_cdev_write",
                                 "syna_cdev_open", "syna_cdev_release", "syna_cdev_prepare",
@@ -602,7 +636,7 @@ def cdev_source():
 class HbpCdevTests(unittest.TestCase):
     def test_lifetime(self):
         self.assertEqual(check(cdev_source(), "-pthread", "-Wno-unused-parameter"),
-                         "cdev errors=8 publish=2 rebind=32 waits=64 drain=32 close=32 refs=0")
+                         "cdev errors=8 publish=2 restart=2 rebind=32 waits=64 drain=32 close=32 refs=0")
 
     def test_sysfs_callbacks(self):
         callbacks = re.findall(r"(?m)^static ssize_t (syna_sysfs_\w+)\(", SOURCE)
