@@ -2589,13 +2589,48 @@ int gen8_hwsched_hfi_probe(struct adreno_device *adreno_dev)
 	return 0;
 }
 
+static void gen8_hwsched_hfi_quiesce(struct adreno_device *adreno_dev)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
+	struct gen8_hwsched_hfi *hfi = to_gen8_hwsched_hfi(adreno_dev);
+	struct adreno_context *drawctxt;
+	bool max;
+
+	/* Also called by component rollback before dispatcher initialization. */
+	if (gmu->hfi.irq <= 0)
+		return;
+
+	adreno_hwsched_stop_irqs(adreno_dev, &gmu->irq, &gmu->hfi.irq);
+	if (!IS_ERR_OR_NULL(hfi->f2h_task))
+		kthread_stop(hfi->f2h_task);
+	hfi->f2h_task = NULL;
+
+	timer_shutdown_sync(&hfi->hw_fence_timer);
+	disable_work_sync(&hfi->hw_fence_ws);
+	kthread_cancel_work_sync(&hfi->defer_hw_fence_work);
+
+	spin_lock(&hfi->hw_fence.lock);
+	drawctxt = hfi->hw_fence.defer_drawctxt;
+	max = clear_hw_fence_throttle_locked(hfi, false);
+	set_bit(GEN8_HWSCHED_HW_FENCE_ABORT_BIT, &hfi->hw_fence.flags);
+	spin_unlock(&hfi->hw_fence.lock);
+	if (drawctxt) {
+		mutex_lock(&device->mutex);
+		kgsl_context_put(&drawctxt->base);
+		adreno_active_count_put(adreno_dev);
+		mutex_unlock(&device->mutex);
+	}
+	if (max)
+		adreno_put_gpu_halt(adreno_dev);
+	wake_up_all(&hfi->hw_fence.unack_wq);
+}
+
 void gen8_hwsched_hfi_remove(struct adreno_device *adreno_dev)
 {
 	struct gen8_hwsched_hfi *hw_hfi = to_gen8_hwsched_hfi(adreno_dev);
 
-	if (!IS_ERR_OR_NULL(hw_hfi->f2h_task))
-		kthread_stop(hw_hfi->f2h_task);
-	hw_hfi->f2h_task = NULL;
+	gen8_hwsched_hfi_quiesce(adreno_dev);
 
 	if (hw_hfi->hw_fence.soccp_rproc) {
 		gen8_hwsched_soccp_vote(adreno_dev, false);

@@ -3015,6 +3015,7 @@ const struct gen8_gpudev adreno_gen8_hwsched_gpudev = {
 	.base = {
 		.reg_offsets = gen8_register_offsets,
 		.probe = gen8_hwsched_probe,
+		.remove = gen8_hwsched_hfi_remove,
 		.snapshot = gen8_hwsched_snapshot,
 		.irq_handler = gen8_hwsched_irq_handler,
 		.iommu_fault_block = gen8_iommu_fault_block,

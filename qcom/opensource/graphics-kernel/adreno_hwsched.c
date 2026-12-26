@@ -1315,6 +1315,32 @@ void adreno_hwsched_deregister_hw_fence(struct adreno_device *adreno_dev)
 		adreno_hwsched_free_hw_fence(adreno_dev);
 }
 
+void adreno_hwsched_stop_irqs(struct adreno_device *adreno_dev, int *gmu_irq, int *hfi_irq)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct device *dev = &device->pdev->dev;
+
+	if (adreno_dev->scheduler_worker)
+		kthread_cancel_work_sync(&adreno_dev->scheduler_work);
+
+	if (device->pwrctrl.interrupt_num > 0)
+		adreno_irq_free(adreno_dev);
+	if (device->freq_limiter_intr_num > 0) {
+		devm_free_irq(dev, device->freq_limiter_intr_num, device);
+		device->freq_limiter_intr_num = 0;
+	}
+	if (device->cx_host_irq_num > 0) {
+		devm_free_irq(dev, device->cx_host_irq_num, device);
+		device->cx_host_irq_num = 0;
+	}
+	if (*gmu_irq > 0) {
+		devm_free_irq(GMU_PDEV_DEV(device), *gmu_irq, device);
+		*gmu_irq = 0;
+	}
+	devm_free_irq(GMU_PDEV_DEV(device), *hfi_irq, adreno_dev);
+	*hfi_irq = 0;
+}
+
 static void adreno_hwsched_dispatcher_close(struct adreno_device *adreno_dev)
 {
 	struct adreno_hwsched *hwsched = &adreno_dev->hwsched;
@@ -1942,6 +1968,9 @@ static void adreno_hwsched_work(struct kthread_work *work)
 			struct adreno_device, scheduler_work);
 	struct adreno_hwsched *hwsched = &adreno_dev->hwsched;
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+
+	if (!READ_ONCE(device->pdev_loaded))
+		return;
 
 	mutex_lock(&hwsched->mutex);
 

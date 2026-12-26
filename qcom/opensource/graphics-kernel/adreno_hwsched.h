@@ -126,6 +126,8 @@ enum adreno_hwsched_flags {
  * Enable dispatcher thread to execute
  */
 void adreno_hwsched_start(struct adreno_device *adreno_dev);
+void adreno_hwsched_stop_irqs(struct adreno_device *adreno_dev, int *gmu_irq, int *hfi_irq);
+
 /**
  * adreno_hwsched_init() - Initialize the hwsched
  * @adreno_dev: pointer to the adreno device
