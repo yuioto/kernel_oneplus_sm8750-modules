@@ -11,6 +11,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
+import gki_signing
+
 PARTS = ("vendor_boot", "system_dlkm", "vendor_dlkm")
 MOUNTS = dict(zip(PARTS, ("/lib/modules/", "/system/lib/modules/", "/vendor/lib/modules/")))
 ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
@@ -436,6 +438,7 @@ def verify(dist):
                 f"Image banner does not match {release}")
     modules = read_modules(sorted(dist.glob("*/lib/modules/*.ko")))
     report = check_abi(dist, modules, release)
+    report["signed_gki_modules"] = gki_signing.verify(dist)
     report["image_size"] = size
     report["partitions"] = check_load_lists(dist, modules)
     require(checksums(dist) == (dist / CHECKSUMS).read_text(), "dist file checksums changed")

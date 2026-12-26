@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import gki_signing
 import pack_dist as pack
 import verify_dist as check
 
@@ -139,6 +140,31 @@ class PayloadTests(unittest.TestCase):
 
     def test_complete_dist(self):
         self.assertFalse(check.verify(self.dist)["errors"])
+
+    def test_gki_signatures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("Image", gki_signing.CERTIFICATE, "vendor_boot/lib/modules/gpio-shared-proxy.ko"):
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self.dist / name, target)
+            module = root / "system_dlkm/lib/modules/virtio_blk.ko"
+            module.parent.mkdir(parents=True)
+            original = (self.dist / module.relative_to(root)).read_bytes()
+            module.write_bytes(original)
+            self.assertEqual(gki_signing.verify(root), 2)
+            module.write_bytes(original[:-1])
+            with self.assertRaisesRegex(ValueError, "missing GKI module signature"):
+                gki_signing.verify(root)
+            module.write_bytes(original)
+            proxy = root / "vendor_boot/lib/modules/gpio-shared-proxy.ko"
+            with proxy.open("r+b") as stream:
+                stream.write(b"bad")
+            with self.assertRaisesRegex(ValueError, "signature verification failed"):
+                gki_signing.verify(root)
+            (root / "Image").write_bytes(b"unrelated kernel")
+            with self.assertRaisesRegex(ValueError, "certificate missing"):
+                gki_signing.verify(root)
 
     def test_elf_versions(self):
         path = self.dist / "vendor_boot/lib/modules/qcom-gki-compat.ko"

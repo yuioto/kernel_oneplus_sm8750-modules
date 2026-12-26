@@ -13,6 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import gki_signing
 from verify_dist import (
     CHECKSUMS,
     MOUNTS,
@@ -201,6 +202,7 @@ def assemble(args, dist, staging):
         shutil.copy2(path, stage / path.name)
     subprocess.run([args.strip, "--strip-debug", *[str(stage / p.name) for p in sources.values()]],
                    check=True)
+    gki_signing.sign(args.kout, dist, (stage / sources[n].name for n in sorted(system)))
     modules = read_modules(sorted(stage.glob("*.ko")))
     check_exports(args.kout, args.mout, modules)
     order = partition(sources, system, modules, lines(BASE / "modules.list.vendor_boot"))
@@ -220,7 +222,7 @@ def check_destination(path):
         return
     require(path.is_dir() and not path.is_mount(), f"invalid DIST: {path}")
     known = {"BoardConfigKernel.mk", "Image", "Module.symvers", "System.map", "dtb.img",
-             "dtbo.img", "dtbs", "kernel.release", CHECKSUMS, *PARTS}
+             "dtbo.img", "dtbs", "kernel.release", gki_signing.CERTIFICATE, CHECKSUMS, *PARTS}
     entries = {p.name for p in path.iterdir()}
     if entries:
         require({"Image", "Module.symvers", *PARTS} <= entries <= known,
