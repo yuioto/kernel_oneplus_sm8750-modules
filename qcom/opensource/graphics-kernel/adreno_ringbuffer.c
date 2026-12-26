@@ -167,7 +167,7 @@ void adreno_preemption_timer(struct timer_list *t)
 		return;
 
 	/* Schedule the worker to take care of the details */
-	queue_work(system_unbound_wq, &adreno_dev->preempt.work);
+	queue_work(system_dfl_wq, &adreno_dev->preempt.work);
 }
 
 void adreno_drawobj_set_constraint(struct kgsl_device *device,

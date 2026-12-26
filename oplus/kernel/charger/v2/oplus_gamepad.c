@@ -146,7 +146,7 @@ static void pd_get_sink_cap_start(void)
 	if (delayed_work_pending(&pd_get_sink_cap_dwork))
 		return;
 
-	mod_delayed_work(system_wq, &pd_get_sink_cap_dwork, 0);
+	mod_delayed_work(system_percpu_wq, &pd_get_sink_cap_dwork, 0);
 }
 
 static void hub_phantom_csc_on_remove(struct usb_device *udev)

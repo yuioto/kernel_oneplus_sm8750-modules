@@ -234,7 +234,7 @@ static int oplus_msg_queue_update(struct oplus_msg_queue *queue,
 			return 0;
 		if ((running_time + grace_period_jiffies) < filter->dead_zone_jiffies)
 			grace_period_jiffies = filter->dead_zone_jiffies - running_time;
-		mod_delayed_work(system_wq, &queue->update_work, grace_period_jiffies);
+		mod_delayed_work(system_percpu_wq, &queue->update_work, grace_period_jiffies);
 	} else {
 		if (running_time + grace_period_jiffies > filter->max_delay_jiffies)
 			grace_period_jiffies = filter->max_delay_jiffies - running_time;

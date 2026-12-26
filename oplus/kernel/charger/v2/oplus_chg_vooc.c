@@ -802,7 +802,7 @@ static bool oplus_vooc_cpa_switch_end_should_skip(struct oplus_chg_vooc *chip)
 	if (!skip) {
 		pending = atomic_read(&chip->vooc_offline_pending);
 		if (pending)
-			mod_delayed_work(system_wq,
+			mod_delayed_work(system_percpu_wq,
 					 &chip->vooc_cpa_switch_end_delayed_work,
 					 msecs_to_jiffies(VOOC_CPA_SWITCH_END_DELAY_MS));
 	}

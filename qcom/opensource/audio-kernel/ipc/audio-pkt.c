@@ -300,7 +300,7 @@ static int audio_pkt_srvc_callback(struct gpr_device *adev, void *data)
 	skb = alloc_skb(len, GFP_ATOMIC);
 	if (!skb && len <= AUDIO_PKT_BUF_SIZE) {
 		skb = skb_dequeue(&priv->reserve);
-		queue_work(system_unbound_wq, &priv->refill);
+		queue_work(system_dfl_wq, &priv->refill);
 	}
 	if (!skb)
 		return -ENOMEM;
@@ -331,7 +331,7 @@ static int audio_pkt_probe(struct gpr_device *adev)
 	priv->adev = adev;
 	dev_set_drvdata(&adev->dev, priv);
 	WRITE_ONCE(priv->status, AUDIO_PKT_PROBED);
-	queue_work(system_unbound_wq, &priv->refill);
+	queue_work(system_dfl_wq, &priv->refill);
 	wake_up_interruptible(&priv->readq);
 	if (READ_ONCE(audio_pkt_debug_mask) & BIT(0))
 		dev_info(&adev->dev, "Audio packet port ready\n");

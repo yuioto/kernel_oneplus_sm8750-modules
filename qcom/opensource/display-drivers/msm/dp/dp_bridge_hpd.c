@@ -143,7 +143,7 @@ static int dp_bridge_hpd_cb(void *dp_hpd, bool hpd, bool hpd_irq)
 
 	bridge_hpd->hpd = hpd;
 	bridge_hpd->hpd_irq = hpd_irq;
-	queue_delayed_work(system_wq, &bridge_hpd->work, 0);
+	queue_delayed_work(system_percpu_wq, &bridge_hpd->work, 0);
 
 	mutex_unlock(&bridge_hpd->hpd_lock);
 
