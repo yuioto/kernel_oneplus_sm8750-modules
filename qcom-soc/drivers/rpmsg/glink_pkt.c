@@ -12,7 +12,6 @@
 #include <linux/cdev.h>
 #include <linux/slab.h>
 #include <linux/poll.h>
-#include <linux/idr.h>
 #include <linux/of.h>
 #include <linux/fs.h>
 #include <linux/uaccess.h>
@@ -53,17 +52,19 @@ struct glink_pkt_zerocopy_receive {
 	_IOWR(GLINK_PKT_IOCTL_MAGIC, 2, struct glink_pkt_zerocopy_receive)
 
 #define MODULE_NAME "glink_pkt"
-static dev_t glink_pkt_major;
-static struct class *glink_pkt_class;
-static int num_glink_pkt_devs;
-
-static DEFINE_IDA(glink_pkt_minor_ida);
+struct glink_pkt_ports {
+	struct class *class;
+	dev_t base;
+	unsigned int count;
+	unsigned int active;
+	struct glink_pkt_device *port[];
+};
 
 /**
  * struct glink_pkt - driver context, relates rpdev to cdev
  * @dev:	glink pkt device
  * @cdev:	cdev for the glink pkt device
- * @lock:	synchronization of @rpdev and @open_tout modifications
+ * @lock:	synchronization of @rpdev and packet read state
  * @ch_open:	wait object for opening the glink channel
  * @refcount:	count how many userspace clients have handles
  * @rpdev:	underlaying rpmsg device
@@ -77,6 +78,7 @@ static DEFINE_IDA(glink_pkt_minor_ida);
  * @drv_lock:	lock to protect rpmsg driver variable
  * @drv:	rpmsg driver for registering to rpmsg bus
  * @drv_registered: status of rpmsg driver
+ * @removed:	reject new opens after unbind
  * @dev_name:	/dev/@dev_name for glink_pkt device
  * @ch_name:	glink channel to match to
  * @edge:	glink edge to match to
@@ -106,6 +108,7 @@ struct glink_pkt_device {
 	struct mutex drv_lock;
 	struct rpmsg_driver drv;
 	bool drv_registered;
+	bool removed;
 
 	const char *dev_name;
 	const char *ch_name;
@@ -127,18 +130,16 @@ static ssize_t open_timeout_store(struct device *dev,
 				  const char *buf, size_t n)
 {
 	struct glink_pkt_device *gpdev = dev_to_gpdev(dev);
-	long tmp;
+	unsigned int seconds;
+	int ret;
 
-	mutex_lock(&gpdev->lock);
-	if (kstrtol(buf, 0, &tmp)) {
-		mutex_unlock(&gpdev->lock);
-		GLINK_PKT_ERR("unable to convert string to int for /dev/%s\n",
-			      gpdev->dev_name);
-		return -EINVAL;
-	}
-	gpdev->open_tout = tmp;
-	mutex_unlock(&gpdev->lock);
+	ret = kstrtouint(buf, 0, &seconds);
+	if (ret)
+		return ret;
+	if (seconds > INT_MAX / MSEC_PER_SEC)
+		return -ERANGE;
 
+	WRITE_ONCE(gpdev->open_tout, seconds);
 	return n;
 }
 
@@ -147,13 +148,7 @@ static ssize_t open_timeout_show(struct device *dev,
 				 char *buf)
 {
 	struct glink_pkt_device *gpdev = dev_to_gpdev(dev);
-	ssize_t ret;
-
-	mutex_lock(&gpdev->lock);
-	ret = scnprintf(buf, PAGE_SIZE, "%d\n", gpdev->open_tout);
-	mutex_unlock(&gpdev->lock);
-
-	return ret;
+	return sysfs_emit(buf, "%d\n", READ_ONCE(gpdev->open_tout));
 }
 
 static DEVICE_ATTR_RW(open_timeout);
@@ -311,13 +306,13 @@ static int glink_pkt_rpdev_probe(struct rpmsg_device *rpdev)
 
 	mutex_lock(&gpdev->lock);
 	gpdev->rpdev = rpdev;
-	gpdev->rx_done = (qcom_glink_rx_done_supported(rpdev->ept) > 0) ? true : false;
+	gpdev->rx_done = qcom_glink_rx_done_supported(rpdev->ept);
+	dev_set_drvdata(&rpdev->dev, gpdev);
 	qcom_glink_register_signals_cb(rpdev->ept, glink_pkt_rpdev_sigs);
+	complete_all(&gpdev->ch_open);
 	mutex_unlock(&gpdev->lock);
 
-	dev_set_drvdata(&rpdev->dev, gpdev);
-	complete_all(&gpdev->ch_open);
-
+	wake_up_interruptible(&gpdev->readq);
 	return 0;
 }
 
@@ -336,112 +331,81 @@ static void glink_pkt_rpdev_remove(struct rpmsg_device *rpdev)
 	wake_up_interruptible(&gpdev->readq);
 }
 
-static int glink_pkt_drv_try_register(struct glink_pkt_device *gpdev)
+static int glink_pkt_register_locked(struct glink_pkt_device *gpdev)
 {
-	int ret = 0;
+	int ret;
 
-	mutex_lock(&gpdev->drv_lock);
-	if (!gpdev->drv_registered) {
-		ret = register_rpmsg_driver(&gpdev->drv);
-		if (!ret)
-			gpdev->drv_registered = true;
-	}
-	mutex_unlock(&gpdev->drv_lock);
-
+	lockdep_assert_held(&gpdev->drv_lock);
+	if (gpdev->drv_registered)
+		return 0;
+	ret = register_rpmsg_driver(&gpdev->drv);
+	if (!ret)
+		gpdev->drv_registered = true;
 	return ret;
 }
 
-static void glink_pkt_drv_try_unregister(struct glink_pkt_device *gpdev)
+static void glink_pkt_unregister_locked(struct glink_pkt_device *gpdev)
 {
-	mutex_lock(&gpdev->drv_lock);
+	lockdep_assert_held(&gpdev->drv_lock);
 	if (gpdev->drv_registered) {
 		unregister_rpmsg_driver(&gpdev->drv);
 		gpdev->drv_registered = false;
 	}
-	mutex_unlock(&gpdev->drv_lock);
 }
 
-/**
- * glink_pkt_open() - open() syscall for the glink_pkt device
- * inode:	Pointer to the inode structure.
- * file:	Pointer to the file structure.
- *
- * This function is used to open the glink pkt device when
- * userspace client do a open() system call. All input arguments are
- * validated by the virtual file system before calling this function.
- */
+static void glink_pkt_put_user(struct glink_pkt_device *gpdev)
+{
+	mutex_lock(&gpdev->drv_lock);
+	refcount_dec(&gpdev->refcount);
+	if (refcount_read(&gpdev->refcount) == 1 && !gpdev->removed) {
+		mutex_lock(&gpdev->lock);
+		glink_pkt_clear_queues(gpdev);
+		spin_lock_irq(&gpdev->queue_lock);
+		gpdev->sig_change = false;
+		spin_unlock_irq(&gpdev->queue_lock);
+		mutex_unlock(&gpdev->lock);
+
+		if (gpdev->enable_ch_close)
+			glink_pkt_unregister_locked(gpdev);
+	}
+	mutex_unlock(&gpdev->drv_lock);
+	put_device(&gpdev->dev);
+}
+
 static int glink_pkt_open(struct inode *inode, struct file *file)
 {
 	struct glink_pkt_device *gpdev = cdev_to_gpdev(inode->i_cdev);
-	int tout = msecs_to_jiffies(gpdev->open_tout * 1000);
-	struct device *dev = &gpdev->dev;
-	int ret;
+	unsigned long timeout;
+	long ret;
 
-	refcount_inc(&gpdev->refcount);
-	get_device(dev);
-
-	GLINK_PKT_INFO("begin for %s by %s:%d ref_cnt[%d]\n",
-		       gpdev->ch_name, current->comm,
-		       task_pid_nr(current), refcount_read(&gpdev->refcount));
-
-	if (gpdev->enable_ch_close)
-		glink_pkt_drv_try_register(gpdev);
-
-	ret = wait_for_completion_interruptible_timeout(&gpdev->ch_open, tout);
-	if (ret <= 0) {
-		if (gpdev->enable_ch_close)
-			glink_pkt_drv_try_unregister(gpdev);
-
-		refcount_dec(&gpdev->refcount);
-		put_device(dev);
-		GLINK_PKT_INFO("timeout for %s by %s:%d\n", gpdev->ch_name,
-			       current->comm, task_pid_nr(current));
-		return -ETIMEDOUT;
+	mutex_lock(&gpdev->drv_lock);
+	ret = gpdev->removed ? -ENODEV : glink_pkt_register_locked(gpdev);
+	if (!ret) {
+		get_device(&gpdev->dev);
+		refcount_inc(&gpdev->refcount);
 	}
+	mutex_unlock(&gpdev->drv_lock);
+	if (ret)
+		return ret;
+
+	timeout = msecs_to_jiffies(READ_ONCE(gpdev->open_tout) * MSEC_PER_SEC);
+	ret = wait_event_interruptible_timeout(gpdev->readq,
+					       completion_done(&gpdev->ch_open) ||
+					       READ_ONCE(gpdev->removed), timeout);
+	if (READ_ONCE(gpdev->removed))
+		ret = -ENODEV;
+	if (ret <= 0) {
+		glink_pkt_put_user(gpdev);
+		return ret ?: -ETIMEDOUT;
+	}
+
 	file->private_data = gpdev;
-
-	GLINK_PKT_INFO("end for %s by %s:%d ref_cnt[%d]\n",
-		       gpdev->ch_name, current->comm,
-		       task_pid_nr(current), refcount_read(&gpdev->refcount));
-
 	return 0;
 }
 
-/**
- * glink_pkt_release() - release operation on glink_pkt device
- * inode:	Pointer to the inode structure.
- * file:	Pointer to the file structure.
- *
- * This function is used to release the glink pkt device when
- * userspace client do a close() system call. All input arguments are
- * validated by the virtual file system before calling this function.
- */
 static int glink_pkt_release(struct inode *inode, struct file *file)
 {
-	struct glink_pkt_device *gpdev = cdev_to_gpdev(inode->i_cdev);
-	struct device *dev = &gpdev->dev;
-	unsigned long flags;
-
-	GLINK_PKT_INFO("for %s by %s:%d ref_cnt[%d]\n",
-		       gpdev->ch_name, current->comm,
-		       task_pid_nr(current), refcount_read(&gpdev->refcount));
-
-	refcount_dec(&gpdev->refcount);
-	if (refcount_read(&gpdev->refcount) == 1) {
-		mutex_lock(&gpdev->lock);
-		glink_pkt_clear_queues(gpdev);
-		mutex_unlock(&gpdev->lock);
-
-		spin_lock_irqsave(&gpdev->queue_lock, flags);
-		gpdev->sig_change = false;
-		wake_up_interruptible(&gpdev->readq);
-		spin_unlock_irqrestore(&gpdev->queue_lock, flags);
-
-		if (gpdev->enable_ch_close)
-			glink_pkt_drv_try_unregister(gpdev);
-	}
-	put_device(dev);
-
+	glink_pkt_put_user(file->private_data);
 	return 0;
 }
 
@@ -1037,6 +1001,7 @@ static DEVICE_ATTR_RO(name);
 
 static struct attribute *glink_pkt_device_attrs[] = {
 	&dev_attr_name.attr,
+	&dev_attr_open_timeout.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(glink_pkt_device);
@@ -1090,15 +1055,8 @@ error:
 
 static void glink_pkt_release_device(struct device *dev)
 {
-	struct glink_pkt_device *gpdev = dev_to_gpdev(dev);
-
-	GLINK_PKT_INFO("for %s by %s:%d ref_cnt[%d]\n",
-		       gpdev->ch_name, current->comm,
-		       task_pid_nr(current), refcount_read(&gpdev->refcount));
-
-	ida_free(&glink_pkt_minor_ida, MINOR(gpdev->dev.devt));
-	cdev_del(&gpdev->cdev);
-	kfree(gpdev);
+	of_node_put(dev->of_node);
+	kfree(dev_to_gpdev(dev));
 }
 
 static int glink_pkt_init_rpmsg(struct glink_pkt_device *gpdev)
@@ -1111,7 +1069,8 @@ static int glink_pkt_init_rpmsg(struct glink_pkt_device *gpdev)
 	match = devm_kzalloc(dev, sizeof(*match) * 2, GFP_KERNEL);
 	if (!match)
 		return -ENOMEM;
-	strscpy(match->name, gpdev->ch_name, RPMSG_NAME_SIZE);
+	if (strscpy(match->name, gpdev->ch_name, RPMSG_NAME_SIZE) < 0)
+		return -ENAMETOOLONG;
 
 	drv_name = devm_kasprintf(dev, GFP_KERNEL,
 				   "%s_%s", "glink_pkt", gpdev->dev_name);
@@ -1124,160 +1083,131 @@ static int glink_pkt_init_rpmsg(struct glink_pkt_device *gpdev)
 	rpdrv->id_table = match;
 	rpdrv->drv.name = drv_name;
 
-	return glink_pkt_drv_try_register(gpdev);
+	return 0;
 }
 
-/**
- * glink_pkt_add_device() - Create glink packet device and add cdev
- * parent:	pointer to the parent device of this glink packet device
- * np:		pointer to device node this glink packet device represents
- *
- * return:	0 for success, Standard Linux errors
- */
-static int glink_pkt_create_device(struct device *parent,
-				   struct device_node *np)
+static void glink_pkt_disconnect(struct glink_pkt_device *gpdev)
+{
+	mutex_lock(&gpdev->drv_lock);
+	WRITE_ONCE(gpdev->removed, true);
+	wake_up_interruptible(&gpdev->readq);
+	glink_pkt_unregister_locked(gpdev);
+	mutex_unlock(&gpdev->drv_lock);
+}
+
+static int glink_pkt_create_device(struct device *parent, struct device_node *np,
+				   struct glink_pkt_ports *ports)
 {
 	struct glink_pkt_device *gpdev;
 	struct device *dev;
-	int ret, minor;
+	int ret;
 
 	gpdev = kzalloc(sizeof(*gpdev), GFP_KERNEL);
 	if (!gpdev)
 		return -ENOMEM;
 
-	minor = ida_alloc_max(&glink_pkt_minor_ida, num_glink_pkt_devs - 1,
-			      GFP_KERNEL);
-	if (minor < 0) {
-		kfree(gpdev);
-		return minor;
-	}
-
-	dev = &gpdev->dev;
-
-	ret = glink_pkt_parse_devicetree(np, gpdev);
-	if (ret < 0) {
-		GLINK_PKT_ERR("failed to parse dt ret:%d\n", ret);
-		ida_free(&glink_pkt_minor_ida, MINOR(dev->devt));
-		kfree(gpdev);
-		return ret;
-	}
-
 	mutex_init(&gpdev->lock);
 	mutex_init(&gpdev->drv_lock);
 	refcount_set(&gpdev->refcount, 1);
 	init_completion(&gpdev->ch_open);
-
-	/* Default open timeout for open is 120 sec */
 	gpdev->open_tout = 120;
-	gpdev->sig_change = false;
-	gpdev->rx_done = false;
-
 	spin_lock_init(&gpdev->queue_lock);
-
-	gpdev->rskb = NULL;
-	gpdev->rdata = NULL;
-	gpdev->rdata_len = 0;
-
 	skb_queue_head_init(&gpdev->queue);
 	skb_queue_head_init(&gpdev->pending);
 	init_waitqueue_head(&gpdev->readq);
 
+	dev = &gpdev->dev;
 	device_initialize(dev);
-	dev->class = glink_pkt_class;
+	dev->release = glink_pkt_release_device;
+	dev->class = ports->class;
 	dev->parent = parent;
+	dev->of_node = of_node_get(np);
 	dev->groups = glink_pkt_device_groups;
+	dev->devt = ports->base + ports->active;
 	dev_set_drvdata(dev, gpdev);
+
+	ret = glink_pkt_parse_devicetree(np, gpdev);
+	if (ret)
+		goto put;
+	ret = dev_set_name(dev, "%s", gpdev->dev_name);
+	if (ret)
+		goto put;
+	ret = glink_pkt_init_rpmsg(gpdev);
+	if (ret)
+		goto put;
+
+	mutex_lock(&gpdev->drv_lock);
+	ret = glink_pkt_register_locked(gpdev);
+	mutex_unlock(&gpdev->drv_lock);
+	if (ret)
+		goto put;
 
 	cdev_init(&gpdev->cdev, &glink_pkt_fops);
 	gpdev->cdev.owner = THIS_MODULE;
-
-	dev->devt = MKDEV(MAJOR(glink_pkt_major), minor);
-	dev_set_name(dev, gpdev->dev_name, minor);
-
-	ret = cdev_add(&gpdev->cdev, dev->devt, 1);
+	ret = cdev_device_add(&gpdev->cdev, dev);
 	if (ret) {
-		GLINK_PKT_ERR("cdev_add failed for %s ret:%d\n",
-			      gpdev->dev_name, ret);
-		ida_free(&glink_pkt_minor_ida, MINOR(dev->devt));
-		kfree(gpdev);
-		return ret;
+		glink_pkt_disconnect(gpdev);
+		goto put;
 	}
 
-	dev->release = glink_pkt_release_device;
-	ret = device_add(dev);
-	if (ret) {
-		GLINK_PKT_ERR("device_create failed for %s ret:%d\n",
-			      gpdev->dev_name, ret);
-		goto free_dev;
-	}
-
-	if (device_create_file(dev, &dev_attr_open_timeout))
-		GLINK_PKT_ERR("device_create_file failed for %s\n",
-			      gpdev->dev_name);
-
-	ret = glink_pkt_init_rpmsg(gpdev);
-	if (ret)
-		goto free_dev;
-
+	ports->port[ports->active++] = gpdev;
 	return 0;
-
-free_dev:
+put:
 	put_device(dev);
-
 	return ret;
 }
 
-/**
- * glink_pkt_deinit() - De-initialize this module
- *
- * This function frees all the memory and unregisters the char device region.
- */
-static void glink_pkt_deinit(void)
+static void glink_pkt_remove(struct platform_device *pdev)
 {
-	class_destroy(glink_pkt_class);
-	unregister_chrdev_region(MAJOR(glink_pkt_major), num_glink_pkt_devs);
+	struct glink_pkt_ports *ports = platform_get_drvdata(pdev);
+
+	while (ports->active) {
+		struct glink_pkt_device *gpdev = ports->port[--ports->active];
+
+		glink_pkt_disconnect(gpdev);
+		cdev_device_del(&gpdev->cdev, &gpdev->dev);
+		put_device(&gpdev->dev);
+	}
+	class_destroy(ports->class);
+	unregister_chrdev_region(ports->base, ports->count);
 }
 
-/**
- * glink_pkt_probe() - Probe a GLINK packet device
- *
- * pdev:	Pointer to platform device.
- *
- * return:	0 on success, standard Linux error codes on error.
- *
- * This function is called when the underlying device tree driver registers
- * a platform device, mapped to a G-Link packet device.
- */
 static int glink_pkt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct device_node *cn;
+	struct glink_pkt_ports *ports;
+	unsigned int count;
 	int ret;
 
-	num_glink_pkt_devs = of_get_child_count(dev->of_node);
-	ret = alloc_chrdev_region(&glink_pkt_major, 0, num_glink_pkt_devs,
-				  "glinkpkt");
-	if (ret < 0) {
-		GLINK_PKT_ERR("alloc_chrdev_region failed ret:%d\n", ret);
+	count = of_get_available_child_count(dev->of_node);
+	if (!count)
+		return -ENODEV;
+	ports = devm_kzalloc(dev, struct_size(ports, port, count), GFP_KERNEL);
+	if (!ports)
+		return -ENOMEM;
+	platform_set_drvdata(pdev, ports);
+	ports->count = count;
+
+	ret = alloc_chrdev_region(&ports->base, 0, count, "glinkpkt");
+	if (ret)
 		return ret;
-	}
-	glink_pkt_class = class_create("glinkpkt");
-	if (IS_ERR(glink_pkt_class)) {
-		ret = PTR_ERR(glink_pkt_class);
-		GLINK_PKT_ERR("class_create failed ret:%d\n", ret);
-		goto error_deinit;
+	ports->class = class_create("glinkpkt");
+	if (IS_ERR(ports->class)) {
+		unregister_chrdev_region(ports->base, count);
+		return PTR_ERR(ports->class);
 	}
 
-	for_each_child_of_node(dev->of_node, cn) {
-		glink_pkt_create_device(dev, cn);
+	for_each_available_child_of_node_scoped(dev->of_node, cn) {
+		if (ports->active >= count)
+			ret = -EOVERFLOW;
+		else
+			ret = glink_pkt_create_device(dev, cn, ports);
+		if (ret) {
+			glink_pkt_remove(pdev);
+			return dev_err_probe(dev, ret, "failed to register %pOF\n", cn);
+		}
 	}
-
-	GLINK_PKT_INFO("G-Link Packet Port Driver Initialized\n");
 	return 0;
-
-error_deinit:
-	glink_pkt_deinit();
-	return ret;
 }
 
 static const struct of_device_id glink_pkt_match_table[] = {
@@ -1287,6 +1217,7 @@ static const struct of_device_id glink_pkt_match_table[] = {
 
 static struct platform_driver glink_pkt_driver = {
 	.probe = glink_pkt_probe,
+	.remove = glink_pkt_remove,
 	.driver = {
 		.name = MODULE_NAME,
 		.of_match_table = glink_pkt_match_table,
@@ -1302,15 +1233,11 @@ static int __init glink_pkt_init(void)
 {
 	int ret;
 
+	glink_pkt_ilctxt = ipc_log_context_create(GLINK_PKT_IPC_LOG_PAGE_CNT, "glink_pkt", 0);
 	ret = platform_driver_register(&glink_pkt_driver);
-	if (ret) {
-		GLINK_PKT_ERR("%s: glink_pkt register failed %d\n",
-			__func__, ret);
-		return ret;
-	}
-	glink_pkt_ilctxt = ipc_log_context_create(GLINK_PKT_IPC_LOG_PAGE_CNT,
-						  "glink_pkt", 0);
-	return 0;
+	if (ret)
+		ipc_log_context_destroy(glink_pkt_ilctxt);
+	return ret;
 }
 
 /**
@@ -1320,8 +1247,8 @@ static int __init glink_pkt_init(void)
  */
 static void __exit glink_pkt_exit(void)
 {
-	glink_pkt_deinit();
 	platform_driver_unregister(&glink_pkt_driver);
+	ipc_log_context_destroy(glink_pkt_ilctxt);
 }
 
 module_init(glink_pkt_init);
