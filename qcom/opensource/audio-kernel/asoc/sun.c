@@ -99,15 +99,19 @@
 #define STEREO_SPEAKER  2
 #define QUAD_SPEAKER    4
 
+struct sun_dmic {
+	struct mutex lock;
+	struct device_node *gpio[4];
+	unsigned int users[4];
 #ifdef OPLUS_ARCH_EXTENDS
-// add for dmic power supply
-enum {
-	DMIC_BIAS_0,
-	DMIC_BIAS_1,
-	DMIC_BIAS_2,
-	DMIC_BIAS_3,
+	struct regulator *supply;
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *on[2];
+	struct pinctrl_state *off[2];
+	unsigned int bias[2];
+	bool powered;
+#endif
 };
-#endif /* OPLUS_ARCH_EXTENDS */
 
 enum {
 	WCD937X_DEV_INDEX,
@@ -119,10 +123,7 @@ struct msm_asoc_mach_data {
 	struct snd_info_entry *codec_root;
 	struct msm_common_pdata *common_pdata;
 	int usbc_en2_gpio; /* used by gpio driver API */
-	struct device_node *dmic01_gpio_p; /* used by pinctrl API */
-	struct device_node *dmic23_gpio_p; /* used by pinctrl API */
-	struct device_node *dmic45_gpio_p; /* used by pinctrl API */
-	struct device_node *dmic67_gpio_p; /* used by pinctrl API */
+	struct sun_dmic dmic;
 	struct pinctrl *usbc_en2_gpio_p; /* used by pinctrl API */
 	bool is_afe_config_done;
 	struct device_node *fsa_handle;
@@ -135,32 +136,12 @@ struct msm_asoc_mach_data {
 	bool dedicated_wsa2; /* used to define how wsa2 slave devices are used */
 	int wcd_used;
 #ifdef OPLUS_ARCH_EXTENDS
-	// add for dmic power supply
-	struct regulator *dmic_supply;
-	bool config_dmic_regulator;
-	int min_uV;
-	int max_uV;
-	int dmic_supply_enable_cnt;
-	int dmic_supply_enabled;
-	struct pinctrl *dmic_en_pinctrl;
-	struct pinctrl_state *dmic0_bias_enable;
-	struct pinctrl_state *dmic0_bias_disable;
-	struct pinctrl_state *dmic1_bias_enable;
-	struct pinctrl_state *dmic1_bias_disable;
-	int dmic0_enable_cnt;
-	int dmic1_enable_cnt;
-	struct mutex dmic_cnt_op_lock;
 #ifdef CONFIG_SND_SOC_OPLUS_PA_MANAGER
 	int pa_manager;
 	int rcv_as_l_spk;
 #endif /* CONFIG_SND_SOC_OPLUS_PA_MANAGER */
 #endif /* OPLUS_ARCH_EXTENDS */
 };
-
-static int dmic_0_1_gpio_cnt;
-static int dmic_2_3_gpio_cnt;
-static int dmic_4_5_gpio_cnt;
-static int dmic_6_7_gpio_cnt;
 
 #if IS_ENABLED(CONFIG_AUDIO_EXTEND_DRV)
 /*Add for oplus extend aduio*/
@@ -392,263 +373,128 @@ static struct snd_soc_ops msm_common_be_ops = {
 	.shutdown = msm_common_snd_shutdown,
 };
 
+static int sun_dmic_gpio(struct sun_dmic *mic, unsigned int index, int event)
+{
+	unsigned int group = index / 2;
+	int ret;
+
+	if (group >= ARRAY_SIZE(mic->gpio) || !mic->gpio[group])
+		return -EINVAL;
+	guard(mutex)(&mic->lock);
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		if (mic->users[group] == UINT_MAX)
+			return -EOVERFLOW;
+		if (!mic->users[group]) {
+			ret = msm_cdc_pinctrl_select_active_state(mic->gpio[group]);
+			if (ret)
+				return ret;
+		}
+		mic->users[group]++;
+		return 0;
+	case SND_SOC_DAPM_POST_PMD:
+		if (!mic->users[group])
+			return -EINVAL;
+		if (mic->users[group] == 1) {
+			ret = msm_cdc_pinctrl_select_sleep_state(mic->gpio[group]);
+			if (ret)
+				return ret;
+		}
+		mic->users[group]--;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 static int msm_dmic_event(struct snd_soc_dapm_widget *w,
 			  struct snd_kcontrol *kcontrol, int event)
 {
-	struct msm_asoc_mach_data *pdata = NULL;
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
-	int ret = 0;
-	u32 dmic_idx;
-	int *dmic_gpio_cnt;
-	struct device_node *dmic_gpio;
-	char  *wname;
+	struct msm_asoc_mach_data *pdata;
+	const char *line = strpbrk(w->name, "0123456789");
+	unsigned int index;
 
-	wname = strpbrk(w->name, "01234567");
-	if (!wname) {
-		dev_err_ratelimited(component->dev, "%s: widget not found\n", __func__);
+	if (!component || !component->card || !line || kstrtouint(line, 10, &index))
 		return -EINVAL;
-	}
-
-	ret = kstrtouint(wname, 10, &dmic_idx);
-	if (ret < 0) {
-		dev_err_ratelimited(component->dev, "%s: Invalid DMIC line on the codec\n",
-			__func__);
-		return -EINVAL;
-	}
-
 	pdata = snd_soc_card_get_drvdata(component->card);
-
-	switch (dmic_idx) {
-	case 0:
-	case 1:
-		dmic_gpio_cnt = &dmic_0_1_gpio_cnt;
-		dmic_gpio = pdata->dmic01_gpio_p;
-		break;
-	case 2:
-	case 3:
-		dmic_gpio_cnt = &dmic_2_3_gpio_cnt;
-		dmic_gpio = pdata->dmic23_gpio_p;
-		break;
-	case 4:
-	case 5:
-		dmic_gpio_cnt = &dmic_4_5_gpio_cnt;
-		dmic_gpio = pdata->dmic45_gpio_p;
-		break;
-	case 6:
-	case 7:
-		dmic_gpio_cnt = &dmic_6_7_gpio_cnt;
-		dmic_gpio = pdata->dmic67_gpio_p;
-		break;
-	default:
-		dev_err_ratelimited(component->dev, "%s: Invalid DMIC Selection\n",
-			__func__);
-		return -EINVAL;
-	}
-
-	dev_dbg(component->dev, "%s: event %d DMIC%d dmic_gpio_cnt %d\n",
-			__func__, event, dmic_idx, *dmic_gpio_cnt);
-
-	switch (event) {
-	case SND_SOC_DAPM_PRE_PMU:
-		(*dmic_gpio_cnt)++;
-		if (*dmic_gpio_cnt == 1) {
-			ret = msm_cdc_pinctrl_select_active_state(
-						dmic_gpio);
-			if (ret < 0) {
-				pr_err_ratelimited("%s: gpio set cannot be activated %sd",
-					__func__, "dmic_gpio");
-				return ret;
-			}
-		}
-
-		break;
-	case SND_SOC_DAPM_POST_PMD:
-		(*dmic_gpio_cnt)--;
-		if (*dmic_gpio_cnt == 0) {
-			ret = msm_cdc_pinctrl_select_sleep_state(
-					dmic_gpio);
-			if (ret < 0) {
-				pr_err_ratelimited("%s: gpio set cannot be de-activated %sd",
-					__func__, "dmic_gpio");
-				return ret;
-			}
-		}
-		break;
-	default:
-		pr_err_ratelimited("%s: invalid DAPM event %d\n", __func__, event);
-		return -EINVAL;
-	}
-	return 0;
+	return pdata ? sun_dmic_gpio(&pdata->dmic, index, event) : -EINVAL;
 }
 
 #ifdef OPLUS_ARCH_EXTENDS
-// add for dmic power supply
-static int dmic_regulator_enable(struct msm_asoc_mach_data *pdata, bool enable)
+static int sun_dmic_power_down(struct sun_dmic *mic)
 {
-	int ret = 0;
+	int ret;
 
-	if (!pdata || !pdata->config_dmic_regulator ||
-		IS_ERR(pdata->dmic_supply)) {
+	if (!mic->powered || mic->bias[0] || mic->bias[1])
 		return 0;
-	}
-
-	pr_info("%s: enable %d, cnt %d, current state %d, min_uV=%d, max_uV=%d\n", __func__, enable,
-			pdata->dmic_supply_enable_cnt, pdata->dmic_supply_enabled, pdata->min_uV, pdata->max_uV);
-
-	if (enable) {
-		pdata->dmic_supply_enable_cnt++;
-		if (!pdata->dmic_supply_enabled) {
-			if (pdata->max_uV != 0) {
-				ret = regulator_set_voltage(pdata->dmic_supply, pdata->min_uV, pdata->max_uV);
-				if (ret) {
-					pr_err("%s: regulator set vol fial, ret %d\n", __func__, ret);
-				}
-			}
-			ret = regulator_enable(pdata->dmic_supply);
-			if (ret) {
-				pr_err("%s: regulator enable failed, ret %d\n", __func__, ret);
-			} else {
-				pdata->dmic_supply_enabled = true;
-			}
-		}
-	} else {
-		if (pdata->dmic_supply_enable_cnt > 0) {
-			pdata->dmic_supply_enable_cnt--;
-		} else {
-			pr_err("%s: dmic_supply_enable_cnt is zero\n", __func__);
-		}
-
-		if (pdata->dmic_supply_enable_cnt == 0 && pdata->dmic_supply_enabled) {
-			ret = regulator_disable(pdata->dmic_supply);
-			if (ret) {
-				pr_err("%s: regulator disable failed, ret %d\n", __func__, ret);
-			}
-			pdata->dmic_supply_enabled = false;
-		}
-	}
-
+	ret = regulator_disable(mic->supply);
+	if (!ret)
+		mic->powered = false;
 	return ret;
 }
 
-static int dmic_power_supply_by_ldo(
-			struct snd_soc_component *component, int micb_num,
-			struct msm_asoc_mach_data *pdata, int event)
+static int sun_dmic_bias(struct sun_dmic *mic, unsigned int index, int event)
 {
-	struct pinctrl_state *dmic_bias_enable = NULL;
-	struct pinctrl_state *dmic_bias_disable = NULL;
-	struct pinctrl *dmic_en_pinctrl = NULL;
-	int *dmic_enable_cnt = NULL;
-	int ret = 0;
+	int ret;
 
-	if (!component || !pdata) {
-		dev_info(component->dev, "%s:error parameter\n", __func__);
+	if (index >= ARRAY_SIZE(mic->bias))
+		return -EINVAL;
+	if (!mic->supply)
+		return 0;
+	guard(mutex)(&mic->lock);
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		if (mic->bias[index] == UINT_MAX)
+			return -EOVERFLOW;
+		if (!mic->powered) {
+			ret = regulator_enable(mic->supply);
+			if (ret)
+				return ret;
+			mic->powered = true;
+		}
+		if (!mic->bias[index]) {
+			ret = pinctrl_select_state(mic->pinctrl, mic->on[index]);
+			if (ret) {
+				sun_dmic_power_down(mic);
+				return ret;
+			}
+		}
+		mic->bias[index]++;
+		return 0;
+	case SND_SOC_DAPM_POST_PMD:
+		if (!mic->bias[index])
+			return sun_dmic_power_down(mic);
+		if (mic->bias[index] == 1) {
+			ret = pinctrl_select_state(mic->pinctrl, mic->off[index]);
+			if (ret)
+				return ret;
+		}
+		mic->bias[index]--;
+		return sun_dmic_power_down(mic);
+	default:
 		return -EINVAL;
 	}
-
-	dev_info(component->dev, "%s: enter, micb_num=%d, event=%d\n",
-		__func__, micb_num, event);
-
-	mutex_lock(&pdata->dmic_cnt_op_lock);
-
-	dmic_en_pinctrl = pdata->dmic_en_pinctrl;
-	switch (micb_num) {
-		case DMIC_BIAS_0:
-			dmic_bias_enable = pdata->dmic0_bias_enable;
-			dmic_bias_disable = pdata->dmic0_bias_disable;
-			dmic_enable_cnt = &pdata->dmic0_enable_cnt;
-			break;
-
-		case DMIC_BIAS_1:
-			dmic_bias_enable = pdata->dmic1_bias_enable;
-			dmic_bias_disable = pdata->dmic1_bias_disable;
-			dmic_enable_cnt = &pdata->dmic1_enable_cnt;
-			break;
-
-		default:
-			dev_info(component->dev, "%s:error micb_num\n", __func__);
-			break;
-	};
-
-	switch (event) {
-		case SND_SOC_DAPM_PRE_PMU:
-			if (!IS_ERR_OR_NULL(dmic_bias_enable)) {
-				dmic_regulator_enable(pdata, true);
-				if ((*dmic_enable_cnt) == 0) {
-					pinctrl_select_state(dmic_en_pinctrl, dmic_bias_enable);
-				}
-				(*dmic_enable_cnt)++;
-				dev_info(component->dev, "%s:dmic power on, dmic_enable_cnt=%d\n",
-					__func__, *dmic_enable_cnt);
-			} else {
-				dev_info(component->dev, "%s:dmic power on failed\n", __func__);
-			}
-			break;
-
-		case SND_SOC_DAPM_POST_PMD:
-			if (!IS_ERR_OR_NULL(dmic_bias_disable)) {
-				if ((*dmic_enable_cnt) == 1) {
-					pinctrl_select_state(dmic_en_pinctrl, dmic_bias_disable);
-				}
-
-				if (*dmic_enable_cnt > 0) {
-					(*dmic_enable_cnt)--;
-					dmic_regulator_enable(pdata, false);
-				}
-				dev_info(component->dev, "%s:dmic power off, dmic_enable_count=%d\n",
-					__func__, *dmic_enable_cnt);
-			} else {
-				dev_info(component->dev, "%s: dmic power off failed\n", __func__);
-			}
-			break;
-
-		default:
-			dev_err_ratelimited(component->dev,
-				"%s: invalid DAPM event %d\n", __func__, event);
-			ret = -EINVAL;
-			break;
-	}
-
-	mutex_unlock(&pdata->dmic_cnt_op_lock);
-
-	return ret;
 }
 
 static int dmic_micbias_ctrl(struct snd_soc_dapm_widget *w,
-			struct snd_kcontrol *kcontrol, int event)
+			     struct snd_kcontrol *kcontrol, int event)
 {
-	int ret = 0;
-	int micb_num;
-	struct msm_asoc_mach_data *pdata = NULL;
-	struct snd_soc_component *component = NULL;
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct msm_asoc_mach_data *pdata;
 
-	component = snd_soc_dapm_to_component(w->dapm);
-
-	if (!component || !component->card) {
-		dev_info(component->dev, "%s: component is error\n", __func__);
+	if (!component || !component->card)
 		return -EINVAL;
-	}
-
 	pdata = snd_soc_card_get_drvdata(component->card);
-
-	if (!pdata) {
-		dev_info(component->dev, "%s: pdata is error\n", __func__);
+	if (!pdata)
 		return -EINVAL;
-	}
-
-	if (strnstr(w->name, "DMIC BIAS0", sizeof("DMIC BIAS0"))) {
-		micb_num = DMIC_BIAS_0;
-	} else if (strnstr(w->name, "DMIC BIAS1", sizeof("DMIC BIAS1"))) {
-		micb_num = DMIC_BIAS_1;
-	} else {
-		dev_info(component->dev, "%s:error parameter\n", __func__);
-		return -EINVAL;
-	}
-
-	ret = dmic_power_supply_by_ldo(component, micb_num, pdata, event);
-
-	return ret;
+	if (!strcmp(w->name, "DMIC BIAS0"))
+		return sun_dmic_bias(&pdata->dmic, 0, event);
+	if (!strcmp(w->name, "DMIC BIAS1"))
+		return sun_dmic_bias(&pdata->dmic, 1, event);
+	return -EINVAL;
 }
-#endif /* OPLUS_ARCH_EXTENDS */
+#endif
 
 static const struct snd_soc_dapm_widget msm_int_dapm_widgets[] = {
 	SND_SOC_DAPM_MIC("Analog Mic1", NULL),
@@ -2617,84 +2463,91 @@ void msm_common_set_pdata(struct snd_soc_card *card,
 	pdata->common_pdata = common_pdata;
 }
 
-#ifdef OPLUS_ARCH_EXTENDS
-// add for dmic power supply
-static int dmic_power_supply_init(struct platform_device *pdev,
-			struct msm_asoc_mach_data *pdata)
+static void sun_dmic_release(void *data)
 {
-	int len = 0;
-	const __be32 *prop;
+	struct sun_dmic *mic = data;
+	unsigned int i;
 
-	if (!pdev || !pdata) {
-		dev_info(&pdev->dev, "pdev/tx_priv is null\n");
-		return -1;
+	for (i = 0; i < ARRAY_SIZE(mic->gpio); i++) {
+		if (mic->users[i])
+			msm_cdc_pinctrl_select_sleep_state(mic->gpio[i]);
+		of_node_put(mic->gpio[i]);
 	}
+#ifdef OPLUS_ARCH_EXTENDS
+	for (i = 0; i < ARRAY_SIZE(mic->bias); i++) {
+		if (mic->bias[i])
+			pinctrl_select_state(mic->pinctrl, mic->off[i]);
+		mic->bias[i] = 0;
+	}
+	if (sun_dmic_power_down(mic))
+		pr_err("Failed to release microphone bias supply\n");
+#endif
+	mutex_destroy(&mic->lock);
+}
 
-	if (of_find_property(pdev->dev.of_node,
-		"oplus,dmic-regulator-config", NULL)) {
-		pdata->config_dmic_regulator = true;
-	} else {
-		pdata->config_dmic_regulator = false;
-		dev_info(&pdev->dev, "%s: oplus,dmic-regulator-config property missing in DT.\n",
-		__func__);
+#ifdef OPLUS_ARCH_EXTENDS
+static int sun_dmic_get_supply(struct device *dev, struct sun_dmic *mic)
+{
+	static const char * const on[] = {
+		"dmic0_micbias_pull_high", "dmic1_micbias_pull_high",
+	};
+	static const char * const off[] = {
+		"dmic0_micbias_pull_low", "dmic1_micbias_pull_low",
+	};
+	u32 uv[2];
+	unsigned int i;
+	int ret;
+
+	if (!of_property_present(dev->of_node, "oplus,dmic-regulator-config"))
 		return 0;
+
+	mic->supply = devm_regulator_get(dev, "oplus,dmic-micb");
+	if (IS_ERR(mic->supply))
+		return PTR_ERR(mic->supply);
+	mic->pinctrl = devm_pinctrl_get(dev);
+	if (IS_ERR(mic->pinctrl))
+		return PTR_ERR(mic->pinctrl);
+	for (i = 0; i < ARRAY_SIZE(mic->bias); i++) {
+		mic->on[i] = pinctrl_lookup_state(mic->pinctrl, on[i]);
+		if (IS_ERR(mic->on[i]))
+			return PTR_ERR(mic->on[i]);
+		mic->off[i] = pinctrl_lookup_state(mic->pinctrl, off[i]);
+		if (IS_ERR(mic->off[i]))
+			return PTR_ERR(mic->off[i]);
 	}
-
-	dev_info(&pdev->dev, "enter %s\n", __func__);
-
-	pdata->dmic_supply = devm_regulator_get(&pdev->dev, "oplus,dmic-micb");
-	if (IS_ERR(pdata->dmic_supply)) {
-		dev_info(&pdev->dev, "%s: Failed to get oplus,dmic-micb-supply\n", __func__);
-	} else {
-		prop = of_get_property(pdev->dev.of_node, "oplus,dmic-micb-voltage", &len);
-		if (!prop || (len != (2 * sizeof(__be32)))) {
-			/*get property fail, set default value */
-			pdata->min_uV = 0;
-			pdata->max_uV = 0;
-			dev_err(&pdev->dev, "%s: %s dmic-micb-voltage property\n", __func__,
-				prop ? "invalid format" : "no");
-		} else {
-			pdata->min_uV = be32_to_cpup(&prop[0]);
-			pdata->max_uV = be32_to_cpup(&prop[1]);
-			dev_info(&pdev->dev, "enter %s min_uV=%d, max_uV=%d\n",
-				__func__, pdata->min_uV, pdata->max_uV);
-		}
-	}
-	pdata->dmic_en_pinctrl = devm_pinctrl_get(&pdev->dev);
-	if (IS_ERR_OR_NULL(pdata->dmic_en_pinctrl)) {
-		dev_info(&pdev->dev, "dmic_en_pinctrl is null\n");
-	} else {
-		pdata->dmic0_bias_enable =
-			pinctrl_lookup_state(pdata->dmic_en_pinctrl, "dmic0_micbias_pull_high");
-		if (IS_ERR_OR_NULL(pdata->dmic0_bias_enable)) {
-			dev_info(&pdev->dev, "get pin state dmic0_pull_high fail\n");
-		}
-		pdata->dmic0_bias_disable =
-			pinctrl_lookup_state(pdata->dmic_en_pinctrl, "dmic0_micbias_pull_low");
-		if (IS_ERR_OR_NULL(pdata->dmic0_bias_disable)) {
-			dev_info(&pdev->dev, "get pin state  dmic0_pull_low fail\n");
-		}
-
-		pdata->dmic1_bias_enable =
-			pinctrl_lookup_state(pdata->dmic_en_pinctrl, "dmic1_micbias_pull_high");
-		if (IS_ERR_OR_NULL(pdata->dmic1_bias_enable)) {
-			dev_info(&pdev->dev, "get pin state dmic1_pull_high fail\n");
-		}
-		pdata->dmic1_bias_disable =
-			pinctrl_lookup_state(pdata->dmic_en_pinctrl, "dmic1_micbias_pull_low");
-		if (IS_ERR_OR_NULL(pdata->dmic1_bias_disable)) {
-			dev_info(&pdev->dev, "get pin state  dmic1_pull_low fail\n");
-		}
-	}
-
-	pdata->dmic0_enable_cnt = 0;
-	pdata->dmic1_enable_cnt = 0;
-
-	mutex_init(&pdata->dmic_cnt_op_lock);
-
-	return 0;
+	if (!of_property_present(dev->of_node, "oplus,dmic-micb-voltage"))
+		return 0;
+	ret = of_property_read_u32_array(dev->of_node, "oplus,dmic-micb-voltage", uv, 2);
+	if (ret)
+		return ret;
+	if (uv[0] > uv[1] || uv[1] > INT_MAX)
+		return -EINVAL;
+	return uv[1] ? regulator_set_voltage(mic->supply, uv[0], uv[1]) : 0;
 }
 #endif
+
+static int sun_dmic_init(struct device *dev, struct sun_dmic *mic)
+{
+	static const char * const names[] = {
+		"qcom,cdc-dmic01-gpios", "qcom,cdc-dmic23-gpios",
+		"qcom,cdc-dmic45-gpios", "qcom,cdc-dmic67-gpios",
+	};
+	unsigned int i;
+
+#ifdef OPLUS_ARCH_EXTENDS
+	int ret = sun_dmic_get_supply(dev, mic);
+
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to prepare microphone supply\n");
+#endif
+	mutex_init(&mic->lock);
+	for (i = 0; i < ARRAY_SIZE(mic->gpio); i++) {
+		mic->gpio[i] = of_parse_phandle(dev->of_node, names[i], 0);
+		if (mic->gpio[i])
+			msm_cdc_pinctrl_set_wakeup_capable(mic->gpio[i], false);
+	}
+	return devm_add_action_or_reset(dev, sun_dmic_release, mic);
+}
 
 static int msm_asoc_machine_probe(struct platform_device *pdev)
 {
@@ -2831,6 +2684,9 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	}
 #endif /* CONFIG_SND_SOC_SIPA */
 
+	ret = sun_dmic_init(&pdev->dev, &pdata->dmic);
+	if (ret)
+		goto err;
 	ret = msm_common_snd_init(pdev, card);
 	if (ret)
 		goto err;
@@ -2844,39 +2700,9 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "%s: Sound card %s registered\n",
 		 __func__, card->name);
 
-	pdata->dmic01_gpio_p = of_parse_phandle(pdev->dev.of_node,
-					      "qcom,cdc-dmic01-gpios",
-					       0);
-	pdata->dmic23_gpio_p = of_parse_phandle(pdev->dev.of_node,
-					      "qcom,cdc-dmic23-gpios",
-					       0);
-	pdata->dmic45_gpio_p = of_parse_phandle(pdev->dev.of_node,
-					      "qcom,cdc-dmic45-gpios",
-					       0);
-	pdata->dmic67_gpio_p = of_parse_phandle(pdev->dev.of_node,
-					      "qcom,cdc-dmic67-gpios",
-					       0);
-	if (pdata->dmic01_gpio_p)
-		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic01_gpio_p, false);
-	if (pdata->dmic23_gpio_p)
-		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic23_gpio_p, false);
-	if (pdata->dmic45_gpio_p)
-		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic45_gpio_p, false);
-	if (pdata->dmic67_gpio_p)
-		msm_cdc_pinctrl_set_wakeup_capable(pdata->dmic67_gpio_p, false);
-
-#ifdef OPLUS_ARCH_EXTENDS
-	// add for dmic power supply
-	dmic_power_supply_init(pdev, pdata);
-#endif /* OPLUS_ARCH_EXTENDS */
-
 	ret = msm_audio_ssr_register(&pdev->dev);
 	if (ret) {
 		snd_soc_unregister_card(card);
-#ifdef OPLUS_ARCH_EXTENDS
-		if (pdata->config_dmic_regulator)
-			mutex_destroy(&pdata->dmic_cnt_op_lock);
-#endif
 		goto err;
 	}
 
@@ -2900,10 +2726,6 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 
 	return 0;
 err:
-	of_node_put(pdata->dmic01_gpio_p);
-	of_node_put(pdata->dmic23_gpio_p);
-	of_node_put(pdata->dmic45_gpio_p);
-	of_node_put(pdata->dmic67_gpio_p);
 	of_node_put(pdata->wcd_usbss_handle);
 	of_node_put(pdata->fsa_handle);
 	msm_common_snd_deinit(pdata->common_pdata);
@@ -2932,20 +2754,10 @@ static void msm_asoc_machine_remove(struct platform_device *pdev)
 	if (pdata) {
 		of_node_put(pdata->wcd_usbss_handle);
 		of_node_put(pdata->fsa_handle);
-		of_node_put(pdata->dmic01_gpio_p);
-		of_node_put(pdata->dmic23_gpio_p);
-		of_node_put(pdata->dmic45_gpio_p);
-		of_node_put(pdata->dmic67_gpio_p);
 		pdata->common_pdata = NULL;
 	}
 	snd_soc_card_set_drvdata(card, NULL);
 	platform_set_drvdata(pdev, NULL);
-#ifdef OPLUS_ARCH_EXTENDS
-	// add for dmic power supply
-	if (pdata && pdata->config_dmic_regulator) {
-		mutex_destroy(&pdata->dmic_cnt_op_lock);
-	}
-#endif /* OPLUS_ARCH_EXTENDS */
 }
 
 static struct platform_driver sun_asoc_machine_driver = {
