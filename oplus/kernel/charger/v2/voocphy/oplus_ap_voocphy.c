@@ -146,6 +146,7 @@ do {                                    \
 } while (0)
 
 static struct oplus_voocphy_manager *g_voocphy_chip;
+static atomic_t voocphy_claimed = ATOMIC_INIT(0);
 ktime_t calltime, rettime;
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0))
 static struct pm_qos_request pm_qos_req;
@@ -7735,12 +7736,23 @@ static void voocphy_stop(void *data)
 	oplus_mms_unsubscribe(chip->plc_subs);
 }
 
+static void voocphy_unclaim(void *data)
+{
+	atomic_set_release(&voocphy_claimed, 0);
+}
+
 static int oplus_voocphy_init(struct oplus_voocphy_manager *chip)
 {
 	if (NULL == chip) {
 		chg_err("chip is NULL");
 		return -EINVAL;
 	}
+
+	/* The curve tables and the AP protocol state have a single owner. */
+	if (atomic_cmpxchg(&voocphy_claimed, 0, 1))
+		return -EBUSY;
+	if (devm_add_action_or_reset(chip->dev, voocphy_unclaim, chip))
+		return -ENOMEM;
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
 	chip->qos = devm_kzalloc(chip->dev, sizeof(*chip->qos), GFP_KERNEL);
