@@ -15,6 +15,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/rpmsg.h>
+#include <linux/rpmsg/qcom_glink.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/wait.h>
@@ -455,29 +456,34 @@ static int qcom_glink_tx(struct qcom_glink *glink,
 			 const void *hdr, size_t hlen,
 			 const void *data, size_t dlen, bool wait)
 {
-	unsigned int tlen = hlen + dlen;
+	size_t limit = glink->tx_pipe->length;
+	unsigned long deadline = jiffies + 10 * HZ;
+	long remaining;
 	unsigned long flags;
+	size_t tlen;
 	int ret = 0;
 
-	/* Reject packets that are too big */
-	if (tlen >= glink->tx_pipe->length)
+	if (!hdr || !hlen || (dlen && !data) || limit <= GLINK_TX_RESERVE ||
+	    hlen > limit - GLINK_TX_RESERVE || dlen > limit - GLINK_TX_RESERVE - hlen)
 		return -EINVAL;
+	tlen = ALIGN(hlen + dlen, GLINK_ALIGNMENT);
 
 	spin_lock_irqsave(&glink->tx_lock, flags);
+	for (;;) {
+		if (glink->abort_tx) {
+			ret = -EIO;
+			goto out;
+		}
+		if (qcom_glink_tx_avail(glink) >= tlen)
+			break;
 
-	if (glink->abort_tx) {
-		ret = -EIO;
-		goto out;
-	}
-
-	while (qcom_glink_tx_avail(glink) < tlen) {
 		if (!wait) {
 			ret = -EAGAIN;
 			goto out;
 		}
-
-		if (glink->abort_tx) {
-			ret = -EIO;
+		remaining = (long)(deadline - jiffies);
+		if (remaining <= 0) {
+			ret = -ETIMEDOUT;
 			goto out;
 		}
 
@@ -486,24 +492,19 @@ static int qcom_glink_tx(struct qcom_glink *glink,
 			qcom_glink_send_read_notify(glink);
 		}
 
-		/* Wait without holding the tx_lock */
 		spin_unlock_irqrestore(&glink->tx_lock, flags);
-
 		wait_event_timeout(glink->tx_avail_notify,
-				   qcom_glink_tx_avail(glink) >= tlen || glink->abort_tx, 10 * HZ);
-
+					READ_ONCE(glink->abort_tx) ||
+					qcom_glink_tx_avail(glink) >= tlen, remaining);
 		spin_lock_irqsave(&glink->tx_lock, flags);
-
-		if (qcom_glink_tx_avail(glink) >= tlen)
-			glink->sent_read_notify = false;
 	}
 
+	glink->sent_read_notify = false;
 	qcom_glink_tx_write(glink, hdr, hlen, data, dlen);
 	qcom_glink_tx_kick(glink);
 
 out:
 	spin_unlock_irqrestore(&glink->tx_lock, flags);
-
 	return ret;
 }
 
@@ -558,7 +559,6 @@ static void qcom_glink_handle_intent_req_ack(struct qcom_glink *glink,
 
 	WRITE_ONCE(channel->intent_req_result, granted);
 	wake_up_all(&channel->intent_req_wq);
-	channel->intent_timeout_count = 0;
 	CH_INFO(channel, "\n");
 	qcom_glink_channel_ref_put(channel);
 }
@@ -1941,11 +1941,14 @@ static int qcom_glink_request_intent(struct qcom_glink *glink,
 		goto unlock;
 
 	ret = wait_event_timeout(channel->intent_req_wq,
-				 (READ_ONCE(channel->intent_req_result) >= 0 &&
-				 READ_ONCE(channel->intent_received)) ||
-				 glink->abort_tx,
+				 READ_ONCE(glink->abort_tx) ||
+				 !READ_ONCE(channel->intent_req_result) ||
+				 (READ_ONCE(channel->intent_req_result) > 0 &&
+				  READ_ONCE(channel->intent_received)),
 				 10 * HZ);
-	if (!ret) {
+	if (READ_ONCE(glink->abort_tx)) {
+		ret = -EIO;
+	} else if (!ret) {
 		dev_err(glink->dev, "%s: intent request ack timed out (%d)\n",
 			channel->name, channel->intent_timeout_count);
 		ret = -ETIMEDOUT;
@@ -1955,7 +1958,8 @@ static int qcom_glink_request_intent(struct qcom_glink *glink,
 				"remoteproc:%s channel:%s unresponsive\n",
 				glink->name, channel->name);
 	} else {
-		ret = READ_ONCE(channel->intent_req_result) ? 0 : -ECANCELED;
+		channel->intent_timeout_count = 0;
+		ret = READ_ONCE(channel->intent_req_result) > 0 ? 0 : -ECANCELED;
 	}
 
 unlock:
@@ -1977,8 +1981,20 @@ static int __qcom_glink_send(struct glink_channel *channel,
 	} __packed req;
 	int ret;
 	unsigned long flags;
-	int chunk_size = len;
+	size_t limit = glink->tx_pipe->length;
 	size_t offset = 0;
+	int chunk_size;
+
+	if (len < 0 || (len && !data) || limit <= GLINK_TX_RESERVE + sizeof(req))
+		return -EINVAL;
+	if (!len)
+		return 0;
+
+	limit -= GLINK_TX_RESERVE + sizeof(req);
+	if (!wait && len > limit)
+		return -EINVAL;
+	if (wait)
+		limit = min_t(size_t, limit, SZ_8K);
 
 	if (!glink->intentless) {
 		while (!intent) {
@@ -1993,8 +2009,10 @@ static int __qcom_glink_send(struct glink_channel *channel,
 						break;
 				}
 			}
-			if (intent)
+			if (intent) {
 				intent->in_use = true;
+				iid = intent->id;
+			}
 			spin_unlock_irqrestore(&channel->intent_lock, flags);
 
 			/* We found an available intent */
@@ -2008,14 +2026,10 @@ static int __qcom_glink_send(struct glink_channel *channel,
 			if (ret < 0)
 				return ret;
 		}
-
-		iid = intent->id;
 	}
 
 	while (offset < len) {
-		chunk_size = len - offset;
-		if (chunk_size > SZ_8K && wait)
-			chunk_size = SZ_8K;
+		chunk_size = min_t(size_t, len - offset, limit);
 
 		req.msg.cmd = cpu_to_le16(offset == 0 ? GLINK_CMD_TX_DATA : GLINK_CMD_TX_DATA_CONT);
 		req.msg.param1 = cpu_to_le16(channel->lcid);
@@ -2029,8 +2043,13 @@ static int __qcom_glink_send(struct glink_channel *channel,
 		ret = qcom_glink_tx(glink, &req, sizeof(req), data + offset, chunk_size, wait);
 		if (ret) {
 			/* Mark intent available if we failed */
-			if (intent)
-				intent->in_use = false;
+			/* Only an entirely unsent intent can be reused immediately. */
+			if (intent && !offset) {
+				spin_lock_irqsave(&channel->intent_lock, flags);
+				if (idr_find(&channel->riids, iid) == intent)
+					intent->in_use = false;
+				spin_unlock_irqrestore(&channel->intent_lock, flags);
+			}
 			return ret;
 		}
 
@@ -2393,8 +2412,9 @@ void qcom_glink_early_ssr_notify(void *data)
 	if (!glink)
 		return;
 
-	glink->abort_tx = true;
-	/* To wakeup any blocking writers */
+	spin_lock_irqsave(&glink->tx_lock, flags);
+	WRITE_ONCE(glink->abort_tx, true);
+	spin_unlock_irqrestore(&glink->tx_lock, flags);
 	wake_up_all(&glink->tx_avail_notify);
 
 	spin_lock_irqsave(&glink->idr_lock, flags);
@@ -2560,7 +2580,7 @@ void qcom_glink_native_remove(struct qcom_glink *glink)
 
 	/* Fail all attempts at sending messages */
 	spin_lock_irqsave(&glink->tx_lock, flags);
-	glink->abort_tx = true;
+	WRITE_ONCE(glink->abort_tx, true);
 	wake_up_all(&glink->tx_avail_notify);
 	spin_unlock_irqrestore(&glink->tx_lock, flags);
 
