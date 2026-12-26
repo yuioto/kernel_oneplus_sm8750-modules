@@ -28,6 +28,7 @@
 #include <dt-bindings/iio/qcom,spmi-vadc.h>
 
 static LIST_HEAD(adc_tm_device_list);
+static DEFINE_MUTEX(adc_tm_device_lock);
 
 #define ADC5_GEN3_REGMAP_ID			0x40
 
@@ -795,6 +796,11 @@ static void tm_handler_work(struct work_struct *work)
 				goto work_unlock;
 			}
 
+			if (!tm_status[0] && !tm_status[1]) {
+				mutex_unlock(&adc->lock);
+				continue;
+			}
+
 			ret = adc5_write(adc, sdam_index, ADC5_GEN3_TM_HIGH_STS_CLR, tm_status, 2);
 			if (ret < 0) {
 				pr_err("adc write TM status failed with %d\n", ret);
@@ -1107,10 +1113,13 @@ struct adc5_chip *get_adc_tm_gen3(struct device *dev, const char *name)
 	if (node == NULL)
 		return ERR_PTR(-ENODEV);
 
+	guard(mutex)(&adc_tm_device_lock);
 	list_for_each_entry(chip, &adc_tm_device_list, list) {
 		pdev = to_platform_device(chip->dev);
 		if (pdev->dev.of_node == node) {
 			of_node_put(node);
+			if (!device_link_add(dev, chip->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+				return ERR_PTR(-EPROBE_DEFER);
 			return chip;
 		}
 	}
@@ -1808,7 +1817,7 @@ static int adc5_get_dt_channel_data(struct adc5_chip *adc,
 		prop->timer = MEAS_INT_1S;
 
 		if (prop->adc_tm == ADC_TM_NON_THERMAL) {
-			prop->req_wq = alloc_workqueue(
+			prop->req_wq = devm_alloc_workqueue(adc->dev,
 				"adc_tm_notify_wq", WQ_HIGHPRI | WQ_PERCPU, 0);
 			if (!prop->req_wq) {
 				pr_err("Requesting priority wq failed\n");
@@ -1884,6 +1893,57 @@ static int adc5_get_dt_data(struct adc5_chip *adc, struct device_node *node)
 	return 0;
 }
 
+static void adc5_gen3_destroy_log(void *data)
+{
+	ipc_log_context_destroy(data);
+}
+
+static void adc5_gen3_disable_channels(void *data)
+{
+	struct adc5_chip *adc = data;
+	unsigned int i, sdam;
+	u8 val;
+
+	guard(mutex)(&adc->lock);
+	for (i = 1; i <= adc->n_tm_channels; i++) {
+		sdam = i / 8;
+		if (adc5_gen3_poll_wait_hs(adc, sdam))
+			continue;
+		val = MEAS_INT_DISABLE;
+		if (adc5_write(adc, sdam, ADC5_GEN3_TIMER_SEL, &val, 1))
+			continue;
+		val = ADC5_GEN3_CHAN_CONV_REQ | (i % 8);
+		if (adc5_write(adc, sdam, ADC5_GEN3_PERPH_CH, &val, 1))
+			continue;
+		val = ADC5_GEN3_CONV_REQ_REQ;
+		adc5_write(adc, sdam, ADC5_GEN3_CONV_REQ, &val, 1);
+	}
+}
+
+static void adc5_gen3_start_tm(struct adc5_chip *adc)
+{
+	if (!adc->n_tm_channels)
+		return;
+
+	/* Drain any latched status and saved errors from the disabled interval. */
+	enable_and_queue_work(system_percpu_wq, &adc->tm_err_handler_work);
+	enable_and_queue_work(system_percpu_wq, &adc->tm_handler_work);
+}
+
+static void adc5_gen3_stop_tm(struct adc5_chip *adc)
+{
+	unsigned int i;
+
+	if (!adc->n_tm_channels)
+		return;
+
+	disable_work_sync(&adc->tm_err_handler_work);
+	disable_work_sync(&adc->tm_handler_work);
+	for (i = 0; i < adc->nchannels; i++)
+		if (adc->chan_props[i].req_wq)
+			flush_work(&adc->chan_props[i].work);
+}
+
 static int adc5_gen3_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node;
@@ -1908,8 +1968,8 @@ static int adc5_gen3_probe(struct platform_device *pdev)
 	adc->dev = dev;
 
 	ret = of_property_count_u32_elems(node, "reg");
-	if (ret < 0)
-		return ret;
+	if (ret <= 0)
+		return ret ?: -EINVAL;
 
 	adc->num_sdams = ret;
 
@@ -1931,10 +1991,9 @@ static int adc5_gen3_probe(struct platform_device *pdev)
 
 		scnprintf(buf, sizeof(buf), "adc-sdam%d", i);
 		ret = of_irq_get_byname(node, buf);
-		if (ret < 0) {
-			pr_err("Failed to get irq for ADC5 GEN3 SDAM%d, ret=%d\n", i, ret);
-			return ret;
-		}
+		if (ret <= 0)
+			return dev_err_probe(dev, ret ?: -EINVAL,
+					     "Failed to get IRQ for SDAM%d\n", i);
 		adc->base[i].irq = ret;
 
 		adc->base[i].irq_name = devm_kstrdup(adc->dev, buf, GFP_KERNEL);
@@ -1950,30 +2009,41 @@ static int adc5_gen3_probe(struct platform_device *pdev)
 	indio_dev->info = &adc5_gen3_info;
 
 	init_completion(&adc->complete);
-	mutex_init(&adc->lock);
+	ret = devm_mutex_init(dev, &adc->lock);
+	if (ret)
+		return ret;
 	spin_lock_init(&adc->tm_lock);
 
 	ret = adc5_get_dt_data(adc, node);
-	if (ret < 0) {
-		pr_err("adc get dt data failed\n");
-		goto fail;
+	if (ret)
+		return ret;
+
+	adc->ipc_log = ipc_log_context_create(10, "adc5-gen3", 0);
+	if (adc->ipc_log) {
+		ret = devm_add_action_or_reset(dev, adc5_gen3_destroy_log, adc->ipc_log);
+		if (ret)
+			return ret;
 	}
 
+	/* Direct conversions need interrupts while the thermal zones register. */
+	INIT_WORK(&adc->tm_handler_work, tm_handler_work);
+	INIT_WORK(&adc->tm_err_handler_work, tm_err_handler_work);
+	disable_work(&adc->tm_handler_work);
+	disable_work(&adc->tm_err_handler_work);
 	for (i = 0; i < adc->num_sdams; i++) {
 		ret = devm_request_irq(dev, adc->base[i].irq, adc5_gen3_isr,
-					0, adc->base[i].irq_name, adc);
-		if (ret < 0)
-			goto fail;
+				       0, adc->base[i].irq_name, adc);
+		if (ret)
+			return ret;
 	}
+
+	ret = devm_add_action(dev, adc5_gen3_disable_channels, adc);
+	if (ret)
+		return ret;
 
 	ret = adc_tm_register_tzd(adc);
-	if (ret < 0)
-		goto fail;
-
-	if (adc->n_tm_channels) {
-		INIT_WORK(&adc->tm_handler_work, tm_handler_work);
-		INIT_WORK(&adc->tm_err_handler_work, tm_err_handler_work);
-	}
+	if (ret)
+		return ret;
 
 	indio_dev->dev.parent = dev;
 	indio_dev->dev.of_node = node;
@@ -1982,64 +2052,24 @@ static int adc5_gen3_probe(struct platform_device *pdev)
 	indio_dev->channels = adc->iio_chans;
 	indio_dev->num_channels = adc->nchannels;
 
+	ret = devm_iio_device_register(dev, indio_dev);
+	if (ret)
+		return ret;
+
+	adc5_gen3_start_tm(adc);
+	guard(mutex)(&adc_tm_device_lock);
 	list_add_tail(&adc->list, &adc_tm_device_list);
 	adc->device_list = &adc_tm_device_list;
-
-	adc->ipc_log = ipc_log_context_create(10, "adc5-gen3", 0);
-	if (!adc->ipc_log)
-		pr_warn("Error in creating ipc_log for adc5-gen3\n");
-
-	return devm_iio_device_register(dev, indio_dev);
-
-fail:
-	i = 0;
-	while (i < adc->nchannels) {
-		if (adc->chan_props[i].req_wq)
-			destroy_workqueue(adc->chan_props[i].req_wq);
-		i++;
-	}
-	return ret;
+	return 0;
 }
 
 static void adc5_gen3_exit(struct platform_device *pdev)
 {
 	struct adc5_chip *adc = platform_get_drvdata(pdev);
-	u8 data = 0;
-	int i, sdam_index;
 
-	mutex_lock(&adc->lock);
-	for (i = 0; i < adc->nchannels; i++) {
-		if (adc->chan_props[i].req_wq)
-			destroy_workqueue(adc->chan_props[i].req_wq);
-		adc->chan_props[i].timer = MEAS_INT_DISABLE;
-	}
-
-	/* Disable all available channels */
-	for (i = 0; i < adc->num_sdams * 8; i++) {
-		sdam_index = i / 8;
-		data = MEAS_INT_DISABLE;
-		adc5_write(adc, sdam_index, ADC5_GEN3_TIMER_SEL, &data, 1);
-
-		/* To indicate there is an actual conversion request */
-		data = ADC5_GEN3_CHAN_CONV_REQ | (i - (sdam_index*8));
-		adc5_write(adc, sdam_index, ADC5_GEN3_PERPH_CH, &data, 1);
-
-		data = ADC5_GEN3_CONV_REQ_REQ;
-		adc5_write(adc, sdam_index, ADC5_GEN3_CONV_REQ, &data, 1);
-	}
-
-	mutex_unlock(&adc->lock);
-
-	if (adc->n_tm_channels) {
-		cancel_work_sync(&adc->tm_err_handler_work);
-		cancel_work_sync(&adc->tm_handler_work);
-	}
-
-	mutex_destroy(&adc->lock);
-
-	list_del(&adc->list);
-
-	ipc_log_context_destroy(adc->ipc_log);
+	scoped_guard(mutex, &adc_tm_device_lock)
+		list_del(&adc->list);
+	adc5_gen3_stop_tm(adc);
 }
 
 static int adc5_gen3_freeze(struct device *dev)
