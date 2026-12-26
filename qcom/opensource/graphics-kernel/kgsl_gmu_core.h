@@ -539,6 +539,9 @@ struct gmu_mem_type_desc {
 int gmu_core_map_memdesc(struct iommu_domain *domain, struct kgsl_memdesc *memdesc,
 		u64 gmuaddr, int attrs);
 
+int gmu_core_find_vma(const struct gmu_vma_entry *vmas, u32 count, u32 addr, u32 size);
+int gmu_core_validate_fw(const struct gmu_vma_entry *vmas, u32 count,
+		const u8 *data, size_t remaining);
 int gmu_core_map_range(struct kgsl_device *device, struct gmu_vma_entry *vma,
 		struct kgsl_memdesc *md, u32 addr, int attrs, u32 align, bool dynamic);
 void gmu_core_release_va(struct gmu_vma_entry *vma, u32 addr);

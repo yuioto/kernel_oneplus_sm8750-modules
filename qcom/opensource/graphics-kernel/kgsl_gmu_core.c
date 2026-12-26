@@ -262,6 +262,62 @@ static u64 gmu_find_gap(struct gmu_vma_entry *vma, u32 size, u32 align)
 	return addr;
 }
 
+int gmu_core_find_vma(const struct gmu_vma_entry *vmas, u32 count, u32 addr, u32 size)
+{
+	u32 i;
+
+	for (i = 0; i < count; i++) {
+		const struct gmu_vma_entry *vma = &vmas[i];
+
+		if (size && addr >= vma->start &&
+		    (u64)addr + size <= (u64)vma->start + vma->size)
+			return i;
+	}
+	return -ENOENT;
+}
+
+int gmu_core_validate_fw(const struct gmu_vma_entry *vmas, u32 count,
+		const u8 *data, size_t remaining)
+{
+	bool payload = false;
+
+	while (remaining) {
+		struct gmu_block_header blk;
+		u32 size;
+		int id;
+
+		if (remaining < sizeof(blk))
+			return -EINVAL;
+		memcpy(&blk, data, sizeof(blk));
+		remaining -= sizeof(blk);
+		data += sizeof(blk);
+		if (blk.size > remaining || !IS_ALIGNED(blk.size, sizeof(u32)))
+			return -EINVAL;
+
+		if (!blk.size) {
+			if (blk.type != GMU_BLK_TYPE_PREALLOC_REQ &&
+			    blk.type != GMU_BLK_TYPE_PREALLOC_PERSIST_REQ)
+				continue;
+			size = blk.value;
+		} else {
+			payload = true;
+			size = blk.size;
+		}
+
+		id = gmu_core_find_vma(vmas, count, blk.addr, size);
+		if (id < 0)
+			return -EINVAL;
+		if (blk.size && (id == GMU_ITCM || id == GMU_DTCM) &&
+		    !IS_ALIGNED(blk.addr, sizeof(u32)))
+			return -EINVAL;
+
+		data += blk.size;
+		remaining -= blk.size;
+	}
+
+	return payload ? 0 : -EINVAL;
+}
+
 int gmu_core_map_range(struct kgsl_device *device, struct gmu_vma_entry *vma,
 		struct kgsl_memdesc *md, u32 addr, int attrs, u32 align, bool dynamic)
 {

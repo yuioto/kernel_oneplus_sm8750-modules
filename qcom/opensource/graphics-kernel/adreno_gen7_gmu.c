@@ -490,26 +490,11 @@ static struct kgsl_memdesc *find_gmu_memdesc(struct gen7_gmu_device *gmu,
 		struct kgsl_memdesc *md = &gmu->gmu_globals[i];
 
 		if ((addr >= md->gmuaddr) &&
-				(((addr + size) <= (md->gmuaddr + md->size))))
+				((u64)addr + size <= (u64)md->gmuaddr + md->size))
 			return md;
 	}
 
 	return NULL;
-}
-
-static int find_vma_block(struct gen7_gmu_device *gmu, u32 addr, u32 size)
-{
-	int i;
-
-	for (i = 0; i < gmu->num_vmas; i++) {
-		struct gmu_vma_entry *vma = &gmu->vma[i];
-
-		if ((addr >= vma->start) &&
-			((addr + size) <= (vma->start + vma->size)))
-			return i;
-	}
-
-	return -ENOENT;
 }
 
 static void load_tcm(struct adreno_device *adreno_dev, const u8 *src,
@@ -539,7 +524,7 @@ int gen7_gmu_load_fw(struct adreno_device *adreno_dev)
 		if (blk->size == 0)
 			continue;
 
-		id = find_vma_block(gmu, blk->addr, blk->size);
+		id = gmu_core_find_vma(gmu->vma, gmu->num_vmas, blk->addr, blk->size);
 
 		if (id < 0) {
 			dev_err(GMU_PDEV_DEV(device),
@@ -562,7 +547,7 @@ int gen7_gmu_load_fw(struct adreno_device *adreno_dev)
 				struct kgsl_memdesc *md =
 					find_gmu_memdesc(gmu, blk->addr, blk->size);
 
-				if (!md) {
+				if (!md || !md->hostptr) {
 					dev_err(GMU_PDEV_DEV(device),
 						"No backing memory for GMU FW block addr:0x%x size:0x%x\n",
 						blk->addr, blk->size);
@@ -1146,7 +1131,7 @@ int gen7_alloc_gmu_kernel_block(struct gen7_gmu_device *gmu,
 void gen7_free_gmu_block(struct gen7_gmu_device *gmu, struct kgsl_memdesc *md)
 {
 	struct kgsl_device *device = KGSL_DEVICE(gen7_gmu_to_adreno(gmu));
-	int id = find_vma_block(gmu, md->gmuaddr, md->size);
+	int id = gmu_core_find_vma(gmu->vma, gmu->num_vmas, md->gmuaddr, md->size);
 
 	if (id != GMU_NONCACHED_KERNEL)
 		return;
@@ -1159,11 +1144,11 @@ void gen7_free_gmu_block(struct gen7_gmu_device *gmu, struct kgsl_memdesc *md)
 }
 
 static int gen7_gmu_process_prealloc(struct gen7_gmu_device *gmu,
-	struct gmu_block_header *blk)
+	const struct gmu_block_header *blk)
 {
 	struct kgsl_device *device = KGSL_DEVICE(gen7_gmu_to_adreno(gmu));
 	struct kgsl_memdesc *md;
-	int id = find_vma_block(gmu, blk->addr, blk->value);
+	int id = gmu_core_find_vma(gmu->vma, gmu->num_vmas, blk->addr, blk->value);
 
 	if (id < 0) {
 		dev_err(GMU_PDEV_DEV(device),
@@ -1191,8 +1176,9 @@ int gen7_gmu_parse_fw(struct adreno_device *adreno_dev)
 	struct device *gmu_pdev_dev = GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev));
 	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
 	const struct adreno_gen7_core *gen7_core = to_gen7_core(adreno_dev);
-	struct gmu_block_header *blk;
-	int ret, offset = 0;
+	const struct gmu_block_header *blk;
+	size_t offset = 0;
+	int ret;
 	const char *gmufw_name = gen7_core->gmufw_name;
 
 	/*
@@ -1224,6 +1210,15 @@ int gen7_gmu_parse_fw(struct adreno_device *adreno_dev)
 				return ret;
 			}
 		}
+
+		ret = gmu_core_validate_fw(gmu->vma, gmu->num_vmas,
+				gmu->fw_image->data, gmu->fw_image->size);
+		if (ret) {
+			dev_err(gmu_pdev_dev, "Invalid GMU firmware layout: %s\n", gmufw_name);
+			release_firmware(gmu->fw_image);
+			gmu->fw_image = NULL;
+			return ret;
+		}
 	}
 
 	/*
@@ -1232,12 +1227,7 @@ int gen7_gmu_parse_fw(struct adreno_device *adreno_dev)
 	 * metadata blocks.
 	 */
 	while (offset < gmu->fw_image->size) {
-		blk = (struct gmu_block_header *)&gmu->fw_image->data[offset];
-
-		if (offset + sizeof(*blk) > gmu->fw_image->size) {
-			dev_err(gmu_pdev_dev, "Invalid FW Block\n");
-			return -EINVAL;
-		}
+		blk = (const struct gmu_block_header *)&gmu->fw_image->data[offset];
 
 		/* Done with zero length blocks so return */
 		if (blk->size)
