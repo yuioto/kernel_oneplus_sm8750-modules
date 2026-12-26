@@ -712,8 +712,10 @@ static int battery_psy_get_prop(struct power_supply *psy,
 				pre_batt_status = pval->intval;
 			} else if (pre_batt_status) {
 				wlspsy = power_supply_get_by_name("wireless");
-				if (wlspsy)
+				if (wlspsy) {
 					power_supply_get_property(wlspsy, POWER_SUPPLY_PROP_ONLINE, &wlsval);
+					power_supply_put(wlspsy);
+				}
 				if (wlsval.intval)
 					pval->intval = pre_batt_status;
 				else
@@ -1200,7 +1202,8 @@ static void oplus_gki_subscribe_gauge_topic(struct oplus_mms *topic, void *prv_d
 
 	psy = power_supply_get_by_name("battery");
 	if (psy != NULL) {
-		chg_info("battery power_sypply already registered\n");
+		power_supply_put(psy);
+		chg_info("battery power supply already registered\n");
 		return;
 	}
 
@@ -2079,7 +2082,8 @@ static int oplus_gki_driver_probe(struct platform_device *pdev)
 	gki_dev->dev = &pdev->dev;
 	psy = power_supply_get_by_name("battery");
 	if (psy != NULL) {
-		chg_info("battery power_sypply already registered\n");
+		power_supply_put(psy);
+		chg_info("battery power supply already registered\n");
 		return 0;
 	}
 
@@ -2135,9 +2139,11 @@ static __init int oplus_chg_gki_init(void)
 	node = of_find_node_by_path("/soc/oplus_chg_core");
 	if (node == NULL)
 		gki_dev->smart_charging_screenoff = false;
-	else
+	else {
 		gki_dev->smart_charging_screenoff = of_property_read_bool(
 			node, "oplus,smart_charging_screenoff");
+		of_node_put(node);
+	}
 
 	gki_dev->time_to_full = 0;
 	INIT_WORK(&gki_dev->gauge_update_work, oplus_gki_gauge_update_work);

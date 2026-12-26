@@ -3052,8 +3052,10 @@ static ssize_t status_keep_store(struct device *dev, struct device_attribute *at
 	(void)oplus_chg_wls_set_status_keep(chip->wls_topic, val);
 	if (val == 0) {
 		batt_psy = power_supply_get_by_name("battery");
-		if (batt_psy)
+		if (batt_psy) {
 			power_supply_changed(batt_psy);
+			power_supply_put(batt_psy);
+		}
 	}
 
 	return count;
