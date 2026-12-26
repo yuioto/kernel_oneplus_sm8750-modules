@@ -180,6 +180,7 @@ struct ipa_usb_ops {
 		struct ipa_usb_teth_params *teth_params,
 		int (*ipa_usb_notify_cb)(enum ipa_usb_notify_event, void *),
 		void *user_data);
+	/* On -EINPROGRESS retain the rings and retry xdci_disconnect with the returned handles. */
 	int (*xdci_connect)
 		(struct ipa_usb_xdci_chan_params *ul_chan_params,
 		struct ipa_usb_xdci_chan_params *dl_chan_params,

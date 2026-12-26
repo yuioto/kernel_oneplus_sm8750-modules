@@ -1664,7 +1664,8 @@ static int ipa3_usb_disconnect_teth_prot(enum ipa_usb_teth_prot teth_prot)
 }
 
 static int ipa3_usb_xdci_connect_internal(
-	struct ipa_usb_xdci_connect_params_internal *params)
+	struct ipa_usb_xdci_connect_params_internal *params,
+	struct ipa3_usb_cleanup *rollback)
 {
 	int result = -EFAULT;
 	enum ipa3_usb_transport_type ttype;
@@ -1718,12 +1719,14 @@ static int ipa3_usb_xdci_connect_internal(
 	/* Start MHIP UL channel before starting USB UL channel
 	 * DL channel will be started when voting for PCIe -> LPM Exit.
 	 */
+	rollback->deactivate_pm = true;
 	if (ipa3_is_mhip_offload_enabled()) {
 		result = ipa_mpm_mhip_xdci_pipe_enable(params->teth_prot);
 		if (result) {
 			IPA_USB_ERR("failed to enable MHIP UL channel\n");
-			goto connect_fail;
+			return result;
 		}
+		rollback->disable_mhip = true;
 	}
 
 	if (params->teth_prot != IPA_USB_DIAG) {
@@ -1733,8 +1736,9 @@ static int ipa3_usb_xdci_connect_internal(
 			params->usb_to_ipa_xferrscidx_valid);
 		if (result) {
 			IPA_USB_ERR("failed to connect UL channel\n");
-			goto connect_ul_fail;
+			return result;
 		}
+		rollback->ul = IPA_USB_CH_STOP;
 	}
 
 	/* Start DL/DPL channel */
@@ -1743,45 +1747,21 @@ static int ipa3_usb_xdci_connect_internal(
 		params->ipa_to_usb_xferrscidx_valid);
 	if (result) {
 		IPA_USB_ERR("failed to connect DL/DPL channel\n");
-		goto connect_dl_fail;
+		return result;
 	}
+	rollback->dl = IPA_USB_CH_STOP;
 
 	/* Connect tethering protocol */
 	result = ipa3_usb_connect_teth_prot(params->teth_prot);
 	if (result) {
 		IPA_USB_ERR("failed to connect teth protocol\n");
-		goto connect_teth_prot_fail;
+		return result;
 	}
+	rollback->disconnect_teth = true;
 
-	if (!ipa3_usb_set_state(IPA_USB_CONNECTED, false, ttype)) {
-		IPA_USB_ERR(
-			"failed to change state to connected\n");
-		goto state_change_connected_fail;
-	}
-
-	IPA_USB_DBG_LOW("exit\n");
+	if (!ipa3_usb_set_state(IPA_USB_CONNECTED, false, ttype))
+		return -EIO;
 	return 0;
-
-state_change_connected_fail:
-	ipa3_usb_disconnect_teth_prot(params->teth_prot);
-connect_teth_prot_fail:
-	ipa3_xdci_disconnect(params->ipa_to_usb_clnt_hdl, false, -1);
-	ipa3_reset_gsi_channel(params->ipa_to_usb_clnt_hdl);
-	ipa3_reset_gsi_event_ring(params->ipa_to_usb_clnt_hdl);
-connect_dl_fail:
-	if (params->teth_prot != IPA_USB_DIAG) {
-		ipa3_xdci_disconnect(params->usb_to_ipa_clnt_hdl, false, -1);
-		ipa3_reset_gsi_channel(params->usb_to_ipa_clnt_hdl);
-		ipa3_reset_gsi_event_ring(params->usb_to_ipa_clnt_hdl);
-	}
-connect_ul_fail:
-	if (ipa3_is_mhip_offload_enabled())
-		ipa_mpm_mhip_xdci_pipe_disable(params->teth_prot);
-connect_fail:
-	ipa_pm_deactivate_sync(
-			ipa3_usb_ctx->ttype_ctx[ttype].pm_ctx.hdl);
-
-	return result;
 }
 
 #ifdef CONFIG_DEBUG_FS
@@ -1993,7 +1973,7 @@ static int ipa3_usb_finish_cleanup(enum ipa3_usb_transport_type ttype)
 	}
 	if (cleanup->ul == IPA_USB_CH_STOP) {
 		ret = ipa3_xdci_disconnect(cleanup->ul_hdl, cleanup->force_clear,
-					   ipa3_usb_ctx->qmi_req_id);
+					   cleanup->force_clear ? ipa3_usb_ctx->qmi_req_id : -1);
 		if (ret)
 			return ret;
 		if (cleanup->force_clear)
@@ -2053,6 +2033,9 @@ int ipa_usb_xdci_connect(struct ipa_usb_xdci_chan_params *ul_chan_params,
 {
 	int result = -EFAULT;
 	struct ipa_usb_xdci_connect_params_internal conn_params;
+	struct ipa3_usb_cleanup rollback = {};
+	struct ipa3_usb_teth_type_switch prev;
+	enum ipa3_usb_transport_type ttype;
 
 	mutex_lock(&ipa3_usb_ctx->general_mutex);
 	IPA_USB_DBG_LOW("entry\n");
@@ -2072,10 +2055,13 @@ int ipa_usb_xdci_connect(struct ipa_usb_xdci_chan_params *ul_chan_params,
 		result = -EINVAL;
 		goto bad_params;
 	}
-	if (ipa3_usb_ctx->ttype_ctx[IPA3_USB_GET_TTYPE(connect_params->teth_prot)].cleanup.pending) {
+	rollback.prot = connect_params->teth_prot;
+	ttype = IPA3_USB_GET_TTYPE(rollback.prot);
+	if (ipa3_usb_ctx->ttype_ctx[ttype].cleanup.pending) {
 		result = -EBUSY;
 		goto bad_params;
 	}
+	prev = ipa3_usb_ctx->prev_teth;
 	if (!ipa3_usb_is_teth_switch_valid(connect_params->teth_prot)) {
 		IPA_USB_ERR("Invalid teth type switch\n");
 		goto bad_params;
@@ -2086,16 +2072,21 @@ int ipa_usb_xdci_connect(struct ipa_usb_xdci_chan_params *ul_chan_params,
 			IPA_USB_DIR_UL, ul_out_params);
 		if (result) {
 			IPA_USB_ERR("failed to allocate UL channel\n");
-			goto bad_params;
+			goto restore_type;
 		}
+		rollback.ul_hdl = ul_out_params->clnt_hdl;
+		rollback.ul = IPA_USB_CH_RELEASE;
 	}
 
 	result = ipa3_usb_request_xdci_channel(dl_chan_params, IPA_USB_DIR_DL,
 		dl_out_params);
 	if (result) {
 		IPA_USB_ERR("failed to allocate DL/DPL channel\n");
-		goto alloc_dl_chan_fail;
+		dl_out_params->clnt_hdl = 0;
+		goto connect_fail;
 	}
+	rollback.dl_hdl = dl_out_params->clnt_hdl;
+	rollback.dl = IPA_USB_CH_RELEASE;
 
 	memset(&conn_params, 0,
 		sizeof(struct ipa_usb_xdci_connect_params_internal));
@@ -2116,7 +2107,7 @@ int ipa_usb_xdci_connect(struct ipa_usb_xdci_chan_params *ul_chan_params,
 	conn_params.teth_prot_params = connect_params->teth_prot_params;
 	conn_params.max_supported_bandwidth_mbps =
 		connect_params->max_supported_bandwidth_mbps;
-	result = ipa3_usb_xdci_connect_internal(&conn_params);
+	result = ipa3_usb_xdci_connect_internal(&conn_params, &rollback);
 	if (result) {
 		IPA_USB_ERR("failed to connect\n");
 		goto connect_fail;
@@ -2127,16 +2118,19 @@ int ipa_usb_xdci_connect(struct ipa_usb_xdci_chan_params *ul_chan_params,
 	return 0;
 
 connect_fail:
-	ipa3_usb_release_xdci_channel(dl_out_params->clnt_hdl, IPA_USB_DIR_DL,
-		IPA3_USB_GET_TTYPE(dl_chan_params->teth_prot));
-alloc_dl_chan_fail:
-	if (connect_params->teth_prot != IPA_USB_DIAG)
-		ipa3_usb_release_xdci_channel(ul_out_params->clnt_hdl,
-			IPA_USB_DIR_UL,
-			IPA3_USB_GET_TTYPE(ul_chan_params->teth_prot));
+	rollback.pending = true;
+	ipa3_usb_ctx->ttype_ctx[ttype].cleanup = rollback;
+	if (ipa3_usb_finish_cleanup(ttype)) {
+		/* The caller must retain both DMA rings until disconnect succeeds. */
+		ipa3_usb_ctx->prev_teth = prev;
+		mutex_unlock(&ipa3_usb_ctx->general_mutex);
+		return -EINPROGRESS;
+	}
+restore_type:
+	ipa3_usb_ctx->prev_teth = prev;
 bad_params:
 	mutex_unlock(&ipa3_usb_ctx->general_mutex);
-	return result;
+	return result == -EINPROGRESS ? -EAGAIN : result;
 }
 EXPORT_SYMBOL(ipa_usb_xdci_connect);
 

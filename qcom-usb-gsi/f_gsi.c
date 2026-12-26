@@ -4,6 +4,7 @@
  * Copyright (c) 2022-2025 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/delay.h>
 #include <linux/module.h>
 #include "f_gsi.h"
 #include "rndis.h"
@@ -471,11 +472,47 @@ static int ipa_usb_notify_cb(enum ipa_usb_notify_event event,
 	return 1;
 }
 
+static void gsi_free_channel(struct usb_ep *ep, struct usb_gsi_request *req)
+{
+	usb_gsi_ep_op(ep, req, GSI_EP_OP_FREE_TRBS);
+	msm_ep_set_mode(ep, USB_EP_NONE);
+}
+
 static void gsi_stop_channel(struct usb_ep *ep, struct usb_gsi_request *req)
 {
 	usb_gsi_ep_op(ep, NULL, GSI_EP_OP_ENDXFER);
-	usb_gsi_ep_op(ep, req, GSI_EP_OP_FREE_TRBS);
-	msm_ep_set_mode(ep, USB_EP_NONE);
+	gsi_free_channel(ep, req);
+}
+
+static int ipa_disconnect_channel(struct gsi_data_port *port)
+{
+	struct f_gsi *gsi = d_port_to_gsi(port);
+	int attempt, ret;
+
+	if (port->in_channel_handle < 0)
+		return 0;
+	if (port->out_ep)
+		usb_gsi_ep_op(port->out_ep, NULL, GSI_EP_OP_ENDXFER);
+	usb_gsi_ep_op(port->in_ep, NULL, GSI_EP_OP_ENDXFER);
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		ret = port->ipa_ops->xdci_disconnect(port->out_channel_handle,
+						     port->in_channel_handle, gsi->prot_id);
+		if (!ret || ret == -EINVAL || ret == -EPERM || attempt == 2)
+			break;
+		usleep_range(1000, 2000);
+	}
+	if (ret) {
+		log_event_err("%s: IPA still owns the rings: %d", __func__, ret);
+		return ret;
+	}
+
+	port->in_channel_handle = -EINVAL;
+	port->out_channel_handle = -EINVAL;
+	if (port->out_ep)
+		gsi_free_channel(port->out_ep, &port->out_request);
+	gsi_free_channel(port->in_ep, &port->in_request);
+	return 0;
 }
 
 static int gsi_start_channel(struct gsi_data_port *port, bool in)
@@ -596,6 +633,13 @@ static int ipa_connect_channels(struct gsi_data_port *d_port)
 					&ipa_out_channel_out_params,
 					&ipa_in_channel_out_params,
 					conn_params);
+	if (ret == -EINPROGRESS) {
+		d_port->in_channel_handle = ipa_in_channel_out_params.clnt_hdl;
+		if (d_port->out_ep)
+			d_port->out_channel_handle = ipa_out_channel_out_params.clnt_hdl;
+		ipa_disconnect_channel(d_port);
+		return ret;
+	}
 	if (ret) {
 		log_event_err("%s: IPA connect failed %d", __func__, ret);
 		goto end_xfer_ep_out;
@@ -689,38 +733,6 @@ static void ipa_data_path_disable(struct gsi_data_port *d_port)
 	if (gsi->d_port.in_ep)
 		usb_gsi_ep_op(d_port->in_ep, (void *)&block_db,
 				GSI_EP_OP_SET_CLR_BLOCK_DBL);
-}
-
-static void ipa_disconnect_channel(struct gsi_data_port *d_port)
-{
-	int ret;
-	struct f_gsi *gsi = d_port_to_gsi(d_port);
-
-	log_event_dbg("%s: Calling xdci_disconnect", __func__);
-
-	ret = d_port->ipa_ops->xdci_disconnect(gsi->d_port.out_channel_handle,
-			gsi->d_port.in_channel_handle, gsi->prot_id);
-	if (ret)
-		log_event_err("%s: IPA disconnect failed %d",
-				__func__, ret);
-
-	log_event_dbg("%s: xdci_disconnect done", __func__);
-
-	/* invalidate channel handles*/
-	gsi->d_port.in_channel_handle = -EINVAL;
-	gsi->d_port.out_channel_handle = -EINVAL;
-
-	if (gsi->d_port.in_ep) {
-		usb_gsi_ep_op(gsi->d_port.in_ep, &gsi->d_port.in_request,
-							GSI_EP_OP_FREE_TRBS);
-		msm_ep_set_mode(gsi->d_port.in_ep, USB_EP_NONE);
-	}
-
-	if (gsi->d_port.out_ep) {
-		usb_gsi_ep_op(gsi->d_port.out_ep, &gsi->d_port.out_request,
-							GSI_EP_OP_FREE_TRBS);
-		msm_ep_set_mode(gsi->d_port.out_ep, USB_EP_NONE);
-	}
 }
 
 static int ipa_suspend_work_handler(struct gsi_data_port *d_port)
@@ -873,7 +885,9 @@ static void ipa_work_handler(struct work_struct *w)
 				atomic_read(&gad_dev->power.usage_count));
 
 			/* Configure EPs for GSI */
-			ret = gsi_ep_enable(gsi);
+			ret = ipa_disconnect_channel(d_port);
+			if (!ret)
+				ret = gsi_ep_enable(gsi);
 			if (ret) {
 				log_event_err("%s:ep enable err %d", __func__,
 					ret);
@@ -1044,7 +1058,9 @@ static void ipa_work_handler(struct work_struct *w)
 			log_event_dbg("%s: get = %d", __func__,
 				atomic_read(&gad_dev->power.usage_count));
 
-			ret = ipa_connect_channels(d_port);
+			ret = ipa_disconnect_channel(d_port);
+			if (!ret)
+				ret = ipa_connect_channels(d_port);
 			if (ret) {
 				log_event_err("%s: ipa_connect_channels failed\n",
 								__func__);
