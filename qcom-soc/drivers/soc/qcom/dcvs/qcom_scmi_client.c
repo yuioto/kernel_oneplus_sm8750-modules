@@ -19,28 +19,21 @@ static const char * const qcom_scmi_plat_names[NUM_QCOM_SCMI_PLATFORMS] = {
 	[QCOM_PLAT_PDP2]	= "PDP2",
 };
 
-struct qcom_scmi_dev_node {
-	struct scmi_device	*scmi_dev;
-	int			inited;
-};
-
-static struct qcom_scmi_dev_node qcom_scmi_devices[NUM_QCOM_SCMI_PLATFORMS];
+static struct scmi_device *qcom_scmi_devices[NUM_QCOM_SCMI_PLATFORMS];
 
 struct scmi_device *platform_get_qcom_scmi_device(enum qcom_scmi_platforms plat)
 {
-	struct qcom_scmi_dev_node *node;
+	struct scmi_device *sdev;
 
-	if (plat > NUM_QCOM_SCMI_PLATFORMS)
+	if ((unsigned int)plat >= NUM_QCOM_SCMI_PLATFORMS)
 		return ERR_PTR(-EINVAL);
 
-	node = &qcom_scmi_devices[plat];
-	if (!node || !node->inited)
+	/* Pair with the successful probe cmpxchg before using the handle. */
+	sdev = smp_load_acquire(&qcom_scmi_devices[plat]);
+	if (!sdev)
 		return ERR_PTR(-EPROBE_DEFER);
 
-	if (!node->scmi_dev || !node->scmi_dev->handle)
-		return ERR_PTR(-ENODEV);
-
-	return node->scmi_dev;
+	return sdev;
 }
 EXPORT_SYMBOL_GPL(platform_get_qcom_scmi_device);
 
@@ -64,27 +57,28 @@ static int scmi_client_probe(struct scmi_device *sdev)
 		return -ENODEV;
 	}
 
-	/* Use sub_vendor_id to identify platform */
-	for (i = 0; i < NUM_QCOM_SCMI_PLATFORMS; i++) {
-		if (!strcmp(qcom_scmi_plat_names[i],
-				handle->version->sub_vendor_id)) {
-			qcom_scmi_devices[i].scmi_dev = sdev;
-			qcom_scmi_devices[i].inited = 1;
+	for (i = 0; i < NUM_QCOM_SCMI_PLATFORMS; i++)
+		if (!strcmp(qcom_scmi_plat_names[i], handle->version->sub_vendor_id))
 			break;
-		}
-	}
-	/* Assume CPUCP if no platform found */
+
 	if (i == NUM_QCOM_SCMI_PLATFORMS) {
-		if (qcom_scmi_devices[QCOM_PLAT_CPUCP].scmi_dev) {
-			dev_err(&sdev->dev, "Missing sub_vendor_id and CPUCP scmi_dev already set\n");
-			return -EINVAL;
-		}
-		pr_warn("qcom vendor scmi sub_vendor_id missing: defaulting to CPUCP\n");
-		qcom_scmi_devices[QCOM_PLAT_CPUCP].scmi_dev = sdev;
-		qcom_scmi_devices[QCOM_PLAT_CPUCP].inited = 1;
+		dev_warn(&sdev->dev, "unknown SCMI platform, assuming CPUCP\n");
+		i = QCOM_PLAT_CPUCP;
 	}
 
+	if (cmpxchg(&qcom_scmi_devices[i], NULL, sdev))
+		return dev_err_probe(&sdev->dev, -EBUSY, "%s already registered\n",
+				     qcom_scmi_plat_names[i]);
 	return 0;
+}
+
+static void scmi_client_remove(struct scmi_device *sdev)
+{
+	int i;
+
+	for (i = 0; i < NUM_QCOM_SCMI_PLATFORMS; i++)
+		if (cmpxchg(&qcom_scmi_devices[i], sdev, NULL) == sdev)
+			break;
 }
 
 static const struct scmi_device_id scmi_id_table[] = {
@@ -96,6 +90,7 @@ MODULE_DEVICE_TABLE(scmi, scmi_id_table);
 static struct scmi_driver qcom_scmi_client_drv = {
 	.name		= "qcom-scmi-driver",
 	.probe		= scmi_client_probe,
+	.remove		= scmi_client_remove,
 	.id_table	= scmi_id_table,
 };
 module_scmi_driver(qcom_scmi_client_drv);
