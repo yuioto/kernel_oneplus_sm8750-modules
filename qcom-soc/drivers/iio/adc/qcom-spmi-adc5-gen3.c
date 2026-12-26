@@ -835,48 +835,41 @@ static void tm_handler_work(struct work_struct *work)
 		if ((tm_status[1] & BIT(offset)) && (chan_prop->low_thr_en))
 			lower_set = true;
 
-		mutex_unlock(&adc->lock);
-
-		if (!(upper_set || lower_set))
+		if (!(upper_set || lower_set)) {
+			mutex_unlock(&adc->lock);
 			continue;
-
-		data_low = buf[2 * offset];
-		data_high = buf[2 * offset + 1];
-		code = ((data_high << 8) | data_low);
-		pr_debug("ADC_TM threshold code:0x%x\n", code);
+		}
 
 		if (chan_prop->adc_tm == ADC_TM_NON_THERMAL) {
 			if (lower_set) {
-				mutex_lock(&adc->lock);
 				chan_prop->low_thr_en = 0;
 				chan_prop->low_thr_triggered = true;
-				mutex_unlock(&adc->lock);
-				queue_work(chan_prop->req_wq,
-						&chan_prop->work);
 			}
-
 			if (upper_set) {
-				mutex_lock(&adc->lock);
 				chan_prop->high_thr_en = 0;
 				chan_prop->high_thr_triggered = true;
-				mutex_unlock(&adc->lock);
-				queue_work(chan_prop->req_wq,
-						&chan_prop->work);
 			}
-		} else {
-			ret = qcom_adc5_hw_scale(chan_prop->scale_fn_type,
-				chan_prop->prescale, chan_prop->data, code, &temp);
-
-			if (ret < 0) {
-				pr_err("Invalid temperature reading, ret=%d, code=0x%x\n",
-						ret, code);
-				continue;
-			}
-			pr_debug("notifying thermal, temp:%d\n", temp);
-			chan_prop->last_temp = temp;
-			chan_prop->last_temp_set = true;
-			thermal_zone_device_update(chan_prop->tzd, THERMAL_TRIP_VIOLATED);
+			mutex_unlock(&adc->lock);
+			queue_work(chan_prop->req_wq, &chan_prop->work);
+			continue;
 		}
+
+		data_low = buf[2 * offset];
+		data_high = buf[2 * offset + 1];
+		code = (data_high << 8) | data_low;
+		ret = qcom_adc5_hw_scale(chan_prop->scale_fn_type,
+					 chan_prop->prescale, chan_prop->data, code, &temp);
+		if (ret < 0) {
+			mutex_unlock(&adc->lock);
+			pr_err("Invalid temperature reading, ret=%d, code=0x%x\n", ret, code);
+			continue;
+		}
+		chan_prop->last_temp = temp;
+		chan_prop->last_temp_set = true;
+		mutex_unlock(&adc->lock);
+
+		/* The thermal core calls back into get_temp and set_trips. */
+		thermal_zone_device_update(chan_prop->tzd, THERMAL_TRIP_VIOLATED);
 	}
 
 	return;
@@ -948,7 +941,7 @@ static const struct iio_info adc5_gen3_info = {
 };
 
 /* Used by thermal clients to read ADC channel temperature */
-int adc_tm_gen3_get_temp(struct thermal_zone_device *tz, int *temp)
+static int adc_tm_gen3_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	int ret;
 	struct adc5_channel_prop *prop = thermal_zone_device_priv(tz);
@@ -960,11 +953,12 @@ int adc_tm_gen3_get_temp(struct thermal_zone_device *tz, int *temp)
 
 	adc = prop->chip;
 
-	if (prop->last_temp_set) {
-		pr_debug("last_temp: %d\n", prop->last_temp);
-		prop->last_temp_set = false;
-		*temp = prop->last_temp;
-		return 0;
+	scoped_guard(mutex, &adc->lock) {
+		if (prop->last_temp_set) {
+			*temp = prop->last_temp;
+			prop->last_temp_set = false;
+			return 0;
+		}
 	}
 
 	ret = adc5_gen3_do_conversion(adc, prop, &adc_code_volt);
@@ -1251,7 +1245,7 @@ static int32_t adc_tm_gen3_manage_thresholds(struct adc5_channel_prop *prop)
 }
 
 /* Used to notify non-thermal clients of threshold crossing */
-void notify_adc_tm_fn(struct work_struct *work)
+static void notify_adc_tm_fn(struct work_struct *work)
 {
 	struct adc5_channel_prop *prop = container_of(work,
 		struct adc5_channel_prop, work);
