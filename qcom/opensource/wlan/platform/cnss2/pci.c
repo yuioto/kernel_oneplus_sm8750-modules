@@ -4988,8 +4988,14 @@ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
 	struct cnss_plat_data *plat_priv = pci_priv->plat_priv;
 	#endif /* OPLUS_FEATURE_WIFI_DCS_SWITCH*/
 
-	if (pci_priv->pci_link_state == PCI_LINK_UP)
-		goto out;
+	if (pci_priv->pci_link_state == PCI_LINK_UP) {
+		/* Link training can succeed before PCI enable or MHI resume fails. */
+		if (!test_bit(CNSS_MHI_SUSPEND, &pci_priv->mhi_state))
+			return 0;
+		if (pci_priv->drv_connected_last || pci_is_enabled(pci_dev))
+			goto skip_enable_pci;
+		goto enable_pci;
+	}
 
 	if (cnss_set_pci_link(pci_priv, PCI_LINK_UP)) {
 		cnss_fatal_err("Failed to resume PCI link from suspend\n");
@@ -5014,6 +5020,7 @@ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
 	if (pci_priv->drv_connected_last)
 		goto skip_enable_pci;
 
+enable_pci:
 	ret = pci_enable_device(pci_dev);
 	if (ret) {
 		cnss_pr_err("Failed to enable PCI device, err = %d\n",
@@ -5386,7 +5393,7 @@ static int cnss_pci_runtime_resume(struct device *dev)
 		 * For those cases do auto resume from CNSS.
 		 */
 		if (!ret && cnss_pci_get_auto_suspended(pci_priv))
-			cnss_auto_resume(dev);
+			ret = cnss_auto_resume(dev);
 	} else {
 		ret = cnss_auto_resume(dev);
 	}
@@ -5811,12 +5818,20 @@ int cnss_pci_qmi_send_get(struct cnss_pci_data *pci_priv)
 	}
 
 	mutex_lock(&pci_priv->bus_lock);
+	if (pci_priv->qmi_send_usage_count == U32_MAX) {
+		ret = -EOVERFLOW;
+		goto out;
+	}
 	if (cnss_pci_get_auto_suspended(pci_priv) &&
-	    !pci_priv->qmi_send_usage_count)
+	    !pci_priv->qmi_send_usage_count) {
 		ret = cnss_pci_resume_bus(pci_priv);
+		if (ret)
+			goto out;
+	}
 	pci_priv->qmi_send_usage_count++;
-	cnss_pr_buf("Increased QMI send usage count to %d\n",
+	cnss_pr_buf("Increased QMI send usage count to %u\n",
 		    pci_priv->qmi_send_usage_count);
+out:
 	mutex_unlock(&pci_priv->bus_lock);
 
 	return ret;
@@ -5840,9 +5855,12 @@ int cnss_pci_qmi_send_put(struct cnss_pci_data *pci_priv)
 	}
 
 	mutex_lock(&pci_priv->bus_lock);
-	if (pci_priv->qmi_send_usage_count)
-		pci_priv->qmi_send_usage_count--;
-	cnss_pr_buf("Decreased QMI send usage count to %d\n",
+	if (!pci_priv->qmi_send_usage_count) {
+		mutex_unlock(&pci_priv->bus_lock);
+		return -EINVAL;
+	}
+	pci_priv->qmi_send_usage_count--;
+	cnss_pr_buf("Decreased QMI send usage count to %u\n",
 		    pci_priv->qmi_send_usage_count);
 	if (cnss_pci_get_auto_suspended(pci_priv) &&
 	    !pci_priv->qmi_send_usage_count &&
