@@ -394,7 +394,8 @@ static int ipa_usb_notify_cb(enum ipa_usb_notify_event event,
 {
 	struct f_gsi *gsi = driver_data;
 	unsigned long flags;
-	struct gsi_ctrl_pkt *cpkt_notify_connect, *cpkt_notify_speed;
+	struct gsi_ctrl_pkt *cpkt_notify_connect = NULL, *cpkt_notify_speed = NULL;
+	int ret = 1;
 
 	if (!gsi) {
 		log_event_err("%s: invalid driver data", __func__);
@@ -402,40 +403,42 @@ static int ipa_usb_notify_cb(enum ipa_usb_notify_event event,
 	}
 
 	spin_lock_irqsave(&gsi->d_port.lock, flags);
+	if (!atomic_read(&gsi->connected) || !gsi->data_interface_up) {
+		ret = -ENOTCONN;
+		goto out;
+	}
 
 	switch (event) {
 	case IPA_USB_DEVICE_READY:
 
-		if (gsi->d_port.net_ready_trigger) {
-			spin_unlock_irqrestore(&gsi->d_port.lock, flags);
-			log_event_dbg("%s: Already triggered", __func__);
-			return 1;
-		}
-
-		log_event_err("%s: Set net_ready_trigger", __func__);
-		gsi->d_port.net_ready_trigger = true;
-
+		if (gsi->d_port.net_ready_trigger)
+			break;
 		if (gsi->prot_id == IPA_USB_ECM) {
 			cpkt_notify_connect = gsi_ctrl_pkt_alloc(0, GFP_ATOMIC);
 			if (IS_ERR(cpkt_notify_connect)) {
-				spin_unlock_irqrestore(&gsi->d_port.lock,
-								flags);
-				log_event_dbg("%s: err cpkt_notify_connect\n",
-								__func__);
-				return -ENOMEM;
+				ret = PTR_ERR(cpkt_notify_connect);
+				goto out;
 			}
-			cpkt_notify_connect->type = GSI_CTRL_NOTIFY_CONNECT;
-
 			cpkt_notify_speed = gsi_ctrl_pkt_alloc(0, GFP_ATOMIC);
 			if (IS_ERR(cpkt_notify_speed)) {
-				spin_unlock_irqrestore(&gsi->d_port.lock,
-								flags);
+				ret = PTR_ERR(cpkt_notify_speed);
 				gsi_ctrl_pkt_free(cpkt_notify_connect);
-				log_event_dbg("%s: err cpkt_notify_speed\n",
-								__func__);
-				return -ENOMEM;
+				goto out;
 			}
+			cpkt_notify_connect->type = GSI_CTRL_NOTIFY_CONNECT;
 			cpkt_notify_speed->type = GSI_CTRL_NOTIFY_SPEED;
+		}
+
+		/* RNDIS starts on host readiness. Other protocols need this event. */
+		if (gsi->prot_id != IPA_USB_RNDIS &&
+		    !post_event(&gsi->d_port, EVT_IPA_READY)) {
+			gsi_ctrl_pkt_free(cpkt_notify_connect);
+			gsi_ctrl_pkt_free(cpkt_notify_speed);
+			ret = -ENOSPC;
+			goto out;
+		}
+		gsi->d_port.net_ready_trigger = true;
+		if (gsi->prot_id == IPA_USB_ECM) {
 			spin_lock(&gsi->c_port.lock);
 			list_add_tail(&cpkt_notify_connect->list,
 					&gsi->c_port.cpkt_resp_q);
@@ -445,15 +448,9 @@ static int ipa_usb_notify_cb(enum ipa_usb_notify_event event,
 			gsi_ctrl_send_notification(gsi);
 		}
 
-		/*
-		 * Do not post EVT_CONNECTED for RNDIS.
-		 * Data path for RNDIS is enabled on EVT_HOST_READY.
-		 */
-		if (gsi->prot_id != IPA_USB_RNDIS) {
-			post_event(&gsi->d_port, EVT_IPA_READY);
+		if (gsi->prot_id != IPA_USB_RNDIS)
 			queue_delayed_work(gsi->d_port.ipa_usb_wq,
-					&gsi->d_port.usb_ipa_w, 0);
-		}
+					   &gsi->d_port.usb_ipa_w, 0);
 		break;
 
 	case IPA_USB_REMOTE_WAKEUP:
@@ -467,8 +464,9 @@ static int ipa_usb_notify_cb(enum ipa_usb_notify_event event,
 		break;
 	}
 
+out:
 	spin_unlock_irqrestore(&gsi->d_port.lock, flags);
-	return 1;
+	return ret;
 }
 
 static void gsi_free_channel(struct usb_ep *ep, struct usb_gsi_request *req)
@@ -2200,9 +2198,13 @@ static int gsi_set_alt(struct usb_function *f, unsigned int intf,
 {
 	struct f_gsi	 *gsi = func_to_gsi(f);
 	struct usb_composite_dev *cdev = f->config->cdev;
+	unsigned long flags;
+	bool connected;
 	int ret = 0;
 
 	log_event_dbg("intf=%u, alt=%u", intf, alt);
+	if (intf != gsi->ctrl_id && intf != gsi->data_id)
+		return -EINVAL;
 
 	/* Control interface has only altsetting 0 */
 	if (intf == gsi->ctrl_id || gsi->prot_id == IPA_USB_RMNET) {
@@ -2215,6 +2217,7 @@ static int gsi_set_alt(struct usb_function *f, unsigned int intf,
 		if (gsi->c_port.notify->driver_data) {
 			log_event_dbg("reset gsi control %d", intf);
 			usb_ep_disable(gsi->c_port.notify);
+			gsi->c_port.notify->driver_data = NULL;
 		}
 
 		ret = config_ep_by_speed(cdev->gadget, f,
@@ -2237,28 +2240,18 @@ static int gsi_set_alt(struct usb_function *f, unsigned int intf,
 
 	/* Data interface has two altsettings, 0 and 1 */
 	if (intf == gsi->data_id) {
-		gsi->d_port.net_ready_trigger = false;
-		/* for rndis and rmnet alt is always 0 update alt accordingly */
-		if (gsi->prot_id == IPA_USB_RNDIS ||
-				gsi->prot_id == IPA_USB_RMNET ||
-				gsi->prot_id == IPA_USB_DIAG) {
-			if (gsi->d_port.in_ep &&
-				!gsi->d_port.in_ep->driver_data)
-				alt = 1;
-			else
-				alt = 0;
+		if (gsi->prot_id == IPA_USB_RNDIS || gsi->prot_id == IPA_USB_RMNET ||
+		    gsi->prot_id == IPA_USB_DIAG) {
+			if (alt)
+				return -EINVAL;
+			alt = 1;
 		}
-
 		if (alt > 1)
-			goto notify_ep_disable;
-
+			return -EINVAL;
 		if (gsi->data_interface_up == alt)
 			return 0;
 
-		if (gsi->d_port.in_ep && gsi->d_port.in_ep->driver_data)
-			gsi->d_port.ntb_info.ntb_input_size =
-				MBIM_NTB_DEFAULT_IN_SIZE;
-		if (alt == 1) {
+		if (alt) {
 			if (gsi->d_port.in_ep) {
 				if (gsi->prot_id == IPA_USB_DIAG)
 					gsi->d_port.in_request.ep_intr_num = 3;
@@ -2277,35 +2270,28 @@ static int gsi_set_alt(struct usb_function *f, unsigned int intf,
 
 			if (gsi->prot_id == IPA_USB_ECM)
 				gsi->d_port.cdc_filter = DEFAULT_FILTER;
-
-			if (!post_event(&gsi->d_port, EVT_SET_ALT))
-				goto notify_ep_disable;
-			/*
-			 * delay until delayed status is returned to
-			 * composite layer.
-			 */
-			queue_delayed_work(gsi->d_port.ipa_usb_wq,
-					&gsi->d_port.usb_ipa_w,
-					msecs_to_jiffies(1));
-			ret = USB_GADGET_DELAYED_STATUS;
 		}
 
-		if (alt == 0 && ((gsi->d_port.in_ep &&
-				!gsi->d_port.in_ep->driver_data) ||
-				(gsi->d_port.out_ep &&
-				!gsi->d_port.out_ep->driver_data))) {
-			post_event(&gsi->d_port, EVT_DISCONNECTED);
-			queue_delayed_work(gsi->d_port.ipa_usb_wq,
-						&gsi->d_port.usb_ipa_w, 0);
-			log_event_dbg("%s: Disconnecting\n", __func__);
+		spin_lock_irqsave(&gsi->d_port.lock, flags);
+		connected = atomic_read(&gsi->connected);
+		atomic_set(&gsi->connected, 1);
+		if (!post_event(&gsi->d_port, alt ? EVT_SET_ALT : EVT_DISCONNECTED)) {
+			atomic_set(&gsi->connected, connected);
+			spin_unlock_irqrestore(&gsi->d_port.lock, flags);
+			goto notify_ep_disable;
 		}
-
 		gsi->data_interface_up = alt;
-		log_event_dbg("DATA_INTERFACE id = %d, status = %d",
-				gsi->data_id, gsi->data_interface_up);
-	}
+		gsi->d_port.net_ready_trigger = false;
+		spin_unlock_irqrestore(&gsi->d_port.lock, flags);
 
-	atomic_set(&gsi->connected, 1);
+		/* Allow composite to record the delayed status before completing it. */
+		queue_delayed_work(gsi->d_port.ipa_usb_wq, &gsi->d_port.usb_ipa_w,
+				   alt ? msecs_to_jiffies(1) : 0);
+		if (alt)
+			ret = USB_GADGET_DELAYED_STATUS;
+	} else {
+		atomic_set(&gsi->connected, 1);
+	}
 
 	/* send 0 len pkt to qti to notify state change */
 	if (gsi->prot_id == IPA_USB_DIAG)
@@ -2314,8 +2300,10 @@ static int gsi_set_alt(struct usb_function *f, unsigned int intf,
 	return ret;
 
 notify_ep_disable:
-	if (gsi->c_port.notify && gsi->c_port.notify->driver_data)
+	if (gsi->c_port.notify && gsi->c_port.notify->driver_data) {
 		usb_ep_disable(gsi->c_port.notify);
+		gsi->c_port.notify->driver_data = NULL;
+	}
 fail:
 	return -EINVAL;
 }
@@ -2323,8 +2311,19 @@ fail:
 static void gsi_disable(struct usb_function *f)
 {
 	struct f_gsi *gsi = func_to_gsi(f);
+	unsigned long flags;
+	bool data_up;
 
+	spin_lock_irqsave(&gsi->d_port.lock, flags);
 	atomic_set(&gsi->connected, 0);
+	data_up = gsi->data_interface_up;
+	gsi->data_interface_up = false;
+	gsi->func_is_suspended = false;
+	gsi->func_wakeup_allowed = false;
+	gsi->d_port.ntb_info.ntb_input_size = MBIM_NTB_DEFAULT_IN_SIZE;
+	gsi->d_port.ntb_info.ntb_max_datagrams = 0;
+	gsi->d_port.net_ready_trigger = false;
+	spin_unlock_irqrestore(&gsi->d_port.lock, flags);
 
 	if (gsi->prot_id == IPA_USB_RNDIS)
 		rndis_uninit(gsi->params);
@@ -2344,17 +2343,10 @@ static void gsi_disable(struct usb_function *f)
 	gsi_ctrl_send_cpkt_tomodem(gsi, NULL, 0);
 	gsi->c_port.notify_req_queued = false;
 	/* Disable Data Path  - only if it was initialized already (alt=1) */
-	if (!gsi->data_interface_up) {
-		log_event_dbg("%s: data intf is closed", __func__);
+	if (!data_up)
 		return;
-	}
-
-	gsi->data_interface_up = false;
 
 	gsi->host_supports_flow_control = false;
-
-	log_event_dbg("%s deactivated", gsi->function.name);
-	gsi->d_port.net_ready_trigger = false;
 	post_event(&gsi->d_port, EVT_DISCONNECTED);
 	queue_delayed_work(gsi->d_port.ipa_usb_wq, &gsi->d_port.usb_ipa_w, 0);
 }
@@ -2992,6 +2984,7 @@ static int gsi_bind(struct usb_configuration *c, struct usb_function *f)
 		goto dereg_rndis;
 	}
 
+	gsi->d_port.ntb_info.ntb_input_size = MBIM_NTB_DEFAULT_IN_SIZE;
 	gsi->d_port.sm_state = STATE_INITIALIZED;
 
 	DBG(cdev, "%s: %s speed IN/%s OUT/%s NOTIFY/%s\n",
