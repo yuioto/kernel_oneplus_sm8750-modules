@@ -48,26 +48,26 @@ static inline bool usb_gsi_remote_wakeup_allowed(struct usb_function *f)
 	return remote_wakeup_allowed;
 }
 
-static void post_event(struct gsi_data_port *port, u8 event)
+static bool post_event(struct gsi_data_port *port, u8 event)
 {
-	unsigned long flags;
+	struct event_queue *q = &port->evt_q;
 	struct f_gsi *gsi = d_port_to_gsi(port);
+	unsigned long flags;
+	u8 next;
 
-	spin_lock_irqsave(&port->evt_q.q_lock, flags);
-
-	port->evt_q.tail++;
-	/* Check for wraparound and make room */
-	port->evt_q.tail = port->evt_q.tail % MAXQUEUELEN;
-
-	/* Check for overflow */
-	if (port->evt_q.tail == port->evt_q.head) {
-		log_event_err("%s: event queue overflow error", __func__);
-		spin_unlock_irqrestore(&port->evt_q.q_lock, flags);
-		return;
+	spin_lock_irqsave(&q->q_lock, flags);
+	next = (q->tail + 1) % MAXQUEUELEN;
+	/* Leave one usable slot for cable removal, even during an event burst. */
+	if (next == q->head ||
+	    (event != EVT_DISCONNECTED && (next + 1) % MAXQUEUELEN == q->head)) {
+		spin_unlock_irqrestore(&q->q_lock, flags);
+		log_event_err("%s: event queue full, dropping %u", __func__, event);
+		return false;
 	}
-	/* Add event to queue */
-	port->evt_q.event[port->evt_q.tail] = event;
-	spin_unlock_irqrestore(&port->evt_q.q_lock, flags);
+	q->event[next] = event;
+	q->tail = next;
+	spin_unlock_irqrestore(&q->q_lock, flags);
+	return true;
 }
 
 static void __maybe_unused post_event_to_evt_queue(struct gsi_data_port *port,
@@ -1021,7 +1021,7 @@ static void ipa_work_handler(struct work_struct *w)
 		break;
 	case STATE_CONNECTED:
 		if (event == EVT_DISCONNECTED || event == EVT_HOST_NRDY) {
-			if (peek_event(d_port) == EVT_HOST_READY) {
+			if (event == EVT_HOST_NRDY && peek_event(d_port) == EVT_HOST_READY) {
 				read_event(d_port);
 				log_event_dbg("%s: NO_OP NRDY_RDY", __func__);
 				break;
@@ -1037,8 +1037,9 @@ static void ipa_work_handler(struct work_struct *w)
 				gsi_rndis_ipa_reset_trigger(d_port);
 				usb_gsi_ep_op(d_port->in_ep, NULL,
 						GSI_EP_OP_ENDXFER);
-				usb_gsi_ep_op(d_port->out_ep, NULL,
-						GSI_EP_OP_ENDXFER);
+				if (d_port->out_ep)
+					usb_gsi_ep_op(d_port->out_ep, NULL,
+						      GSI_EP_OP_ENDXFER);
 				/*
 				 * don't disable endpoints for RNDIS flow
 				 * control enable
@@ -2494,7 +2495,8 @@ static int gsi_set_alt(struct usb_function *f, unsigned int intf,
 			if (gsi->prot_id == IPA_USB_ECM)
 				gsi->d_port.cdc_filter = DEFAULT_FILTER;
 
-			post_event(&gsi->d_port, EVT_SET_ALT);
+			if (!post_event(&gsi->d_port, EVT_SET_ALT))
+				goto notify_ep_disable;
 			/*
 			 * delay until delayed status is returned to
 			 * composite layer.
@@ -3239,6 +3241,7 @@ static void gsi_unbind(struct usb_configuration *c, struct usb_function *f)
 	 * Above conditions are making sure that deinit_teth_prot()
 	 * with ipa driver shall not fail due to unexpected state.
 	 */
+	flush_delayed_work(&gsi->d_port.usb_ipa_w);
 	drain_workqueue(gsi->d_port.ipa_usb_wq);
 	log_event_dbg("%s:id:%d: dwq end", __func__, gsi->prot_id);
 
