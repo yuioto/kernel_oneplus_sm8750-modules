@@ -2753,8 +2753,8 @@ static int syna_dev_disconnect(struct syna_tcm *tcm)
 
 #ifdef STARTUP_REFLASH
 	cancel_delayed_work_sync(&tcm->reflash_work);
-	flush_workqueue(tcm->reflash_workqueue);
 	destroy_workqueue(tcm->reflash_workqueue);
+	tcm->reflash_workqueue = NULL;
 #endif
 
 	/* free interrupt line */
@@ -2764,11 +2764,8 @@ static int syna_dev_disconnect(struct syna_tcm *tcm)
 	/* pull reset_gpio to low before power off */
 	if (hw_if->bdata_rst.reset_gpio >= 0) {
 		ret = gpio_direction_output(hw_if->bdata_rst.reset_gpio, 0);
-		if (ret) {
-			LOGI("failed to set the reset_gpio to 0.\n");
-			return -EINVAL;
-		}
-		LOGI("set reset_gpio(%d) to 0\n", hw_if->bdata_rst.reset_gpio);
+		if (ret)
+			LOGE("Failed to pull reset low: %d\n", ret);
 	}
 
 	/* unregister input device */
@@ -2779,15 +2776,19 @@ static int syna_dev_disconnect(struct syna_tcm *tcm)
 	tcm->input_dev_params.max_objects = 0;
 
 	/* power off */
-	if (hw_if->ops_power_on)
-		hw_if->ops_power_on(hw_if, false);
+	if (hw_if->ops_power_on) {
+		int err = hw_if->ops_power_on(hw_if, false);
+
+		if (!ret)
+			ret = err;
+	}
 
 	tcm->pwr_state = PWR_OFF;
 	tcm->is_connected = false;
 
 	LOGI("%s device disconnected\n", PLATFORM_DRIVER_NAME);
 
-	return 0;
+	return ret;
 }
 
 /**
@@ -2823,7 +2824,7 @@ static int syna_dev_connect(struct syna_tcm *tcm)
 	if (hw_if->ops_power_on) {
 		retval = hw_if->ops_power_on(hw_if, true);
 		if (retval < 0)
-			return -ENODEV;
+			return retval;
 	}
 
 	/* perform a hardware reset */
@@ -2874,22 +2875,20 @@ static int syna_dev_connect(struct syna_tcm *tcm)
 	}
 
 	/* register the interrupt handler */
+#ifdef STARTUP_REFLASH
+	tcm->reflash_workqueue = create_singlethread_workqueue("syna_reflash");
+	if (!tcm->reflash_workqueue) {
+		retval = -ENOMEM;
+		goto err_workqueue;
+	}
+	INIT_DELAYED_WORK(&tcm->reflash_work, syna_dev_reflash_startup_work);
+#endif
+
 	retval = syna_dev_request_irq(tcm);
 	if (retval < 0) {
 		LOGE("Fail to request the interrupt line\n");
 		goto err_request_irq;
 	}
-
-	/* for the reference,
-	 * create a delayed work to perform fw update during the startup time
-	 */
-#ifdef STARTUP_REFLASH
-	tcm->reflash_workqueue =
-			create_singlethread_workqueue("syna_reflash");
-	INIT_DELAYED_WORK(&tcm->reflash_work, syna_dev_reflash_startup_work);
-	/*queue_delayed_work(tcm->reflash_workqueue, &tcm->reflash_work,
-			msecs_to_jiffies(STARTUP_REFLASH_DELAY_TIME_MS));*/
-#endif
 
 	tcm->pwr_state = PWR_ON;
 	tcm->is_connected = true;
@@ -2918,7 +2917,11 @@ static int syna_dev_connect(struct syna_tcm *tcm)
 	return 0;
 
 err_request_irq:
-	/* unregister input device */
+#ifdef STARTUP_REFLASH
+	destroy_workqueue(tcm->reflash_workqueue);
+	tcm->reflash_workqueue = NULL;
+err_workqueue:
+#endif
 	syna_dev_release_input_device(tcm);
 
 err_setup_input_dev:
