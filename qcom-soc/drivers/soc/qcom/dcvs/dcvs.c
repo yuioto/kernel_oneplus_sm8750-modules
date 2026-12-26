@@ -119,6 +119,7 @@ static ssize_t store_boost_freq(struct kobject *kobj,
 	struct dcvs_path *path;
 	struct dcvs_voter *voter;
 	struct dcvs_freq new_freq;
+	u32 old_boost;
 
 	ret = kstrtouint(buf, 10, &val);
 	if (ret < 0)
@@ -131,10 +132,11 @@ static ssize_t store_boost_freq(struct kobject *kobj,
 		return -EPERM;
 
 	val = max(val, hw->hw_min_freq);
-	hw->boost_freq = val;
 
-	/* must re-aggregate votes to get new freq after boost update */
+	/* Keep boost changes and frequency aggregation in the same transaction. */
 	mutex_lock(&path->voter_lock);
+	old_boost = hw->boost_freq;
+	hw->boost_freq = val;
 	new_freq.ib = new_freq.ab = 0;
 	new_freq.hw_type = hw->type;
 	list_for_each_entry(voter, &path->voter_list, node) {
@@ -142,14 +144,16 @@ static ssize_t store_boost_freq(struct kobject *kobj,
 		new_freq.ab += voter->freq.ab;
 	}
 	new_freq.ib = get_target_freq(path, new_freq.ib);
-	if (new_freq.ib != path->cur_freq.ib) {
+	if (new_freq.ib != path->cur_freq.ib || new_freq.ab != path->cur_freq.ab) {
 		ret = path->commit_dcvs_freqs(path, &new_freq, 1);
 		if (ret < 0)
-			pr_err("Error setting boost freq: %d\n", ret);
+			hw->boost_freq = old_boost;
 	}
 	mutex_unlock(&path->voter_lock);
+	if (ret < 0)
+		return ret;
 
-	trace_qcom_dcvs_boost(hw->type, path->type, hw->boost_freq,
+	trace_qcom_dcvs_boost(hw->type, path->type, val,
 				new_freq.ib, new_freq.ab);
 
 	return count;
@@ -293,8 +297,7 @@ static int qcom_dcvs_sp_update(const char *name, struct dcvs_freq *votes,
 						u32 update_mask)
 {
 	int i, ret = 0;
-	bool found = false;
-	struct dcvs_voter *voter;
+	struct dcvs_voter *voter, *client;
 	struct dcvs_path *path;
 	struct dcvs_freq new_freq;
 	enum dcvs_hw_type hw_type;
@@ -313,17 +316,18 @@ static int qcom_dcvs_sp_update(const char *name, struct dcvs_freq *votes,
 		mutex_lock(&path->voter_lock);
 		new_freq.ib = new_freq.ab = 0;
 		new_freq.hw_type = hw_type;
-		found = false;
+		client = NULL;
 		list_for_each_entry(voter, &path->voter_list, node) {
+			const struct dcvs_freq *freq = &voter->freq;
+
 			if (!strcmp(voter->name, name)) {
-				found = true;
-				voter->freq.ib = votes[i].ib;
-				voter->freq.ab = votes[i].ab;
+				client = voter;
+				freq = &votes[i];
 			}
-			new_freq.ib = max(voter->freq.ib, new_freq.ib);
-			new_freq.ab += voter->freq.ab;
+			new_freq.ib = max(freq->ib, new_freq.ib);
+			new_freq.ab += freq->ab;
 		}
-		if (!found) {
+		if (!client) {
 			mutex_unlock(&path->voter_lock);
 			return -EINVAL;
 		}
@@ -331,6 +335,8 @@ static int qcom_dcvs_sp_update(const char *name, struct dcvs_freq *votes,
 		if (new_freq.ib != path->cur_freq.ib ||
 					new_freq.ab != path->cur_freq.ab)
 			ret = path->commit_dcvs_freqs(path, &new_freq, 1);
+		if (!ret)
+			client->freq = votes[i];
 		mutex_unlock(&path->voter_lock);
 		if (ret < 0)
 			return ret;
