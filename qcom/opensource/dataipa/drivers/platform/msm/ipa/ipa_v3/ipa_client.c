@@ -408,7 +408,8 @@ int ipa3_smmu_map_peer_buff(u64 iova, u32 size, bool map, struct sg_table *sgt,
 	unsigned long start = rounddown(iova, PAGE_SIZE);
 	unsigned long va = start;
 	struct scatterlist *sg;
-	int i, ret = 0;
+	unsigned int nents, i;
+	int ret = 0;
 	size_t len;
 
 	if (!VALID_IPA_SMMU_CB_TYPE(cb_type)) {
@@ -442,10 +443,12 @@ int ipa3_smmu_map_peer_buff(u64 iova, u32 size, bool map, struct sg_table *sgt,
 		return iommu_unmap(smmu_domain, start, len) == len ? 0 : -EINVAL;
 	}
 
-	if (!sgt->sgl || !sgt->nents)
+	/* The peer mapping walks pages, including entries coalesced for DMA. */
+	nents = sgt->orig_nents ?: sgt->nents;
+	if (!sgt->sgl || !sgt->nents || sgt->nents > nents)
 		return -EINVAL;
 
-	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
+	for_each_sg(sgt->sgl, sg, nents, i) {
 		if (!sg || !sg->length) {
 			ret = -EINVAL;
 			goto rollback;

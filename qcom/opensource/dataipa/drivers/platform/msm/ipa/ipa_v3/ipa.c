@@ -466,35 +466,41 @@ u8 *ipa_pad_to_32(u8 *dest)
 int ipa_smmu_store_sgt(struct sg_table **out_ch_ptr,
 	struct sg_table *in_sgt_ptr)
 {
-	unsigned int nents;
-	int i;
-	struct scatterlist *in_sg, *out_sg;
+	struct scatterlist *sg;
+	struct sg_table *copy;
+	unsigned int nents, i;
 
-	if (in_sgt_ptr != NULL) {
-		*out_ch_ptr = kzalloc(sizeof(struct sg_table), GFP_KERNEL);
-		if (*out_ch_ptr == NULL)
-			return -ENOMEM;
+	if (!out_ch_ptr)
+		return -EINVAL;
+	*out_ch_ptr = NULL;
+	if (!in_sgt_ptr)
+		return 0;
 
-		nents = in_sgt_ptr->nents;
+	nents = in_sgt_ptr->orig_nents ?: in_sgt_ptr->nents;
+	if (!in_sgt_ptr->sgl || !in_sgt_ptr->nents || in_sgt_ptr->nents > nents)
+		return -EINVAL;
 
-		(*out_ch_ptr)->sgl =
-			kcalloc(nents, sizeof(struct scatterlist),
-				GFP_KERNEL);
-		if ((*out_ch_ptr)->sgl == NULL) {
-			kfree(*out_ch_ptr);
-			*out_ch_ptr = NULL;
-			return -ENOMEM;
-		}
-
-		out_sg = (*out_ch_ptr)->sgl;
-		for_each_sg(in_sgt_ptr->sgl, in_sg, in_sgt_ptr->nents, i) {
-			memcpy(out_sg, in_sg, sizeof(struct scatterlist));
-			out_sg++;
-		}
-
-		(*out_ch_ptr)->nents = nents;
-		(*out_ch_ptr)->orig_nents = in_sgt_ptr->orig_nents;
+	copy = kzalloc(sizeof(*copy), GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+	copy->sgl = kcalloc(nents, sizeof(*copy->sgl), GFP_KERNEL);
+	if (!copy->sgl) {
+		kfree(copy);
+		return -ENOMEM;
 	}
+
+	for_each_sg(in_sgt_ptr->sgl, sg, nents, i) {
+		if (!sg) {
+			kfree(copy->sgl);
+			kfree(copy);
+			return -EINVAL;
+		}
+		copy->sgl[i] = *sg;
+	}
+	sg_mark_end(&copy->sgl[nents - 1]);
+	copy->nents = in_sgt_ptr->nents;
+	copy->orig_nents = nents;
+	*out_ch_ptr = copy;
 	return 0;
 }
 EXPORT_SYMBOL(ipa_smmu_store_sgt);
