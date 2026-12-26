@@ -670,14 +670,12 @@ struct platform_pwr_data {
 	struct file *reffilp_obs;
 	struct task_struct *reftask_obs;
 #endif
-	struct task_struct *reftask_bt;
-	struct task_struct *reftask_uwb;
+	spinlock_t client_lock;
+	struct pid *bt_pid;
+	struct pid *uwb_pid;
 	struct btpower_state_machine btpower_state;
 	enum ssr_states sub_state;
-	enum ssr_states wrkq_signal_state;
 	struct workqueue_struct *workq;
-	struct work_struct bt_wq;
-	struct work_struct uwb_wq;
 	bool is_fmd_mode_enable;
 	struct nvmem_cell *nvmem_cell_fmd_set;
 	struct nvmem_cell *nvmem_cell_fmd_chg_pon;

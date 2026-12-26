@@ -30,6 +30,7 @@
 #include <soc/qcom/cmd-db.h>
 #include <linux/kdev_t.h>
 #include <linux/refcount.h>
+#include <linux/sched/signal.h>
 #include <linux/idr.h>
 #include <linux/cdev.h>
 #include <linux/device.h>
@@ -513,6 +514,41 @@ int perisec_cnss_bt_hw_disable_check(struct platform_pwr_data *plat_priv)
 #endif
 
 
+static void btpower_set_client(struct platform_pwr_data *pdata, int client, struct pid *pid)
+{
+	struct pid **slot = client == BLUETOOTH ? &pdata->bt_pid : &pdata->uwb_pid;
+	struct pid *old;
+
+	scoped_guard(spinlock_irqsave, &pdata->client_lock) {
+		old = *slot;
+		*slot = pid;
+	}
+	put_pid(old);
+}
+
+static int btpower_notify(struct platform_pwr_data *pdata, int client, int state)
+{
+	struct kernel_siginfo info = { .si_signo = SIGIO, .si_code = SI_QUEUE, .si_int = state };
+	struct task_struct *task;
+	struct pid *pid;
+	int ret;
+
+	scoped_guard(spinlock_irqsave, &pdata->client_lock) {
+		pid = get_pid(client == BLUETOOTH ? pdata->bt_pid : pdata->uwb_pid);
+	}
+	if (!pid)
+		return -ESRCH;
+
+	task = get_pid_task(pid, PIDTYPE_PID);
+	put_pid(pid);
+	if (!task)
+		return -ESRCH;
+
+	ret = send_sig_info(SIGIO, &info, task);
+	put_task_struct(task);
+	return ret;
+}
+
 #ifdef CONFIG_MSM_BT_OOBS
 static void btpower_uart_transport_locked(struct platform_pwr_data *drvdata,
 					  bool locked)
@@ -523,29 +559,9 @@ static void btpower_uart_transport_locked(struct platform_pwr_data *drvdata,
 static irqreturn_t btpower_host_wake_isr(int irq, void *data)
 {
 	struct platform_pwr_data *drvdata = data;
-	struct kernel_siginfo siginfo;
-	int host_waking = (SIGIO_OOBS_SINGAL |
-			   gpio_get_value(drvdata->bt_gpio_host_wake));
-	int rc = 0;
+	int host_waking = SIGIO_OOBS_SINGAL | gpio_get_value(drvdata->bt_gpio_host_wake);
 
-	pr_debug("%s: bt-hostwake-gpio(%d) IRQ(%d) value(%d)\n", __func__,
-		drvdata->bt_gpio_host_wake, drvdata->irq, host_waking);
-
-	if (drvdata->reftask_bt == NULL) {
-		pr_info("%s: ignore BT-HOSTWAKE IRQ\n", __func__);
-		return IRQ_HANDLED;
-	}
-
-	// Sending signal to HAL layer
-	memset(&siginfo, 0, sizeof(siginfo));
-	siginfo.si_signo = SIGIO;
-	siginfo.si_code = SI_QUEUE;
-	siginfo.si_int = host_waking;
-	rc = send_sig_info(siginfo.si_signo, &siginfo, drvdata->reftask_bt);
-	if (rc < 0) {
-		pr_err("%s: failed (%d) to send SIG to HAL(%d)\n", __func__,
-			rc, drvdata->reftask_bt->pid);
-	}
+	btpower_notify(drvdata, BLUETOOTH, host_waking);
 	return IRQ_HANDLED;
 }
 #endif
@@ -1807,42 +1823,6 @@ static int bt_power_pdc_init_params(struct platform_pwr_data *pdata)
 	return 0;
 }
 
-static void bt_signal_handler(struct work_struct *w_arg)
-{
-	struct kernel_siginfo siginfo;
-	int rc = 0;
-
-	memset(&siginfo, 0, sizeof(siginfo));
-	siginfo.si_signo = SIGIO;
-	siginfo.si_code = SI_QUEUE;
-	siginfo.si_int = pwr_data->wrkq_signal_state;
-	rc = send_sig_info(siginfo.si_signo, &siginfo, pwr_data->reftask_bt);
-	if (rc < 0)
-		pr_err("%s: failed (%d) to send SIG to HAL(%d)\n", __func__,
-				rc, pwr_data->reftask_bt->pid);
-	else
-		pr_err("%s: Signal to BT HAL (PID-%d) succesfull\n", __func__,
-				pwr_data->reftask_bt->pid);
-}
-
-static void uwb_signal_handler(struct work_struct *w_arg)
-{
-	struct kernel_siginfo siginfo;
-	int rc = 0;
-
-	memset(&siginfo, 0, sizeof(siginfo));
-	siginfo.si_signo =  SIGIO;
-	siginfo.si_code = SI_QUEUE;
-	siginfo.si_int = pwr_data->wrkq_signal_state;
-	rc = send_sig_info(siginfo.si_signo, &siginfo, pwr_data->reftask_uwb);
-	if (rc < 0)
-		pr_err("%s: failed (%d) to send SIG to HAL(%d)\n", __func__,
-				rc, pwr_data->reftask_uwb->pid);
-	else
-		pr_err("%s: Signal to UWB HAL (PID-%d) succesfull\n", __func__,
-				pwr_data->reftask_uwb->pid);
-}
-
 static int btpower_get_fmd_cells(struct device *devi)
 {
 	int rc;
@@ -1917,8 +1897,9 @@ static int bt_power_probe(struct platform_device *pdev)
 	}
 
 	pwr_data->pdev = pdev;
-	pwr_data->reftask_bt = NULL;
-	pwr_data->reftask_uwb = NULL;
+	spin_lock_init(&pwr_data->client_lock);
+	pwr_data->bt_pid = NULL;
+	pwr_data->uwb_pid = NULL;
 	pwr_data->qmp = NULL;
 	ret = btpower_get_fmd_cells(dev);
 	if (ret)
@@ -1934,8 +1915,6 @@ static int bt_power_probe(struct platform_device *pdev)
 		goto clear;
 	}
 
-	INIT_WORK(&pwr_data->uwb_wq, uwb_signal_handler);
-	INIT_WORK(&pwr_data->bt_wq, bt_signal_handler);
 	mutex_init(&pwr_data->btpower_state.state_machine_lock);
 	pwr_data->btpower_state.power_state = IDLE;
 	pwr_data->btpower_state.retention_mode = RETENTION_IDLE;
@@ -1983,6 +1962,8 @@ static void bt_power_remove(struct platform_device *pdev)
 	guard(rwsem_write)(&btpower_devices);
 	btpower_rfkill_remove(pdev);
 	destroy_workqueue(pwr_data->workq);
+	btpower_set_client(pwr_data, BLUETOOTH, NULL);
+	btpower_set_client(pwr_data, UWB, NULL);
 	qmp_put(pwr_data->qmp);
 	if (pdev->dev.platform_data == pwr_data)
 		pdev->dev.platform_data = NULL;
@@ -2127,12 +2108,12 @@ static inline enum grant_states btpower_get_grant_state(void)
 
 static int get_sub_state(void)
 {
-	return (int)pwr_data->sub_state;
+	return READ_ONCE(pwr_data->sub_state);
 }
 
 static void update_sub_state(int state)
 {
-	pwr_data->sub_state = state;
+	WRITE_ONCE(pwr_data->sub_state, state);
 }
 
 int power_enable (enum SubSystem SubSystemType)
@@ -2176,24 +2157,18 @@ int power_enable (enum SubSystem SubSystemType)
 	return ret;
 }
 
-void send_signal_to_subsystem(int SubSystemType, int state)
+static void btpower_release_grant(enum grant_states pending)
 {
-	pwr_data->wrkq_signal_state = state;
-	if (SubSystemType == BLUETOOTH) {
-		if (!pwr_data->reftask_bt) {
-			pr_err("%s: BT client is not register to send signal\n",
-				__func__);
-			return;
-		}
-		queue_work(pwr_data->workq, &pwr_data->bt_wq);
-	} else {
-		if (!pwr_data->reftask_uwb) {
-			pr_err("%s: UWB client is not register to send signal\n",
-				__func__);
-			return;
-		}
-		queue_work(pwr_data->workq, &pwr_data->uwb_wq);
-	}
+	enum grant_states next = NO_GRANT_FOR_ANY_SS;
+	int signal = SIGIO_SOC_ACCESS_SIGNAL | (ACCESS_GRANTED + 1);
+
+	if (pending == UWB_WAITING_FOR_GRANT && !btpower_notify(pwr_data, UWB, signal))
+		next = UWB_HAS_GRANT;
+	else if (pending == BT_WAITING_FOR_GRANT && !btpower_notify(pwr_data, BLUETOOTH, signal))
+		next = BT_HAS_GRANT;
+
+	btpower_set_grant_state(next);
+	btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
 }
 
 int power_disable (enum SubSystem SubSystemType)
@@ -2216,17 +2191,11 @@ int power_disable (enum SubSystem SubSystemType)
 			else if (ret_mode_state == BT_IN_RETENTION)
 				btpower_set_retenion_mode_state(RETENTION_IDLE);
 			if(get_sub_state() == SSR_ON_BT) {
-				send_signal_to_subsystem(UWB, BT_SSR_COMPLETED);
+				btpower_notify(pwr_data, UWB, BT_SSR_COMPLETED);
 			}
-			if (grant_state == BT_HAS_GRANT) {
-				if (grant_pending == UWB_WAITING_FOR_GRANT) {
-					send_signal_to_subsystem(UWB, SIGIO_SOC_ACCESS_SIGNAL|(ACCESS_GRANTED + 1));
-					btpower_set_grant_state(UWB_HAS_GRANT);
-				} else {
-					btpower_set_grant_state(NO_GRANT_FOR_ANY_SS);
-				}
-			}
-			if (grant_pending == BT_WAITING_FOR_GRANT)
+			if (grant_state == BT_HAS_GRANT)
+				btpower_release_grant(grant_pending);
+			else if (grant_pending == BT_WAITING_FOR_GRANT)
 				btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
 		} else {
 			ret  = power_regulators(UWB_CORE, POWER_DISABLE);
@@ -2236,18 +2205,12 @@ int power_disable (enum SubSystem SubSystemType)
 			else if (ret_mode_state == UWB_IN_RETENTION)
 				btpower_set_retenion_mode_state(RETENTION_IDLE);
 			if(get_sub_state() == SSR_ON_UWB) {
-				send_signal_to_subsystem(BLUETOOTH,
+				btpower_notify(pwr_data, BLUETOOTH,
 					(SIGIO_NOTIFICATION_SIGNAL|SIGIO_UWB_SSR_COMPLETED));
 			}
-			if (grant_state == UWB_HAS_GRANT) {
-				if (grant_pending == BT_WAITING_FOR_GRANT) {
-					send_signal_to_subsystem(BLUETOOTH, SIGIO_SOC_ACCESS_SIGNAL|(ACCESS_GRANTED + 1));
-					btpower_set_grant_state(BT_HAS_GRANT);
-				} else {
-					btpower_set_grant_state(NO_GRANT_FOR_ANY_SS);
-				}
-			}
-			if (grant_pending == UWB_WAITING_FOR_GRANT)
+			if (grant_state == UWB_HAS_GRANT)
+				btpower_release_grant(grant_pending);
+			else if (grant_pending == UWB_WAITING_FOR_GRANT)
 				btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
 		}
 		break;
@@ -2291,34 +2254,25 @@ static int client_state_notified(int SubSystemType)
 	if (SubSystemType == BLUETOOTH) {
 		update_sub_state(SSR_ON_BT);
 		if (get_pwr_state() == ALL_CLIENTS_ON)
-			send_signal_to_subsystem(UWB, SSR_ON_BT);
+			btpower_notify(pwr_data, UWB, SSR_ON_BT);
 	} else {
 		update_sub_state(SSR_ON_UWB);
 		if (get_pwr_state() == ALL_CLIENTS_ON)
-			send_signal_to_subsystem(BLUETOOTH,
+			btpower_notify(pwr_data, BLUETOOTH,
 				(SIGIO_NOTIFICATION_SIGNAL|SIGIO_SSR_ON_UWB));
 	}
 	return 0;
 }
 
-void btpower_register_client(int client, int cmd)
+static void btpower_register_client(int client, int cmd)
 {
-	if (cmd == REG_BT_PID) {
-		pwr_data->reftask_bt = get_current();
-		pr_info("%s: Registering BT Service(PID-%d) with Power driver\n",
-			__func__, pwr_data->reftask_bt->tgid);
-		return;
-	} else if (cmd == REG_UWB_PID) {
-		pwr_data->reftask_uwb = get_current();
-		pr_info("%s: Registering UWB Service(PID-%d) with Power driver\n",
-			__func__, pwr_data->reftask_uwb->tgid);
+	if (cmd == REG_BT_PID || cmd == REG_UWB_PID) {
+		btpower_set_client(pwr_data, cmd == REG_BT_PID ? BLUETOOTH : UWB,
+				   get_task_pid(current, PIDTYPE_PID));
 		return;
 	}
 
-	if (client == BLUETOOTH)
-		client_state_notified(BLUETOOTH);
-	else
-		client_state_notified(UWB);
+	client_state_notified(client);
 }
 
 void log_power_src_val(void)
@@ -2453,37 +2407,10 @@ int btpower_access_ctrl(enum plt_pwr_state request)
 	} else if (request == UWB_ACCESS_REQ && grant_state == BT_HAS_GRANT) {
 		btpower_set_grant_pending_state(UWB_WAITING_FOR_GRANT);
 		return ACCESS_DENIED;
-	} else if (request == BT_RELEASE_ACCESS && grant_state == BT_HAS_GRANT) {
-		if (grant_pending == UWB_WAITING_FOR_GRANT) {
-			if (!pwr_data->reftask_uwb) {
-				pr_err("%s: UWB service got killed\n", 	__func__);
-			} else {
-				send_signal_to_subsystem(UWB, SIGIO_SOC_ACCESS_SIGNAL|(ACCESS_GRANTED + 1));
-				btpower_set_grant_state(UWB_HAS_GRANT);
-			}
-			btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
-			return ACCESS_RELEASED;
-			
-		} else {
-			btpower_set_grant_state(NO_GRANT_FOR_ANY_SS);
-			btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
-			return ACCESS_RELEASED; 
-		}
-	} else if (request == UWB_RELEASE_ACCESS && grant_state == UWB_HAS_GRANT) {
-		if (grant_pending == BT_WAITING_FOR_GRANT) {
-			if (!pwr_data->reftask_uwb) {
-				pr_err("%s: BT service got killed\n", 	__func__);
-			} else {
-				send_signal_to_subsystem(BLUETOOTH, SIGIO_SOC_ACCESS_SIGNAL|(ACCESS_GRANTED+1));
-				btpower_set_grant_state(BT_HAS_GRANT);
-			}
-		} else {
-			btpower_set_grant_state(NO_GRANT_FOR_ANY_SS);
-		}
-		btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
+	} else if ((request == BT_RELEASE_ACCESS && grant_state == BT_HAS_GRANT) ||
+		   (request == UWB_RELEASE_ACCESS && grant_state == UWB_HAS_GRANT)) {
+		btpower_release_grant(grant_pending);
 		return ACCESS_RELEASED;
-	} else {
-		pr_err("%s: unhandled event", __func__);
 	}
 	return ACCESS_DISALLOWED;
 }
