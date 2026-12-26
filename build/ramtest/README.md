@@ -62,6 +62,27 @@ registration functions. The service manager and physical audio devices
 are absent. This is a targeted linker check, separate from a complete
 Android linkerconfig, SELinux and hardware functionality test.
 
+## Optional Hummer battery check
+
+Build the non-installed `hummer_health_vm_test` target in the same Android
+tree as the target files. Use its stripped executable from the Soong
+intermediates directory, with the vendor ARM64 variant.
+
+```sh
+umask 022
+python3 -B build/ramtest/check_image.py --art --audio-target "$target" \
+    --health-probe "$probe" "$target/IMAGES/system.img"
+```
+
+After checking audio, init resolves the vendor Health service libraries and
+exposes a fresh guest Binder endpoint to the test. The probe runs as UID
+65534 and supplies simulated power supply readings from temporary files on
+guest tmpfs. It checks the real BatteryMonitor through a local AIDL v5 proxy.
+This covers current, average, full capacity, estimated charging time and
+capacity status. It does not check remote callback delivery or hardware.
+
+## Interpreting results
+
 Each guest must emit the expected records and `PKR110_VM_PASS`. This tests
 a subset of Android userspace. Android init, framework and vendor services
 stay stopped. No phone, stock data, hardware key services or persistent

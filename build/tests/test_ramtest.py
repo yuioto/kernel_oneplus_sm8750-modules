@@ -229,6 +229,14 @@ class PlatformTests(unittest.TestCase):
             for disk in disks:
                 self.assertTrue(disk["read-only"] and disk["file"]["read-only"])
                 self.assertTrue(any(f",serial={disk['node-name']}," in str(x) for x in command))
+            with self.assertRaisesRegex(ValueError, "requires vendor"):
+                check_image.run_guest(work, work, image, art=True, health=True)
+            with self.assertRaisesRegex(ValueError, "health AIDL"):
+                check_image.run_guest(work, work, image, art=True, audio=audio, health=True)
+            run.return_value.stdout += ("\nPKR110_VM health time_to_full=10"
+                                        "\nPKR110_VM health AIDL v5 current=12 overflow=2 invalid=1 "
+                                        "average=120000 capacity=52 full=6100000\n")
+            check_image.run_guest(work, work, image, art=True, audio=audio, health=True)
             for missing in reports:
                 run.return_value.stdout = "\n".join(lines + runtime + [s for s in reports if s != missing])
                 with self.subTest(missing=missing), self.assertRaises(ValueError):
@@ -303,6 +311,31 @@ class PlatformTests(unittest.TestCase):
             self.assertIn("-DPKR110_VM_ART", cc.call_args.kwargs["cflags"])
             self.assertIn("-DPKR110_VM_MAINLINE", cc.call_args.kwargs["cflags"])
             self.assertNotIn(".ko", entries.read_text())
+
+    def test_health_guest(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch("subprocess.run"), \
+                mock.patch.object(check_image, "cpio_tool"), \
+                mock.patch.object(check_image.android_cc, "build") as cc, \
+                mock.patch.object(check_image, "build_probe"):
+            work = Path(directory)
+            args = mock.Mock(kout=work, dist=None)
+            path = work / "probe"
+            with self.assertRaisesRegex(ValueError, "vendor mounts"):
+                check_image.make_ramdisk(args, work, upstream=True, art=True, health=path)
+            data = bytearray(64)
+            data[:6] = b"\x7fELF\x02\x01"
+            data[16:20] = b"\x03\x00\xb7\x00"
+            for bad in (b"", bytes(64), bytes(data), bytes((1 << 20) + 1)):
+                path.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    check_image.copy_health_probe(path, work / "health")
+            data[25] = 0x80
+            path.write_bytes(data)
+            check_image.make_ramdisk(args, work, upstream=True, art=True, audio=True, health=path)
+            self.assertIn("-DPKR110_VM_HEALTH", cc.call_args.kwargs["cflags"])
+            self.assertIn("file /health health 555 0 0", (work / "initramfs.list").read_text())
+            path.unlink()
+            self.assertEqual((work / "health").read_bytes(), data)
 
     def test_nonraw_input(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch("subprocess.run") as run:

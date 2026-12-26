@@ -49,26 +49,52 @@ static void audio_linker(void)
 		fail(path);
 }
 
+static void install_probe(const char *src_path, const char *dst_path)
+{
+	struct stat st;
+	int src, dst;
+
+	src = open(src_path, O_RDONLY | O_CLOEXEC);
+	dst = open(dst_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0555);
+	if (src < 0 || dst < 0 || fstat(src, &st) || st.st_size <= 0 ||
+	    sendfile(dst, src, NULL, st.st_size) != st.st_size || close(dst) || close(src))
+		fail(src_path);
+}
+
 static void check_audio(void)
 {
 	static char *const env[] = { "PATH=", "ANDROID_ROOT=/system", NULL };
 	static char *const deps[] = { "linker64", "--list", "/vendor/bin/hw/audiohalservice.qti", NULL };
 	static char *const args[] = { "linker64", "/linkerconfig/audio", NULL };
 	const unsigned long flags = MS_NOSUID | MS_NODEV;
-	struct stat st;
-	int src, dst;
+#ifdef PKR110_VM_HEALTH
+	static char *const hal[] = { "linker64", "--list", "/vendor/bin/hw/android.hardware.health-service.hummer", NULL };
+	static char *const health[] = { "linker64", "/linkerconfig/health", NULL };
+	int fd;
+#endif
 
 	if (umount(VM_LINKER))
 		fail("unmount ART linkerconfig");
 	mount_fs("tmpfs", VM_LINKER, "tmpfs", flags, "size=2m,mode=755");
 	audio_linker();
-	src = open("/audio", O_RDONLY | O_CLOEXEC);
-	dst = open(VM_LINKER "/audio", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0555);
-	if (src < 0 || dst < 0 || fstat(src, &st) || st.st_size <= 0 ||
-	    sendfile(dst, src, NULL, st.st_size) != st.st_size || close(dst) || close(src))
-		fail("copy audio probe");
+	install_probe("/audio", VM_LINKER "/audio");
+#ifdef PKR110_VM_HEALTH
+	install_probe("/health", VM_LINKER "/health");
+#endif
 	mount_fs("tmpfs", VM_LINKER, "tmpfs", flags | MS_REMOUNT | MS_RDONLY, "");
 	image_exec(deps, env, -1);
 	puts("PKR110_VM audio service libraries resolved");
 	image_exec(args, env, -1);
+#ifdef PKR110_VM_HEALTH
+	image_exec(hal, env, -1);
+	/* Expose only this guest's Binder endpoint to the unprivileged probe. */
+	fd = open("/image/dev/binder", O_CREAT | O_EXCL | O_CLOEXEC | O_WRONLY, 0600);
+	if (fd < 0 || close(fd) || chown("/dev/binderfs/binder", 65534, 65534) ||
+	    chmod("/dev/binderfs/binder", 0600))
+		fail("prepare guest Binder");
+	mount_fs("/dev/binderfs/binder", "/image/dev/binder", NULL, MS_BIND, NULL);
+	image_exec(health, env, -1);
+	if (umount("/image/dev/binder") || unlink("/image/dev/binder"))
+		fail("unmount guest Binder");
+#endif
 }

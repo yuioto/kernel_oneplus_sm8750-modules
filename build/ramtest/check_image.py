@@ -66,12 +66,30 @@ def build_probe(work):
                    check=True, timeout=90)
 
 
-def make_ramdisk(args, work, *, upstream=False, art=False, audio=False):
+def copy_health_probe(probe, path):
+    if not probe.is_file():
+        raise ValueError(f"expected a regular Health probe: {probe}")
+    with probe.open("rb") as source:
+        data = source.read((1 << 20) + 1)
+    if not 64 <= len(data) <= 1 << 20:
+        raise ValueError("expected a local ARM64 Health probe up to 1 MiB")
+    if (data[:6] != b"\x7fELF\x02\x01" or data[16:20] != b"\x03\x00\xb7\x00"
+            or not any(data[24:32])):
+        raise ValueError("expected a little-endian ARM64 PIE with a nonzero entry point")
+    path.write_bytes(data)
+
+
+def make_ramdisk(args, work, *, upstream=False, art=False, audio=False, health=None):
     flags = ("-DPKR110_VM_MAINLINE",) if upstream else ()
     if art:
         flags += ("-DPKR110_VM_ART",)
     if audio:
         flags += ("-DPKR110_VM_AUDIO",)
+    if health is not None:
+        if not audio or not art:
+            raise ValueError("Health check requires ART and vendor mounts")
+        copy_health_probe(health, work / "health")
+        flags += ("-DPKR110_VM_HEALTH",)
     android_cc.build(BASE / "virt_init.c", work / "init", ndk=args.ndk, prebuilts=args.prebuilts,
                      cflags=flags)
     entries = ["file /init init 755 0 0", "dir /dev 755 0 0", "dir /dev/binderfs 755 0 0",
@@ -82,6 +100,8 @@ def make_ramdisk(args, work, *, upstream=False, art=False, audio=False):
         entries.append("file /probe.dex classes.dex 444 0 0")
     if audio:
         entries.append("file /audio audio 555 0 0")
+    if health is not None:
+        entries.append("file /health health 555 0 0")
     for name in (() if upstream else DRIVERS):
         filename = name + ".ko"
         (work / filename).symlink_to(args.dist / "system_dlkm/lib/modules" / filename)
@@ -104,7 +124,9 @@ def disk_options(image, name):
             "-device", f"virtio-blk-pci,drive={name},serial={name},disable-legacy=on"]
 
 
-def run_guest(dist, ramdisk, image, *, upstream=False, art=False, audio=None):
+def run_guest(dist, ramdisk, image, *, upstream=False, art=False, audio=None, health=False):
+    if health and not audio:
+        raise ValueError("Health check requires vendor mounts")
     command = ["qemu-system-aarch64", "-machine", "virt,gic-version=3,highmem=off",
                "-nodefaults", "-no-user-config", "-cpu", "max", "-accel", "tcg",
                "-m", "1024", "-smp", "2", "-kernel", dist / "Image", "-initrd", ramdisk,
@@ -141,6 +163,9 @@ def run_guest(dist, ramdisk, image, *, upstream=False, art=False, audio=None):
         expected.add("PKR110_VM ART uid=65534 bits=64 icu=zh-CN tz=Asia/Shanghai thread=ok tmp=ok")
     if audio:
         expected.update(audio_probe.expected(libs))
+    if health:
+        expected.add("PKR110_VM health time_to_full=10")
+        expected.add("PKR110_VM health AIDL v5 current=12 overflow=2 invalid=1 average=120000 capacity=52 full=6100000")
     expected.add("PKR110_VM drivers=builtin" if upstream else "PKR110_VM drivers=modules")
     try:
         lines = guest_lines(result.stdout)
@@ -176,6 +201,8 @@ def main():
                         help="run a Java probe using the image's ART, ICU and time zones (needs javac and d8)")
     parser.add_argument("--audio-target", type=Path,
                         help="also test libraries in a Hummer target_files directory (requires --art)")
+    parser.add_argument("--health-probe", type=Path,
+                        help="run the Hummer Health test from this build in the vendor namespace")
     parser.add_argument("--dist", type=Path)
     parser.add_argument("--kout", type=Path)
     parser.add_argument("--upstream-out", type=Path,
@@ -185,6 +212,8 @@ def main():
     group.add_argument("--prebuilts", type=Path, help="OnePlus kernel platform prebuilts")
     parser.add_argument("image", type=Path, nargs="+")
     args = parser.parse_args()
+    if args.health_probe and not args.audio_target:
+        parser.error("--health-probe requires --audio-target")
     if args.audio_target and not args.art:
         parser.error("--audio-target requires --art")
     upstream = args.upstream_out is not None
@@ -206,9 +235,11 @@ def main():
         if args.audio_target:
             target = args.audio_target.resolve()
             audio = target, audio_probe.build(args, work, target)
-        ramdisk = make_ramdisk(args, work, upstream=upstream, art=args.art, audio=bool(audio))
+        ramdisk = make_ramdisk(args, work, upstream=upstream, art=args.art, audio=bool(audio),
+                               health=args.health_probe)
         for image in args.image:
-            run_guest(args.dist, ramdisk, image.resolve(), upstream=upstream, art=args.art, audio=audio)
+            run_guest(args.dist, ramdisk, image.resolve(), upstream=upstream, art=args.art, audio=audio,
+                      health=bool(args.health_probe))
 
 
 if __name__ == "__main__":
