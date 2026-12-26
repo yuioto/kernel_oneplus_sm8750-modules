@@ -3251,6 +3251,32 @@ static int oplus_voocphy_apply_ccd(struct oplus_voocphy_manager *chip, int targe
 	return target_ibus;
 }
 
+static struct batt_sys_curves *voocphy_curves_for_soc(bool svooc, int soc)
+{
+	static struct batt_sys_curves * const svooc_tables[] = {
+		[BATT_SOC_0_TO_50] = svooc_curves_soc0_2_50,
+		[BATT_SOC_0_TO_50_MID] = svooc_curves_soc0_2_50_mid,
+		[BATT_SOC_0_TO_50_HIGH] = svooc_curves_soc0_2_50_high,
+		[BATT_SOC_50_TO_75] = svooc_curves_soc50_2_75,
+		[BATT_SOC_75_TO_85] = svooc_curves_soc75_2_85,
+		[BATT_SOC_85_TO_90] = svooc_curves_soc85_2_90,
+	};
+	static struct batt_sys_curves * const vooc_tables[] = {
+		[BATT_SOC_0_TO_50] = vooc_curves_soc0_2_50,
+		[BATT_SOC_0_TO_50_MID] = vooc_curves_soc0_2_50_mid,
+		[BATT_SOC_0_TO_50_HIGH] = vooc_curves_soc0_2_50_high,
+		[BATT_SOC_50_TO_75] = vooc_curves_soc50_2_75,
+		[BATT_SOC_75_TO_85] = vooc_curves_soc75_2_85,
+		[BATT_SOC_85_TO_90] = vooc_curves_soc85_2_90,
+	};
+
+	static_assert(ARRAY_SIZE(svooc_tables) == BATT_SOC_90_TO_100);
+	static_assert(ARRAY_SIZE(vooc_tables) == BATT_SOC_90_TO_100);
+	if (soc < 0 || soc >= BATT_SOC_90_TO_100)
+		return NULL;
+	return svooc ? svooc_tables[soc] : vooc_tables[soc];
+}
+
 static void oplus_voocphy_choose_batt_sys_curve(struct oplus_voocphy_manager *chip)
 {
 	int sys_curve_temp_idx = 0;
@@ -3267,49 +3293,13 @@ static void oplus_voocphy_choose_batt_sys_curve(struct oplus_voocphy_manager *ch
 
 	if (BATT_SOC_90_TO_100 != chip->batt_soc_plugin) {
 		if (chip->batt_sys_curv_found == false) {
-			/* step1: find sys curv by soc */
-			if (chip->adapter_type == ADAPTER_SVOOC) {
-				if (chip->batt_soc_plugin == BATT_SOC_0_TO_50) {
-					chip->batt_sys_curv_by_soc = svooc_curves_soc0_2_50;
-				} else if (chip->batt_soc_plugin == BATT_SOC_0_TO_50_MID) {
-					chip->batt_sys_curv_by_soc = svooc_curves_soc0_2_50_mid;
-				} else if (chip->batt_soc_plugin == BATT_SOC_0_TO_50_HIGH) {
-					chip->batt_sys_curv_by_soc = svooc_curves_soc0_2_50_high;
-				} else if (chip->batt_soc_plugin == BATT_SOC_50_TO_75) {
-					chip->batt_sys_curv_by_soc = svooc_curves_soc50_2_75;
-				} else if (chip->batt_soc_plugin == BATT_SOC_75_TO_85) {
-					chip->batt_sys_curv_by_soc = svooc_curves_soc75_2_85;
-				} else if (chip->batt_soc_plugin == BATT_SOC_85_TO_90) {
-					chip->batt_sys_curv_by_soc = svooc_curves_soc85_2_90;
-				} else {
-					/* do nothing */
-				}
-			} else {
-				if (chip->batt_soc_plugin == BATT_SOC_0_TO_50) {
-					chip->batt_sys_curv_by_soc = vooc_curves_soc0_2_50;
-				} else if (chip->batt_soc_plugin == BATT_SOC_0_TO_50_MID) {
-					chip->batt_sys_curv_by_soc = vooc_curves_soc0_2_50_mid;
-				} else if (chip->batt_soc_plugin == BATT_SOC_0_TO_50_HIGH) {
-					chip->batt_sys_curv_by_soc = vooc_curves_soc0_2_50_high;
-				} else if (chip->batt_soc_plugin == BATT_SOC_50_TO_75) {
-					chip->batt_sys_curv_by_soc = vooc_curves_soc50_2_75;
-				} else if (chip->batt_soc_plugin == BATT_SOC_75_TO_85) {
-					chip->batt_sys_curv_by_soc = vooc_curves_soc75_2_85;
-				} else if (chip->batt_soc_plugin == BATT_SOC_85_TO_90) {
-					chip->batt_sys_curv_by_soc = vooc_curves_soc85_2_90;
-				} else {
-					/* do nothing */
-				}
-			}
-
-			/* step2: find sys curv by temp range */
+			chip->batt_sys_curv_by_soc = voocphy_curves_for_soc(
+				chip->adapter_type == ADAPTER_SVOOC, chip->batt_soc_plugin);
 			sys_curve_temp_idx = chip->sys_curve_temp_idx;
-
-			/*
-			 * step3: note sys curv location by temp range,
-			 * for example BATT_SYS_CURVE_TEMP160_TO_TEMP430
-			 */
-			chip->batt_sys_curv_by_tmprange = &(chip->batt_sys_curv_by_soc[sys_curve_temp_idx]);
+			if (!chip->batt_sys_curv_by_soc || sys_curve_temp_idx < 0 ||
+			    sys_curve_temp_idx >= BATT_SYS_CURVE_MAX)
+				return;
+			chip->batt_sys_curv_by_tmprange = &chip->batt_sys_curv_by_soc[sys_curve_temp_idx];
 			chip->cur_sys_curv_idx = 0;
 
 			/* step4: note init current_expect and current_max */
@@ -4646,10 +4636,10 @@ static void oplus_voocphy_parse_full_voltage(struct oplus_voocphy_manager *chip,
 			     chip->full_voltage[i].vol_1time, chip->full_voltage[i].vol_ntime);
 }
 
-static void oplus_voocphy_parse_dt(struct oplus_voocphy_manager *chip)
+static void oplus_voocphy_parse_dt(struct oplus_voocphy_manager *chip,
+				    struct device_node *node)
 {
 	int rc;
-	struct device_node * node = oplus_get_node_by_type(chip->dev->of_node);
 
 	rc = of_property_read_u32(node, "ovp_reg",
 				  &chip->ovp_reg);
@@ -4706,168 +4696,76 @@ static void oplus_voocphy_parse_dt(struct oplus_voocphy_manager *chip)
 	chg_info("vbus_adjust_new_method:%d\n", chip->vbus_adjust_new_method);
 }
 
-static int oplus_voocphy_parse_svooc_batt_curves(struct oplus_voocphy_manager *chip)
+static int voocphy_read_curve(struct device_node *soc, const char *name,
+			      struct batt_sys_curves *out)
 {
-	struct device_node *node, *svooc_node, *soc_node;
-	int rc = 0, i, j, length;
+	enum { CELLS = 5 };
+	u32 values[BATT_SYS_ROW_MAX * CELLS];
+	int i, count, rc;
 
-	node = oplus_get_node_by_type(chip->dev->of_node);
-	chip->temp_region_cnt = 0;
-	svooc_node = of_get_child_by_name(node, "svooc_charge_strategy");
-	if (!svooc_node) {
-		voocphy_info("Can not find svooc_charge_strategy node\n");
+	count = of_property_count_u32_elems(soc, name);
+	if (count < 0)
+		return count;
+	if (!count || count % CELLS || count > (int)ARRAY_SIZE(values))
 		return -EINVAL;
-	}
-
-	for (i = 0; i < BATT_SOC_90_TO_100; i++) {
-		soc_node = of_get_child_by_name(svooc_node, strategy_soc[i]);
-		if (!soc_node) {
-			voocphy_info("Can not find %s node\n", strategy_soc[i]);
-			if (i == BATT_SOC_0_TO_50_MID || i == BATT_SOC_0_TO_50_HIGH)
-				continue;
+	rc = of_property_read_u32_array(soc, name, values, count);
+	if (rc)
+		return rc;
+	for (i = 0; i < count; i += CELLS) {
+		if (values[i + 2] > 1)
 			return -EINVAL;
-		}
-
-		for (j = 0; j < BATT_SYS_CURVE_MAX; j++) {
-			rc = of_property_count_elems_of_size(soc_node, strategy_temp[j], sizeof(u32));
-			if (rc < 0) {
-				if (j == BATT_SYS_CURVE_TEMP_WARM || j == BATT_SYS_CURVE_TEMP_LITTLE_COOL_HIGH ||
-				    j == BATT_SYS_CURVE_TEMP_NORMAL_LOW_PRE) {
-					continue;
-				} else {
-					voocphy_info("Count %s failed, rc=%d\n", strategy_temp[j], rc);
-					return rc;
-				}
-			}
-
-			length = rc;
-
-			switch(i) {
-			case BATT_SOC_0_TO_50:
-				rc = of_property_read_u32_array(soc_node, strategy_temp[j],
-				                                (u32 *)svooc_curves_soc0_2_50[j].batt_sys_curve,
-				                                length);
-				svooc_curves_soc0_2_50[j].sys_curv_num = length/5;
-				chip->temp_region_cnt++;
-				break;
-			case BATT_SOC_0_TO_50_MID:
-				rc = of_property_read_u32_array(soc_node, strategy_temp[j],
-				                                (u32 *)svooc_curves_soc0_2_50_mid[j].batt_sys_curve,
-				                                length);
-				svooc_curves_soc0_2_50_mid[j].sys_curv_num = length/5;
-				break;
-			case BATT_SOC_0_TO_50_HIGH:
-				rc = of_property_read_u32_array(soc_node, strategy_temp[j],
-				                                (u32 *)svooc_curves_soc0_2_50_high[j].batt_sys_curve,
-				                                length);
-				svooc_curves_soc0_2_50_high[j].sys_curv_num = length/5;
-				break;
-			case BATT_SOC_50_TO_75:
-				rc = of_property_read_u32_array(soc_node, strategy_temp[j],
-				                                (u32 *)svooc_curves_soc50_2_75[j].batt_sys_curve,
-				                                length);
-				svooc_curves_soc50_2_75[j].sys_curv_num = length/5;
-				break;
-			case BATT_SOC_75_TO_85:
-				rc = of_property_read_u32_array(soc_node, strategy_temp[j],
-				                                (u32 *)svooc_curves_soc75_2_85[j].batt_sys_curve,
-				                                length);
-				svooc_curves_soc75_2_85[j].sys_curv_num = length/5;
-				break;
-			case BATT_SOC_85_TO_90:
-				rc = of_property_read_u32_array(soc_node, strategy_temp[j],
-				                                (u32 *)svooc_curves_soc85_2_90[j].batt_sys_curve,
-				                                length);
-				svooc_curves_soc85_2_90[j].sys_curv_num = length/5;
-				break;
-			default:
-				break;
-			}
-		}
 	}
-
-	return rc;
+	for (i = 0; i < count; i += CELLS) {
+		out->batt_sys_curve[i / CELLS] = (struct batt_sys_curve) {
+			.target_vbat = values[i],
+			.target_ibus = values[i + 1],
+			.exit = values[i + 2],
+			.target_time = values[i + 3],
+			.chg_time = values[i + 4],
+		};
+	}
+	out->sys_curv_num = count / CELLS;
+	return 0;
 }
 
-static int oplus_voocphy_parse_vooc_batt_curves(struct oplus_voocphy_manager *chip)
+static int voocphy_read_curves(struct oplus_voocphy_manager *chip,
+			       struct device_node *node, bool svooc)
 {
-	struct device_node *node, *vooc_node, *soc_node;
-	int rc = 0, i, j, length;
+	const char *name = svooc ? "svooc_charge_strategy" : "vooc_charge_strategy";
+	struct device_node *strategy __free(device_node) = of_get_child_by_name(node, name);
+	int i, j, rc;
 
-	node = oplus_get_node_by_type(chip->dev->of_node);
-
-	vooc_node = of_get_child_by_name(node, "vooc_charge_strategy");
-	if (!vooc_node) {
-		voocphy_info("Can not find vooc_charge_strategy node\n");
+	static_assert(BATT_SYS_CURVE_MAX <= BATT_SYS_MAX);
+	if (!strategy)
 		return -EINVAL;
-	}
-
+	if (svooc)
+		chip->temp_region_cnt = 0;
 	for (i = 0; i < BATT_SOC_90_TO_100; i++) {
-		soc_node = of_get_child_by_name(vooc_node, strategy_soc[i]);
-		if (!soc_node) {
-			voocphy_info("Can not find %s node\n", strategy_soc[i]);
+		struct batt_sys_curves *tables = voocphy_curves_for_soc(svooc, i);
+		struct device_node *soc __free(device_node) =
+			of_get_child_by_name(strategy, strategy_soc[i]);
+
+		memset(tables, 0, sizeof(*tables) * BATT_SYS_MAX);
+		if (!soc) {
 			if (i == BATT_SOC_0_TO_50_MID || i == BATT_SOC_0_TO_50_HIGH)
 				continue;
 			return -EINVAL;
 		}
-
 		for (j = 0; j < BATT_SYS_CURVE_MAX; j++) {
-			rc = of_property_count_elems_of_size(soc_node, strategy_temp[j], sizeof(u32));
-			if (rc < 0) {
-				if (j == BATT_SYS_CURVE_TEMP_WARM || j == BATT_SYS_CURVE_TEMP_LITTLE_COOL_HIGH ||
-				    j == BATT_SYS_CURVE_TEMP_NORMAL_LOW_PRE) {
-					continue;
-				} else {
-					voocphy_info("Count %s failed, rc=%d\n", strategy_temp[j], rc);
-					return rc;
-				}
+			if ((j == BATT_SYS_CURVE_TEMP_WARM ||
+			     j == BATT_SYS_CURVE_TEMP_LITTLE_COOL_HIGH ||
+			     j == BATT_SYS_CURVE_TEMP_NORMAL_LOW_PRE) &&
+			    !of_property_present(soc, strategy_temp[j]))
+				continue;
+			rc = voocphy_read_curve(soc, strategy_temp[j], &tables[j]);
+			if (rc) {
+				voocphy_err("%s/%s/%s: %d\n", name, strategy_soc[i], strategy_temp[j], rc);
+				return rc;
 			}
-
-			length = rc;
-
-			switch(i) {
-			case BATT_SOC_0_TO_50:
-				rc = of_property_read_u32_array(soc_node, strategy_temp[j],
-				                                (u32 *)vooc_curves_soc0_2_50[j].batt_sys_curve,
-				                                length);
-				vooc_curves_soc0_2_50[j].sys_curv_num = length/5;
-				break;
-			case BATT_SOC_0_TO_50_MID:
-				rc = of_property_read_u32_array(soc_node, strategy_temp[j],
-				                                (u32 *)vooc_curves_soc0_2_50_mid[j].batt_sys_curve,
-				                                length);
-				vooc_curves_soc0_2_50_mid[j].sys_curv_num = length/5;
-				break;
-			case BATT_SOC_0_TO_50_HIGH:
-				rc = of_property_read_u32_array(soc_node, strategy_temp[j],
-				                                (u32 *)vooc_curves_soc0_2_50_high[j].batt_sys_curve,
-				                                length);
-				vooc_curves_soc0_2_50_high[j].sys_curv_num = length/5;
-				break;
-			case BATT_SOC_50_TO_75:
-				rc = of_property_read_u32_array(soc_node, strategy_temp[j],
-				                                (u32 *)vooc_curves_soc50_2_75[j].batt_sys_curve,
-				                                length);
-				vooc_curves_soc50_2_75[j].sys_curv_num = length/5;
-				break;
-			case BATT_SOC_75_TO_85:
-				rc = of_property_read_u32_array(soc_node, strategy_temp[j],
-				                                (u32 *)vooc_curves_soc75_2_85[j].batt_sys_curve,
-				                                length);
-				vooc_curves_soc75_2_85[j].sys_curv_num = length/5;
-				break;
-			case BATT_SOC_85_TO_90:
-				rc = of_property_read_u32_array(soc_node, strategy_temp[j],
-				                                (u32 *)vooc_curves_soc85_2_90[j].batt_sys_curve,
-				                                length);
-				vooc_curves_soc85_2_90[j].sys_curv_num = length/5;
-				break;
-			default:
-				break;
-			}
+			if (svooc && i == BATT_SOC_0_TO_50)
+				chip->temp_region_cnt++;
 		}
 	}
-
 	return 0;
 }
 
@@ -5962,6 +5860,10 @@ void oplus_voocphy_request_fastchg_curv(struct oplus_voocphy_manager *chip)
 		return;
 	}
 
+	if (chip->cur_sys_curv_idx >= batt_sys_curv_by_tmprange->sys_curv_num ||
+	    chip->cur_sys_curv_idx >= BATT_SYS_ROW_MAX)
+		return;
+
 	if (!chip->batt_sys_curv_found) {	/*first enter and find index*/
 		//use default chg
 		idx = chip->cur_sys_curv_idx;
@@ -5971,15 +5873,7 @@ void oplus_voocphy_request_fastchg_curv(struct oplus_voocphy_manager *chip)
 			     (&(batt_sys_curv_by_tmprange->batt_sys_curve[idx]))->target_vbat);
 	} else {	/*adjust current*/
 		idx = chip->cur_sys_curv_idx;
-		if (idx >= BATT_SYS_ROW_MAX) {
-			voocphy_info("idx out of bound of array!!!!\n");
-			return;
-		}
-		batt_sys_curve = &(batt_sys_curv_by_tmprange->batt_sys_curve[idx]);
-		if(!batt_sys_curve) {
-			voocphy_info("batt_sys_curve is a NULL pointer!!!!\n");
-			return;
-		}
+		batt_sys_curve = &batt_sys_curv_by_tmprange->batt_sys_curve[idx];
 
 		/*
 		 * After ap voocphy returns the charging current to the
@@ -5990,7 +5884,8 @@ void oplus_voocphy_request_fastchg_curv(struct oplus_voocphy_manager *chip)
 		 */
 		batt_sys_curve->chg_time++;
 
-		if (batt_sys_curve->exit == false && (idx < BATT_SYS_ROW_MAX - 1)) {
+		if (!batt_sys_curve->exit && idx + 1 < batt_sys_curv_by_tmprange->sys_curv_num &&
+		    idx + 1 < BATT_SYS_ROW_MAX) {
 			voocphy_info("!fastchg curv2 [%d %d %d %d %d %d %d %d %d]\n", cc_cnt, idx, batt_sys_curve->exit,
 			             batt_sys_curve->target_time, batt_sys_curve->chg_time,
 			             chip->gauge_vbatt, chip->current_max,
@@ -6907,15 +6802,14 @@ static int oplus_voocphy_parse_ccd_strategy(struct oplus_voocphy_manager *chip)
 	return 0;
 }
 
-static int oplus_voocphy_parse_batt_curves(struct oplus_voocphy_manager *chip)
+static int oplus_voocphy_parse_batt_curves(struct oplus_voocphy_manager *chip,
+					    struct device_node *node)
 {
-	struct device_node *node;
 	int rc = 0, i, j;
 	int length = BATT_SYS_ARRAY*7;
 	u32 data[BATT_SYS_ARRAY*7] = {0};
 	char buf[32];
 
-	node = oplus_get_node_by_type(chip->dev->of_node);
 	chip->parallel_charge_support = of_property_read_bool(node, "parallel_charge_support");
 	voocphy_info("parallel_charge_support:%d\n", chip->parallel_charge_support);
 	if(chip->parallel_charge_support) {
@@ -7490,9 +7384,12 @@ static int oplus_voocphy_parse_batt_curves(struct oplus_voocphy_manager *chip)
 	chip->cancel_primary_switch = of_property_read_bool(node, "oplus_spec,cancel_primary_switch");
 	voocphy_info("cancel_primary_switch = %d\n", chip->cancel_primary_switch);
 
-	oplus_voocphy_parse_svooc_batt_curves(chip);
-
-	oplus_voocphy_parse_vooc_batt_curves(chip);
+	rc = voocphy_read_curves(chip, node, true);
+	if (rc)
+		return rc;
+	rc = voocphy_read_curves(chip, node, false);
+	if (rc)
+		return rc;
 
 	oplus_voocphy_parse_lcf_strategy(chip);
 
@@ -7743,6 +7640,9 @@ static void voocphy_unclaim(void *data)
 
 static int oplus_voocphy_init(struct oplus_voocphy_manager *chip)
 {
+	struct device_node *node;
+	int rc;
+
 	if (NULL == chip) {
 		chg_err("chip is NULL");
 		return -EINVAL;
@@ -7761,8 +7661,15 @@ static int oplus_voocphy_init(struct oplus_voocphy_manager *chip)
 	mutex_init(&chip->qos->lock);
 #endif
 	init_completion(&vooc_init_check_ack);
-	oplus_voocphy_parse_dt(chip);
-	oplus_voocphy_parse_batt_curves(chip);
+	node = oplus_get_node_by_type(chip->dev->of_node);
+	if (!node)
+		return -EINVAL;
+	oplus_voocphy_parse_dt(chip, node);
+	rc = oplus_voocphy_parse_batt_curves(chip, node);
+	if (node != chip->dev->of_node)
+		of_node_put(node);
+	if (rc)
+		return rc;
 	oplus_voocphy_variables_init(chip);
 	oplus_voocphy_monitor_timer_init(chip);
 	atomic_set(&chip->voocphy_freq_state, 0);
