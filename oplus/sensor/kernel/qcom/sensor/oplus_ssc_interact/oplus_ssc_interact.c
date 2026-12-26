@@ -339,29 +339,23 @@ static unsigned int ssc_interactive_poll(struct file *file, struct poll_table_st
 static ssize_t ssc_interactive_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
 	size_t read = 0;
-	int fifo_count = 0;
-	int ret;
 	struct ssc_interactive *ssc_cxt = g_ssc_cxt;
 
 	if (count !=0 && count < sizeof(struct fifo_frame)) {
 		pr_err("err count %lu\n", count);
 		return -EINVAL;
 	}
-	while ((read + sizeof(struct fifo_frame)) <= count) {
+	while (count - read >= sizeof(struct fifo_frame)) {
 		struct fifo_frame fifo_fm;
-		spin_lock(&ssc_cxt->fifo_lock);
-		fifo_count = kfifo_len(&ssc_cxt->fifo);
-		spin_unlock(&ssc_cxt->fifo_lock);
 
-		if (fifo_count <= 0) {
+		if (!kfifo_out_spinlocked(&ssc_cxt->fifo, &fifo_fm, 1, &ssc_cxt->fifo_lock))
+			break;
+		if (copy_to_user(buf + read, &fifo_fm, sizeof(fifo_fm))) {
+			if (!read)
+				return -EFAULT;
 			break;
 		}
-		ret = kfifo_out(&ssc_cxt->fifo, &fifo_fm, 1);
-		if (copy_to_user(buf+read, &fifo_fm, sizeof(struct fifo_frame))) {
-			pr_err("copy_to_user failed \n");
-			return -EFAULT;
-		}
-		read += sizeof(struct fifo_frame);
+		read += sizeof(fifo_fm);
 	}
 	*ppos += read;
 	return read;
