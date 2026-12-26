@@ -212,59 +212,17 @@ static void log_profiling_info(struct adreno_device *adreno_dev, u32 *rcvd)
 static u32 gen7_hwsched_lookup_key_value_legacy(struct adreno_device *adreno_dev,
 	u32 type, u32 key)
 {
-	struct hfi_context_bad_cmd_legacy *cmd = adreno_dev->hwsched.ctxt_bad;
-	u32 i = 0, payload_bytes;
-	void *start;
-
-	if (!cmd->hdr)
-		return 0;
-
-	payload_bytes = (MSG_HDR_GET_SIZE(cmd->hdr) << 2) -
-			offsetof(struct hfi_context_bad_cmd_legacy, payload);
-
-	start = &cmd->payload[0];
-
-	while (i < payload_bytes) {
-		struct payload_section *payload = start + i;
-
-		if (payload->type == type)
-			return adreno_hwsched_parse_payload(payload, key);
-
-		i += struct_size(payload, data, payload->dwords);
-	}
-
-	return 0;
+	return adreno_hwsched_payload_value(adreno_dev->hwsched.ctxt_bad,
+			offsetof(struct hfi_context_bad_cmd_legacy, payload),
+			type, key, NULL);
 }
 
 static u32 get_payload_rb_key_legacy(struct adreno_device *adreno_dev,
 	u32 rb_id, u32 key)
 {
-	struct hfi_context_bad_cmd_legacy *cmd = adreno_dev->hwsched.ctxt_bad;
-	u32 i = 0, payload_bytes;
-	void *start;
-
-	if (!cmd->hdr)
-		return 0;
-
-	payload_bytes = (MSG_HDR_GET_SIZE(cmd->hdr) << 2) -
-			offsetof(struct hfi_context_bad_cmd_legacy, payload);
-
-	start = &cmd->payload[0];
-
-	while (i < payload_bytes) {
-		struct payload_section *payload = start + i;
-
-		if (payload->type == PAYLOAD_RB) {
-			u32 id = adreno_hwsched_parse_payload(payload, KEY_RB_ID);
-
-			if (id == rb_id)
-				return adreno_hwsched_parse_payload(payload, key);
-		}
-
-		i += struct_size(payload, data, payload->dwords);
-	}
-
-	return 0;
+	return adreno_hwsched_payload_value(adreno_dev->hwsched.ctxt_bad,
+			offsetof(struct hfi_context_bad_cmd_legacy, payload),
+			PAYLOAD_RB, key, &rb_id);
 }
 
 struct syncobj_flags {
@@ -509,59 +467,17 @@ static void log_gpu_fault_legacy(struct adreno_device *adreno_dev)
 static u32 gen7_hwsched_lookup_key_value(struct adreno_device *adreno_dev,
 	u32 type, u32 key)
 {
-	struct hfi_context_bad_cmd *cmd = adreno_dev->hwsched.ctxt_bad;
-	u32 i = 0, payload_bytes;
-	void *start;
-
-	if (!cmd->hdr)
-		return 0;
-
-	payload_bytes = (MSG_HDR_GET_SIZE(cmd->hdr) << 2) -
-			offsetof(struct hfi_context_bad_cmd, payload);
-
-	start = &cmd->payload[0];
-
-	while (i < payload_bytes) {
-		struct payload_section *payload = start + i;
-
-		if (payload->type == type)
-			return adreno_hwsched_parse_payload(payload, key);
-
-		i += struct_size(payload, data, payload->dwords);
-	}
-
-	return 0;
+	return adreno_hwsched_payload_value(adreno_dev->hwsched.ctxt_bad,
+			offsetof(struct hfi_context_bad_cmd, payload),
+			type, key, NULL);
 }
 
 static u32 get_payload_rb_key(struct adreno_device *adreno_dev,
 	u32 rb_id, u32 key)
 {
-	struct hfi_context_bad_cmd *cmd = adreno_dev->hwsched.ctxt_bad;
-	u32 i = 0, payload_bytes;
-	void *start;
-
-	if (!cmd->hdr)
-		return 0;
-
-	payload_bytes = (MSG_HDR_GET_SIZE(cmd->hdr) << 2) -
-			offsetof(struct hfi_context_bad_cmd, payload);
-
-	start = &cmd->payload[0];
-
-	while (i < payload_bytes) {
-		struct payload_section *payload = start + i;
-
-		if (payload->type == PAYLOAD_RB) {
-			u32 id = adreno_hwsched_parse_payload(payload, KEY_RB_ID);
-
-			if (id == rb_id)
-				return adreno_hwsched_parse_payload(payload, key);
-		}
-
-		i += struct_size(payload, data, payload->dwords);
-	}
-
-	return 0;
+	return adreno_hwsched_payload_value(adreno_dev->hwsched.ctxt_bad,
+			offsetof(struct hfi_context_bad_cmd, payload),
+			PAYLOAD_RB, key, &rb_id);
 }
 
 static bool log_gpu_fault(struct adreno_device *adreno_dev)
@@ -4115,7 +4031,7 @@ void *gen7_hwsched_get_rb_hostptr(struct adreno_device *adreno_dev,
 	for (i = 0; i < hw_hfi->mem_alloc_entries; i++) {
 		struct kgsl_memdesc *md = hw_hfi->mem_alloc_table[i].md;
 
-		if (kgsl_gpuaddr_in_memdesc(md, gpuaddr, size)) {
+		if (gpuaddr && kgsl_gpuaddr_in_memdesc(md, gpuaddr, size) && md->hostptr) {
 			offset = gpuaddr - md->gpuaddr;
 			return md->hostptr + offset;
 		}

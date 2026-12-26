@@ -14,7 +14,8 @@ size_t adreno_hwsched_snapshot_rb(struct kgsl_device *device, u8 *buf,
 	u32 *data = (u32 *)(buf + sizeof(*header));
 	struct kgsl_memdesc *rb = (struct kgsl_memdesc *)priv;
 
-	if (remain < rb->size + sizeof(*header)) {
+	if (!rb || !rb->hostptr || !rb->size || remain < sizeof(*header) ||
+	    rb->size > remain - sizeof(*header)) {
 		SNAPSHOT_ERR_NOMEM(device, "RB");
 		return 0;
 	}
@@ -22,6 +23,7 @@ size_t adreno_hwsched_snapshot_rb(struct kgsl_device *device, u8 *buf,
 	header->start = 0;
 	header->end = rb->size >> 2;
 	header->rptr = 0;
+	header->wptr = 0;
 	header->rbsize = rb->size >> 2;
 	header->count = rb->size >> 2;
 	header->timestamp_queued = 0;
@@ -44,7 +46,7 @@ static u32 copy_gpu_global(void *out, void *in, u32 size)
 	return 0;
 }
 
-static void adreno_hwsched_snapshot_rb_payload(struct adreno_device *adreno_dev,
+static bool adreno_hwsched_snapshot_rb_payload(struct adreno_device *adreno_dev,
 	struct kgsl_snapshot *snapshot, struct payload_section *payload)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
@@ -53,18 +55,19 @@ static void adreno_hwsched_snapshot_rb_payload(struct adreno_device *adreno_dev,
 	u8 *buf = snapshot->ptr + sizeof(*section_header);
 	struct kgsl_snapshot_rb_v2 *header = (struct kgsl_snapshot_rb_v2 *)buf;
 	u32 *data = (u32 *)(buf + sizeof(*header));
-	u32 size = adreno_hwsched_parse_payload(payload, KEY_RB_SIZEDWORDS) << 2;
+	u32 size;
 	const struct adreno_hwsched_ops *hwsched_ops = adreno_dev->hwsched.hwsched_ops;
 	u64 lo, hi, gpuaddr;
 	void *rb_hostptr = NULL;
-	char str[16];
+	char str[32];
 
 	lo = adreno_hwsched_parse_payload(payload, KEY_RB_GPUADDR_LO);
 	hi = adreno_hwsched_parse_payload(payload, KEY_RB_GPUADDR_HI);
 	gpuaddr = hi << 32 | lo;
 
-	/* Sanity check to make sure there is enough for the header */
-	if (snapshot->remain < sizeof(*section_header))
+	if (check_mul_overflow(adreno_hwsched_parse_payload(payload, KEY_RB_SIZEDWORDS),
+			       (u32)sizeof(u32), &size) || !size ||
+	    snapshot->remain < sizeof(*section_header) + sizeof(*header) + (u64)size)
 		goto err;
 
 	if (hwsched_ops->get_rb_hostptr)
@@ -74,8 +77,7 @@ static void adreno_hwsched_snapshot_rb_payload(struct adreno_device *adreno_dev,
 		goto err;
 
 	/* If the gpuaddress and size don't match any allocation, then abort */
-	if (((snapshot->remain - sizeof(*section_header)) < (size + sizeof(*header))) ||
-		!copy_gpu_global(data, rb_hostptr, size))
+	if (!copy_gpu_global(data, rb_hostptr, size))
 		goto err;
 
 	if (device->dump_all_ibs) {
@@ -113,73 +115,40 @@ static void adreno_hwsched_snapshot_rb_payload(struct adreno_device *adreno_dev,
 	snapshot->remain -= section_header->size;
 	snapshot->size += section_header->size;
 
-	return;
+	return true;
 err:
 	snprintf(str, sizeof(str), "RB addr:0x%llx", gpuaddr);
 	SNAPSHOT_ERR_NOMEM(device, str);
+	return false;
+}
+
+static bool snapshot_payload_rbs(struct adreno_device *adreno_dev,
+		struct kgsl_snapshot *snapshot, u32 offset)
+{
+	struct payload_section *payload;
+	bool copied = false;
+
+	while ((payload = adreno_hwsched_next_payload(adreno_dev->hwsched.ctxt_bad, &offset))) {
+		if (payload->type == PAYLOAD_RB &&
+		    adreno_hwsched_snapshot_rb_payload(adreno_dev, snapshot, payload))
+			copied = true;
+	}
+
+	return copied;
 }
 
 bool adreno_hwsched_parse_payload_rb_legacy(struct adreno_device *adreno_dev,
 	struct kgsl_snapshot *snapshot)
 {
-	struct hfi_context_bad_cmd_legacy *cmd = adreno_dev->hwsched.ctxt_bad;
-	u32 i = 0, payload_bytes;
-	void *start;
-	bool ret = false;
-
-	/* Skip if we didn't receive a context bad HFI */
-	if (!cmd->hdr)
-		return false;
-
-	payload_bytes = (MSG_HDR_GET_SIZE(cmd->hdr) << 2) -
-			offsetof(struct hfi_context_bad_cmd_legacy, payload);
-
-	start = &cmd->payload[0];
-
-	while (i < payload_bytes) {
-		struct payload_section *payload = start + i;
-
-		if (payload->type == PAYLOAD_RB) {
-			adreno_hwsched_snapshot_rb_payload(adreno_dev, snapshot, payload);
-			ret = true;
-		}
-
-		i += sizeof(*payload) + (payload->dwords << 2);
-	}
-
-	return ret;
+	return snapshot_payload_rbs(adreno_dev, snapshot,
+			offsetof(struct hfi_context_bad_cmd_legacy, payload));
 }
 
 bool adreno_hwsched_parse_payload_rb(struct adreno_device *adreno_dev,
 	struct kgsl_snapshot *snapshot)
 {
-	struct hfi_context_bad_cmd *cmd = adreno_dev->hwsched.ctxt_bad;
-	u32 i = 0, payload_bytes;
-	void *start;
-	bool ret = false;
-
-	/* Skip if we didn't receive a context bad HFI */
-	if (!cmd->hdr)
-		return false;
-
-	payload_bytes = (MSG_HDR_GET_SIZE(cmd->hdr) << 2) -
-			offsetof(struct hfi_context_bad_cmd, payload);
-
-	start = &cmd->payload[0];
-
-	while (i < payload_bytes) {
-		struct payload_section *payload = start + i;
-
-		if (payload->type == PAYLOAD_RB) {
-			adreno_hwsched_snapshot_rb_payload(adreno_dev,
-							snapshot, payload);
-			ret = true;
-		}
-
-		i += sizeof(*payload) + (payload->dwords << 2);
-	}
-
-	return ret;
+	return snapshot_payload_rbs(adreno_dev, snapshot,
+			offsetof(struct hfi_context_bad_cmd, payload));
 }
 
 size_t adreno_hwsched_snapshot_aqe_buffer(struct kgsl_device *device, u8 *buf,

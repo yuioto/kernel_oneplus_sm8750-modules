@@ -2458,14 +2458,62 @@ int adreno_hwsched_ctxt_unregister_wait_completion(
 	return -ETIMEDOUT;
 }
 
-u32 adreno_hwsched_parse_payload(struct payload_section *payload, u32 key)
+struct payload_section *adreno_hwsched_next_payload(void *cmd, u32 *offset)
+{
+	struct payload_section *payload;
+	u32 bytes, size;
+
+	if (!cmd)
+		return NULL;
+	bytes = MSG_HDR_GET_SIZE(READ_ONCE(*(u32 *)cmd)) * sizeof(u32);
+	if (*offset > bytes || bytes - *offset < sizeof(*payload))
+		return NULL;
+
+	payload = cmd + *offset;
+	size = sizeof(*payload) + payload->dwords * sizeof(u32);
+	if (size > bytes - *offset)
+		return NULL;
+	*offset += size;
+
+	return payload;
+}
+
+static bool payload_values(struct payload_section *payload, u32 key, u32 *out, u32 count)
 {
 	u32 i;
 
-	/* Each key-value pair is 2 dwords */
-	for (i = 0; i < payload->dwords; i += 2) {
-		if (payload->data[i] == key)
-			return payload->data[i + 1];
+	if (count >= payload->dwords)
+		return false;
+
+	for (i = 0; i + count < payload->dwords; i += count + 1) {
+		if (payload->data[i] == key) {
+			memcpy(out, &payload->data[i + 1], count * sizeof(u32));
+			return true;
+		}
+	}
+	return false;
+}
+
+u32 adreno_hwsched_parse_payload(struct payload_section *payload, u32 key)
+{
+	u32 value = 0;
+
+	payload_values(payload, key, &value, 1);
+	return value;
+}
+
+u32 adreno_hwsched_payload_value(void *cmd, u32 offset, u32 type, u32 key, const u32 *rb_id)
+{
+	struct payload_section *payload;
+	u32 id, value;
+
+	while ((payload = adreno_hwsched_next_payload(cmd, &offset))) {
+		if (payload->type != type)
+			continue;
+		if (rb_id && (!payload_values(payload, KEY_RB_ID, &id, 1) || id != *rb_id))
+			continue;
+		if (payload_values(payload, key, &value, 1))
+			return value;
 	}
 
 	return 0;
@@ -2510,37 +2558,19 @@ void adreno_hwsched_log_destroy_pending_hw_fences(struct adreno_device *adreno_d
 			entries[i].cmd.ts);
 }
 
-static void adreno_hwsched_lookup_key_value(struct adreno_device *adreno_dev,
+static bool adreno_hwsched_lookup_key_value(struct adreno_device *adreno_dev,
 		u32 type, u32 key, u32 *ptr, u32 num_values)
 {
 	struct hfi_context_bad_cmd *cmd = adreno_dev->hwsched.ctxt_bad;
-	u32 i = 0, payload_bytes;
-	void *start;
+	u32 offset = offsetof(struct hfi_context_bad_cmd, payload);
+	struct payload_section *payload;
 
-	if (!cmd->hdr)
-		return;
-
-	payload_bytes = (MSG_HDR_GET_SIZE(cmd->hdr) << 2) -
-			offsetof(struct hfi_context_bad_cmd, payload);
-
-	start = &cmd->payload[0];
-
-	while (i < payload_bytes) {
-		struct payload_section *payload = start + i;
-
-		/* key-value pair is 'num_values + 1' dwords */
-		if ((payload->type == type) && (payload->data[i] == key)) {
-			u32 j = 1;
-
-			while (num_values--) {
-				ptr[j - 1] = payload->data[i + j];
-				j++;
-			}
-			break;
-		}
-
-		i += struct_size(payload, data, payload->dwords);
+	while ((payload = adreno_hwsched_next_payload(cmd, &offset))) {
+		if (payload->type == type && payload_values(payload, key, ptr, num_values))
+			return true;
 	}
+
+	return false;
 }
 
 bool adreno_hwsched_log_nonfatal_gpu_fault(struct adreno_device *adreno_dev,
@@ -2552,8 +2582,11 @@ bool adreno_hwsched_log_nonfatal_gpu_fault(struct adreno_device *adreno_dev,
 	case GMU_CP_AHB_ERROR: {
 		u32 err_details[2];
 
-		adreno_hwsched_lookup_key_value(adreno_dev, PAYLOAD_FAULT_REGS,
-						KEY_CP_AHB_ERROR, err_details, 2);
+		if (!adreno_hwsched_lookup_key_value(adreno_dev, PAYLOAD_FAULT_REGS,
+						      KEY_CP_AHB_ERROR, err_details, 2)) {
+			dev_crit_ratelimited(dev, "Missing GPU fault details for error %u\n", error);
+			break;
+		}
 		dev_crit_ratelimited(dev,
 			"CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x%x CP_RL_ERROR_DETAILS_1:0x%x\n",
 			err_details[0], err_details[1]);
@@ -2574,8 +2607,11 @@ bool adreno_hwsched_log_nonfatal_gpu_fault(struct adreno_device *adreno_dev,
 	case GMU_TSB_WRITE_ERROR: {
 		u32 addr[2];
 
-		adreno_hwsched_lookup_key_value(adreno_dev, PAYLOAD_FAULT_REGS,
-						KEY_TSB_WRITE_ERROR, addr, 2);
+		if (!adreno_hwsched_lookup_key_value(adreno_dev, PAYLOAD_FAULT_REGS,
+						      KEY_TSB_WRITE_ERROR, addr, 2)) {
+			dev_crit_ratelimited(dev, "Missing GPU fault details for error %u\n", error);
+			break;
+		}
 		dev_crit_ratelimited(dev, "TSB: Write error interrupt: Address: 0x%lx MID: %lu\n",
 			FIELD_GET(GENMASK(16, 0), addr[1]) << 32 | addr[0],
 			FIELD_GET(GENMASK(31, 23), addr[1]));
