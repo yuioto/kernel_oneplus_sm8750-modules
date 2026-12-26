@@ -53,6 +53,7 @@ struct tsens_sensor {
 struct tsens_priv {
     struct device *dev;
     int ul_lock, ul_irq_cnt;
+    void *ipc_log1;
     struct tsens_features *feat;
     struct regmap_field *rf[MAX_REGFIELDS];
     struct tsens_sensor sensor[16];
@@ -63,9 +64,10 @@ static struct regmap_field fields[MAX_REGFIELDS];
 static struct tsens_features v2 = {.ver_major=VER_2_X, .valid_bit=BIT(21),
     .last_temp_mask=0xfff, .last_temp_resolution=11, .crit_int=1};
 static u32 samples[3], values[MAX_REGFIELDS];
-static int calls, fault, fail_idx=-1;
+static int calls, fault, fail_idx=-1, reads;
 static int regmap_field_read(struct regmap_field *f, u32 *value) {
     assert(f && f->id>=0 && f->id<MAX_REGFIELDS);
+    reads++;
     if (f->id==fail_idx) return -EIO;
     if (f->id>=LAST_TEMP_0 && f->id<=LAST_TEMP_15) {
         assert(calls>=0 && calls<3);
@@ -362,6 +364,15 @@ int main(void) {
             }
         }
     }
+    assert(!reads);
+    ctrl.ipc_log1=&ctrl;
+    struct thermal_zone_device tz={.sensor=&ctrl.sensor[0]};
+    for (int i=0;i<MAX_REGFIELDS;i++) {
+        fail_idx=i;
+        assert(!tsens_set_trips(&tz,-INT_MAX,95000));
+        assert(values[LOW_INT_MASK_0]==1 && values[UP_INT_MASK_0]==0);
+    }
+    assert(reads>0);
     return 0;
 }
 """
@@ -407,6 +418,55 @@ int main(void) {
 """
 
 
+IRQ = r"""
+typedef int irqreturn_t;
+#define IRQ_HANDLED 1
+#define THERMAL_EVENT_UNSPECIFIED 0
+#define tsens_dump_persist_data(p,s) ((void)0)
+static int updates[16];
+static void thermal_zone_device_update(struct tsens_sensor *s,int event) {
+    assert(!event && s);
+    updates[s->hw_id]++;
+}
+"""
+
+IRQ_MAIN = r"""
+int main(void) {
+    setup();
+    v2.has_watchdog=1;
+    for (int i=0;i<16;i++)
+        for (int wdog=0;wdog<=1;wdog++)
+            for (int mask=0;mask<=1;mask++)
+                for (int linked=0;linked<=1;linked++)
+                    for (int flags=0;flags<8;flags++)
+                        for (int f=0;f<7;f++) {
+                            memset(values,0,sizeof(values));
+                            memset(writes,0,sizeof(writes));
+                            memset(updates,0,sizeof(updates));
+                            ctrl.sensor[i].tzd=linked ? &ctrl.sensor[i] : NULL;
+                            values[WDOG_BARK_STATUS]=wdog;
+                            values[CRIT_INT_MASK_0+i]=mask;
+                            values[UPPER_STATUS_0+i]=flags&1;
+                            values[LOWER_STATUS_0+i]=!!(flags&2);
+                            values[CRITICAL_STATUS_0+i]=!!(flags&4);
+                            int options[]={-1,WDOG_BARK_STATUS,WDOG_BARK_COUNT,UPPER_STATUS_0+i,
+                                LOWER_STATUS_0+i,CRITICAL_STATUS_0+i,CRIT_INT_MASK_0+i};
+                            fail_idx=options[f];
+                            assert(tsens_combined_irq_thread(1,&ctrl)==IRQ_HANDLED);
+                            for (int k=0;k<16;k++) {
+                                int crit=k==i && linked && (flags&4) && !mask && f!=5 && f!=6;
+                                assert(writes[CRIT_INT_MASK_0+k]==crit);
+                                assert(writes[CRIT_INT_CLEAR_0+k]==crit*2);
+                                assert(updates[k]==(k==i && linked && flags && (f<3 || f>5)));
+                            }
+                            assert(writes[WDOG_BARK_CLEAR]==2*(wdog && f!=1));
+                            ctrl.sensor[i].tzd=&ctrl.sensor[i];
+                        }
+    return 0;
+}
+"""
+
+
 class TsensTests(unittest.TestCase):
     def exercise(self, *parts):
         with tempfile.TemporaryDirectory() as folder:
@@ -421,7 +481,13 @@ class TsensTests(unittest.TestCase):
         self.exercise(REGISTERS, WINDOW, functions(
             CODE, "tsens_version", "code_to_degc", "tsens_hw_to_mC", "tsens_mC_to_hw",
             "tsens_set_interrupt_v1", "tsens_set_interrupt_v2", "tsens_set_interrupt",
-            "tsens_read_irq_state", "tsens_set_trips"), WINDOW_MAIN)
+            "tsens_threshold_violated", "tsens_read_irq_state", "tsens_set_trips"), WINDOW_MAIN)
+
+    def test_irq(self):
+        self.exercise(REGISTERS, WINDOW, IRQ, functions(
+            CODE, "tsens_version", "tsens_set_interrupt_v1", "tsens_set_interrupt_v2",
+            "tsens_set_interrupt", "tsens_threshold_violated", "tsens_check_watchdog",
+            "tsens_critical_irq_thread", "tsens_irq_thread", "tsens_combined_irq_thread"), IRQ_MAIN)
 
     def test_pm(self):
         self.exercise(PROBE, functions(CODE, "tsens_set_irq_wake", "tsens_suspend",

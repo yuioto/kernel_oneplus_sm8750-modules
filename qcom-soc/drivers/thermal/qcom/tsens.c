@@ -446,6 +446,7 @@ static int tsens_threshold_violated(struct tsens_priv *priv, u32 hw_id,
 	if (ret)
 		return ret;
 
+	d->crit_viol = 0;
 	if (priv->feat->crit_int) {
 		ret = regmap_field_read(priv->rf[CRITICAL_STATUS_0 + hw_id],
 					&d->crit_viol);
@@ -513,15 +514,6 @@ static int tsens_read_irq_state(struct tsens_priv *priv, u32 hw_id,
 	return 0;
 }
 
-static inline u32 masked_irq(u32 hw_id, u32 mask, enum tsens_ver ver)
-{
-	if (ver > VER_1_X)
-		return mask & (1 << hw_id);
-
-	/* v1, v0.1 don't have a irq mask register */
-	return 0;
-}
-
 static int tsens_dump_persist_data(struct tsens_priv *priv, struct seq_file *s)
 {
 	u32 max_sid, min_sid, max_valid, min_valid;
@@ -566,71 +558,44 @@ static int tsens_dump_persist_data(struct tsens_priv *priv, struct seq_file *s)
 	return 0;
 }
 
-/**
- * tsens_critical_irq_thread() - Threaded handler for critical interrupts
- * @irq: irq number
- * @data: tsens controller private data
- *
- * Check FSM watchdog bark status and clear if needed.
- * Check all sensors to find ones that violated their critical threshold limits.
- * Clear and then re-enable the interrupt.
- *
- * The level-triggered interrupt might deassert if the temperature returned to
- * within the threshold limits by the time the handler got scheduled. We
- * consider the irq to have been handled in that case.
- *
- * Return: IRQ_HANDLED
- */
+static void tsens_check_watchdog(struct tsens_priv *priv)
+{
+	u32 status, count;
+
+	if (regmap_field_read(priv->rf[WDOG_BARK_STATUS], &status) || !status)
+		return;
+
+	regmap_field_write(priv->rf[WDOG_BARK_CLEAR], 1);
+	regmap_field_write(priv->rf[WDOG_BARK_CLEAR], 0);
+	if (!regmap_field_read(priv->rf[WDOG_BARK_COUNT], &count) && count)
+		TSENS_DBG_1(priv, "watchdog count: %u\n", count);
+}
+
 static irqreturn_t tsens_critical_irq_thread(int irq, void *data)
 {
 	struct tsens_priv *priv = data;
-	struct tsens_irq_data d;
-	int temp, ret, i;
-	u32 wdog_status, wdog_count;
+	int i;
 
-	if (priv->feat->has_watchdog) {
-		ret = regmap_field_read(priv->rf[WDOG_BARK_STATUS],
-					&wdog_status);
-		if (ret)
-			return ret;
-
-		if (wdog_status) {
-			/* Clear WDOG interrupt */
-			regmap_field_write(priv->rf[WDOG_BARK_CLEAR], 1);
-			regmap_field_write(priv->rf[WDOG_BARK_CLEAR], 0);
-			ret = regmap_field_read(priv->rf[WDOG_BARK_COUNT],
-						&wdog_count);
-			if (ret)
-				return ret;
-			if (wdog_count)
-				TSENS_DBG_1(priv, "watchdog count: %d\n",
-						wdog_count);
-
-			/* Fall through to handle critical interrupts if any */
-		}
-	}
+	if (priv->feat->has_watchdog)
+		tsens_check_watchdog(priv);
 
 	for (i = 0; i < priv->num_sensors; i++) {
 		const struct tsens_sensor *s = &priv->sensor[i];
 		u32 hw_id = s->hw_id;
+		u32 status, masked;
 
 		if (!s->tzd)
 			continue;
-		if (!tsens_threshold_violated(priv, hw_id, &d))
+		if (regmap_field_read(priv->rf[CRITICAL_STATUS_0 + hw_id], &status) ||
+		    !status)
 			continue;
-		ret = get_temp_tsens_valid(s, &temp);
-		if (ret) {
-			dev_err(priv->dev, "[%u] %s: error reading sensor\n",
-				hw_id, __func__);
-			continue;
-		}
 
-		tsens_read_irq_state(priv, hw_id, s, &d);
-		if (d.crit_viol &&
-		    !masked_irq(hw_id, d.crit_irq_mask, tsens_version(priv))) {
-			/* Mask critical interrupts, unused on Linux */
-			tsens_set_interrupt(priv, hw_id, CRITICAL, false);
-		}
+		/* The mask field already selects the bit for this sensor. */
+		if (regmap_field_read(priv->rf[CRIT_INT_MASK_0 + hw_id], &masked) ||
+		    masked)
+			continue;
+
+		tsens_set_interrupt(priv, hw_id, CRITICAL, false);
 	}
 
 	return IRQ_HANDLED;
@@ -665,7 +630,7 @@ static irqreturn_t tsens_irq_thread(int irq, void *data)
 
 		if (!s->tzd)
 			continue;
-		if (!tsens_threshold_violated(priv, hw_id, &d))
+		if (tsens_threshold_violated(priv, hw_id, &d) <= 0)
 			continue;
 
 		thermal_zone_device_update(s->tzd, THERMAL_EVENT_UNSPECIFIED);
@@ -714,8 +679,9 @@ static int tsens_set_trips(struct thermal_zone_device *tz, int low, int high)
 	struct tsens_sensor *s = thermal_zone_device_priv(tz);
 	struct tsens_priv *priv = s->priv;
 	struct device *dev = priv->dev;
-	struct tsens_irq_data d;
+	struct tsens_irq_data d = {};
 	unsigned long flags;
+	bool trace;
 	int high_val, low_val, cl_high, cl_low;
 	bool high_en, low_en;
 	u32 hw_id = s->hw_id;
@@ -743,7 +709,8 @@ static int tsens_set_trips(struct thermal_zone_device *tz, int low, int high)
 
 	spin_lock_irqsave(&priv->ul_lock, flags);
 
-	tsens_read_irq_state(priv, hw_id, s, &d);
+	trace = priv->ipc_log1 && tsens_threshold_violated(priv, hw_id, &d) >= 0 &&
+		!tsens_read_irq_state(priv, hw_id, s, &d);
 
 	/* Write the new thresholds and clear the status */
 	regmap_field_write(priv->rf[LOW_THRESH_0 + hw_id], low_val);
@@ -753,7 +720,8 @@ static int tsens_set_trips(struct thermal_zone_device *tz, int low, int high)
 
 	spin_unlock_irqrestore(&priv->ul_lock, flags);
 
-	tsens_read_irq_state(priv, hw_id, s, &s->irq_d);
+	if (!trace || tsens_read_irq_state(priv, hw_id, s, &s->irq_d))
+		return 0;
 
 	TSENS_DBG_1(priv, "%s %s temp:%d mask(%u|%u|%u) | (%d:%d)->(%d:%d)\n",
 		tz->type, (d.up_viol || d.low_viol || d.crit_viol) ? "(V)" : "",
