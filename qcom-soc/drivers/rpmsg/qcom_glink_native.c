@@ -883,9 +883,7 @@ static int qcom_glink_send_intent_req_ack(struct qcom_glink *glink,
 	msg.param2 = cpu_to_le32(granted);
 
 	CH_INFO(channel, "\n");
-	qcom_glink_tx(glink, &msg, sizeof(msg), NULL, 0, true);
-
-	return 0;
+	return qcom_glink_tx(glink, &msg, sizeof(msg), NULL, 0, true);
 }
 
 /**
@@ -928,9 +926,7 @@ static int qcom_glink_advertise_intent(struct qcom_glink *glink,
 	CH_INFO(channel, "count:%d size:%zd liid:%d\n", 1,
 		intent->size, intent->id);
 
-	qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, true);
-
-	return 0;
+	return qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, true);
 }
 
 static int qcom_glink_queue_rx_intent_alloc(struct qcom_glink *glink,
@@ -966,25 +962,32 @@ static int qcom_glink_alloc_intent_data(struct qcom_glink *glink,
 	unsigned long flags;
 	int ret;
 
+	if (intent->size > min_t(size_t, INT_MAX, KMALLOC_MAX_SIZE) ||
+	    (!intent->size && !(glink->features & GLINK_FEATURE_ZERO_COPY)))
+		return -EINVAL;
+
 	intent->data = kzalloc(intent->size, GFP_KERNEL);
 	if (!intent->data)
 		return -ENOMEM;
 
 	spin_lock_irqsave(&channel->intent_lock, flags);
 	ret = idr_alloc_cyclic(&channel->liids, intent, 1, -1, GFP_ATOMIC);
+	if (ret >= 0)
+		intent->id = ret;
 	spin_unlock_irqrestore(&channel->intent_lock, flags);
-	if (ret < 0) {
-		kfree(intent->data);
-		intent->data = NULL;
-		return ret;
-	}
+	if (ret < 0)
+		goto free_data;
 
-	intent->id = ret;
+	ret = qcom_glink_advertise_intent(glink, channel, intent);
+	if (!ret)
+		return 0;
 
-	if (READ_ONCE(channel->channel_ready))
-		qcom_glink_advertise_intent(glink, channel, intent);
-
-	return 0;
+	spin_lock_irqsave(&channel->intent_lock, flags);
+	idr_remove(&channel->liids, intent->id);
+	spin_unlock_irqrestore(&channel->intent_lock, flags);
+free_data:
+	kfree(intent->data);
+	return ret;
 }
 
 static void qcom_glink_handle_rx_done(struct qcom_glink *glink,
@@ -1058,7 +1061,7 @@ static void qcom_glink_handle_intent_req(struct qcom_glink *glink,
 
 	spin_lock_irqsave(&channel->intent_lock, flags);
 	idr_for_each_entry(&channel->liids, tmp, iid) {
-		if (size && tmp->size >= size && tmp->reuse) {
+		if (size && tmp->size >= size && tmp->reuse && tmp->advertised && !tmp->in_use) {
 			intent = tmp;
 			break;
 		}
@@ -1197,15 +1200,10 @@ static int qcom_glink_rx_thread(void *data)
 		} else {
 			intent_ack = intent->ack_pending;
 			ret = qcom_glink_alloc_intent_data(glink, channel, intent);
-			if (ret < 0) {
-				spin_lock_irqsave(&channel->recv_lock, flags);
-				list_add(&intent->node, &channel->rx_queue);
-				spin_unlock_irqrestore(&channel->recv_lock, flags);
-				continue;
-			}
-
+			if (ret)
+				kfree(intent);
 			if (intent_ack)
-				qcom_glink_send_intent_req_ack(glink, channel, true);
+				qcom_glink_send_intent_req_ack(glink, channel, !ret);
 		}
 	}
 
@@ -1783,16 +1781,12 @@ static int qcom_glink_start_rx(struct glink_channel *channel, struct device_node
 {
 	struct task_struct *task;
 	struct qcom_glink *glink = channel->glink;
-	struct glink_core_rx_intent *intent;
-	struct glink_core_rx_intent *tmp;
 	const struct property *prop = NULL;
 	__be32 defaults[] = { cpu_to_be32(0), cpu_to_be32(2),
 			      cpu_to_be32(SZ_1K), cpu_to_be32(5) };
 	unsigned int num_intents;
 	unsigned int num_groups = 2;
 	const __be32 *val = defaults;
-	unsigned long flags;
-	int iid;
 	u32 size;
 
 	if (READ_ONCE(glink->abort_tx) || !completion_done(&channel->open_ack))
@@ -1808,18 +1802,6 @@ static int qcom_glink_start_rx(struct glink_channel *channel, struct device_node
 	WRITE_ONCE(channel->channel_ready, true);
 
 	if (!glink->intentless) {
-		/* Serve any pending intent request. */
-		spin_lock_irqsave(&channel->intent_lock, flags);
-		idr_for_each_entry(&channel->liids, tmp, iid) {
-			if (!tmp->reuse && !tmp->advertised) {
-				intent = tmp;
-				spin_unlock_irqrestore(&channel->intent_lock, flags);
-				qcom_glink_advertise_intent(glink, channel, intent);
-				spin_lock_irqsave(&channel->intent_lock, flags);
-			}
-		}
-		spin_unlock_irqrestore(&channel->intent_lock, flags);
-
 		if (np)
 			prop = of_find_property(np, "qcom,intents", NULL);
 		if (prop && prop->length && !(prop->length % (2 * sizeof(u32)))) {
