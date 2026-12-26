@@ -16,7 +16,8 @@
 #include <linux/module.h>
 #include <linux/device.h>
 #include <linux/spinlock.h>
-#include <linux/idr.h>
+#include <linux/xarray.h>
+#include <linux/srcu.h>
 #include <linux/slab.h>
 #include <linux/of_device.h>
 #include <ipc/gpr-lite.h>
@@ -43,15 +44,16 @@ struct gpr {
 	spinlock_t gpr_lock;
 	bool is_initial_boot;
 
-	spinlock_t svcs_lock;
-	struct idr svcs_idr;
-	int dest_domain_id;
-	struct work_struct notifier_reg_work;
+	struct xarray services;
+	u32 dest_domain_id;
+	struct notifier_block service_nb;
+	char *notifier_name;
 	struct wakeup_source *wsource;
 };
 
 static struct gpr_q6 q6;
-static struct gpr *gpr_priv;
+DEFINE_STATIC_SRCU(gpr_rx_srcu);
+static unsigned long gpr_domains;
 
 enum gpr_subsys_state gpr_get_q6_state(void)
 {
@@ -66,34 +68,13 @@ enum gpr_subsys_state gpr_get_modem_state(void)
 EXPORT_SYMBOL(gpr_get_modem_state);
 
 
-void gpr_subsys_notif_register(char *client_name, int domain,
-			   struct notifier_block *nb)
-{
-	int ret;
-
-	ret = audio_notifier_register(client_name, domain, nb);
-	if (ret < 0)
-		dev_err_ratelimited(gpr_priv->dev, "%s: Audio notifier register failed for domain %d ret = %d\n",
-			__func__, domain, ret);
-}
-
-void gpr_subsys_notif_deregister(char *client_name)
-{
-	int ret;
-
-	ret = audio_notifier_deregister(client_name);
-	if (ret < 0)
-		dev_err_ratelimited(gpr_priv->dev, "%s: Audio notifier de-register failed for client %s\n",
-			__func__, client_name);
-}
-
 /**
  * gpr_send_pkt() - Send a gpr message from gpr device
  *
  * @adev: Pointer to previously registered gpr device.
  * @pkt: Pointer to gpr packet to send
  *
- * Return: Will be an negative and/or packet size on success.
+ * Return: packet size on success or a negative error code.
  */
 int gpr_send_pkt(struct gpr_device *adev, struct gpr_pkt *pkt)
 {
@@ -103,31 +84,20 @@ int gpr_send_pkt(struct gpr_device *adev, struct gpr_pkt *pkt)
 	uint32_t pkt_size;
 	int ret;
 
-	if (gpr_get_q6_state() == GPR_SUBSYS_DOWN) {
-		pr_err_ratelimited("%s: q6 state is down\n", __func__);
+	if (!adev || !adev->dev.parent || !pkt)
 		return -EINVAL;
-	}
 
-	if(!adev)
-	{
-		pr_err_ratelimited("%s: enter pointer adev[%pK] \n", __func__, adev);
+	hdr = &pkt->hdr;
+	pkt_size = GPR_PKT_GET_PACKET_BYTE_SIZE(hdr->header);
+	if (GPR_PKT_GET_HEADER_BYTE_SIZE(hdr->header) < GPR_HDR_SIZE ||
+	    GPR_PKT_GET_HEADER_BYTE_SIZE(hdr->header) > pkt_size)
 		return -EINVAL;
-	}
 
-	if(!(adev->dev.parent))
-	{
-		pr_err_ratelimited("%s: enter pointer adev->dev.parent[%pK] \n",
-			__func__, adev->dev.parent);
-		return -EINVAL;
-	}
-
+	guard(srcu)(&gpr_rx_srcu);
 	gpr = dev_get_drvdata(adev->dev.parent);
 
-	if (!gpr) {
-		pr_err_ratelimited("%s: Failed to get gpr dev pointer : gpr[%pK] \n",
-			__func__, gpr);
-		return -EINVAL;
-	}
+	if (!gpr || xa_load(&gpr->services, adev->svc_id) != adev)
+		return -ENODEV;
 
 	if ((adev->domain_id == GPR_DOMAIN_ADSP) &&
 	    (gpr_get_q6_state() != GPR_SUBSYS_LOADED)) {
@@ -149,21 +119,19 @@ int gpr_send_pkt(struct gpr_device *adev, struct gpr_pkt *pkt)
 
 	spin_lock_irqsave(&adev->lock, flags);
 
-	hdr = &pkt->hdr;
 	hdr->dst_domain_id = adev->domain_id;
-	pkt_size = GPR_PKT_GET_PACKET_BYTE_SIZE(hdr->header);
 
 	dev_dbg(gpr->dev, "SVC_ID %d %s packet size %d\n",
 		adev->svc_id, __func__, pkt_size);
 	ret = rpmsg_trysend(gpr->ch, pkt, pkt_size);
 	spin_unlock_irqrestore(&adev->lock, flags);
 
-	return ret ? ret : pkt_size;
+	return ret ? ret : (int)pkt_size;
 }
 EXPORT_SYMBOL_GPL(gpr_send_pkt);
 
  /**
-  * apr_set_modem_state - Update modem load status.
+  * gpr_set_modem_state - Update modem load status.
   *
   * @state: State to update modem load status
   *
@@ -175,24 +143,8 @@ void gpr_set_modem_state(enum gpr_subsys_state state)
 EXPORT_SYMBOL(gpr_set_modem_state);
 
 
-static void gpr_modem_down(unsigned long opcode)
-{
-	gpr_set_modem_state(GPR_SUBSYS_DOWN);
-	//dispatch_event(opcode, APR_DEST_MODEM);
-}
-
-static void gpr_modem_up(void)
-{
-	//if (apr_cmpxchg_modem_state(APR_SUBSYS_DOWN, APR_SUBSYS_UP) ==
-	//						APR_SUBSYS_DOWN)
-	//	wake_up(&modem_wait);
-	//is_modem_up = 1;
-}
-
-
 int gpr_set_q6_state(enum gpr_subsys_state state)
 {
-	dev_dbg(gpr_priv->dev,"%s: setting adsp state %d\n", __func__, state);
 	if (state < GPR_SUBSYS_DOWN || state > GPR_SUBSYS_LOADED)
 		return -EINVAL;
 	atomic_set(&q6.q6_state, state);
@@ -209,105 +161,58 @@ static const struct snd_event_ops gpr_ssr_ops = {
 	.disable = gpr_ssr_disable,
 };
 
-static void gpr_adsp_down(unsigned long opcode)
-{
-	dev_info_ratelimited(gpr_priv->dev, "%s: Q6 is Down\n", __func__);
-	gpr_set_q6_state(GPR_SUBSYS_DOWN);
-	snd_event_notify(gpr_priv->dev, SND_EVENT_DOWN);
-}
-
-static void gpr_adsp_up(void)
-{
-	dev_info_ratelimited(gpr_priv->dev, "%s: Q6 is Up\n", __func__);
-	gpr_set_q6_state(GPR_SUBSYS_LOADED);
-	snd_event_notify(gpr_priv->dev, SND_EVENT_UP);
-}
-
 static int gpr_notifier_service_cb(struct notifier_block *this,
-			   unsigned long opcode, void *data)
+				   unsigned long opcode, void *data)
 {
-	struct audio_notifier_cb_data *cb_data = data;
+	struct gpr *gpr = container_of(this, struct gpr, service_nb);
+	bool up = opcode == AUDIO_NOTIFIER_SERVICE_UP;
 
-	if (cb_data == NULL) {
-		dev_err_ratelimited(gpr_priv->dev, "%s: Callback data is NULL!\n", __func__);
-		goto done;
+	if (!data || (!up && opcode != AUDIO_NOTIFIER_SERVICE_DOWN))
+		return NOTIFY_OK;
+
+	spin_lock(&gpr->gpr_lock);
+	if (!up && gpr->is_initial_boot) {
+		spin_unlock(&gpr->gpr_lock);
+		return NOTIFY_OK;
 	}
+	gpr->is_initial_boot = false;
+	spin_unlock(&gpr->gpr_lock);
 
-	dev_dbg(gpr_priv->dev,"%s: Service opcode 0x%lx, domain %d\n",
-		__func__, opcode, cb_data->domain);
-
-	switch (opcode) {
-	case AUDIO_NOTIFIER_SERVICE_DOWN:
-		/*
-		 * Use flag to ignore down notifications during
-		 * initial boot. There is no benefit from error
-		 * recovery notifications during initial boot
-		 * up since everything is expected to be down.
-		 */
-		spin_lock(&gpr_priv->gpr_lock);
-		if (gpr_priv->is_initial_boot) {
-			spin_unlock(&gpr_priv->gpr_lock);
-			break;
-		}
-		spin_unlock(&gpr_priv->gpr_lock);
-		if (cb_data->domain == AUDIO_NOTIFIER_MODEM_DOMAIN)
-			gpr_modem_down(opcode);
-		else
-			gpr_adsp_down(opcode);
-		break;
-	case AUDIO_NOTIFIER_SERVICE_UP:
-		if (cb_data->domain == AUDIO_NOTIFIER_MODEM_DOMAIN)
-			gpr_modem_up();
-		else
-			gpr_adsp_up();
-		spin_lock(&gpr_priv->gpr_lock);
-		gpr_priv->is_initial_boot = false;
-		spin_unlock(&gpr_priv->gpr_lock);
-		break;
-	default:
-		break;
+	if (gpr->dest_domain_id == GPR_DOMAIN_MODEM) {
+		gpr_set_modem_state(up ? GPR_SUBSYS_LOADED : GPR_SUBSYS_DOWN);
+	} else {
+		gpr_set_q6_state(up ? GPR_SUBSYS_LOADED : GPR_SUBSYS_DOWN);
+		snd_event_notify(gpr->dev, up ? SND_EVENT_UP : SND_EVENT_DOWN);
 	}
-done:
 	return NOTIFY_OK;
 }
-
-static struct notifier_block adsp_service_nb = {
-	.notifier_call  = gpr_notifier_service_cb,
-	.priority = 0,
-};
-
-static struct notifier_block modem_service_nb = {
-	.notifier_call  = gpr_notifier_service_cb,
-	.priority = 0,
-};
-
 
 static void gpr_dev_release(struct device *dev)
 {
 	struct gpr_device *adev = to_gpr_device(dev);
 
+	of_node_put(dev->of_node);
 	kfree(adev);
 }
 
 static int gpr_callback(struct rpmsg_device *rpdev, void *buf,
 				  int len, void *priv, u32 addr)
 {
-	struct gpr *gpr = dev_get_drvdata(&rpdev->dev);
-	uint16_t hdr_size, pkt_size, svc_id;
-	//uint16_t ver;
-	struct gpr_device *svc = NULL;
+	struct gpr *gpr;
+	struct gpr_device *svc;
 	struct gpr_driver *adrv = NULL;
-	struct gpr_hdr *hdr;
-	unsigned long flags;
-	//uint32_t opcode_type;
+	struct gpr_hdr *hdr = buf;
+	u32 hdr_size, pkt_size;
 
+	guard(srcu)(&gpr_rx_srcu);
+	gpr = dev_get_drvdata(&rpdev->dev);
+	if (!gpr || !buf || len < 0)
+		return -EINVAL;
 	if (len < GPR_HDR_SIZE) {
 		dev_err_ratelimited(gpr->dev, "GPR: Improper gpr pkt received:%p %d\n",
 			buf, len);
 		return -EINVAL;
 	}
-
-	hdr = buf;
 
 	hdr_size = GPR_PKT_GET_HEADER_BYTE_SIZE(hdr->header);
 	if (hdr_size < GPR_HDR_SIZE) {
@@ -318,7 +223,7 @@ static int gpr_callback(struct rpmsg_device *rpdev, void *buf,
 	pkt_size = GPR_PKT_GET_PACKET_BYTE_SIZE(hdr->header);
 	dev_dbg(gpr->dev,"Header %x", hdr->header);
 
-	if (pkt_size < GPR_HDR_SIZE || pkt_size != len) {
+	if (pkt_size < hdr_size || pkt_size != len) {
 		dev_err_ratelimited(gpr->dev, "GPR: Wrong packet size\n");
 		return -EINVAL;
 	}
@@ -326,38 +231,17 @@ static int gpr_callback(struct rpmsg_device *rpdev, void *buf,
 	dev_dbg(gpr->dev, "%s: dst_port %x hdr_size %d pkt_size %d\n",
 	__func__ , hdr->dst_port, hdr_size, pkt_size);
 
-	if (hdr->opcode == APM_EVENT_MODULE_TO_CLIENT) {
-		dev_dbg(gpr->dev, "%s: Acquire wakelock in case of module event with timeout %d",
-			__func__, WAKELOCK_TIMEOUT);
-		pm_wakeup_ws_event(gpr_priv->wsource, WAKELOCK_TIMEOUT, true);
-	}
-	svc_id = hdr->dst_port;
-	spin_lock_irqsave(&gpr->svcs_lock, flags);
-	svc = idr_find(&gpr->svcs_idr, svc_id);
-	if (svc && svc->dev.driver) {
+	svc = xa_load(&gpr->services, lower_16_bits(hdr->dst_port));
+	if (!svc)
+		svc = xa_load(&gpr->services, GPR_SVC_MAX);
+	if (svc && svc->dev.driver)
 		adrv = to_gpr_driver(svc->dev.driver);
-	} else {
-		/*Does not match any SVC ID hence would be routed to audio passthrough*/
-		svc = idr_find(&gpr->svcs_idr, GPR_SVC_MAX);
-		if (svc && svc->dev.driver)
-			adrv = to_gpr_driver(svc->dev.driver);
-	}
-	spin_unlock_irqrestore(&gpr->svcs_lock, flags);
-
-	if (!adrv) {
-		dev_err_ratelimited(gpr->dev, "GPR: service is not registered\n");
-		if (hdr->opcode == APM_EVENT_MODULE_TO_CLIENT)
-			__pm_relax(gpr_priv->wsource);
+	if (!adrv || !adrv->callback)
 		return -EINVAL;
-	}
 
-	/*
-	 * NOTE: hdr_size is not same as GPR_HDR_SIZE as remote can include
-	 * optional headers in to gpr_hdr which should be ignored
-	 */
-
+	if (hdr->opcode == APM_EVENT_MODULE_TO_CLIENT)
+		pm_wakeup_ws_event(gpr->wsource, WAKELOCK_TIMEOUT, true);
 	adrv->callback(svc, buf);
-
 	return 0;
 }
 
@@ -388,26 +272,38 @@ static int gpr_device_probe(struct device *dev)
 {
 	struct gpr_device *adev = to_gpr_device(dev);
 	struct gpr_driver *adrv = to_gpr_driver(dev->driver);
+	struct gpr *gpr = dev_get_drvdata(dev->parent);
+	int ret;
 
-	return adrv->probe(adev);
+	if (!adrv->probe || !adrv->callback || !gpr)
+		return -EINVAL;
+
+	/* Reserve the service number without exposing a partially bound driver. */
+	ret = xa_insert(&gpr->services, adev->svc_id, NULL, GFP_KERNEL);
+	if (ret)
+		return ret;
+
+	ret = adrv->probe(adev);
+	if (!ret) {
+		ret = xa_err(xa_store(&gpr->services, adev->svc_id, adev, GFP_KERNEL));
+		if (ret && adrv->remove)
+			adrv->remove(adev);
+	}
+	if (ret)
+		xa_erase(&gpr->services, adev->svc_id);
+	return ret;
 }
 
 static void gpr_device_remove(struct device *dev)
 {
 	struct gpr_device *adev = to_gpr_device(dev);
-	struct gpr_driver *adrv;
-	struct gpr *gpr = dev_get_drvdata(adev->dev.parent);
+	struct gpr_driver *adrv = to_gpr_driver(dev->driver);
+	struct gpr *gpr = dev_get_drvdata(dev->parent);
 
-	if (dev->driver) {
-		adrv = to_gpr_driver(dev->driver);
-		if (adrv->remove)
-			adrv->remove(adev);
-		spin_lock(&gpr->svcs_lock);
-		idr_remove(&gpr->svcs_idr, adev->svc_id);
-		spin_unlock(&gpr->svcs_lock);
-	}
-
-	return;
+	xa_erase(&gpr->services, adev->svc_id);
+	synchronize_srcu(&gpr_rx_srcu);
+	if (adrv->remove)
+		adrv->remove(adev);
 }
 
 static int gpr_uevent(const struct device *dev, struct kobj_uevent_env *env)
@@ -434,11 +330,12 @@ EXPORT_SYMBOL_GPL(gprbus);
 static int gpr_add_device(struct device *dev, struct device_node *np,
 			  const struct gpr_device_id *id)
 {
-	struct gpr *gpr = dev_get_drvdata(dev);
-	struct gpr_device *adev = NULL;
+	struct gpr_device *adev;
 	int ret;
 
-	adev = kzalloc(sizeof(*adev), GFP_KERNEL);
+	if (id->svc_id > U16_MAX)
+		return -EINVAL;
+	adev = kzalloc_obj(*adev);
 	if (!adev)
 		return -ENOMEM;
 
@@ -452,152 +349,138 @@ static int gpr_add_device(struct device *dev, struct device_node *np,
 	else
 		strscpy(adev->name, id->name, GPR_NAME_SIZE);
 
-	dev_set_name(&adev->dev, "gprsvc:%s:%x:%x", adev->name,
-		     id->domain_id, id->svc_id);
-
+	device_initialize(&adev->dev);
 	adev->dev.bus = &gprbus;
 	adev->dev.parent = dev;
-	adev->dev.of_node = np;
+	adev->dev.of_node = of_node_get(np);
 	adev->dev.release = gpr_dev_release;
-	adev->dev.driver = NULL;
-
-	spin_lock(&gpr->svcs_lock);
-	idr_alloc(&gpr->svcs_idr, adev, id->svc_id,
-		  id->svc_id + 1, GFP_ATOMIC);
-	spin_unlock(&gpr->svcs_lock);
-
-	dev_info_ratelimited(dev, "Adding GPR dev: %s\n", dev_name(&adev->dev));
-
-	ret = device_register(&adev->dev);
-	if (ret) {
-		dev_err_ratelimited(dev, "device_register failed: %d\n", ret);
+	ret = dev_set_name(&adev->dev, "gprsvc:%s:%x:%x", adev->name,
+			   id->domain_id, id->svc_id);
+	if (!ret)
+		ret = device_add(&adev->dev);
+	if (ret)
 		put_device(&adev->dev);
-	}
-
 	return ret;
 }
 
-static void of_register_gpr_devices(struct device *dev)
+static int of_register_gpr_devices(struct device *dev)
 {
 	struct gpr *gpr = dev_get_drvdata(dev);
-	struct device_node *node;
+	int ret;
 
-	for_each_child_of_node(dev->of_node, node) {
-		struct gpr_device_id id = { {0} };
+	for_each_available_child_of_node_scoped(dev->of_node, node) {
+		struct gpr_device_id id = { .domain_id = gpr->dest_domain_id };
 
-		if (of_property_read_u32(node, "reg", &id.svc_id))
-			continue;
+		ret = of_property_read_u32(node, "reg", &id.svc_id);
+		if (ret)
+			return ret;
 
-		id.domain_id = gpr->dest_domain_id;
-
-		if (gpr_add_device(dev, node, &id))
-			dev_err_ratelimited(dev, "Failed to add gpr %d svc\n", id.svc_id);
+		ret = gpr_add_device(dev, node, &id);
+		if (ret)
+			return ret;
 	}
+	return 0;
 }
 
-static void gpr_notifier_register(struct work_struct *work)
+static int gpr_remove_device(struct device *dev, void *unused)
 {
-	if (GPR_DOMAIN_ADSP == gpr_priv->dest_domain_id) {
-		gpr_subsys_notif_register("gpr_adsp",
-				       AUDIO_NOTIFIER_ADSP_DOMAIN,
-				       &adsp_service_nb);
-	} else if (GPR_DOMAIN_MODEM == gpr_priv->dest_domain_id) {
-		gpr_subsys_notif_register("gpr_modem",
-				       AUDIO_NOTIFIER_MODEM_DOMAIN,
-				       &modem_service_nb);
-	}
+	device_unregister(dev);
+	return 0;
+}
 
-	dev_info_ratelimited(gpr_priv->dev,
-		"%s: registered via subsys_notif_register for domain id(%d)",
-		__func__, gpr_priv->dest_domain_id  );
-	return;
+static void gpr_release_link(struct gpr *gpr)
+{
+	struct device *dev = gpr->dev;
+
+	device_for_each_child(dev, NULL, gpr_remove_device);
+	dev_set_drvdata(dev, NULL);
+	synchronize_srcu(&gpr_rx_srcu);
+	xa_destroy(&gpr->services);
+	wakeup_source_unregister(gpr->wsource);
+	clear_bit(gpr->dest_domain_id, &gpr_domains);
 }
 
 static int gpr_probe(struct rpmsg_device *rpdev)
 {
 	struct device *dev = &rpdev->dev;
-	int ret;
+	struct gpr *gpr;
+	int domain, ret;
 
-	if (!audio_notifier_probe_status()) {
-		pr_err("%s: Audio notify probe not completed, defer audio gpr probe\n",
-			__func__);
+	if (!audio_notifier_probe_status())
 		return -EPROBE_DEFER;
-	}
 
-	gpr_priv = devm_kzalloc(dev, sizeof(*gpr_priv), GFP_KERNEL);
-	if (!gpr_priv)
+	gpr = devm_kzalloc(dev, sizeof(*gpr), GFP_KERNEL);
+	if (!gpr)
 		return -ENOMEM;
 
-	spin_lock_init(&gpr_priv->gpr_lock);
-	mutex_init(&q6.lock);
-
-	spin_lock(&gpr_priv->gpr_lock);
-	gpr_priv->is_initial_boot = true;
-	spin_unlock(&gpr_priv->gpr_lock);
-
-	dev_set_drvdata(dev, gpr_priv);
-	gpr_priv->ch = rpdev->ept;
-	gpr_priv->dev = dev;
-	spin_lock_init(&gpr_priv->svcs_lock);
-	idr_init(&gpr_priv->svcs_idr);
-
-	ret = snd_event_client_register(&rpdev->dev, &gpr_ssr_ops, NULL);
-	if (ret) {
-		dev_err(dev,"%s: Registration with SND event fwk failed ret = %d\n",
-			__func__, ret);
-		ret = 0;
-	}
-
-	ret = of_property_read_u32(dev->of_node, "reg", &gpr_priv->dest_domain_id);
-	if (ret) {
-		dev_err(dev, "GPR Domain ID not specified in DT\n");
+	ret = of_property_read_u32(dev->of_node, "reg", &gpr->dest_domain_id);
+	if (ret)
 		return ret;
-	}
 
-	of_register_gpr_devices(dev);
-
-	INIT_WORK(&gpr_priv->notifier_reg_work, gpr_notifier_register);
-
-	if (GPR_DOMAIN_ADSP == gpr_priv->dest_domain_id ||
-		GPR_DOMAIN_MODEM == gpr_priv->dest_domain_id) {
-		schedule_work(&gpr_priv->notifier_reg_work);
-	} else {
-		dev_err(dev, "%s: invalid dest_domain_id %d\n", __func__,
-		  gpr_priv->dest_domain_id);
+	switch (gpr->dest_domain_id) {
+	case GPR_DOMAIN_ADSP:
+		gpr->notifier_name = "gpr_adsp";
+		domain = AUDIO_NOTIFIER_ADSP_DOMAIN;
+		break;
+	case GPR_DOMAIN_MODEM:
+		gpr->notifier_name = "gpr_modem";
+		domain = AUDIO_NOTIFIER_MODEM_DOMAIN;
+		break;
+	default:
 		return -EINVAL;
 	}
 
-	gpr_priv->wsource = wakeup_source_register(gpr_priv->dev, "audio-gpr");
-	dev_info(dev, "%s: gpr-lite probe success\n",
-		__func__);
+	if (test_and_set_bit(gpr->dest_domain_id, &gpr_domains))
+		return -EBUSY;
 
-	return 0;
-}
+	gpr->wsource = wakeup_source_register(dev, "audio-gpr");
+	if (!gpr->wsource) {
+		clear_bit(gpr->dest_domain_id, &gpr_domains);
+		return -ENOMEM;
+	}
 
-static int gpr_remove_device(struct device *dev, void *null)
-{
-	struct gpr_device *adev = to_gpr_device(dev);
-	device_unregister(&adev->dev);
-	return 0;
+	gpr->ch = rpdev->ept;
+	gpr->dev = dev;
+	gpr->service_nb.notifier_call = gpr_notifier_service_cb;
+	gpr->is_initial_boot = true;
+	spin_lock_init(&gpr->gpr_lock);
+	xa_init(&gpr->services);
+	dev_set_drvdata(dev, gpr);
+
+	if (gpr->dest_domain_id == GPR_DOMAIN_ADSP) {
+		ret = snd_event_client_register(dev, &gpr_ssr_ops, NULL);
+		if (ret)
+			goto release;
+	}
+
+	ret = of_register_gpr_devices(dev);
+	if (ret)
+		goto deregister;
+
+	ret = audio_notifier_register(gpr->notifier_name, domain, &gpr->service_nb);
+	if (!ret)
+		return 0;
+
+deregister:
+	if (gpr->dest_domain_id == GPR_DOMAIN_ADSP)
+		snd_event_client_deregister(dev);
+release:
+	gpr_release_link(gpr);
+	return ret;
 }
 
 static void gpr_remove(struct rpmsg_device *rpdev)
 {
-	struct device *dev = &rpdev->dev;
+	struct gpr *gpr = dev_get_drvdata(&rpdev->dev);
 
-	wakeup_source_unregister(gpr_priv->wsource);
-	snd_event_client_deregister(&rpdev->dev);
-	dev_info(dev, "%s: deregistering via subsys_notif_register for domain_id(%d)",
-		__func__, gpr_priv->dest_domain_id );
-	if (GPR_DOMAIN_ADSP == gpr_priv->dest_domain_id)
-	{
-		gpr_subsys_notif_deregister("gpr_adsp");
+	audio_notifier_deregister(gpr->notifier_name);
+	if (gpr->dest_domain_id == GPR_DOMAIN_ADSP) {
+		gpr_set_q6_state(GPR_SUBSYS_DOWN);
+		snd_event_client_deregister(gpr->dev);
+	} else {
+		gpr_set_modem_state(GPR_SUBSYS_DOWN);
 	}
-	else if(GPR_DOMAIN_MODEM == gpr_priv->dest_domain_id)
-	{
-		gpr_subsys_notif_deregister("gpr_modem");
-	}
-	device_for_each_child(&rpdev->dev, NULL, gpr_remove_device);
+	gpr_release_link(gpr);
 }
 
 /*
@@ -650,18 +533,19 @@ static int __init gpr_init(void)
 	int ret;
 
 	ret = bus_register(&gprbus);
-	if (!ret)
-		ret = register_rpmsg_driver(&gpr_driver);
-	else
-		bus_unregister(&gprbus);
+	if (ret)
+		return ret;
 
+	ret = register_rpmsg_driver(&gpr_driver);
+	if (ret)
+		bus_unregister(&gprbus);
 	return ret;
 }
 
 static void __exit gpr_exit(void)
 {
-	bus_unregister(&gprbus);
 	unregister_rpmsg_driver(&gpr_driver);
+	bus_unregister(&gprbus);
 }
 
 subsys_initcall(gpr_init);
