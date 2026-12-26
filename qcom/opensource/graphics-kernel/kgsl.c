@@ -5217,7 +5217,7 @@ static int _register_device(struct kgsl_device *device)
 	device->dev = device_create(kgsl_driver.class,
 				    &device->pdev->dev,
 				    dev, device,
-				    device->name);
+				    "%s", device->name);
 
 	if (IS_ERR(device->dev)) {
 		mutex_lock(&kgsl_driver.devlock);

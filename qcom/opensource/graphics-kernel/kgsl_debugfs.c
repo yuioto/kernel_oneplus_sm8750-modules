@@ -403,15 +403,18 @@ static const struct file_operations vbo_fops = {
  */
 void kgsl_process_init_debugfs(struct kgsl_process_private *private)
 {
-	unsigned char name[16];
+	char name[16];
 	struct dentry *dentry;
+
+	if (IS_ERR_OR_NULL(proc_d_debugfs))
+		return;
 
 	snprintf(name, sizeof(name), "%d", pid_nr(private->pid));
 
 	private->debug_root = debugfs_create_dir(name, proc_d_debugfs);
 
 	if (IS_ERR(private->debug_root)) {
-		WARN_ONCE("Unable to create debugfs dir for %s\n", name);
+		pr_warn_once("Unable to create debugfs dir for %s\n", name);
 		private->debug_root = NULL;
 		return;
 	}
@@ -420,7 +423,7 @@ void kgsl_process_init_debugfs(struct kgsl_process_private *private)
 		(void *) ((unsigned long) pid_nr(private->pid)), &process_mem_fops);
 
 	if (IS_ERR(dentry))
-		WARN_ONCE("Unable to create 'mem' file for %s\n", name);
+		pr_warn_once("Unable to create 'mem' file for %s\n", name);
 
 	debugfs_create_file("vbos", 0444, private->debug_root,
 		(void *) ((unsigned long) pid_nr(private->pid)), &vbo_fops);
@@ -456,4 +459,7 @@ void kgsl_core_debugfs_init(void)
 void kgsl_core_debugfs_close(void)
 {
 	debugfs_remove_recursive(kgsl_debugfs_dir);
+	proc_d_debugfs = NULL;
+	mempools_debugfs = NULL;
+	kgsl_debugfs_dir = NULL;
 }

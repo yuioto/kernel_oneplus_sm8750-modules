@@ -1982,7 +1982,7 @@ static void gen7_spin_idle_debug_lpac(struct adreno_device *adreno_dev,
 	u32 rptr, wptr, status, status3, intstatus, hwfault;
 	bool val = adreno_is_preemption_enabled(adreno_dev);
 
-	dev_err(device->dev, str);
+	dev_err(device->dev, "%s", str);
 
 	kgsl_regread(device, GEN7_CP_LPAC_RB_RPTR, &rptr);
 	kgsl_regread(device, GEN7_CP_LPAC_RB_WPTR, &wptr);

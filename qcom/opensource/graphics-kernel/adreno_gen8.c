@@ -1611,7 +1611,7 @@ void gen8_spin_idle_debug(struct adreno_device *adreno_dev,
 	struct kgsl_device *device = &adreno_dev->dev;
 	u32 rptr, wptr, status, intstatus, global_status;
 
-	dev_err(device->dev, str);
+	dev_err(device->dev, "%s", str);
 
 	kgsl_regread(device, GEN8_CP_RB_RPTR_BR, &rptr);
 	kgsl_regread(device, GEN8_CP_RB_WPTR_GC, &wptr);

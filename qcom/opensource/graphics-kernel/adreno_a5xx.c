@@ -625,7 +625,7 @@ static void a5xx_spin_idle_debug(struct adreno_device *adreno_dev,
 	unsigned int status, status3, intstatus;
 	unsigned int hwfault;
 
-	dev_err(device->dev, str);
+	dev_err(device->dev, "%s", str);
 
 	kgsl_regread(device, A5XX_CP_RB_RPTR, &rptr);
 	kgsl_regread(device, A5XX_CP_RB_WPTR, &wptr);
