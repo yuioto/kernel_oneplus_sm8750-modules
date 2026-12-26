@@ -205,8 +205,51 @@ def check_bcl(tree):
         raise ValueError(f"invalid VBAT trip order or range {levels}")
 
 
+def check_sdam(tree):
+    pmic, bank1, bank2, ocp, alarm, restart = tree.symbols(
+        "pmk8550", "pmk8550_sdam_1", "pmk8550_sdam_2", "ocp_log", "alarm_log", "restart_reason")
+    banks = [node for node in tree.children(pmic) if node.startswith(pmic + "/sdam@")]
+    if not {bank1, bank2}.issubset(banks):
+        raise ValueError("missing PMK8550 SDAM banks")
+    tree.enabled(pmic, bank1, bank2)
+    if tree.props([(b, "compatible") for b in (bank1, bank2)], "s") != ["qcom,spmi-sdam"] * 2:
+        raise ValueError("unexpected PMK8550 SDAM provider")
+    if tree.props([(b, "reg") for b in (bank1, bank2)]) != [(0x7000,), (0x7100,)]:
+        raise ValueError("unexpected PMK8550 register banks")
+
+    # ACK validates all legacy cells before publishing a bank, even unused cells.
+    cells = [cell for bank in banks for cell in tree.children(bank)]
+    regs = dict(zip(cells, tree.props([(cell, "reg") for cell in cells])))
+    bits = dict(zip(cells, tree.props([(cell, "bits") for cell in cells], default="")))
+    for cell, reg in regs.items():
+        if len(reg) != 2 or not reg[1] or reg[0] < 0x40 or sum(reg) > 0x100:
+            raise ValueError(f"{cell} invalid SDAM register {reg}")
+        field = bits[cell]
+        if field and (len(field) != 2 or field[1] < 1 or sum(field) > 8 * reg[1]):
+            raise ValueError(f"{cell} invalid SDAM bit field {field}")
+
+    for node, parent, reg, field in ((ocp, bank1, (0x76, 6), ()), (alarm, bank2, (0x76, 6), ()),
+                                     (restart, bank2, (0x48, 1), (1, 7))):
+        if node.rpartition("/")[0] != parent or regs.get(node) != reg or bits.get(node) != field:
+            raise ValueError(f"{node} invalid PMK8550 SDAM cell")
+    tree.enabled(ocp, alarm, restart)
+    phandles = tree.props([(node, "phandle") for node in (ocp, alarm, restart)])
+    if len(set(phandles)) != 3 or any(len(v) != 1 or v[0] in (0, 0xffffffff) for v in phandles):
+        raise ValueError("invalid PMK8550 SDAM phandles")
+    notifier, reboot = "/soc/regulator-ocp-notifier", "/soc/reboot_reason"
+    tree.enabled(notifier, reboot)
+    for node, expected in ((notifier, {"ocp_log": phandles[0], "alarm_log": phandles[1]}),
+                           (reboot, {"restart_reason": phandles[2]})):
+        names, = tree.props([(node, "nvmem-cell-names")], "s")
+        values, = tree.props([(node, "nvmem-cells")])
+        if (len(names.split()) != len(values) or len(values) != len(expected) or
+                dict(zip(names.split(), values)) != {k: v[0] for k, v in expected.items()}):
+            raise ValueError(f"{node} invalid PMK8550 SDAM routing")
+
+
 def check(tree):
     check_bcl(tree)
+    check_sdam(tree)
     check_ufs(tree)
     check_tlmm(tree)
     gpu, gmu, iommu, pdc = tree.symbols("msm_gpu", "gmu", "kgsl_msm_iommu", "pcie_pdc")
