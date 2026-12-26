@@ -45,7 +45,6 @@ static ssize_t cluster_idle_get(struct kobject *kobj,
 static int create_cluster_state_node(struct device *dev, struct qcom_cluster_node *d)
 {
 	struct kobj_attribute *attr = &d->disable_attr;
-	int ret;
 
 	d->attr_group = devm_kzalloc(dev, sizeof(struct attribute_group), GFP_KERNEL);
 	if (!d->attr_group)
@@ -65,11 +64,7 @@ static int create_cluster_state_node(struct device *dev, struct qcom_cluster_nod
 	d->attrs[1] = NULL;
 	d->attr_group->attrs = d->attrs;
 
-	ret = sysfs_create_group(d->kobj, d->attr_group);
-	if (ret)
-		return -ENOMEM;
-
-	return ret;
+	return sysfs_create_group(d->kobj, d->attr_group);
 }
 
 void remove_cluster_sysfs_nodes(struct lpm_cluster *cluster)
@@ -78,16 +73,18 @@ void remove_cluster_sysfs_nodes(struct lpm_cluster *cluster)
 	struct kobject *kobj = cluster->dev_kobj;
 	int i;
 
-	if (!qcom_lpm_kobj)
-		return;
-
 	for (i = 0; i < genpd->state_count; i++) {
 		struct qcom_cluster_node *d = cluster->dev_node[i];
 
+		if (!d)
+			continue;
+		sysfs_remove_group(d->kobj, d->attr_group);
 		kobject_put(d->kobj);
+		cluster->dev_node[i] = NULL;
 	}
 
 	kobject_put(kobj);
+	cluster->dev_kobj = NULL;
 }
 
 int create_cluster_sysfs_nodes(struct lpm_cluster *cluster)
@@ -99,6 +96,9 @@ int create_cluster_sysfs_nodes(struct lpm_cluster *cluster)
 	if (!qcom_lpm_kobj)
 		return -EPROBE_DEFER;
 
+	if (genpd->state_count > ARRAY_SIZE(cluster->dev_node))
+		return -EINVAL;
+
 	cluster->dev_kobj = kobject_create_and_add(genpd->name, qcom_lpm_kobj);
 	if (!cluster->dev_kobj)
 		return -ENOMEM;
@@ -106,32 +106,32 @@ int create_cluster_sysfs_nodes(struct lpm_cluster *cluster)
 	for (i = 0; i < genpd->state_count; i++) {
 		struct qcom_cluster_node *d;
 
+		ret = -ENOMEM;
 		d = devm_kzalloc(cluster->dev, sizeof(*d), GFP_KERNEL);
-		if (!d) {
-			kobject_put(cluster->dev_kobj);
-			return -ENOMEM;
-		}
+		if (!d)
+			goto fail;
 
 		d->state_idx = i;
 		d->cluster = cluster;
-		scnprintf(name, PAGE_SIZE, "D%u", i);
+		scnprintf(name, sizeof(name), "D%u", i);
 		d->kobj = kobject_create_and_add(name, cluster->dev_kobj);
-		if (!d->kobj) {
-			kobject_put(cluster->dev_kobj);
-			return -ENOMEM;
-		}
+		if (!d->kobj)
+			goto fail;
 
 		ret = create_cluster_state_node(cluster->dev, d);
 		if (ret) {
 			kobject_put(d->kobj);
-			kobject_put(cluster->dev_kobj);
-			return ret;
+			goto fail;
 		}
 
 		cluster->dev_node[i] = d;
 	}
 
 	return 0;
+
+fail:
+	remove_cluster_sysfs_nodes(cluster);
+	return ret;
 }
 
 static ssize_t sleep_disabled_show(struct kobject *kobj,
@@ -200,22 +200,28 @@ static struct attribute_group lpm_gov_attr_group = {
 
 void remove_global_sysfs_nodes(void)
 {
+	sysfs_remove_group(qcom_lpm_kobj, &lpm_gov_attr_group);
 	kobject_put(qcom_lpm_kobj);
+	qcom_lpm_kobj = NULL;
 }
 
 int create_global_sysfs_nodes(void)
 {
-	struct kobject *cpuidle_kobj;
 	struct device *dev_root = bus_get_dev_root(&cpu_subsys);
+	int ret;
 
 	if (!dev_root)
 		return -EINVAL;
 
-	cpuidle_kobj = &dev_root->kobj;
-
-	qcom_lpm_kobj = kobject_create_and_add(KBUILD_MODNAME, cpuidle_kobj);
+	qcom_lpm_kobj = kobject_create_and_add(KBUILD_MODNAME, &dev_root->kobj);
+	put_device(dev_root);
 	if (!qcom_lpm_kobj)
 		return -ENOMEM;
 
-	return sysfs_create_group(qcom_lpm_kobj, &lpm_gov_attr_group);
+	ret = sysfs_create_group(qcom_lpm_kobj, &lpm_gov_attr_group);
+	if (ret) {
+		kobject_put(qcom_lpm_kobj);
+		qcom_lpm_kobj = NULL;
+	}
+	return ret;
 }

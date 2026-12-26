@@ -452,7 +452,7 @@ static int lpm_offline_cpu(unsigned int cpu)
 	cpu_gov->next_wakeup = KTIME_MAX - 1;
 	cpu_gov->cpu_off_invoked = true;
 
-	if (cluster_gov_ops && cluster_gov_ops->select)
+	if (READ_ONCE(cpu_gov->enable) && cluster_gov_ops && cluster_gov_ops->select)
 		cluster_gov_ops->select(cpu_gov);
 
 	dev_pm_qos_remove_notifier(dev, &cpu_gov->nb,
@@ -469,12 +469,11 @@ static int lpm_online_cpu(unsigned int cpu)
 	if (!dev || !cpu_gov)
 		return 0;
 
+	cpu_gov->cpu = cpu;
 	cpu_gov->cpu_off_invoked = false;
 	cpu_gov->nb.notifier_call = lpm_cpu_qos_notify;
-	dev_pm_qos_add_notifier(dev, &cpu_gov->nb,
-				DEV_PM_QOS_RESUME_LATENCY);
-
-	return 0;
+	return dev_pm_qos_add_notifier(dev, &cpu_gov->nb,
+				       DEV_PM_QOS_RESUME_LATENCY);
 }
 
 static void ipi_raise(void *ignore, const struct cpumask *mask, const char *unused)
@@ -887,7 +886,7 @@ static struct notifier_block suspend_lpm_nb = {
 
 static int __init qcom_lpm_governor_init(void)
 {
-	int ret, cpu;
+	int ret, cpu, hp_state;
 
 	/* The IPI trace is shared by CPUs that can switch governors separately. */
 	for_each_possible_cpu(cpu)
@@ -901,26 +900,33 @@ static int __init qcom_lpm_governor_init(void)
 	if (ret)
 		goto cluster_init_fail;
 
-	ret = cpuidle_register_governor(&lpm_governor);
-	if (ret)
-		goto cpuidle_reg_fail;
-
 	ret = register_trace_suspend_resume(qcom_lpm_suspend_trace, NULL);
 	if (ret)
-		goto cpuidle_reg_fail;
+		goto trace_fail;
 
-	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "qcom-cpu-lpm",
-				lpm_online_cpu, lpm_offline_cpu);
-	if (ret < 0)
+	hp_state = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "qcom-cpu-lpm",
+				     lpm_online_cpu, lpm_offline_cpu);
+	if (hp_state < 0) {
+		ret = hp_state;
 		goto cpuhp_setup_fail;
+	}
 
-	register_pm_notifier(&suspend_lpm_nb);
+	ret = register_pm_notifier(&suspend_lpm_nb);
+	if (ret)
+		goto notifier_fail;
 
-	return 0;
+	/* cpuidle has no unregister operation for governors. */
+	ret = cpuidle_register_governor(&lpm_governor);
+	if (!ret)
+		return 0;
 
+	unregister_pm_notifier(&suspend_lpm_nb);
+notifier_fail:
+	cpuhp_remove_state(hp_state);
 cpuhp_setup_fail:
 	unregister_trace_suspend_resume(qcom_lpm_suspend_trace, NULL);
-cpuidle_reg_fail:
+	tracepoint_synchronize_unregister();
+trace_fail:
 	qcom_cluster_lpm_governor_deinit();
 cluster_init_fail:
 	remove_global_sysfs_nodes();
