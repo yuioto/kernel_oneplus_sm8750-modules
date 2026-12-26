@@ -201,12 +201,19 @@ static const struct pinctrl_ops msm_pinctrl_ops = {
 	.dt_free_map		= pinctrl_utils_free_map,
 };
 
+static bool msm_group_is_valid(struct msm_pinctrl *pctrl, unsigned int group)
+{
+	if (group >= pctrl->soc->ngroups)
+		return false;
+
+	return group >= pctrl->soc->ngpios || gpiochip_line_is_valid(&pctrl->chip, group);
+}
+
 static int msm_pinmux_request(struct pinctrl_dev *pctldev, unsigned offset)
 {
 	struct msm_pinctrl *pctrl = pinctrl_dev_get_drvdata(pctldev);
-	struct gpio_chip *chip = &pctrl->chip;
 
-	return gpiochip_line_is_valid(chip, offset) ? 0 : -EINVAL;
+	return msm_group_is_valid(pctrl, offset) ? 0 : -EINVAL;
 }
 
 static int msm_get_functions_count(struct pinctrl_dev *pctldev)
@@ -242,8 +249,8 @@ static int msm_pinmux_set_mux(struct pinctrl_dev *pctldev,
 {
 	struct msm_pinctrl *pctrl = pinctrl_dev_get_drvdata(pctldev);
 	struct gpio_chip *gc = &pctrl->chip;
-	unsigned int irq = irq_find_mapping(gc->irq.domain, group);
-	struct irq_data *d = irq_get_irq_data(irq);
+	unsigned int irq;
+	struct irq_data *d;
 	unsigned int gpio_func = pctrl->soc->gpio_func;
 	unsigned int egpio_func = pctrl->soc->egpio_func;
 	const struct msm_pingroup *g;
@@ -251,7 +258,15 @@ static int msm_pinmux_set_mux(struct pinctrl_dev *pctldev,
 	u32 val, mask;
 	int i;
 
+	if (!msm_group_is_valid(pctrl, group))
+		return -EINVAL;
+
 	g = &pctrl->soc->groups[group];
+	if (!g->nfuncs)
+		return -EINVAL;
+
+	irq = gc->irq.domain ? irq_find_mapping(gc->irq.domain, group) : 0;
+	d = irq ? irq_get_irq_data(irq) : NULL;
 	mask = GENMASK(g->mux_bit + order_base_2(g->nfuncs) - 1, g->mux_bit);
 
 	for (i = 0; i < g->nfuncs; i++) {
@@ -336,7 +351,11 @@ static int msm_pinmux_request_gpio(struct pinctrl_dev *pctldev,
 				   unsigned offset)
 {
 	struct msm_pinctrl *pctrl = pinctrl_dev_get_drvdata(pctldev);
-	const struct msm_pingroup *g = &pctrl->soc->groups[offset];
+	const struct msm_pingroup *g;
+
+	if (offset >= pctrl->soc->ngpios || !msm_group_is_valid(pctrl, offset))
+		return -EINVAL;
+	g = &pctrl->soc->groups[offset];
 
 	/* No funcs? Probably ACPI so can't do anything here */
 	if (!g->nfuncs)
@@ -360,6 +379,25 @@ static bool msm_gpio_output_only(const struct msm_pingroup *g)
 	return g->io_reg && g->oe_bit == GENMASK(4, 0) && g->in_bit == GENMASK(4, 0);
 }
 
+static void msm_gpio_write_value(struct msm_pinctrl *pctrl, const struct msm_pingroup *g,
+				 bool value, bool enable_output)
+{
+	u32 val;
+
+	guard(raw_spinlock_irqsave)(&pctrl->lock);
+	val = msm_readl_io(pctrl, g);
+	if (value)
+		val |= BIT(g->out_bit);
+	else
+		val &= ~BIT(g->out_bit);
+	msm_writel_io(val, pctrl, g);
+
+	if (enable_output && !msm_gpio_output_only(g)) {
+		val = msm_readl_ctl(pctrl, g);
+		msm_writel_ctl(val | BIT(g->oe_bit), pctrl, g);
+	}
+}
+
 static int msm_config_reg(struct msm_pinctrl *pctrl,
 			  const struct msm_pingroup *g,
 			  unsigned param,
@@ -377,6 +415,8 @@ static int msm_config_reg(struct msm_pinctrl *pctrl,
 			*mask |= BIT(g->i2c_pull_bit) >> *bit;
 		break;
 	case PIN_CONFIG_DRIVE_OPEN_DRAIN:
+		if (!g->od_bit)
+			return -ENOTSUPP;
 		*bit = g->od_bit;
 		*mask = 1;
 		break;
@@ -397,10 +437,14 @@ static int msm_config_reg(struct msm_pinctrl *pctrl,
 		break;
 	case MSM_PIN_CONFIG_APPS:
 	case MSM_PIN_CONFIG_REMOTE:
+		if (!g->egpio_present)
+			return -ENOTSUPP;
 		*bit = EGPIO_ENABLE;
 		*mask = 1;
 		break;
 	case MSM_PIN_CONFIG_I2C_PULL:
+		if (!g->nfuncs)
+			return -ENOTSUPP;
 		*bit = I2C_PULL;
 		*mask = 1;
 		break;
@@ -436,8 +480,7 @@ static int msm_config_group_get(struct pinctrl_dev *pctldev,
 	int ret;
 	u32 val;
 
-	if (group >= pctrl->soc->ngroups ||
-	    (group < pctrl->soc->ngpios && !gpiochip_line_is_valid(&pctrl->chip, group)))
+	if (!msm_group_is_valid(pctrl, group))
 		return -EINVAL;
 
 	g = &pctrl->soc->groups[group];
@@ -472,7 +515,7 @@ static int msm_config_group_get(struct pinctrl_dev *pctldev,
 	case PIN_CONFIG_BIAS_PULL_UP:
 		if (pctrl->soc->pull_no_keeper)
 			arg = arg == MSM_PULL_UP_NO_KEEPER;
-		else if (arg & BIT(g->i2c_pull_bit))
+		else if (g->i2c_pull_bit && arg == ((BIT(g->i2c_pull_bit) >> bit) | MSM_PULL_UP))
 			arg = MSM_I2C_STRONG_PULL_UP;
 		else
 			arg = arg == MSM_PULL_UP;
@@ -516,6 +559,12 @@ static int msm_config_group_get(struct pinctrl_dev *pctldev,
 		arg = 1;
 		break;
 	case MSM_PIN_CONFIG_I2C_PULL:
+		if (!arg)
+			return -EINVAL;
+		break;
+	case PIN_CONFIG_INPUT_ENABLE:
+		if (arg)
+			return -EINVAL;
 		arg = 1;
 		break;
 	default:
@@ -544,6 +593,8 @@ static int msm_config_group_set(struct pinctrl_dev *pctldev,
 	u32 val;
 	int i;
 
+	if (!msm_group_is_valid(pctrl, group))
+		return -EINVAL;
 	g = &pctrl->soc->groups[group];
 
 	for (i = 0; i < num_configs; i++) {
@@ -572,7 +623,7 @@ static int msm_config_group_set(struct pinctrl_dev *pctldev,
 			if (pctrl->soc->pull_no_keeper)
 				arg = MSM_PULL_UP_NO_KEEPER;
 			else if (g->i2c_pull_bit && arg == MSM_I2C_STRONG_PULL_UP)
-				arg = BIT(g->i2c_pull_bit) | MSM_PULL_UP;
+				arg = (BIT(g->i2c_pull_bit) >> bit) | MSM_PULL_UP;
 			else
 				arg = MSM_PULL_UP;
 			break;
@@ -587,21 +638,8 @@ static int msm_config_group_set(struct pinctrl_dev *pctldev,
 				arg = (arg / 2) - 1;
 			break;
 		case PIN_CONFIG_LEVEL:
-			/* set output value */
-			raw_spin_lock_irqsave(&pctrl->lock, flags);
-			val = msm_readl_io(pctrl, g);
-			if (arg)
-				val |= BIT(g->out_bit);
-			else
-				val &= ~BIT(g->out_bit);
-			msm_writel_io(val, pctrl, g);
-			raw_spin_unlock_irqrestore(&pctrl->lock, flags);
-
-			if (msm_gpio_output_only(g))
-				continue;
-			/* enable output */
-			arg = 1;
-			break;
+			msm_gpio_write_value(pctrl, g, arg, true);
+			continue;
 		case PIN_CONFIG_INPUT_ENABLE:
 			/*
 			 * According to pinctrl documentation this should
@@ -721,30 +759,9 @@ static int msm_gpio_direction_input(struct gpio_chip *chip, unsigned offset)
 
 static int msm_gpio_direction_output(struct gpio_chip *chip, unsigned offset, int value)
 {
-	const struct msm_pingroup *g;
 	struct msm_pinctrl *pctrl = gpiochip_get_data(chip);
-	unsigned long flags;
-	u32 val;
 
-	g = &pctrl->soc->groups[offset];
-
-	raw_spin_lock_irqsave(&pctrl->lock, flags);
-
-	val = msm_readl_io(pctrl, g);
-	if (value)
-		val |= BIT(g->out_bit);
-	else
-		val &= ~BIT(g->out_bit);
-	msm_writel_io(val, pctrl, g);
-
-	if (!msm_gpio_output_only(g)) {
-		val = msm_readl_ctl(pctrl, g);
-		val |= BIT(g->oe_bit);
-		msm_writel_ctl(val, pctrl, g);
-	}
-
-	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
-
+	msm_gpio_write_value(pctrl, &pctrl->soc->groups[offset], value, true);
 	return 0;
 }
 
@@ -778,24 +795,9 @@ static int msm_gpio_get(struct gpio_chip *chip, unsigned offset)
 
 static int msm_gpio_set(struct gpio_chip *chip, unsigned offset, int value)
 {
-	const struct msm_pingroup *g;
 	struct msm_pinctrl *pctrl = gpiochip_get_data(chip);
-	unsigned long flags;
-	u32 val;
 
-	g = &pctrl->soc->groups[offset];
-
-	raw_spin_lock_irqsave(&pctrl->lock, flags);
-
-	val = msm_readl_io(pctrl, g);
-	if (value)
-		val |= BIT(g->out_bit);
-	else
-		val &= ~BIT(g->out_bit);
-	msm_writel_io(val, pctrl, g);
-
-	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
-
+	msm_gpio_write_value(pctrl, &pctrl->soc->groups[offset], value, false);
 	return 0;
 }
 
