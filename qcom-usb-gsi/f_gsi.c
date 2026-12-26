@@ -1784,7 +1784,7 @@ static int gsi_function_ctrl_port_init(struct f_gsi *gsi)
 		goto err_cdev_add;
 	}
 
-	dev = device_create(gsi_class, NULL, MKDEV(major, minor), NULL,
+	dev = device_create(gsi_class, NULL, MKDEV(major, minor), NULL, "%s",
 			gsi->c_port.name);
 	if (IS_ERR(dev)) {
 		log_event_err("%s: device_create failed for (%s)\n", __func__,
@@ -3381,13 +3381,9 @@ static ssize_t gsi_info_show(struct config_item *item, char *page)
 	struct ipa_usb_xdci_chan_params *ipa_chnl_params;
 	struct ipa_usb_xdci_connect_params *con_pms;
 	struct f_gsi *gsi = to_gsi_opts(item)->gsi;
-	int ret, j = 0;
+	char *buf = page;
 	unsigned int len = 0;
-	char *buf;
-
-	buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
+	int j;
 
 	if (gsi && atomic_read(&gsi->connected)) {
 		len += scnprintf(buf + len, PAGE_SIZE - len,
@@ -3509,14 +3505,7 @@ static ssize_t gsi_info_show(struct config_item *item, char *page)
 				gsi->d_port.evt_q.tail);
 	}
 
-	if (len > PAGE_SIZE)
-		len = PAGE_SIZE;
-
-	ret = scnprintf(page, len, buf);
-
-	kfree(buf);
-
-	return ret;
+	return len;
 }
 
 CONFIGFS_ATTR_RO(gsi_, info);
