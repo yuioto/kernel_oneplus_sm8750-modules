@@ -625,6 +625,8 @@ static int bcl_set_adc_value(struct bcl_device *bcl_perph,
 	int16_t addr;
 	int thresh = temp;
 
+	if (addr_idx < 0 || addr_idx >= REG_MAX)
+		return -EINVAL;
 	if (temp <= 0) {
 		pr_debug("Invalid input temp\n");
 		return -EINVAL;
@@ -653,11 +655,14 @@ static int bcl_set_adc_value(struct bcl_device *bcl_perph,
 static int bcl_config_vph_cb(struct notifier_block *nb,
 				unsigned long val, void *data)
 {
-	int ret = NOTIFY_OK;
-	int *temp = (int *)data;
+	int ret;
+	int *temp = data;
 	int reg_data = 0;
 	struct bcl_device *bcl_priv =
 			container_of(nb, struct bcl_device, nb);
+
+	if (val >= REG_MAX || !temp)
+		return notifier_from_errno(-EINVAL);
 
 	ret = bcl_set_adc_value(bcl_priv, val, *temp, &reg_data);
 	if (ret < 0)
@@ -665,7 +670,7 @@ static int bcl_config_vph_cb(struct notifier_block *nb,
 
 	pr_debug("trip_id: %lu, vph:%d mV, ADC: 0x%x\n", val, *temp, reg_data);
 
-	return ret;
+	return notifier_from_errno(ret);
 }
 
 #ifdef OPLUS_FEATURE_CHG_BASIC
@@ -674,6 +679,9 @@ static int oplus_bcl_write_vbat_tz(struct bcl_device *bcl_perph, int trip_id, in
 	int ret = 0;
 	int val = 0;
 	int16_t addr;
+
+	if (trip_id < 0 || trip_id >= REG_MAX)
+		return -EINVAL;
 	if (temp <= 0) {
 		pr_err("Invalid input temp\n");
 		return -EINVAL;
@@ -692,7 +700,8 @@ static int oplus_bcl_write_vbat_tz(struct bcl_device *bcl_perph, int trip_id, in
 		goto exit;
 	}
 	if (bcl_perph->desc->vbat_zone_enabled)
-		blocking_notifier_call_chain(&bcl_pmic5_notifier, trip_id, (void *)&temp);
+		ret = notifier_to_errno(blocking_notifier_call_chain(&bcl_pmic5_notifier,
+								    trip_id, &temp));
 
 	pr_debug("oplus_bcl_write_vbat_tz trip_id: %d, vbat:%d mV\n", trip_id, temp);
 
@@ -725,7 +734,8 @@ static int bcl_write_vbat_tz(struct thermal_zone_device *tzd,
 	}
 
 	if (bat_data->dev->desc->vbat_zone_enabled)
-		blocking_notifier_call_chain(&bcl_pmic5_notifier, trip_id, (void *)&temp);
+		ret = notifier_to_errno(blocking_notifier_call_chain(&bcl_pmic5_notifier,
+								    trip_id, &temp));
 
 	pr_debug("trip_id: %d, vbat:%d mV, ADC: 0x%x\n", trip_id, temp, val);
 
@@ -1648,6 +1658,7 @@ static const struct bcl_desc pmh0101_data = {
 
 static const struct of_device_id bcl_match[] = {
 	{ .compatible = "qcom,bcl-v5", .data = &pmih010x_data},
+	{ .compatible = "qcom,pm8550-bcl-v5", .data = &pm8550_data},
 	{ .compatible = "qcom,pmh0101-bcl-v5", .data = &pmh0101_data},
 	{ }
 };
