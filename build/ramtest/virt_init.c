@@ -17,6 +17,7 @@
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "android_image.h"
 
 static void __attribute__((noreturn)) poweroff(void)
 {
@@ -92,18 +93,20 @@ static void check_disk(void)
 	unsigned long long bytes;
 	int ro = 0;
 	int fd;
-	const char *fs = "ext4";
+	const char *fs;
 
 	create_node("/sys/class/block/vda/dev", "/dev/vda", S_IFBLK);
 	fd = open("/dev/vda", O_RDONLY | O_CLOEXEC);
 	if (fd < 0 || ioctl(fd, BLKROGET, &ro) || !ro ||
 	    ioctl(fd, BLKGETSIZE64, &bytes) || !bytes)
 		fail("expected read-only virtio disk");
+	fs = android_image(fd, bytes);
 	close(fd);
-	if (mount("/dev/vda", "/image", "ext4", flags, "noload")) {
-		fs = "erofs";
-		mount_fs("/dev/vda", "/image", fs, flags, "");
+	if (!fs) {
+		errno = EINVAL;
+		fail("unsupported or truncated Android filesystem");
 	}
+	mount_fs("/dev/vda", "/image", fs, flags, !strcmp(fs, "ext4") ? "noload" : "");
 	printf("PKR110_VM mounted=%s bytes=%llu read_only=%d\n", fs, bytes, ro);
 }
 
