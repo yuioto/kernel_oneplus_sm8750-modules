@@ -89,7 +89,7 @@ static int ak09970_i2c_read_block(struct oplus_dhall_chip *chip, u8 addr, u8 *da
 		/*TRI_KEY_LOG("----ak09970_i2c_read_block: (0x%02X %p %d)\n",addr, data, len);
 		dump_stack();*/
 
-		if (err < 0) {
+		if (err != ARRAY_SIZE(msgs)) {
 			TRI_KEY_LOG("i2c_transfer error: (%d %p %d) %d\n", addr, data, len, err);
 			msleep(20);
 		} else {
@@ -109,7 +109,8 @@ static int ak09970_i2c_read_block(struct oplus_dhall_chip *chip, u8 addr, u8 *da
 	}
 	mutex_unlock(&ak09970_i2c_mutex);
 
-	memcpy(data, rbuf, len);
+	if (!err)
+		memcpy(data, rbuf, len);
 	if (rbuf) {
 		kfree(rbuf);
 		rbuf = NULL;
@@ -159,7 +160,9 @@ static int ak09970_i2c_write_block(struct oplus_dhall_chip *chip, u8 addr, u8 *d
 		/dump_stack();*/
 		err = i2c_master_send(client, wbuf, num);
 
-		if (err < 0) {
+		if (err != num) {
+			if (err >= 0)
+				err = -EIO;
 			TRI_KEY_LOG("send command error!! %d\n", err);
 			msleep(20);
 		} else {
@@ -204,7 +207,9 @@ static int ak09970_i2c_write_block(struct oplus_dhall_chip *chip, u8 addr, u8 *d
 			for (retry = 0; retry < MAX_I2C_RETRY_TIME; retry++) {
 				err = i2c_master_send(client, buf, num);
 
-				if (err < 0) {
+				if (err != num) {
+					if (err >= 0)
+						err = -EIO;
 					TRI_KEY_LOG("send command error!! %d\n", err);
 					msleep(20);
 				} else {
@@ -279,6 +284,7 @@ static int ak09970_get_data(struct dhall_data_xyz *data)
 		// data->hall_y = value_y;
 		// data->hall_z = value_z;
 		data->st = st;
+		ret = -EAGAIN;
 		goto OUT;
 	}
 	ret = ak09970_i2c_read_block(g_chip, AK09970_REG_ST1_V, buf, sizeof(buf));
@@ -290,7 +296,7 @@ static int ak09970_get_data(struct dhall_data_xyz *data)
 		value_v = (long)(value_x * value_x) +(long)(value_y * value_y) + (long)(value_z * value_z);
 		TRI_KEY_LOG("v data %ld is been changed\n", value_v);
 	} else {
-		value_v = (long)((u32)(buf[1] << 24) +(u32)(buf[2] << 16) + (u32)(buf[3] << 8) + (u32)buf[4]);
+		value_v = (long)(((u32)buf[1] << 24) +(u32)(buf[2] << 16) + (u32)(buf[3] << 8) + (u32)buf[4]);
 		TRI_KEY_LOG("new hall value  v is %ld\n", value_v);
 	}
 	data->hall_x = value_x;
@@ -461,19 +467,18 @@ static int ak09970_set_power(struct oplus_dhall_chip *chip, bool on)
 		chip->is_power_on = true;
 
 	} else {
-		ret = regulator_disable(chip->power_1v8);
-		if (ret) {
-			TRI_KEY_LOG("Regulator vcc_i2c disable failed ret=%d\n", ret);
-			ret = regulator_enable(chip->power_2v8);
-			return ret;
-		}
+		int ret_vdd;
 
+		ret = regulator_disable(chip->power_1v8);
+		if (ret)
+			TRI_KEY_LOG("Regulator vcc_i2c disable failed ret=%d\n", ret);
 		msleep(1);
-		ret = regulator_disable(chip->power_2v8);
-		if (ret) {
-			TRI_KEY_LOG("Regulator vdd disable failed ret=%d\n", ret);
-			return ret;
-		}
+		ret_vdd = regulator_disable(chip->power_2v8);
+		if (ret_vdd)
+			TRI_KEY_LOG("Regulator vdd disable failed ret=%d\n", ret_vdd);
+		if (ret || ret_vdd)
+			return ret ?: ret_vdd;
+		chip->is_power_on = false;
 	}
 
 	return 0;
@@ -504,7 +509,7 @@ static bool ak09970_update_threshold(int position, short lowthd, short highthd, 
 	int vhigh = 0;
 	if (g_chip == NULL) {
 		TRI_KEY_LOG("g_chip NULL \n");
-		return -EINVAL;
+		return false;
 	}
 
 	if (position >= 6) {
@@ -565,12 +570,12 @@ static bool ak09970_update_threshold(int position, short lowthd, short highthd, 
 		err = ak09970_i2c_write_block(g_chip, AK09970_REG_CNTL1, data, 2);
 		if (err < 0) {
 			TRI_KEY_LOG("UP_STATE interupt fail %d \n", err);
-			return err;
+			return false;
 		}
 		err = ak09970_i2c_write_block(g_chip, AK09970_REG_SWX1, th, 4);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: clear AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		second_low = halldata->hall_y - 2701;
 		second_high = halldata->hall_y - 2700;
@@ -578,7 +583,7 @@ static bool ak09970_update_threshold(int position, short lowthd, short highthd, 
 		err = ak09970_i2c_write_block(g_chip, AK09970_REG_SWX1+1, sth, 4);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: write AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		vlow = halldata->hall_v + XBRP_TOL;
 		vhigh = halldata->hall_v + XBOP_TOL;
@@ -587,7 +592,7 @@ static bool ak09970_update_threshold(int position, short lowthd, short highthd, 
 		err = ak09970_i2c_write_block(g_chip, AK09970_REG_SWX1+3, vth, 4);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: write AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		err = ak09970_i2c_read_block(g_chip, AK09970_REG_CNTL1, data, 2);
 		TRI_KEY_LOG("%s UP_STATE AK09970_REG_CNTL1 0x20 data is 0x%02X%02X \n", __func__, data[0], data[1]);
@@ -602,12 +607,12 @@ static bool ak09970_update_threshold(int position, short lowthd, short highthd, 
 		err = ak09970_i2c_write_block(g_chip, AK09970_REG_CNTL1, data, 2);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: write AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		err = ak09970_i2c_write_block(g_chip, AK09970_REG_SWX1, th, 4);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: write AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		second_low = halldata->hall_y - YBOP_TOL;
 		second_high = halldata->hall_y - YBRP_TOL;
@@ -615,7 +620,7 @@ static bool ak09970_update_threshold(int position, short lowthd, short highthd, 
 		err = ak09970_i2c_write_block(g_chip, AK09970_REG_SWX1+1, sth, 4);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: write AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		vlow = halldata->hall_v + XBRP_TOL;
 		vhigh = halldata->hall_v + XBOP_TOL;
@@ -623,24 +628,24 @@ static bool ak09970_update_threshold(int position, short lowthd, short highthd, 
 		err = ak09970_i2c_write_block(g_chip, AK09970_REG_SWX1+3, vth, 4);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: write AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		err = ak09970_i2c_read_block(g_chip, AK09970_REG_SWX1, th, 4);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: write AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		TRI_KEY_LOG("DOWN_STATE xlow=%d,xhigh=%d, ylow=%d,yhigh=%d, vlow=%d, vhigh = %d\n", lowthd, highthd, second_low, second_high, vlow, vhigh);
 		err = ak09970_i2c_read_block(g_chip, AK09970_REG_CNTL1, data, 2);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: read AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		TRI_KEY_LOG("%s DOWN_STATE AK09970_REG_CNTL1 0x20 data is 0x%02X%02X \n", __func__, data[0], data[1]);
 		err = ak09970_i2c_read_block(g_chip, AK09970_REG_SWX1+3, vth, 4);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: read AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		break;
 	case MID_STATE:
@@ -673,24 +678,24 @@ static bool ak09970_update_threshold(int position, short lowthd, short highthd, 
 		err = ak09970_i2c_write_block(g_chip, AK09970_REG_CNTL1, data, 2);
 		if (err < 0) {
 			TRI_KEY_LOG("MID_STATE interupt fail %d \n", err);
-			return err;
+			return false;
 		}
 		ak09970_inttobuff(th, lowthd, highthd);
 		err = ak09970_i2c_read_block(g_chip, AK09970_REG_CNTL1, data, 2);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: read AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		err = ak09970_i2c_write_block(g_chip, AK09970_REG_SWX1 + 1, th, 4);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: clear AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		ak09970_inttobuff(sth, second_low, second_high);
 		err = ak09970_i2c_write_block(g_chip, AK09970_REG_SWX1, sth, 4);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: clear AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		vlow = halldata->hall_v + XBRP_TOL;
 		vhigh = halldata->hall_v + XBOP_TOL;
@@ -699,7 +704,7 @@ static bool ak09970_update_threshold(int position, short lowthd, short highthd, 
 		err = ak09970_i2c_write_block(g_chip, AK09970_REG_SWX1+3, vth, 4);
 		if (err < 0) {
 			TRI_KEY_LOG("%s: clear AK09970_REG_SWX1 fail %d \n", __func__, err);
-			return err;
+			return false;
 		}
 		break;
 	default:
@@ -723,27 +728,24 @@ static irqreturn_t ak09970_irq_handler(int irq, void *dev_id)
 
 	TRI_KEY_LOG("call \n");
 
-	if (!g_chip) {
-		TRI_KEY_LOG("g_chip NULL \n");
-		return -EINVAL;
-	}
-	if (g_chip->ws) {
-		__pm_stay_awake(g_chip->ws);
-	}
+	if (!g_chip || dev_id != g_chip->client)
+		return IRQ_NONE;
 	hall_dev = i2c_get_clientdata(g_chip->client);
-	/*for check bus i2c/spi is ready or not*/
-	if (hall_dev && hall_dev->bus_ready == false) {
-		TRI_KEY_LOG("Wait device resume!");
+	if (!hall_dev)
+		return IRQ_NONE;
+	if (g_chip->ws)
+		__pm_stay_awake(g_chip->ws);
+	if (!READ_ONCE(hall_dev->bus_ready))
 		wait_event_interruptible_timeout(g_chip->wait,
-						 hall_dev->bus_ready,
+						 READ_ONCE(hall_dev->bus_ready),
 						 msecs_to_jiffies(50));
-		/*TRI_KEY_LOG("Device maybe resume!");*/
-	}
 
-	if (hall_dev && hall_dev->bus_ready == false) {
+	if (!READ_ONCE(hall_dev->bus_ready)) {
 		TRI_KEY_LOG("The device not resume 50 ms!");
+		mutex_lock(&hall_dev->mtx);
 		moni = &hall_dev->monitor_data;
 		moni->irq_need_dev_resume_all_count++;
+		mutex_unlock(&hall_dev->mtx);
 		goto exit;
 	}
 
@@ -757,48 +759,64 @@ exit:
 	return IRQ_HANDLED;
 }
 
-int ak09970_setup_eint(struct oplus_dhall_chip *chip)
+static int ak09970_setup_eint(struct oplus_dhall_chip *chip)
 {
 	int ret = 0;
 
 	if (chip->id >= DHALL_NUM) {
 		TRI_KEY_LOG("hall id is invalid %d.\n", chip->id);
-		return 0;
+		return -EINVAL;
 	}
 
 	/* Use gpiod so Linux 7.3 gpiolib-shared proxies work when pin 97 is shared with DSI panels.
 	 * https://android.googlesource.com/kernel/common/+/refs/heads/android18-7.3/drivers/gpio/gpiolib-shared.c
 	 */
 	chip->irq_gpiod = devm_gpiod_get(&chip->client->dev, "dhall,irq", GPIOD_IN);
-	if (!IS_ERR(chip->irq_gpiod)) {
-		msleep(50);
-		chip->irq = gpiod_to_irq(chip->irq_gpiod);
-		ret = (chip->irq < 0) ? chip->irq : 0;
-	} else {
+	if (IS_ERR(chip->irq_gpiod)) {
+		ret = PTR_ERR(chip->irq_gpiod);
+		if (ret != -ENOENT || !gpio_is_valid(chip->irq_gpio))
+			return ret;
 		chip->irq_gpiod = NULL;
-		if (gpio_is_valid(chip->irq_gpio)) {
-			ret = gpio_request(chip->irq_gpio, "ak09970-irq");
-			if (ret) {
-				TRI_KEY_LOG("unable to request gpio [%d]\n", chip->irq_gpio);
-				return -EINVAL;
-			}
-
-			ret = gpio_direction_input(chip->irq_gpio);
-
-			msleep(50);
-
-			chip->irq = gpio_to_irq(chip->irq_gpio);
-			ret = 0;
-		} else {
-			chip->irq = -EINVAL;
-			TRI_KEY_LOG("irq_gpio is invalid\n");
-			ret = -EINVAL;
-		}
+		ret = devm_gpio_request_one(&chip->client->dev, chip->irq_gpio,
+					    GPIOF_IN, "ak09970-irq");
+		if (ret)
+			return ret;
 	}
+
+	msleep(50);
+	chip->irq = chip->irq_gpiod ? gpiod_to_irq(chip->irq_gpiod) :
+				      gpio_to_irq(chip->irq_gpio);
+	if (chip->irq <= 0)
+		return chip->irq ?: -EINVAL;
 
 	TRI_KEY_LOG("GPIO %d irq:%d \n", chip->irq_gpio, chip->irq);
 
 	return ret;
+}
+
+static void ak09970_release_irq(void *data)
+{
+	struct oplus_dhall_chip *chip = data;
+
+	if (chip->irq_wake) {
+		if (disable_irq_wake(chip->irq))
+			TRI_KEY_ERR("failed to disable IRQ wake\n");
+		else
+			chip->irq_wake = false;
+	}
+	free_irq(chip->irq, chip->client);
+	chip->irq_registered = false;
+	chip->irq_enabled = false;
+}
+
+static void ak09970_enable_wake(struct oplus_dhall_chip *chip)
+{
+	if (!chip->irq_wake && chip->irq_registered) {
+		if (!enable_irq_wake(chip->irq))
+			chip->irq_wake = true;
+		else
+			TRI_KEY_ERR("failed to enable IRQ wake\n");
+	}
 }
 
 static int ak09970_set_detection_mode(u8 mode)
@@ -820,24 +838,19 @@ static int ak09970_set_detection_mode(u8 mode)
 				return err;
 			}
 			TRI_KEY_LOG("%s  AK09970_REG_SWX1 0x22 data is 0x%02X%02X%02X%02X \n", __func__, sdata[0], sdata[1], sdata[2], sdata[3]);
-			/* requst irq */
-			if (0 == g_chip->irq_enabled) {
-				if (g_chip->irq > 0) {
-					TRI_KEY_LOG("%s g_chip->irq > 0.\n", __func__);
-					err = request_threaded_irq(g_chip->irq, NULL,&ak09970_irq_handler,IRQ_TYPE_LEVEL_LOW | IRQF_ONESHOT,\
-									"ak09970_0", (void *)g_chip->client);
-					if (err < 0) {
-						TRI_KEY_LOG("IRQ LINE NOT AVAILABLE!!\n");
-						return -EINVAL;
-					}
-				} else {
-					TRI_KEY_LOG("IRQ LINE NOT AVAILABLE!!");
-					return -EINVAL;
-				}
-				irq_set_irq_wake(g_chip->irq, 1);
-
-				g_chip->irq_enabled = 1;
-				TRI_KEY_LOG("%s g_chip->irq_enabled = 1.\n", __func__);
+			if (!g_chip->irq_registered) {
+				err = request_threaded_irq(g_chip->irq, NULL, ak09970_irq_handler,
+						IRQF_TRIGGER_LOW | IRQF_ONESHOT, "ak09970_0",
+						g_chip->client);
+				if (err)
+					return err;
+				g_chip->irq_registered = true;
+				g_chip->irq_enabled = true;
+				err = devm_add_action_or_reset(&g_chip->client->dev,
+							       ak09970_release_irq, g_chip);
+				if (err)
+					return err;
+				ak09970_enable_wake(g_chip);
 			}
 	} else {
 			TRI_KEY_LOG("%s not DETECTION_MODE_INTERRUPT.\n", __func__);
@@ -846,10 +859,6 @@ static int ak09970_set_detection_mode(u8 mode)
 				TRI_KEY_LOG("config interupt fail %d \n", err);
 				return err;
 			}
-			/*irq_set_irq_wake(g_chip->irq, 0);
-			disable_irq(g_chip->irq);
-			free_irq(g_chip->irq, (void *)g_chip->client);
-			g_chip->irq_enabled = 0;*/
 	}
 
 	err = ak09970_i2c_read_block(g_chip, AK09970_REG_CNTL1, data, 2);
@@ -859,16 +868,23 @@ static int ak09970_set_detection_mode(u8 mode)
 
 static int ak09970_enable_irq(bool enable)
 {
-	if (g_chip == NULL) {
-		TRI_KEY_LOG("g_chip NULL \n");
-		return -EINVAL;
-	}
+	struct extcon_dev_data *hall_dev;
 
-	if (enable) {
-		enable_irq(g_chip->irq);
-	} else {
-		disable_irq_nosync(g_chip->irq);
+	if (!g_chip || !g_chip->irq_registered)
+		return -EINVAL;
+	hall_dev = i2c_get_clientdata(g_chip->client);
+	if (!hall_dev)
+		return -EINVAL;
+
+	mutex_lock(&hall_dev->mtx);
+	if (enable != g_chip->irq_enabled) {
+		if (enable)
+			enable_irq(g_chip->irq);
+		else
+			disable_irq_nosync(g_chip->irq);
+		WRITE_ONCE(g_chip->irq_enabled, enable);
 	}
+	mutex_unlock(&hall_dev->mtx);
 	return 0;
 }
 
@@ -891,7 +907,7 @@ static int ak09970_get_irq_state(void)
 		return -EINVAL;
 	}
 
-	return g_chip->irq_enabled;
+	return READ_ONCE(g_chip->irq_enabled);
 }
 
 static void ak09970_set_sensitivity(char *value)
@@ -945,7 +961,7 @@ static int ak09970_reset_device(struct oplus_dhall_chip *chip)
 	return err;
 }
 
-static void ak09970_parse_dts(struct oplus_dhall_chip *chip, struct extcon_dev_data *hall_dev)
+static int ak09970_parse_dts(struct oplus_dhall_chip *chip, struct extcon_dev_data *hall_dev)
 {
 	struct device_node *np = NULL;
 	int rc = 0;
@@ -957,36 +973,29 @@ static void ak09970_parse_dts(struct oplus_dhall_chip *chip, struct extcon_dev_d
 
 	chip->reset_gpio = of_get_named_gpio(np, "dhall,reset-gpio", 0);
 	TRI_KEY_LOG("reset gpio is %d.\n", chip->reset_gpio);
-	if (!gpio_is_valid(chip->reset_gpio)) {
-		TRI_KEY_LOG("AK09970 pdn pin(%u) is valid\n", chip->reset_gpio);
-		chip->reset_gpio = -1;
-	} else {
-		rc = gpio_request(chip->reset_gpio, "dhall,reset-gpio");
-		TRI_KEY_LOG("gpio_request reset = %d\n", rc);
-		gpio_direction_output(chip->reset_gpio, 0);
+	if (chip->reset_gpio == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
+	if (gpio_is_valid(chip->reset_gpio)) {
+		rc = devm_gpio_request_one(&chip->client->dev, chip->reset_gpio,
+					   GPIOF_OUT_INIT_LOW, "dhall,reset-gpio");
+		if (rc)
+			return rc;
 	}
 
-	chip->power_2v8 = regulator_get(&chip->client->dev, "vdd_2v8");
-	if (IS_ERR_OR_NULL(chip->power_2v8)) {
-		TRI_KEY_LOG("Regulator get failed vdd_2v8\n");
-	}
+	chip->power_2v8 = devm_regulator_get(&chip->client->dev, "vdd_2v8");
+	if (IS_ERR(chip->power_2v8))
+		return PTR_ERR(chip->power_2v8);
 
-	chip->power_1v8 = regulator_get(&chip->client->dev, "vcc_1v8");
-	if (IS_ERR_OR_NULL(chip->power_1v8)) {
-		TRI_KEY_LOG("Regulator get failed vcc_1v8\n");
-	}
+	chip->power_1v8 = devm_regulator_get(&chip->client->dev, "vcc_1v8");
+	if (IS_ERR(chip->power_1v8))
+		return PTR_ERR(chip->power_1v8);
 
 	chip->pctrl = devm_pinctrl_get(&chip->client->dev);
-	if (IS_ERR_OR_NULL(chip->pctrl)) {
-		TRI_KEY_LOG("failed to get pinctrl\n");
-		return;
-	}
-
+	if (IS_ERR(chip->pctrl))
+		return PTR_ERR(chip->pctrl);
 	chip->irq_state = pinctrl_lookup_state(chip->pctrl, "hall_interrupt_input");
-	if (IS_ERR_OR_NULL(chip->irq_state)) {
-		rc = PTR_ERR(chip->irq_state);
-		TRI_KEY_LOG("pinctrl_lookup_state, err:%d\n", rc);
-	}
+	if (IS_ERR(chip->irq_state))
+		return PTR_ERR(chip->irq_state);
 
 	chip->enable_hidden = of_property_read_bool(np, "hall,bias_support");
 	if (chip->enable_hidden) {
@@ -1013,6 +1022,7 @@ static void ak09970_parse_dts(struct oplus_dhall_chip *chip, struct extcon_dev_d
 
 	hall_dev->secondry_panel_notify = of_property_read_bool(np, "secondry_panel_notify");
 	TRI_KEY_LOG("%s:secondry_panel_notify:%d\n", __func__, hall_dev->secondry_panel_notify);
+	return 0;
 }
 
 static int ak09970_communicate_test(void)
@@ -1053,7 +1063,7 @@ static struct dhall_operations  ak09970_ops = {
 };
 
 #if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY) || IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
-int register_panel_notifier(struct extcon_dev_data *hall_dev, struct oplus_dhall_chip *chip, int panel_id)
+static int register_panel_notifier(struct extcon_dev_data *hall_dev, struct oplus_dhall_chip *chip, int panel_id)
 {
 	int retry = 0;
 
@@ -1070,7 +1080,7 @@ int register_panel_notifier(struct extcon_dev_data *hall_dev, struct oplus_dhall
 			break;
 		}
 
-		if (hall_dev->active_panel) {
+		if (panel_id == SECONDARY_PANEL ? hall_dev->active_panel_sec : hall_dev->active_panel) {
 			TRI_KEY_ERR("Success to get panel for panelID[%d]\n", panel_id);
 			break;
 		}
@@ -1079,10 +1089,6 @@ int register_panel_notifier(struct extcon_dev_data *hall_dev, struct oplus_dhall
 
 	if (retry == MAX_RETRY_PANEL) {
 		TRI_KEY_ERR("ts check panel dt failed\n");
-		if (hall_dev) {
-			kfree(hall_dev);
-			hall_dev = NULL;
-		}
 		return -EPROBE_DEFER; /* retry */
 	}
 
@@ -1090,6 +1096,18 @@ int register_panel_notifier(struct extcon_dev_data *hall_dev, struct oplus_dhall
 }
 
 #endif
+
+static void ak09970_release_chip(void *data)
+{
+	struct oplus_dhall_chip *chip = data;
+
+	if (chip->ws)
+		wakeup_source_unregister(chip->ws);
+	if (chip->is_power_on)
+		ak09970_set_power(chip, false);
+	i2c_set_clientdata(chip->client, NULL);
+	WRITE_ONCE(g_chip, NULL);
+}
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,6,0)
 static int ak09970_i2c_probe(struct i2c_client *client)
@@ -1114,7 +1132,7 @@ static int ak09970_i2c_probe(struct i2c_client *client, const struct i2c_device_
 		return -EOPNOTSUPP;
 	}
 
-	hall_dev = kzalloc(sizeof(struct extcon_dev_data), GFP_KERNEL);
+	hall_dev = devm_kzalloc(&client->dev, sizeof(*hall_dev), GFP_KERNEL);
 	if (!hall_dev) {
 		TRI_KEY_ERR("kernel memory alocation was failed\n");
 		return -ENOMEM;
@@ -1122,9 +1140,11 @@ static int ak09970_i2c_probe(struct i2c_client *client, const struct i2c_device_
 
 	chip->client = client;
 	hall_dev->client = client;
-	i2c_set_clientdata(client, hall_dev);
 	hall_dev->dev = &client->dev;
-	ak09970_parse_dts(chip, hall_dev);
+	mutex_init(&hall_dev->mtx);
+	err = ak09970_parse_dts(chip, hall_dev);
+	if (err)
+		return err;
 
 /* ts check panel dt */
 #if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY) || IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
@@ -1138,11 +1158,19 @@ static int ak09970_i2c_probe(struct i2c_client *client, const struct i2c_device_
 		register_panel_notifier(hall_dev, chip, SECONDARY_PANEL);
 	}
 #endif
-	if (!IS_ERR_OR_NULL(chip->pctrl) && !IS_ERR_OR_NULL(chip->irq_state)) {
-		TRI_KEY_ERR("set irq gpio input high.\n");
-		pinctrl_select_state(chip->pctrl, chip->irq_state);
-	}
-	ak09970_set_power(chip, 1);
+	if (cmpxchg(&g_chip, NULL, chip))
+		return -EBUSY;
+	i2c_set_clientdata(client, hall_dev);
+	err = devm_add_action_or_reset(&client->dev, ak09970_release_chip, chip);
+	if (err)
+		return err;
+
+	err = pinctrl_select_state(chip->pctrl, chip->irq_state);
+	if (err)
+		return err;
+	err = ak09970_set_power(chip, true);
+	if (err)
+		return err;
 	ak09970_gpio_set_value(chip->reset_gpio, 0);
 	mdelay(1);
 	ak09970_gpio_set_value(chip->reset_gpio, 1);
@@ -1150,21 +1178,13 @@ static int ak09970_i2c_probe(struct i2c_client *client, const struct i2c_device_
 
 	err = ak09970_reset_device(chip);
 	if (err < 0) {
-		TRI_KEY_LOG("ak09970_reset_device fail \n");
-		if (chip->fpga_trans_support) {
-			TRI_KEY_LOG("wait for porbe again...\n");
-			return -EPROBE_DEFER;
-		}
-	}
-	if (err < 0) {
-		goto fail;
+		TRI_KEY_LOG("ak09970_reset_device fail %d\n", err);
+		return chip->fpga_trans_support ? -EPROBE_DEFER : err;
 	}
 
 	err = ak09970_setup_eint(chip);
-	if (err < 0) {
-		TRI_KEY_LOG("ak09970_setup_eint failed.\n");
-		goto fail;
-	}
+	if (err)
+		return err;
 
 	init_waitqueue_head(&chip->wait);
 	hall_dev->bus_ready = true;
@@ -1174,26 +1194,16 @@ static int ak09970_i2c_probe(struct i2c_client *client, const struct i2c_device_
 	chip->ws = wakeup_source_register(&chip->client->dev, dev_name(&chip->client->dev));
 #endif
 
-	g_chip = chip;
-	oplus_register_hall("three_axis_hall", &ak09970_ops, hall_dev);
+	if (!chip->ws)
+		return -ENOMEM;
+	err = oplus_register_hall("three_axis_hall", &ak09970_ops, hall_dev);
+	if (err)
+		return err;
 
 	err = oplus_hall_register_notifier();
-	if (err < 0) {
-		TRI_KEY_LOG("oplus_hall_register_notifier failed\n");
-		goto fail;
-	}
-
-
-	TRI_KEY_LOG("success. \n");
-	return 0;
-
-fail:
-	if (hall_dev) {
-		kfree(hall_dev);
-		hall_dev = NULL;
-	}
-	TRI_KEY_LOG("fail. \n");
-	return -ENXIO;
+	if (err)
+		oplus_hall_unregister_notifier();
+	return err;
 }
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
@@ -1202,20 +1212,7 @@ static void ak09970_i2c_remove(struct i2c_client *client)
 static int ak09970_i2c_remove(struct i2c_client *client)
 #endif
 {
-	struct extcon_dev_data	*hall_dev = NULL;
-
-	if (g_chip && g_chip->ws) {
-		wakeup_source_unregister(g_chip->ws);
-	}
-
-	hall_dev = i2c_get_clientdata(client);
-	if (hall_dev) {
-		kfree(hall_dev);
-		hall_dev = NULL;
-	}
-	if (g_chip) {
-		ak09970_set_power(g_chip, 0);
-	}
+	oplus_hall_unregister_notifier();
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
 #else
 	return 0;
@@ -1235,17 +1232,13 @@ static int ak09970_i2c_suspend(struct device *dev)
 
 	hall_dev = i2c_get_clientdata(g_chip->client);
 	if (hall_dev) {
-		hall_dev->bus_ready = false;
+		mutex_lock(&hall_dev->mtx);
+		WRITE_ONCE(hall_dev->bus_ready, false);
+		if (hall_dev->health_monitor_support)
+			hall_dev->monitor_data.pm_suspend_count++;
+		mutex_unlock(&hall_dev->mtx);
 	}
-
-	if (!g_chip->irq_wake) {
-		enable_irq_wake(g_chip->irq);
-		g_chip->irq_wake = true;
-	}
-
-	if (hall_dev && hall_dev->health_monitor_support) {
-		hall_dev->monitor_data.pm_suspend_count++;
-	}
+	ak09970_enable_wake(g_chip);
 
 	return 0;
 }
@@ -1261,21 +1254,15 @@ static int ak09970_i2c_resume(struct device *dev)
 	if (g_chip->irq == 0)
 		return 0;
 
-	if (g_chip->irq_wake) {
-		disable_irq_wake(g_chip->irq);
-		g_chip->irq_wake = false;
-	}
-
 	hall_dev = i2c_get_clientdata(g_chip->client);
 	if (hall_dev) {
-		hall_dev->bus_ready = true;
+		mutex_lock(&hall_dev->mtx);
+		WRITE_ONCE(hall_dev->bus_ready, true);
+		if (hall_dev->health_monitor_support)
+			hall_dev->monitor_data.pm_resume_count++;
+		mutex_unlock(&hall_dev->mtx);
 	}
-
 	wake_up_interruptible(&g_chip->wait);
-
-	if (hall_dev && hall_dev->health_monitor_support) {
-		hall_dev->monitor_data.pm_resume_count++;
-	}
 
 	return 0;
 }
@@ -1316,7 +1303,7 @@ static int __init ak09970_init(void)
 	if (ret != 0) {
 		TRI_KEY_LOG("ak09970_init failed, %d\n", ret);
 	}
-	return 0;
+	return ret;
 }
 
 static void __exit ak09970_exit(void)

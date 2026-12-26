@@ -183,6 +183,7 @@ struct oplus_dhall_chip {
 	struct pinctrl_state *power_state;
 	struct pinctrl_state *irq_state;
 	bool			irq_enabled;
+	bool			irq_registered;
 	unsigned int		id;
 	int			calibrated_data;
 	int			irq_source;
