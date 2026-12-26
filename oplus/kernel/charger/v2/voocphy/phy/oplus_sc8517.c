@@ -274,74 +274,36 @@ static s32 sc8517_write_word(struct i2c_client *client, u8 reg, u16 val)
 	return 0;
 }
 
-static int sc8517_read_i2c_nonblock(struct i2c_client *client, u8 reg, u8 length, u8 *returnData)
+static int sc8517_read_block_unlocked(struct i2c_client *client, u8 reg, u8 length, u8 *buf)
 {
-	int rc = 0;
-	int retry = 3;
 	struct oplus_voocphy_manager *voocphy = i2c_get_clientdata(client);
+	int attempt, rc;
 
-	rc = i2c_smbus_read_i2c_block_data(client, reg, length, returnData);
-	if (rc < 0) {
-		while (retry > 0) {
+	for (attempt = 0; attempt < 4; attempt++) {
+		if (attempt)
 			usleep_range(5000, 5000);
-			rc = i2c_smbus_read_i2c_block_data(client, reg, length, returnData);
-			if (rc < 0)
-				retry--;
-			else
-				break;
+		rc = i2c_smbus_read_i2c_block_data(client, reg, length, buf);
+		if (rc == length) {
+			sc8517_i2c_error(voocphy, false);
+			return rc;
 		}
 	}
-
-	if (rc < 0) {
-		sc8517_i2c_error(voocphy, true);
-		chg_err("read err, rc = %d,\n", rc);
-	} else {
-		sc8517_i2c_error(voocphy, false);
-	}
-
-	return rc;
+	sc8517_i2c_error(voocphy, true);
+	return rc < 0 ? rc : -EIO;
 }
 
-
-static int sc8517_read_i2c_block(struct i2c_client *client, u8 reg, u8 length, u8 *returnData)
+static int sc8517_read_i2c_block(struct i2c_client *client, u8 reg, u8 length, u8 *buf)
 {
-	struct sc8517_device *chip;
 	struct oplus_voocphy_manager *voocphy = i2c_get_clientdata(client);
-	int rc = 0;
-	int retry = 3;
+	struct sc8517_device *chip;
+	int rc;
 
-	if (voocphy == NULL) {
-		chg_err("voocphy is NULL\n");
+	if (!voocphy || !voocphy->priv_data)
 		return -ENODEV;
-	}
 	chip = voocphy->priv_data;
-	if (chip == NULL) {
-		chg_err("chip is NULL\n");
-		return -ENODEV;
-	}
-
 	mutex_lock(&chip->i2c_rw_lock);
-	rc = i2c_smbus_read_i2c_block_data(client, reg, length, returnData);
-
-	if (rc < 0) {
-		while (retry > 0) {
-			usleep_range(5000, 5000);
-			rc = i2c_smbus_read_i2c_block_data(client, reg, length, returnData);
-			if (rc < 0)
-				retry--;
-			else
-				break;
-		}
-	}
-
-	if (rc < 0) {
-		sc8517_i2c_error(voocphy, true);
-		chg_err("read err, rc = %d,\n", rc);
-	} else {
-		sc8517_i2c_error(voocphy, false);
-	}
+	rc = sc8517_read_block_unlocked(client, reg, length, buf);
 	mutex_unlock(&chip->i2c_rw_lock);
-
 	return rc;
 }
 
@@ -577,16 +539,15 @@ static void sc8517_dump_reg_in_err_issue(struct oplus_voocphy_manager *chip)
 static u8 sc8517_get_int_value(struct oplus_voocphy_manager *chip)
 {
 	int ret = 0;
-	u8 int_column[6];
+	u8 int_column[sizeof(chip->int_column)];
 
 	if (!chip) {
 		chg_err("chip is null\n");
 		return -1;
 	}
 
-	ret = sc8517_read_i2c_block(chip->client, SC8517_REG_09, 6, int_column);
+	ret = sc8517_read_i2c_block(chip->client, SC8517_REG_09, sizeof(int_column), int_column);
 	if (ret < 0) {
-		sc8517_i2c_error(chip, true);
 		chg_err("read SC8517_REG_09 6 bytes failed(%d)\n", ret);
 		memset(chip->int_column, 0, sizeof(chip->int_column));
 		/* set int_column[1]=1, otherwise the dcdc chg can't be enabled*/
@@ -1537,7 +1498,9 @@ static int sc8517_cp_set_work_start(struct oplus_chg_ic_dev *ic_dev, bool start)
 	if (NULL == chip || NULL == chip->voocphy)
 		return -ENODEV;
 
-	sc8517_read_byte(chip->voocphy->client, SC8517_REG_02, &data);
+	rc = sc8517_read_byte(chip->voocphy->client, SC8517_REG_02, &data);
+	if (rc < 0 && start)
+		return rc;
 	chg_info("%s work %s, data = 0x%x\n", chip->dev->of_node->name, start ? "start" : "stop", data);
 
 	if (start && data == DISENABLE_MOS) {
@@ -1726,7 +1689,7 @@ static bool sc8517_check_device_is_exist(struct i2c_client *client)
 
         /* check if the ic is ok by read register */
 	while (max_count--) {
-		ret = sc8517_read_i2c_nonblock(client, 0x1c, 2, reg);
+		ret = sc8517_read_block_unlocked(client, 0x1c, sizeof(reg), reg);
 		if (ret < 0) {
 			chg_err("count = %d read REG_1C 2 bytes failed(%d)\n", max_count, ret);
 			msleep(10);
