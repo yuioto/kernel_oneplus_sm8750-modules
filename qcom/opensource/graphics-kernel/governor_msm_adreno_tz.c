@@ -7,6 +7,7 @@
 #include <linux/devfreq.h>
 #include <linux/dma-mapping.h>
 #include <linux/math64.h>
+#include <linux/overflow.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/spinlock.h>
@@ -69,7 +70,7 @@ static unsigned long acc_total, acc_relative_busy;
 /*
  * Returns GPU suspend time in millisecond.
  */
-u64 suspend_time_ms(void)
+static u64 suspend_time_ms(void)
 {
 	u64 suspend_sampling_time;
 	u64 time_diff = 0;
@@ -96,7 +97,7 @@ static ssize_t gpu_load_show(struct device *dev,
 	 */
 	spin_lock(&sample_lock);
 	if (acc_total)
-		sysfs_busy_perc = (acc_relative_busy * 100) / acc_total;
+		sysfs_busy_perc = mul_u64_u64_div_u64(acc_relative_busy, 100, acc_total);
 
 	/* Reset the parameters */
 	acc_total = 0;
@@ -143,7 +144,7 @@ static ssize_t mod_percent_store(struct device *dev,
 	if (ret)
 		return ret;
 
-	priv->mod_percent = clamp_t(u32, val, 10, 1000);
+	WRITE_ONCE(priv->mod_percent, clamp_t(u32, val, 10, 1000));
 
 	return count;
 }
@@ -154,7 +155,7 @@ static ssize_t mod_percent_show(struct device *dev,
 	struct devfreq *devfreq = to_devfreq(dev);
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
 
-	return scnprintf(buf, PAGE_SIZE, "%u\n", priv->mod_percent);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(priv->mod_percent));
 }
 
 static DEVICE_ATTR_RO(gpu_load);
@@ -169,23 +170,15 @@ static const struct device_attribute *adreno_tz_attr_list[] = {
 		NULL
 };
 
-void compute_work_load(struct devfreq_dev_status *stats,
-		struct devfreq_msm_adreno_tz_data *priv,
-		struct devfreq *devfreq)
+static void compute_work_load(struct devfreq_dev_status *stats, struct devfreq *devfreq)
 {
-	u64 busy;
+	unsigned long max_freq = devfreq->profile->freq_table[0];
+	u64 busy = mul_u64_u64_div_u64(stats->busy_time,
+			min(stats->current_frequency, max_freq), max_freq);
 
 	spin_lock(&sample_lock);
-	/*
-	 * Keep collecting the stats till the client
-	 * reads it. Average of all samples and reset
-	 * is done when the entry is read
-	 */
 	acc_total += stats->total_time;
-	busy = (u64)stats->busy_time * stats->current_frequency;
-	do_div(busy, devfreq->profile->freq_table[0]);
 	acc_relative_busy += busy;
-
 	spin_unlock(&sample_lock);
 }
 
@@ -238,6 +231,7 @@ static int tz_init_ca(struct device *dev,
 	u8 *tz_buf;
 	int ret;
 	struct qtee_shm shm;
+	bool bridge = qtee_shmbridge_is_enabled();
 
 	/* Set data for TZ */
 	if (!boost_flag) {
@@ -248,7 +242,7 @@ static int tz_init_ca(struct device *dev,
 		tz_ca_data[1] = 0;
 	}
 
-	if (!qtee_shmbridge_is_enabled()) {
+	if (!bridge) {
 		tz_buf = kzalloc(PAGE_ALIGN(sizeof(tz_ca_data)), GFP_KERNEL);
 		if (!tz_buf)
 			return -ENOMEM;
@@ -257,7 +251,7 @@ static int tz_init_ca(struct device *dev,
 		ret = qtee_shmbridge_allocate_shm(
 				PAGE_ALIGN(sizeof(tz_ca_data)), &shm);
 		if (ret)
-			return -ENOMEM;
+			return ret;
 		tz_buf = shm.vaddr;
 		paddr = shm.paddr;
 	}
@@ -270,7 +264,7 @@ static int tz_init_ca(struct device *dev,
 
 	ret = qcom_scm_dcvs_init_ca_v2(paddr, sizeof(tz_ca_data));
 
-	if (!qtee_shmbridge_is_enabled())
+	if (!bridge)
 		kfree_sensitive(tz_buf);
 	else
 		qtee_shmbridge_free_shm(&shm);
@@ -279,17 +273,18 @@ static int tz_init_ca(struct device *dev,
 }
 
 static int tz_init(struct device *dev, struct devfreq_msm_adreno_tz_data *priv,
-			unsigned int *tz_pwrlevels, u32 size_pwrlevels,
-			unsigned int *version, u32 size_version)
+			unsigned int *tz_pwrlevels, u32 size_pwrlevels)
 {
+	int version = -1;
 	int ret;
 	phys_addr_t paddr;
 
 	if (qcom_scm_dcvs_core_available()) {
 		u8 *tz_buf;
 		struct qtee_shm shm;
+		bool bridge = qtee_shmbridge_is_enabled();
 
-		if (!qtee_shmbridge_is_enabled()) {
+		if (!bridge) {
 			tz_buf = kzalloc(PAGE_ALIGN(size_pwrlevels),
 						GFP_KERNEL);
 			if (!tz_buf)
@@ -299,7 +294,7 @@ static int tz_init(struct device *dev, struct devfreq_msm_adreno_tz_data *priv,
 			ret = qtee_shmbridge_allocate_shm(
 					PAGE_ALIGN(size_pwrlevels), &shm);
 			if (ret)
-				return -ENOMEM;
+				return ret;
 			tz_buf = shm.vaddr;
 			paddr = shm.paddr;
 		}
@@ -310,10 +305,12 @@ static int tz_init(struct device *dev, struct devfreq_msm_adreno_tz_data *priv,
 		dma_sync_single_for_device(dev, paddr,
 			PAGE_ALIGN(size_pwrlevels), DMA_BIDIRECTIONAL);
 
-		ret = qcom_scm_dcvs_init_v2(paddr, size_pwrlevels, version);
+		ret = qcom_scm_dcvs_init_v2(paddr, size_pwrlevels, &version);
+		if (!ret && (version < 0 || version > MAX_TZ_VERSION))
+			ret = -EPROTONOSUPPORT;
 		if (!ret)
 			priv->is_64 = true;
-		if (!qtee_shmbridge_is_enabled())
+		if (!bridge)
 			kfree_sensitive(tz_buf);
 		else
 			qtee_shmbridge_free_shm(&shm);
@@ -337,7 +334,7 @@ static int tz_init(struct device *dev, struct devfreq_msm_adreno_tz_data *priv,
 		}
 	}
 
-	 /* Initialize context aware feature, if enabled. */
+	/* Initialize context aware feature, if enabled. */
 	if (!ret && priv->ctxt_aware_enable) {
 		if (priv->is_64 && qcom_scm_dcvs_ca_available()) {
 			ret = tz_init_ca(dev, priv, false);
@@ -384,30 +381,30 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	if (!priv)
 		return 0;
 
-	/* keeps stats.private_data == NULL   */
 	result = devfreq_update_stats(devfreq);
 	if (result) {
-		pr_err(TAG "get_status failed %d\n", result);
+		pr_err_ratelimited(TAG "get_status failed %d\n", result);
 		return result;
 	}
 
 	*freq = stats->current_frequency;
+	if (stats->total_time > S64_MAX - priv->bin.total_time ||
+	    check_mul_overflow(stats->busy_time, (u64)READ_ONCE(priv->mod_percent), &busy_time)) {
+		priv->bin.total_time = 0;
+		priv->bin.busy_time = 0;
+		return -EOVERFLOW;
+	}
+
 	priv->bin.total_time += stats->total_time;
-
-	/* Update gpu busy time as per mod_percent */
-	busy_time = stats->busy_time * priv->mod_percent;
 	do_div(busy_time, 100);
-
-	/* busy_time should not go over total_time */
 	stats->busy_time = min_t(u64, busy_time, stats->total_time);
-
 	priv->bin.busy_time += stats->busy_time;
 
 	if (stats->private_data)
-		context_count =  *((int *)stats->private_data);
+		context_count = READ_ONCE(*(int *)stats->private_data);
 
 	/* Update the GPU load statistics */
-	compute_work_load(stats, priv, devfreq);
+	compute_work_load(stats, devfreq);
 	/*
 	 * Do not waste CPU cycles running this algorithm if
 	 * the GPU just started, or if less than FLOOR time
@@ -416,13 +413,15 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	 */
 	if ((stats->total_time == 0) ||
 		(priv->bin.total_time < FLOOR) ||
-		(unsigned int) priv->bin.busy_time < MIN_BUSY) {
+		priv->bin.busy_time < MIN_BUSY) {
 		return 0;
 	}
 
 	level = devfreq_get_freq_level(devfreq, stats->current_frequency);
 	if (level < 0) {
-		pr_err(TAG "bad freq %ld\n", stats->current_frequency);
+		priv->bin.total_time = 0;
+		priv->bin.busy_time = 0;
+		pr_err_ratelimited(TAG "bad freq %lu\n", stats->current_frequency);
 		return level;
 	}
 
@@ -445,11 +444,7 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	 * If the decision is to move to a different level, make sure the GPU
 	 * frequency changes.
 	 */
-	if (val) {
-		level += val;
-		level = max(level, 0);
-		level = min_t(int, level, devfreq->profile->max_state - 1);
-	}
+	level = clamp_t(s64, (s64)level + val, 0, devfreq->profile->max_state - 1);
 
 	*freq = devfreq->profile->freq_table[level];
 	return 0;
@@ -457,43 +452,42 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 
 static int __tz_init(struct devfreq *devfreq)
 {
+	struct msm_adreno_extended_profile *gpu_profile;
 	struct devfreq_msm_adreno_tz_data *priv;
-	unsigned int tz_pwrlevels[MSM_ADRENO_MAX_PWRLEVELS + 1];
-	int i, out, ret;
-	unsigned int version;
+	unsigned int tz_pwrlevels[MSM_ADRENO_MAX_PWRLEVELS + 1] = {};
+	struct devfreq_dev_profile *profile;
+	int i, ret;
 
-	struct msm_adreno_extended_profile *gpu_profile = container_of(
-					(devfreq->profile),
-					struct msm_adreno_extended_profile,
-					profile);
-
-	/*
-	 * Assuming that we have only one instance of the adreno device
-	 * connected to this governor,
-	 * can safely restore the pointer to the governor private data
-	 * from the container of the device profile
-	 */
-	devfreq->data = gpu_profile->private_data;
-
-	priv = devfreq->data;
-
-	out = 1;
-	if (devfreq->profile->max_state < ARRAY_SIZE(tz_pwrlevels)) {
-		for (i = 0; i < devfreq->profile->max_state; i++)
-			tz_pwrlevels[out++] = devfreq->profile->freq_table[i];
-		tz_pwrlevels[0] = i;
-	} else {
-		pr_err(TAG "tz_pwrlevels[] is too short\n");
+	if (!devfreq || !devfreq->profile)
 		return -EINVAL;
+
+	profile = devfreq->profile;
+	if (!profile->freq_table || !profile->max_state ||
+	    profile->max_state > MSM_ADRENO_MAX_PWRLEVELS || !profile->freq_table[0])
+		return -EINVAL;
+
+	gpu_profile = container_of(profile, struct msm_adreno_extended_profile, profile);
+	priv = gpu_profile->private_data;
+	if (!priv)
+		return -EINVAL;
+
+	tz_pwrlevels[0] = profile->max_state;
+	for (i = 0; i < profile->max_state; i++) {
+		if (profile->freq_table[i] > U32_MAX ||
+		    (i && profile->freq_table[i] > profile->freq_table[i - 1]))
+			return -EINVAL;
+		tz_pwrlevels[i + 1] = profile->freq_table[i];
 	}
 
-	ret = tz_init(&devfreq->dev, priv, tz_pwrlevels, sizeof(tz_pwrlevels),
-			&version, sizeof(version));
-	if (ret != 0 || version > MAX_TZ_VERSION) {
-		pr_err(TAG "tz_init failed\n");
+	ret = tz_init(&devfreq->dev, priv, tz_pwrlevels, sizeof(tz_pwrlevels));
+	if (ret) {
+		pr_err(TAG "tz_init failed: %d\n", ret);
 		return ret;
 	}
 
+	priv->bin.total_time = 0;
+	priv->bin.busy_time = 0;
+	devfreq->data = priv;
 	return 0;
 }
 
@@ -501,21 +495,33 @@ static int tz_start(struct devfreq *devfreq)
 {
 	int i, ret;
 
+	devfreq->data = NULL;
 	ret = __tz_init(devfreq);
 	if (ret)
 		return ret;
 
-	for (i = 0; adreno_tz_attr_list[i] != NULL; i++)
-		device_create_file(&devfreq->dev, adreno_tz_attr_list[i]);
+	for (i = 0; adreno_tz_attr_list[i]; i++) {
+		ret = device_create_file(&devfreq->dev, adreno_tz_attr_list[i]);
+		if (ret)
+			goto unwind;
+	}
 
 	return 0;
+
+unwind:
+	while (i--)
+		device_remove_file(&devfreq->dev, adreno_tz_attr_list[i]);
+	devfreq->data = NULL;
+	return ret;
 }
 
 static int tz_stop(struct devfreq *devfreq)
 {
 	int i;
 
-	for (i = 0; adreno_tz_attr_list[i] != NULL; i++)
+	if (!devfreq->data)
+		return 0;
+	for (i = 0; adreno_tz_attr_list[i]; i++)
 		device_remove_file(&devfreq->dev, adreno_tz_attr_list[i]);
 
 	/* leaving the governor and cleaning the pointer to private data */
