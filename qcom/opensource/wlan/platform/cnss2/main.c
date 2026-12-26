@@ -4225,7 +4225,7 @@ static bool cnss_boot_cal_needed(struct cnss_plat_data *plat_priv)
 	return true;
 }
 
-static int cnss_request_boot_cal(struct cnss_plat_data *plat_priv)
+int cnss_request_boot_cal(struct cnss_plat_data *plat_priv)
 {
 	int ret;
 
@@ -4246,7 +4246,7 @@ static int cnss_request_boot_cal(struct cnss_plat_data *plat_priv)
 static int cnss_cold_boot_cal_start_hdlr(struct cnss_plat_data *plat_priv)
 {
 	int ret = 0;
-	u32 retry = 0, timeout;
+	u32 retry = 0;
 
 	if (test_bit(CNSS_COLD_BOOT_CAL_DONE, &plat_priv->driver_state)) {
 		cnss_pr_dbg("Calibration complete. Ignore calibration req\n");
@@ -4297,16 +4297,10 @@ static int cnss_cold_boot_cal_start_hdlr(struct cnss_plat_data *plat_priv)
 		goto mark_cal_fail;
 	}
 
+	/* Retire the filesystem wait before starting the calibration timeout. */
+	cancel_delayed_work_sync(&plat_priv->wlan_reg_driver_work);
 	set_bit(CNSS_IN_COLD_BOOT_CAL, &plat_priv->driver_state);
-	if (test_bit(CNSS_DRIVER_REGISTER, &plat_priv->driver_state)) {
-		timeout = cnss_get_timeout(plat_priv,
-					   CNSS_TIMEOUT_CALIBRATION);
-		cnss_pr_dbg("Restarting calibration %ds timeout\n",
-			    timeout / 1000);
-		if (cancel_delayed_work_sync(&plat_priv->wlan_reg_driver_work))
-			schedule_delayed_work(&plat_priv->wlan_reg_driver_work,
-					      msecs_to_jiffies(timeout));
-	}
+	cnss_rearm_reg_work(plat_priv);
 	reinit_completion(&plat_priv->cal_complete);
 	ret = cnss_bus_dev_powerup(plat_priv);
 mark_cal_fail:
@@ -4319,20 +4313,27 @@ mark_cal_fail:
 		plat_priv->cal_done = CNSS_CAL_FAILURE;
 		set_bit(CNSS_COLD_BOOT_CAL_DONE, &plat_priv->driver_state);
 
-		if (plat_priv->device_id == QCA6174_DEVICE_ID ||
-		    plat_priv->device_id == QCN7605_DEVICE_ID) {
-			if (!test_bit(CNSS_DRIVER_REGISTER, &plat_priv->driver_state))
-				goto out;
-
-			cnss_pr_info("Schedule WLAN driver load\n");
-
-			if (cancel_delayed_work_sync(&plat_priv->wlan_reg_driver_work))
-				schedule_delayed_work(&plat_priv->wlan_reg_driver_work,
-						      0);
-		}
+		cnss_rearm_reg_work(plat_priv);
 	}
 
 out:
+	return ret;
+}
+
+int cnss_post_cal_done(struct cnss_plat_data *plat_priv, enum cnss_cal_status status)
+{
+	struct cnss_cal_info *info;
+	int ret;
+
+	info = kzalloc(sizeof(*info), GFP_KERNEL);
+	if (!info)
+		return -ENOMEM;
+
+	info->cal_status = status;
+	ret = cnss_driver_event_post(plat_priv, CNSS_DRIVER_EVENT_COLD_BOOT_CAL_DONE,
+				     0, info);
+	if (ret)
+		kfree(info);
 	return ret;
 }
 
@@ -4351,6 +4352,9 @@ static int cnss_cold_boot_cal_done_hdlr(struct cnss_plat_data *plat_priv,
 		plat_priv->cal_done = true;
 		break;
 	case CNSS_CAL_TIMEOUT:
+		cnss_timer_delete(&plat_priv->fw_boot_timer);
+		cnss_pr_err("Timeout waiting for calibration to complete\n");
+		fallthrough;
 	case CNSS_CAL_FAILURE:
 		cnss_pr_dbg("Calibration failed. Status: %d, force shutdown\n",
 			    cal_info->cal_status);
@@ -4385,14 +4389,8 @@ skip_shutdown:
 			cnss_driver_event_post(plat_priv,
 					       CNSS_DRIVER_EVENT_CALDB_RDDM_SAVE,
 					       0, NULL);
-		if (!test_bit(CNSS_DRIVER_REGISTER, &plat_priv->driver_state))
-			goto out;
-
-		cnss_pr_dbg("Schedule WLAN driver load\n");
-		if (cancel_delayed_work_sync(&plat_priv->wlan_reg_driver_work))
-			schedule_delayed_work(&plat_priv->wlan_reg_driver_work,
-					      0);
 	}
+	cnss_rearm_reg_work(plat_priv);
 out:
 	kfree(data);
 	return 0;
@@ -6670,6 +6668,7 @@ static ssize_t charger_mode_store(struct device *dev,
 
 	WRITE_ONCE(plat_priv->charger_mode, mode);
 	if (!mode) {
+		cnss_rearm_reg_work(plat_priv);
 		ret = cnss_request_boot_cal(plat_priv);
 		if (ret)
 			return ret;
@@ -6909,6 +6908,7 @@ static int cnss_event_work_init(struct cnss_plat_data *plat_priv)
 	}
 
 	INIT_WORK(&plat_priv->event_work, cnss_driver_event_work);
+	INIT_DELAYED_WORK(&plat_priv->wlan_reg_driver_work, cnss_wlan_reg_driver_work);
 	INIT_LIST_HEAD(&plat_priv->event_list);
 
 	return 0;
@@ -6916,6 +6916,7 @@ static int cnss_event_work_init(struct cnss_plat_data *plat_priv)
 
 static void cnss_event_work_deinit(struct cnss_plat_data *plat_priv)
 {
+	cnss_stop_reg_work(plat_priv);
 	destroy_workqueue(plat_priv->event_wq);
 }
 
@@ -7821,11 +7822,12 @@ int cnss_wlan_hw_enable(void)
 
 request_cal:
 	ret = cnss_request_boot_cal(plat_priv);
-	if (ret)
-		return ret;
-
-	if (plat_priv->driver_ops)
+	if (plat_priv->driver_ops) {
+		/* The deferred registration worker retries a failed start request. */
+		if (ret)
+			cnss_pr_err("Cannot queue calibration: %d\n", ret);
 		ret = cnss_wlan_register_driver(plat_priv->driver_ops);
+	}
 
 	return ret;
 }

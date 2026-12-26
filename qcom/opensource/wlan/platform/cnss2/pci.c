@@ -4584,65 +4584,84 @@ int cnss_pci_is_drv_connected(struct device *dev)
 }
 EXPORT_SYMBOL(cnss_pci_is_drv_connected);
 
-static void cnss_wlan_reg_driver_work(struct work_struct *work)
+static void cnss_schedule_reg_work(struct cnss_plat_data *plat_priv, bool retry)
 {
-	struct cnss_plat_data *plat_priv =
-	container_of(work, struct cnss_plat_data, wlan_reg_driver_work.work);
-	struct cnss_pci_data *pci_priv = plat_priv->bus_priv;
-	struct cnss_cal_info *cal_info;
+	unsigned long delay = 0;
 	unsigned int timeout;
 
-	if (test_bit(CNSS_WLAN_HW_DISABLED, &plat_priv->driver_state))
+	timeout = cnss_get_timeout(plat_priv, CNSS_TIMEOUT_CALIBRATION);
+	guard(spinlock_irqsave)(&plat_priv->event_lock);
+	if (!test_bit(CNSS_DRIVER_REGISTER, &plat_priv->driver_state) ||
+	    !test_bit(CNSS_REG_WAIT, &plat_priv->driver_state) ||
+	    !test_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state) ||
+	    test_bit(CNSS_IN_REBOOT, &plat_priv->driver_state))
 		return;
 
-	if (test_bit(CNSS_RADIO_OFF, &plat_priv->driver_state)) {
-		cnss_pr_dbg("RADIO OFF received from FW, avoid register driver\n");
-		return;
+	if (!test_bit(CNSS_COLD_BOOT_CAL_DONE, &plat_priv->driver_state)) {
+		if (READ_ONCE(plat_priv->charger_mode))
+			return;
+		delay = msecs_to_jiffies(timeout);
+	} else if (retry) {
+		delay = msecs_to_jiffies(timeout);
 	}
+
+	if (delay)
+		schedule_delayed_work(&plat_priv->wlan_reg_driver_work, delay);
+	else
+		mod_delayed_work(system_percpu_wq, &plat_priv->wlan_reg_driver_work, 0);
+}
+
+void cnss_rearm_reg_work(struct cnss_plat_data *plat_priv)
+{
+	cnss_schedule_reg_work(plat_priv, false);
+}
+
+bool cnss_stop_reg_work(struct cnss_plat_data *plat_priv)
+{
+	scoped_guard(spinlock_irqsave, &plat_priv->event_lock)
+		clear_bit(CNSS_DRIVER_REGISTER, &plat_priv->driver_state);
+	cancel_delayed_work_sync(&plat_priv->wlan_reg_driver_work);
+	return test_and_clear_bit(CNSS_REG_WAIT, &plat_priv->driver_state);
+}
+
+void cnss_wlan_reg_driver_work(struct work_struct *work)
+{
+	struct cnss_plat_data *plat_priv =
+		container_of(work, struct cnss_plat_data, wlan_reg_driver_work.work);
+	struct cnss_pci_data *pci_priv = plat_priv->bus_priv;
+	int ret;
+
+	if (!test_bit(CNSS_REG_WAIT, &plat_priv->driver_state) ||
+	    !test_bit(CNSS_DRIVER_REGISTER, &plat_priv->driver_state) ||
+	    !test_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state) ||
+	    test_bit(CNSS_WLAN_HW_DISABLED, &plat_priv->driver_state) ||
+	    test_bit(CNSS_IN_REBOOT, &plat_priv->driver_state) ||
+	    test_bit(CNSS_RADIO_OFF, &plat_priv->driver_state))
+		return;
 
 	if (test_bit(CNSS_COLD_BOOT_CAL_DONE, &plat_priv->driver_state)) {
-		goto reg_driver;
-	} else {
-		if (plat_priv->charger_mode) {
-			cnss_pr_err("Ignore calibration timeout in charger mode\n");
-			return;
+		reinit_completion(&plat_priv->power_up_complete);
+		ret = cnss_driver_event_post(plat_priv, CNSS_DRIVER_EVENT_REGISTER_DRIVER,
+					     0, pci_priv->driver_ops);
+		if (!ret) {
+			clear_bit(CNSS_REG_WAIT, &plat_priv->driver_state);
+		} else {
+			cnss_pr_err("Cannot queue WLAN registration: %d\n", ret);
+			cnss_schedule_reg_work(plat_priv, true);
 		}
-		if (!test_bit(CNSS_IN_COLD_BOOT_CAL,
-			      &plat_priv->driver_state)) {
-			timeout = cnss_get_timeout(plat_priv,
-						   CNSS_TIMEOUT_CALIBRATION);
-			cnss_pr_dbg("File system not ready to start calibration. Wait for %ds..\n",
-				    timeout / 1000);
-			schedule_delayed_work(&plat_priv->wlan_reg_driver_work,
-					      msecs_to_jiffies(timeout));
-			return;
-		}
-
-		cnss_timer_delete(&plat_priv->fw_boot_timer);
-		if (test_bit(CNSS_IN_COLD_BOOT_CAL, &plat_priv->driver_state) &&
-		    !test_bit(CNSS_IN_REBOOT, &plat_priv->driver_state) &&
-		    !test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state)) {
-			cnss_pr_err("Timeout waiting for calibration to complete\n");
-			CNSS_ASSERT(0);
-		}
-		cal_info = kzalloc(sizeof(*cal_info), GFP_KERNEL);
-		if (!cal_info)
-			return;
-		cal_info->cal_status = CNSS_CAL_TIMEOUT;
-		cnss_driver_event_post(plat_priv,
-				       CNSS_DRIVER_EVENT_COLD_BOOT_CAL_DONE,
-				       0, cal_info);
-	}
-reg_driver:
-	if (test_bit(CNSS_IN_REBOOT, &plat_priv->driver_state)) {
-		cnss_pr_dbg("Reboot/Shutdown is in progress, ignore register driver\n");
 		return;
 	}
-	reinit_completion(&plat_priv->power_up_complete);
-	cnss_driver_event_post(plat_priv,
-			       CNSS_DRIVER_EVENT_REGISTER_DRIVER,
-			       0,
-			       pci_priv->driver_ops);
+
+	if (READ_ONCE(plat_priv->charger_mode))
+		return;
+	if (!test_bit(CNSS_IN_COLD_BOOT_CAL, &plat_priv->driver_state)) {
+		cnss_request_boot_cal(plat_priv);
+		cnss_rearm_reg_work(plat_priv);
+		return;
+	}
+
+	if (cnss_post_cal_done(plat_priv, CNSS_CAL_TIMEOUT))
+		cnss_rearm_reg_work(plat_priv);
 }
 
 int cnss_wlan_register_driver(struct cnss_wlan_driver *driver_ops)
@@ -4651,7 +4670,6 @@ int cnss_wlan_register_driver(struct cnss_wlan_driver *driver_ops)
 	struct cnss_plat_data *plat_priv;
 	struct cnss_pci_data *pci_priv;
 	const struct pci_device_id *id_table = driver_ops->id_table;
-	unsigned int timeout;
 
 	if (!cnss_check_driver_loading_allowed()) {
 		cnss_pr_info("No cnss2 dtsi entry present");
@@ -4735,7 +4753,8 @@ int cnss_wlan_register_driver(struct cnss_wlan_driver *driver_ops)
 			    plat_priv->device_version.major_version);
 		return -ENODEV;
 	}
-	set_bit(CNSS_DRIVER_REGISTER, &plat_priv->driver_state);
+	if (test_and_set_bit(CNSS_DRIVER_REGISTER, &plat_priv->driver_state))
+		return -EEXIST;
 
 	if (plat_priv->device_id == QCN7605_DEVICE_ID &&
 	    driver_ops->get_driver_mode) {
@@ -4743,21 +4762,14 @@ int cnss_wlan_register_driver(struct cnss_wlan_driver *driver_ops)
 		cnss_pci_update_fw_name(pci_priv);
 	}
 
-	if (!plat_priv->cbc_enabled ||
+	if (!plat_priv->cbc_enabled || test_bit(QMI_BYPASS, &plat_priv->ctrl_params.quirks) ||
 	    test_bit(CNSS_COLD_BOOT_CAL_DONE, &plat_priv->driver_state))
 		goto register_driver;
 
 	pci_priv->driver_ops = driver_ops;
-	/* If Cold Boot Calibration is enabled, it is the 1st step in init
-	 * sequence.CBC is done on file system_ready trigger. Qcacld will be
-	 * loaded from vendor_modprobe.sh at early boot and must be deferred
-	 * until CBC is complete
-	 */
-	timeout = cnss_get_timeout(plat_priv, CNSS_TIMEOUT_CALIBRATION);
-	INIT_DELAYED_WORK(&plat_priv->wlan_reg_driver_work,
-			  cnss_wlan_reg_driver_work);
-	schedule_delayed_work(&plat_priv->wlan_reg_driver_work,
-			      msecs_to_jiffies(timeout));
+	/* A charger boot can leave this request parked without a running timer. */
+	set_bit(CNSS_REG_WAIT, &plat_priv->driver_state);
+	cnss_rearm_reg_work(plat_priv);
 	cnss_pr_info("WLAN register driver deferred for Calibration\n");
 	return 0;
 register_driver:
@@ -4766,7 +4778,8 @@ register_driver:
 				     CNSS_DRIVER_EVENT_REGISTER_DRIVER,
 				     CNSS_EVENT_SYNC_UNKILLABLE,
 				     driver_ops);
-
+	if (ret)
+		clear_bit(CNSS_DRIVER_REGISTER, &plat_priv->driver_state);
 	return ret;
 }
 EXPORT_SYMBOL(cnss_wlan_register_driver);
@@ -4784,6 +4797,14 @@ void cnss_wlan_unregister_driver(struct cnss_wlan_driver *driver_ops)
 	}
 
 	mutex_lock(&plat_priv->driver_ops_lock);
+	if (cnss_stop_reg_work(plat_priv)) {
+		struct cnss_pci_data *pci_priv = plat_priv->bus_priv;
+
+		if (pci_priv)
+			pci_priv->driver_ops = NULL;
+		mutex_unlock(&plat_priv->driver_ops_lock);
+		return;
+	}
 
 	if (plat_priv->device_id == QCA6174_DEVICE_ID)
 		goto skip_wait_power_up;
@@ -4839,6 +4860,7 @@ int cnss_pci_register_driver_hdlr(struct cnss_pci_data *pci_priv,
 	ret = cnss_pci_dev_powerup(pci_priv);
 	if (ret) {
 		clear_bit(CNSS_DRIVER_LOADING, &plat_priv->driver_state);
+		clear_bit(CNSS_DRIVER_REGISTER, &plat_priv->driver_state);
 		pci_priv->driver_ops = NULL;
 	} else {
 		set_bit(CNSS_DRIVER_REGISTERED, &plat_priv->driver_state);
@@ -9529,6 +9551,7 @@ static void cnss_pci_remove(struct pci_dev *pci_dev)
 		cnss_bus_dev_to_plat_priv(&pci_dev->dev);
 
 	clear_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state);
+	cnss_stop_reg_work(plat_priv);
 	cnss_pci_unregister_driver_hdlr(pci_priv);
 	cnss_pci_free_aux_mem(pci_priv);
 	cnss_pci_free_tme_lite_mem(pci_priv);

@@ -3588,7 +3588,6 @@ static void cnss_wlfw_fw_ready_ind_cb(struct qmi_handle *qmi_wlfw,
 {
 	struct cnss_plat_data *plat_priv =
 		container_of(qmi_wlfw, struct cnss_plat_data, qmi_wlfw);
-	struct cnss_cal_info *cal_info;
 
 	if (!txn) {
 		cnss_pr_err("Spurious indication\n");
@@ -3602,13 +3601,8 @@ static void cnss_wlfw_fw_ready_ind_cb(struct qmi_handle *qmi_wlfw,
 	}
 
 	cnss_pr_dbg("Received QMI WLFW FW ready indication.\n");
-	cal_info = kzalloc(sizeof(*cal_info), GFP_KERNEL);
-	if (!cal_info)
-		return;
-
-	cal_info->cal_status = CNSS_CAL_DONE;
-	cnss_driver_event_post(plat_priv, CNSS_DRIVER_EVENT_COLD_BOOT_CAL_DONE,
-			       0, cal_info);
+	if (cnss_post_cal_done(plat_priv, CNSS_CAL_DONE))
+		cnss_pr_err("Cannot queue calibration completion\n");
 }
 
 static void cnss_wlfw_fw_init_done_ind_cb(struct qmi_handle *qmi_wlfw,
@@ -3715,7 +3709,6 @@ static void cnss_wlfw_cal_done_ind_cb(struct qmi_handle *qmi_wlfw,
 	struct cnss_plat_data *plat_priv =
 		container_of(qmi_wlfw, struct cnss_plat_data, qmi_wlfw);
 	const struct wlfw_cal_done_ind_msg_v01 *ind = data;
-	struct cnss_cal_info *cal_info;
 
 	cnss_pr_dbg("Received Cal done indication. File size: %d\n",
 		    ind->cal_file_upload_size);
@@ -3727,13 +3720,8 @@ static void cnss_wlfw_cal_done_ind_cb(struct qmi_handle *qmi_wlfw,
 	}
 	if (ind->cal_file_upload_size_valid)
 		plat_priv->cal_file_size = ind->cal_file_upload_size;
-	cal_info = kzalloc(sizeof(*cal_info), GFP_KERNEL);
-	if (!cal_info)
-		return;
-
-	cal_info->cal_status = CNSS_CAL_DONE;
-	cnss_driver_event_post(plat_priv, CNSS_DRIVER_EVENT_COLD_BOOT_CAL_DONE,
-			       0, cal_info);
+	if (cnss_post_cal_done(plat_priv, CNSS_CAL_DONE))
+		cnss_pr_err("Cannot queue calibration completion\n");
 }
 
 static void cnss_wlfw_qdss_trace_req_mem_ind_cb(struct qmi_handle *qmi_wlfw,
