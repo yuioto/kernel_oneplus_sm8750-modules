@@ -1903,6 +1903,17 @@ int qcom_scm_dcvs_init_ca_v2(phys_addr_t addr, size_t size)
 }
 EXPORT_SYMBOL(qcom_scm_dcvs_init_ca_v2);
 
+/* The DCVS result is a signed level delta. A transport error must not raise the clock. */
+static int qcom_scm_dcvs_delta(int ret, const struct qcom_scm_res *res)
+{
+	if (ret) {
+		pr_warn_ratelimited("DCVS update failed: %d\n", ret);
+		return 0;
+	}
+
+	return (s32)res->result[0];
+}
+
 int qcom_scm_dcvs_update(int level, s64 total_time, s64 busy_time)
 {
 	int ret;
@@ -1919,7 +1930,7 @@ int qcom_scm_dcvs_update(int level, s64 total_time, s64 busy_time)
 
 	ret = qcom_scm_call_atomic(__scm->dev, &desc, &res);
 
-	return ret ? : res.result[0];
+	return qcom_scm_dcvs_delta(ret, &res);
 }
 EXPORT_SYMBOL(qcom_scm_dcvs_update);
 
@@ -1939,7 +1950,7 @@ int qcom_scm_dcvs_update_v2(int level, s64 total_time, s64 busy_time)
 
 	ret = qcom_scm_call(__scm->dev, &desc, &res);
 
-	return ret ? : res.result[0];
+	return qcom_scm_dcvs_delta(ret, &res);
 }
 EXPORT_SYMBOL(qcom_scm_dcvs_update_v2);
 
@@ -1961,7 +1972,7 @@ int qcom_scm_dcvs_update_ca_v2(int level, s64 total_time, s64 busy_time,
 
 	ret = qcom_scm_call(__scm->dev, &desc, &res);
 
-	return ret ? : res.result[0];
+	return qcom_scm_dcvs_delta(ret, &res);
 }
 EXPORT_SYMBOL(qcom_scm_dcvs_update_ca_v2);
 
