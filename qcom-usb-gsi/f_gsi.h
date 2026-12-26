@@ -189,7 +189,7 @@ struct gsi_function_bind_info {
 
 struct gsi_ctrl_port {
 	char name[GSI_CTRL_NAME_LEN];
-	struct cdev cdev;
+	struct cdev *cdev;
 
 	struct usb_ep *notify;
 	struct usb_request *notify_req;
@@ -202,6 +202,7 @@ struct gsi_ctrl_port {
 	wait_queue_head_t read_wq;
 
 	struct list_head cpkt_req_q;
+	u32 req_generation;
 	struct list_head cpkt_resp_q;
 	unsigned long cpkts_len;
 

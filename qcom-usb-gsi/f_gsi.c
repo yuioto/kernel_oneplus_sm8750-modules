@@ -1040,6 +1040,7 @@ static void gsi_ctrl_clear_cpkt_queues(struct f_gsi *gsi, bool skip_req_q)
 	if (skip_req_q)
 		goto clean_resp_q;
 
+	gsi->c_port.req_generation++;
 	list_for_each_safe(act, tmp, &gsi->c_port.cpkt_req_q) {
 		cpkt = list_entry(act, struct gsi_ctrl_pkt, list);
 		list_del(&cpkt->list);
@@ -1062,7 +1063,7 @@ static int gsi_ctrl_send_cpkt_tomodem(struct f_gsi *gsi, void *buf, size_t len)
 
 	spin_lock_irqsave(&c_port->lock, flags);
 	/* drop cpkt if port is not open */
-	if (!gsi->c_port.is_open) {
+	if (!READ_ONCE(gsi->c_port.is_open)) {
 		log_event_dbg("%s: ctrl device %s is not open",
 			   __func__, gsi->c_port.name);
 		c_port->cpkt_drop_cnt++;
@@ -1077,7 +1078,8 @@ static int gsi_ctrl_send_cpkt_tomodem(struct f_gsi *gsi, void *buf, size_t len)
 		return -ENOMEM;
 	}
 
-	memcpy(cpkt->buf, buf, len);
+	if (len)
+		memcpy(cpkt->buf, buf, len);
 	cpkt->len = len;
 
 	list_add_tail(&cpkt->list, &c_port->cpkt_req_q);
@@ -1092,77 +1094,58 @@ static int gsi_ctrl_send_cpkt_tomodem(struct f_gsi *gsi, void *buf, size_t len)
 
 static int gsi_ctrl_dev_open(struct inode *ip, struct file *fp)
 {
-	struct gsi_ctrl_port *c_port = container_of(ip->i_cdev,
-						struct gsi_ctrl_port, cdev);
-	struct f_gsi *gsi;
-	struct gsi_inst_status *inst_cur;
+	int i;
 
-	if (!c_port) {
-		pr_err_ratelimited("%s: gsi ctrl port %pK\n", __func__, c_port);
-		return -ENODEV;
+	for (i = 0; i < IPA_USB_MAX_TETH_PROT_SIZE; i++) {
+		struct gsi_inst_status *inst = &inst_status[i];
+		struct f_gsi *gsi;
+
+		guard(mutex)(&inst->gsi_lock);
+		if (!inst->inst_exist || !inst->opts)
+			continue;
+		gsi = inst->opts->gsi;
+		if (gsi->c_port.cdev != ip->i_cdev)
+			continue;
+		if (gsi->c_port.is_open)
+			return -EBUSY;
+
+		WRITE_ONCE(gsi->c_port.is_open, true);
+		fp->private_data = &gsi->prot_id;
+		return 0;
 	}
-
-	gsi = container_of(c_port, struct f_gsi, c_port);
-	inst_cur = &inst_status[gsi->prot_id];
-	log_event_dbg("%s: open ctrl dev %s", __func__, c_port->name);
-
-	mutex_lock(&inst_cur->gsi_lock);
-
-	fp->private_data = &gsi->prot_id;
-
-	if (!inst_cur->inst_exist) {
-		mutex_unlock(&inst_cur->gsi_lock);
-		log_event_err("%s: [prot_id = %d], GSI instance freed already\n",
-				__func__, gsi->prot_id);
-		return -ENODEV;
-	}
-
-	if (c_port->is_open) {
-		mutex_unlock(&inst_cur->gsi_lock);
-		log_event_dbg("%s: Already opened\n", __func__);
-		return -EBUSY;
-	}
-
-	c_port->is_open = true;
-
-	mutex_unlock(&inst_cur->gsi_lock);
-
-	return 0;
+	return -ENODEV;
 }
 
 static int gsi_ctrl_dev_release(struct inode *ip, struct file *fp)
 {
-	enum ipa_usb_teth_prot prot_id =
-		*(enum ipa_usb_teth_prot *)(fp->private_data);
-	struct gsi_inst_status *inst_cur = &inst_status[prot_id];
+	enum ipa_usb_teth_prot prot_id = *(enum ipa_usb_teth_prot *)fp->private_data;
+	struct gsi_inst_status *inst = &inst_status[prot_id];
 	struct f_gsi *gsi;
 
-	mutex_lock(&inst_cur->gsi_lock);
-
-	if (unlikely(!inst_cur->inst_exist)) {
-		if (inst_cur->opts) {
-			/* GSI instance clean up */
-			gsi_inst_clean(inst_cur->opts);
-			inst_cur->opts = NULL;
-		}
-		mutex_unlock(&inst_cur->gsi_lock);
-		pr_err_ratelimited("%s: prot_id:%d: delayed free memory\n",
-			__func__, prot_id);
-		return -ENODEV;
+	guard(mutex)(&inst->gsi_lock);
+	gsi = inst->opts->gsi;
+	WRITE_ONCE(gsi->c_port.is_open, false);
+	fp->private_data = NULL;
+	if (!inst->inst_exist) {
+		gsi_inst_clean(inst->opts);
+		inst->opts = NULL;
 	}
-
-	inst_cur->opts->gsi->c_port.is_open = false;
-	gsi = inst_cur->opts->gsi;
-	mutex_unlock(&inst_cur->gsi_lock);
-
-	log_event_dbg("close ctrl dev %s\n",
-			inst_cur->opts->gsi->c_port.name);
-
 	return 0;
 }
 
-static ssize_t
-gsi_ctrl_dev_read(struct file *fp, char __user *buf, size_t count, loff_t *pos)
+static bool gsi_ctrl_readable(struct gsi_ctrl_port *port)
+{
+	unsigned long flags;
+	bool ready;
+
+	spin_lock_irqsave(&port->lock, flags);
+	ready = !list_empty(&port->cpkt_req_q);
+	spin_unlock_irqrestore(&port->lock, flags);
+	return ready;
+}
+
+static ssize_t gsi_ctrl_dev_read(struct file *fp, char __user *buf,
+				 size_t count, loff_t *pos)
 {
 	struct gsi_ctrl_port *c_port;
 	struct gsi_ctrl_pkt *cpkt = NULL;
@@ -1171,25 +1154,17 @@ gsi_ctrl_dev_read(struct file *fp, char __user *buf, size_t count, loff_t *pos)
 	struct gsi_inst_status *inst_cur = &inst_status[prot_id];
 	struct f_gsi *gsi;
 	unsigned long flags;
-	int ret = 0;
+	u32 generation;
+	int ret;
 
 	pr_debug("%s: Enter %zu\n", __func__, count);
 
-	mutex_lock(&inst_cur->gsi_lock);
-	if (unlikely(!inst_cur->inst_exist)) {
-		mutex_unlock(&inst_cur->gsi_lock);
-		pr_err_ratelimited("%s: free_inst is called and being freed\n",
-								__func__);
+	if (!count)
+		return 0;
+	if (!READ_ONCE(inst_cur->inst_exist))
 		return -ENODEV;
-	}
-	mutex_unlock(&inst_cur->gsi_lock);
-
 	gsi = inst_cur->opts->gsi;
-	c_port = &inst_cur->opts->gsi->c_port;
-	if (!c_port) {
-		log_event_err("%s: gsi ctrl port %pK", __func__, c_port);
-		return -ENODEV;
-	}
+	c_port = &gsi->c_port;
 
 	if (count > GSI_MAX_CTRL_PKT_SIZE) {
 		log_event_err("Large buff size %zu, should be %d",
@@ -1200,29 +1175,27 @@ gsi_ctrl_dev_read(struct file *fp, char __user *buf, size_t count, loff_t *pos)
 	/* block until a new packet is available */
 	spin_lock_irqsave(&c_port->lock, flags);
 	while (list_empty(&c_port->cpkt_req_q)) {
-		log_event_dbg("Requests list is empty. Wait.");
 		spin_unlock_irqrestore(&c_port->lock, flags);
+		if (!READ_ONCE(inst_cur->inst_exist))
+			return -ENODEV;
+		if (fp->f_flags & O_NONBLOCK)
+			return -EAGAIN;
 		ret = wait_event_interruptible(c_port->read_wq,
-			!list_empty(&c_port->cpkt_req_q));
-		if (ret < 0) {
-			log_event_err("Waiting failed");
-			return -ERESTARTSYS;
-		}
-		log_event_dbg("Received request packet");
+					       !READ_ONCE(inst_cur->inst_exist) ||
+					       gsi_ctrl_readable(c_port));
+		if (ret)
+			return ret;
 		spin_lock_irqsave(&c_port->lock, flags);
 	}
 
-	cpkt = list_first_entry(&c_port->cpkt_req_q, struct gsi_ctrl_pkt,
-							list);
+	cpkt = list_first_entry(&c_port->cpkt_req_q, struct gsi_ctrl_pkt, list);
+	if (cpkt->len > count) {
+		spin_unlock_irqrestore(&c_port->lock, flags);
+		return -EMSGSIZE;
+	}
+	generation = c_port->req_generation;
 	list_del(&cpkt->list);
 	spin_unlock_irqrestore(&c_port->lock, flags);
-
-	if (cpkt->len > count) {
-		log_event_err("cpkt size large:%d > buf size:%zu",
-				cpkt->len, count);
-		gsi_ctrl_pkt_free(cpkt);
-		return -ENOMEM;
-	}
 
 	log_event_dbg("%s: cpkt size:%d", __func__, cpkt->len);
 	if (debugfs.qti_packet_debug)
@@ -1230,20 +1203,22 @@ gsi_ctrl_dev_read(struct file *fp, char __user *buf, size_t count, loff_t *pos)
 			cpkt->buf, min_t(int, 30, cpkt->len), false);
 
 	ret = copy_to_user(buf, cpkt->buf, cpkt->len);
+	spin_lock_irqsave(&c_port->lock, flags);
 	if (ret) {
-		log_event_err("copy_to_user failed: err %d", ret);
+		/* A cable reset invalidates packets while a user copy sleeps. */
+		if (generation == c_port->req_generation && READ_ONCE(inst_cur->inst_exist)) {
+			list_add(&cpkt->list, &c_port->cpkt_req_q);
+			cpkt = NULL;
+		}
 		ret = -EFAULT;
 	} else {
-		log_event_dbg("%s: copied %d bytes to user", __func__,
-							cpkt->len);
 		ret = cpkt->len;
 		c_port->copied_to_modem++;
 	}
-
+	spin_unlock_irqrestore(&c_port->lock, flags);
+	if (!cpkt)
+		wake_up(&c_port->read_wq);
 	gsi_ctrl_pkt_free(cpkt);
-
-	log_event_dbg("%s: Exit %zu", __func__, count);
-
 	return ret;
 }
 
@@ -1496,46 +1471,18 @@ exit_ioctl:
 
 static __poll_t gsi_ctrl_dev_poll(struct file *fp, poll_table *wait)
 {
-	struct gsi_ctrl_port *c_port;
-	enum ipa_usb_teth_prot prot_id =
-		*(enum ipa_usb_teth_prot *)(fp->private_data);
-	struct gsi_inst_status *inst_cur = &inst_status[prot_id];
-	struct f_gsi *gsi;
-	unsigned long flags;
-	__poll_t mask = 0;
+	enum ipa_usb_teth_prot prot_id = *(enum ipa_usb_teth_prot *)fp->private_data;
+	struct gsi_inst_status *inst = &inst_status[prot_id];
+	struct gsi_ctrl_port *port = &inst->opts->gsi->c_port;
 
-	mutex_lock(&inst_cur->gsi_lock);
-	if (unlikely(!inst_cur->inst_exist)) {
-		mutex_unlock(&inst_cur->gsi_lock);
-		pr_err_ratelimited("%s: free_inst is called and being freed\n",
-								__func__);
-		mask = EPOLLHUP;
-		goto out;
-	}
-	mutex_unlock(&inst_cur->gsi_lock);
-
-	gsi = inst_cur->opts->gsi;
-	c_port = &inst_cur->opts->gsi->c_port;
-	if (!c_port) {
-		log_event_err("%s: gsi ctrl port %pK", __func__, c_port);
-		mask = EPOLLHUP;
-		goto out;
-	}
-
-	poll_wait(fp, &c_port->read_wq, wait);
-
-	spin_lock_irqsave(&c_port->lock, flags);
-	if (!list_empty(&c_port->cpkt_req_q)) {
-		mask = EPOLLIN | EPOLLRDNORM;
-		log_event_dbg("%s sets POLLIN for %s", __func__, c_port->name);
-	}
-	spin_unlock_irqrestore(&c_port->lock, flags);
-
-out:
-	return mask;
+	poll_wait(fp, &port->read_wq, wait);
+	if (!READ_ONCE(inst->inst_exist))
+		return EPOLLHUP;
+	if (gsi_ctrl_readable(port))
+		return EPOLLIN | EPOLLRDNORM;
+	return 0;
 }
 
-/* file operations for rmnet/mbim/dpl devices */
 static const struct file_operations gsi_ctrl_dev_fops = {
 	.owner = THIS_MODULE,
 	.open = gsi_ctrl_dev_open,
@@ -1599,8 +1546,15 @@ static int gsi_function_ctrl_port_init(struct f_gsi *gsi)
 		return minor;
 	}
 
-	cdev_init(&gsi->c_port.cdev, &gsi_ctrl_dev_fops);
-	ret = cdev_add(&gsi->c_port.cdev, MKDEV(major, minor), 1);
+	/* Open can hold a cdev reference beyond removal of the function instance. */
+	gsi->c_port.cdev = cdev_alloc();
+	if (!gsi->c_port.cdev) {
+		ret = -ENOMEM;
+		goto err_cdev_alloc;
+	}
+	gsi->c_port.cdev->owner = THIS_MODULE;
+	gsi->c_port.cdev->ops = &gsi_ctrl_dev_fops;
+	ret = cdev_add(gsi->c_port.cdev, MKDEV(major, minor), 1);
 	if (ret) {
 		log_event_err("%s: Failed to add cdev for (%s)\n", __func__,
 				gsi->c_port.name);
@@ -1619,8 +1573,12 @@ static int gsi_function_ctrl_port_init(struct f_gsi *gsi)
 	return 0;
 
 err_create_dev:
-	cdev_del(&gsi->c_port.cdev);
+	cdev_del(gsi->c_port.cdev);
+	goto err_cdev_alloc;
 err_cdev_add:
+	kobject_put(&gsi->c_port.cdev->kobj);
+err_cdev_alloc:
+	gsi->c_port.cdev = NULL;
 	ida_free(&gsi_ida, minor);
 	return ret;
 }
@@ -3389,17 +3347,12 @@ static struct config_item_type gsi_func_rndis_type = {
 
 static void gsi_inst_clean(struct gsi_opts *opts)
 {
-	if (opts->gsi->c_port.cdev.dev) {
-		struct cdev *cdev = &opts->gsi->c_port.cdev;
-		int minor = MINOR(cdev->dev);
+	struct f_gsi *gsi = opts->gsi;
 
-		device_destroy(gsi_class, cdev->dev);
-		cdev_del(cdev);
-		cdev->dev = 0;
-		ida_free(&gsi_ida, minor);
-	}
-
-	kfree(opts->gsi);
+	gsi_ctrl_clear_cpkt_queues(gsi, false);
+	if (gsi->ipc_log_ctxt)
+		ipc_log_context_destroy(gsi->ipc_log_ctxt);
+	kfree(gsi);
 	kfree(opts);
 }
 
@@ -3410,7 +3363,7 @@ static int gsi_set_inst_name(struct usb_function_instance *fi,
 	struct f_gsi *gsi;
 	char gsi_inst_name[MAX_INST_NAME_LEN + sizeof("gsi.") + 1];
 	void *ipc_log_ctxt;
-	struct gsi_opts *opts, *opts_prev;
+	struct gsi_opts *opts;
 
 	opts = container_of(fi, struct gsi_opts, func_inst);
 
@@ -3425,15 +3378,9 @@ static int gsi_set_inst_name(struct usb_function_instance *fi,
 		return -EINVAL;
 	}
 
-	mutex_lock(&inst_status[prot_id].gsi_lock);
-	opts_prev = inst_status[prot_id].opts;
-	if (opts_prev) {
-		mutex_unlock(&inst_status[prot_id].gsi_lock);
-		pr_err("%s: prot_id = %d, prev inst do not freed yet\n",
-						__func__, prot_id);
+	guard(mutex)(&inst_status[prot_id].gsi_lock);
+	if (inst_status[prot_id].opts)
 		return -EBUSY;
-	}
-	mutex_unlock(&inst_status[prot_id].gsi_lock);
 
 	if (prot_id == IPA_USB_RNDIS)
 		config_group_init_type_name(&opts->func_inst.group,
@@ -3456,44 +3403,42 @@ static int gsi_set_inst_name(struct usb_function_instance *fi,
 						__func__, gsi_inst_name);
 	opts->gsi->ipc_log_ctxt = ipc_log_ctxt;
 
-	/* Set instance status */
-	mutex_lock(&inst_status[prot_id].gsi_lock);
-	inst_status[prot_id].inst_exist = true;
 	inst_status[prot_id].opts = opts;
-	mutex_unlock(&inst_status[prot_id].gsi_lock);
-
+	WRITE_ONCE(inst_status[prot_id].inst_exist, true);
 	return 0;
 }
 
 static void gsi_free_inst(struct usb_function_instance *f)
 {
 	struct gsi_opts *opts = container_of(f, struct gsi_opts, func_inst);
-	enum ipa_usb_teth_prot prot_id;
-	struct f_gsi *gsi;
+	struct f_gsi *gsi = opts->gsi;
+	struct gsi_inst_status *inst;
+	struct cdev *cdev;
 
-	if (!opts->gsi)
-		return;
-
-	prot_id = opts->gsi->prot_id;
-	gsi = opts->gsi;
-	mutex_lock(&inst_status[prot_id].gsi_lock);
-	timer_shutdown_sync(&gsi->gsi_rw_timer);
-	if (opts->gsi->c_port.is_open) {
-		/* Mark instance exist as false */
-		inst_status[prot_id].inst_exist = false;
-		mutex_unlock(&inst_status[prot_id].gsi_lock);
-		log_event_err(
-			"%s: [prot_id = %d] Dev is open, free mem when dev close\n",
-			__func__, prot_id);
+	if (!gsi) {
+		kfree(opts);
 		return;
 	}
 
-	ipc_log_context_destroy(opts->gsi->ipc_log_ctxt);
-	/* Clear instance status */
+	inst = &inst_status[gsi->prot_id];
+	guard(mutex)(&inst->gsi_lock);
+	WRITE_ONCE(inst->inst_exist, false);
+	timer_shutdown_sync(&gsi->gsi_rw_timer);
+	cdev = gsi->c_port.cdev;
+	if (cdev) {
+		dev_t devt = cdev->dev;
+
+		gsi->c_port.cdev = NULL;
+		device_destroy(gsi_class, devt);
+		cdev_del(cdev);
+		ida_free(&gsi_ida, MINOR(devt));
+	}
+	if (gsi->c_port.is_open) {
+		wake_up_all(&gsi->c_port.read_wq);
+		return;
+	}
 	gsi_inst_clean(opts);
-	inst_status[prot_id].inst_exist = false;
-	inst_status[prot_id].opts = NULL;
-	mutex_unlock(&inst_status[prot_id].gsi_lock);
+	inst->opts = NULL;
 }
 
 static struct usb_function_instance *gsi_alloc_inst(void)
