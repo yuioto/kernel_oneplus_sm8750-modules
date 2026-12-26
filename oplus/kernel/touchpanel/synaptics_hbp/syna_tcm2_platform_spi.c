@@ -231,6 +231,11 @@ static int syna_spi_request_gpio(int gpio, bool config, int dir,
 
 		if (retval < 0) {
 			LOGE("Fail to set GPIO %d direction\n", gpio);
+#ifdef DEV_MANAGED_API
+			devm_gpio_free(dev, gpio);
+#else
+			gpio_free(gpio);
+#endif
 			return retval;
 		}
 	} else {
@@ -384,6 +389,8 @@ static int syna_spi_enable_pwr_gpio(struct syna_hw_interface *hw_if,
 		ret = gpio_direction_output(pwr->vdd_gpio, state);
 		if (ret) {
 			LOGI("enable the vdd_gpio failed.\n");
+			if (en && pwr->avdd_gpio >= 0)
+				gpio_direction_output(pwr->avdd_gpio, !state);
 			return ret;
 		}
 		LOGI("Enable the vdd_gpio(%d) %d.\n", pwr->vdd_gpio, state);
@@ -431,7 +438,9 @@ static int syna_spi_enable_regulator(struct syna_hw_interface *hw_if,
 		retval = regulator_enable(avdd_reg);
 		if (retval < 0) {
 			LOGE("Fail to enable avdd regulator\n");
-			goto disable_avdd_reg;
+			if (vdd_reg)
+				regulator_disable(vdd_reg);
+			goto exit;
 		}
 	}
 
@@ -441,7 +450,6 @@ disable_pwr_reg:
 	if (vdd_reg)
 		regulator_disable(vdd_reg);
 
-disable_avdd_reg:
 	if (avdd_reg)
 		regulator_disable(avdd_reg);
 
@@ -471,13 +479,10 @@ static int syna_spi_power_on(struct syna_hw_interface *hw_if,
 		(en) ? "on" : "off",
 		(pwr->psu == PSU_GPIO) ? "gpio" : "regulator");
 
-	retval = syna_spi_enable_pwr_gpio(hw_if, en);
-	if (retval < 0) {
-		LOGE("Fail to power %s device\n", (en) ? "on" : "off");
-		return retval;
-	}
-
-	retval = syna_spi_enable_regulator(hw_if, en);
+	if (pwr->psu == PSU_GPIO)
+		retval = syna_spi_enable_pwr_gpio(hw_if, en);
+	else
+		retval = syna_spi_enable_regulator(hw_if, en);
 	if (retval < 0) {
 		LOGE("Fail to power %s device\n", (en) ? "on" : "off");
 		return retval;
@@ -525,19 +530,19 @@ static int syna_spi_get_regulator(struct syna_hw_interface *hw_if,
 		if (IS_ERR((struct regulator *)pwr->vdd_reg_dev)) {
 			LOGE("Vdd regulator is not ready\n");
 			retval = PTR_ERR((struct regulator *)pwr->vdd_reg_dev);
-			goto exit;
+			goto regulator_put;
 		} else {
 			if (regulator_count_voltages(pwr->vdd_reg_dev) > 0) {
 				retval = regulator_set_voltage(pwr->vdd_reg_dev, 1800000, 1800000);
 				if (retval) {
 					LOGE("Regulator set_vtg failed rc = %d\n", retval);
-					goto exit;
+					goto regulator_put;
 				}
 
 				retval = regulator_set_load(pwr->vdd_reg_dev, 200000);
 				if (retval < 0) {
 					LOGE("Failed to set vdd_1v8 load(rc:%d)\n", retval);
-					goto exit;
+					goto regulator_put;
 				}
 			}
 		}
@@ -552,7 +557,7 @@ static int syna_spi_get_regulator(struct syna_hw_interface *hw_if,
 		if (IS_ERR((struct regulator *)pwr->avdd_reg_dev)) {
 			LOGW("AVdd regulator is not ready\n");
 			retval = PTR_ERR((struct regulator *)pwr->avdd_reg_dev);
-			goto regulator_vdd_put;
+			goto regulator_put;
 		} else {
 			if (regulator_count_voltages(pwr->avdd_reg_dev) > 0) {
 				if (pwr->vdd) {
@@ -562,13 +567,13 @@ static int syna_spi_get_regulator(struct syna_hw_interface *hw_if,
 				}
 				if (retval) {
 					LOGE("Regulator set_avdd_vtg failed rc = %d\n", retval);
-					goto exit;
+					goto regulator_put;
 				}
 
 				retval = regulator_set_load(pwr->avdd_reg_dev, 200000);
 				if (retval < 0) {
 					LOGE("Failed to set avdd_3v load(rc:%d)\n", retval);
-					goto exit;
+					goto regulator_put;
 				}
 			}
 		}
@@ -577,24 +582,22 @@ static int syna_spi_get_regulator(struct syna_hw_interface *hw_if,
 	return 0;
 
 regulator_put:
-	if (pwr->vdd_reg_dev) {
-#ifdef DEV_MANAGED_API
-		devm_regulator_put(pwr->vdd_reg_dev);
-#else /* Legacy API */
-		regulator_put(pwr->vdd_reg_dev);
-#endif
-		pwr->vdd_reg_dev = NULL;
-	}
-regulator_vdd_put:
-	if (pwr->avdd_reg_dev) {
+	if (!IS_ERR_OR_NULL(pwr->avdd_reg_dev)) {
 #ifdef DEV_MANAGED_API
 		devm_regulator_put(pwr->avdd_reg_dev);
-#else /* Legacy API */
+#else
 		regulator_put(pwr->avdd_reg_dev);
 #endif
-		pwr->avdd_reg_dev = NULL;
 	}
-exit:
+	pwr->avdd_reg_dev = NULL;
+	if (!IS_ERR_OR_NULL(pwr->vdd_reg_dev)) {
+#ifdef DEV_MANAGED_API
+		devm_regulator_put(pwr->vdd_reg_dev);
+#else
+		regulator_put(pwr->vdd_reg_dev);
+#endif
+	}
+	pwr->vdd_reg_dev = NULL;
 	return retval;
 }
 
@@ -637,8 +640,9 @@ static int syna_spi_config_psu(struct syna_hw_interface *hw_if)
 				LOGE("Fail to configure avdd GPIO %d\n",
 					pwr->avdd_gpio);
 
-				syna_spi_request_gpio(pwr->vdd_gpio,
-					false, 0, 0, NULL);
+				if (pwr->vdd_gpio >= 0)
+					syna_spi_request_gpio(pwr->vdd_gpio,
+						false, 0, 0, NULL);
 				return retval;
 			}
 		}
@@ -670,8 +674,10 @@ static int syna_spi_release_psu(struct syna_hw_interface *hw_if)
 	struct syna_hw_pwr_data *pwr = &hw_if->bdata_pwr;
 
 	if (pwr->psu == PSU_GPIO) {
-		syna_spi_request_gpio(pwr->avdd_gpio, false, 0, 0, NULL);
-		syna_spi_request_gpio(pwr->vdd_gpio, false, 0, 0, NULL);
+		if (pwr->avdd_gpio >= 0)
+			syna_spi_request_gpio(pwr->avdd_gpio, false, 0, 0, NULL);
+		if (pwr->vdd_gpio >= 0)
+			syna_spi_request_gpio(pwr->vdd_gpio, false, 0, 0, NULL);
 	} else {
 		syna_spi_get_regulator(hw_if, false);
 	}
