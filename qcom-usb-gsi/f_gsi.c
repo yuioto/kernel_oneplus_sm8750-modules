@@ -471,159 +471,117 @@ static int ipa_usb_notify_cb(enum ipa_usb_notify_event event,
 	return 1;
 }
 
+static void gsi_stop_channel(struct usb_ep *ep, struct usb_gsi_request *req)
+{
+	usb_gsi_ep_op(ep, NULL, GSI_EP_OP_ENDXFER);
+	usb_gsi_ep_op(ep, req, GSI_EP_OP_FREE_TRBS);
+	msm_ep_set_mode(ep, USB_EP_NONE);
+}
+
+static int gsi_start_channel(struct gsi_data_port *port, bool in)
+{
+	struct f_gsi *gsi = d_port_to_gsi(port);
+	struct usb_ep *ep = in ? port->in_ep : port->out_ep;
+	struct usb_gsi_request *req = in ? &port->in_request : &port->out_request;
+	struct ipa_usb_xdci_chan_params *params = in ? &port->ipa_in_channel_params :
+						       &port->ipa_out_channel_params;
+	struct gsi_channel_info info = { .ch_req = req };
+	int ret, index;
+
+	ret = msm_ep_set_mode(ep, USB_EP_GSI);
+	if (ret)
+		return ret;
+	ret = usb_gsi_ep_op(ep, req, GSI_EP_OP_PREPARE_TRBS);
+	if (ret)
+		goto reset_mode;
+	ret = usb_gsi_ep_op(ep, req, GSI_EP_OP_STARTXFER);
+	if (ret)
+		goto free_trbs;
+
+	index = usb_gsi_ep_op(ep, NULL, GSI_EP_OP_GET_XFER_IDX);
+	if (index < 0 || index > 127) {
+		ret = index < 0 ? index : -ERANGE;
+		goto stop;
+	}
+	ret = usb_gsi_ep_op(ep, &info, GSI_EP_OP_GET_CH_INFO);
+	if (ret)
+		goto stop;
+
+	if (in)
+		port->in_xfer_rsc_index = index;
+	else
+		port->out_xfer_rsc_index = index;
+
+	memset(params, 0, sizeof(*params));
+	params->teth_prot = gsi->prot_id;
+	params->dir = in ? CHAN_DIR_FROM_GSI : CHAN_DIR_TO_GSI;
+	params->gevntcount_low_addr = info.gevntcount_low_addr;
+	params->gevntcount_hi_addr = info.gevntcount_hi_addr;
+	params->xfer_ring_len = info.xfer_ring_len;
+	params->xfer_ring_base_addr_iova = info.xfer_ring_base_addr;
+	params->data_buff_base_len = req->buf_len * req->num_bufs;
+	params->data_buff_base_addr_iova = req->dma;
+	params->sgt_xfer_rings = &req->sgt_trb_xfer_ring;
+	params->sgt_data_buff = &req->sgt_data_buff;
+	params->xfer_scratch.const_buffer_size = info.const_buffer_size;
+	params->xfer_scratch.last_trb_addr_iova = info.last_trb_addr;
+	params->xfer_scratch.depcmd_low_addr = info.depcmd_low_addr;
+	params->xfer_scratch.depcmd_hi_addr = info.depcmd_hi_addr;
+	return 0;
+
+stop:
+	usb_gsi_ep_op(ep, NULL, GSI_EP_OP_ENDXFER);
+free_trbs:
+	usb_gsi_ep_op(ep, req, GSI_EP_OP_FREE_TRBS);
+reset_mode:
+	msm_ep_set_mode(ep, USB_EP_NONE);
+	return ret;
+}
+
 static int ipa_connect_channels(struct gsi_data_port *d_port)
 {
-	int ret;
 	struct f_gsi *gsi = d_port_to_gsi(d_port);
-	struct ipa_usb_xdci_chan_params *in_params =
-				&d_port->ipa_in_channel_params;
-	struct ipa_usb_xdci_chan_params *out_params =
-				&d_port->ipa_out_channel_params;
-	struct ipa_usb_xdci_connect_params *conn_params =
-				&d_port->ipa_conn_pms;
+	struct ipa_usb_xdci_chan_params *in_params = &d_port->ipa_in_channel_params;
+	struct ipa_usb_xdci_chan_params *out_params = &d_port->ipa_out_channel_params;
+	struct ipa_usb_xdci_connect_params *conn_params = &d_port->ipa_conn_pms;
 	struct usb_composite_dev *cdev = gsi->function.config->cdev;
-	struct gsi_channel_info gsi_channel_info;
-	struct ipa_req_chan_out_params ipa_in_channel_out_params;
-	struct ipa_req_chan_out_params ipa_out_channel_out_params;
+	struct ipa_req_chan_out_params ipa_in_channel_out_params = {};
+	struct ipa_req_chan_out_params ipa_out_channel_out_params = {};
+	int ret;
 
-	log_event_dbg("IN: num_bufs:=%zu, buf_len=%zu\n",
-		d_port->in_request.num_bufs, d_port->in_request.buf_len);
+	if (!d_port->in_ep || !!d_port->out_ep != (gsi->prot_id != IPA_USB_DIAG))
+		return -EINVAL;
+	if (d_port->in_channel_handle >= 0)
+		return -EBUSY;
+	if (!wait_for_completion_timeout(&wait_for_ipa_ready,
+					 msecs_to_jiffies(GSI_IPA_READY_TIMEOUT)))
+		return -ETIMEDOUT;
 
-	/*
-	 * Set DWC3 endpoint mode to GSI for cases where disconnect/connect
-	 * channels occurs w/o bind(). (i.e. RNDIS adapter enable/disable)
-	 */
-	msm_ep_set_mode(d_port->in_ep, USB_EP_GSI);
-
-	ret = usb_gsi_ep_op(d_port->in_ep, &d_port->in_request,
-			GSI_EP_OP_PREPARE_TRBS);
-	if (ret) {
-		log_event_err("%s: GSI_EP_OP_PREPARE_TRBS failed: %d\n",
-				__func__, ret);
+	ret = gsi_start_channel(d_port, true);
+	if (ret)
 		return ret;
-	}
-
-	ret = usb_gsi_ep_op(d_port->in_ep, &d_port->in_request,
-			GSI_EP_OP_STARTXFER);
-	if (ret) {
-		log_event_err("%s: GSI_EP_OP_STARTXFER failed: %d\n",
-				__func__, ret);
-		goto free_trb_ep_in;
-	}
-
-	d_port->in_xfer_rsc_index = usb_gsi_ep_op(d_port->in_ep, NULL,
-			GSI_EP_OP_GET_XFER_IDX);
-
-	memset(in_params, 0x0, sizeof(*in_params));
-	gsi_channel_info.ch_req = &d_port->in_request;
-	usb_gsi_ep_op(d_port->in_ep, (void *)&gsi_channel_info,
-			GSI_EP_OP_GET_CH_INFO);
-
-	log_event_dbg("%s: USB GSI IN OPS Completed", __func__);
-	in_params->teth_prot = gsi->prot_id;
-	in_params->gevntcount_low_addr =
-		gsi_channel_info.gevntcount_low_addr;
-	in_params->gevntcount_hi_addr =
-		gsi_channel_info.gevntcount_hi_addr;
-	in_params->dir = CHAN_DIR_FROM_GSI;
-	in_params->xfer_ring_len = gsi_channel_info.xfer_ring_len;
-	in_params->xfer_scratch.last_trb_addr_iova =
-					gsi_channel_info.last_trb_addr;
-	in_params->xfer_ring_base_addr_iova =
-					gsi_channel_info.xfer_ring_base_addr;
-	in_params->data_buff_base_len = d_port->in_request.buf_len *
-					d_port->in_request.num_bufs;
-	in_params->data_buff_base_addr_iova = d_port->in_request.dma;
-	in_params->sgt_xfer_rings = &d_port->in_request.sgt_trb_xfer_ring;
-	in_params->sgt_data_buff = &d_port->in_request.sgt_data_buff;
-	log_event_dbg("%s(): IN: sgt_xfer_rings:%pK sgt_data_buff:%pK\n",
-		__func__, in_params->sgt_xfer_rings, in_params->sgt_data_buff);
-	in_params->xfer_scratch.const_buffer_size =
-		gsi_channel_info.const_buffer_size;
-	in_params->xfer_scratch.depcmd_low_addr =
-		gsi_channel_info.depcmd_low_addr;
-	in_params->xfer_scratch.depcmd_hi_addr =
-		gsi_channel_info.depcmd_hi_addr;
-
 	if (d_port->out_ep) {
-		log_event_dbg("OUT: num_bufs:=%zu, buf_len=%zu\n",
-			d_port->out_request.num_bufs,
-			d_port->out_request.buf_len);
-
-		/*
-		 * Set DWC3 endpoint mode to GSI for cases where disconnect/connect
-		 * channels occurs w/o bind(). (i.e. RNDIS adapter enable/disable)
-		 */
-		msm_ep_set_mode(d_port->out_ep, USB_EP_GSI);
-
-		ret = usb_gsi_ep_op(d_port->out_ep, &d_port->out_request,
-			GSI_EP_OP_PREPARE_TRBS);
-		if (ret) {
-			log_event_err("%s: GSI_EP_OP_PREPARE_TRBS failed: %d\n",
-					__func__, ret);
+		ret = gsi_start_channel(d_port, false);
+		if (ret)
 			goto end_xfer_ep_in;
-		}
-
-		ret = usb_gsi_ep_op(d_port->out_ep, &d_port->out_request,
-				GSI_EP_OP_STARTXFER);
-		if (ret) {
-			log_event_err("%s: GSI_EP_OP_STARTXFER failed: %d\n",
-					__func__, ret);
-			goto free_trb_ep_out;
-		}
-
-		d_port->out_xfer_rsc_index =
-			usb_gsi_ep_op(d_port->out_ep,
-				NULL, GSI_EP_OP_GET_XFER_IDX);
-		memset(out_params, 0x0, sizeof(*out_params));
-		gsi_channel_info.ch_req = &d_port->out_request;
-		usb_gsi_ep_op(d_port->out_ep, (void *)&gsi_channel_info,
-				GSI_EP_OP_GET_CH_INFO);
-		log_event_dbg("%s: USB GSI OUT OPS Completed", __func__);
-		out_params->teth_prot = gsi->prot_id;
-		out_params->gevntcount_low_addr =
-			gsi_channel_info.gevntcount_low_addr;
-		out_params->gevntcount_hi_addr =
-			gsi_channel_info.gevntcount_hi_addr;
-		out_params->dir = CHAN_DIR_TO_GSI;
-		out_params->xfer_ring_len =
-			gsi_channel_info.xfer_ring_len;
-		out_params->xfer_ring_base_addr_iova =
-			gsi_channel_info.xfer_ring_base_addr;
-		out_params->data_buff_base_len = d_port->out_request.buf_len *
-			d_port->out_request.num_bufs;
-		out_params->data_buff_base_addr_iova =
-			d_port->out_request.dma;
-		out_params->sgt_xfer_rings =
-			&d_port->out_request.sgt_trb_xfer_ring;
-		out_params->sgt_data_buff = &d_port->out_request.sgt_data_buff;
-		log_event_dbg("%s(): OUT: sgt_xfer_rings:%pK sgt_data_buff:%pK\n",
-			__func__, out_params->sgt_xfer_rings,
-			out_params->sgt_data_buff);
-
-		out_params->xfer_scratch.last_trb_addr_iova =
-			gsi_channel_info.last_trb_addr;
-		out_params->xfer_scratch.const_buffer_size =
-			gsi_channel_info.const_buffer_size;
-		out_params->xfer_scratch.depcmd_low_addr =
-			gsi_channel_info.depcmd_low_addr;
-		out_params->xfer_scratch.depcmd_hi_addr =
-			gsi_channel_info.depcmd_hi_addr;
 	}
 
 	/* Populate connection params */
-	conn_params->max_pkt_size =
-		(cdev->gadget->speed >= USB_SPEED_SUPER) ?
-		IPA_USB_SUPER_SPEED_1024B : IPA_USB_HIGH_SPEED_512B;
+	memset(conn_params, 0, sizeof(*conn_params));
+	if (cdev->gadget->speed >= USB_SPEED_SUPER)
+		conn_params->max_pkt_size = IPA_USB_SUPER_SPEED_1024B;
+	else if (cdev->gadget->speed == USB_SPEED_HIGH)
+		conn_params->max_pkt_size = IPA_USB_HIGH_SPEED_512B;
+	else
+		conn_params->max_pkt_size = IPA_USB_FULL_SPEED_64B;
 	conn_params->ipa_to_usb_xferrscidx =
 			d_port->in_xfer_rsc_index;
-	conn_params->usb_to_ipa_xferrscidx =
-			d_port->out_xfer_rsc_index;
-	conn_params->usb_to_ipa_xferrscidx_valid =
-			(gsi->prot_id != IPA_USB_DIAG) ? true : false;
+	if (d_port->out_ep) {
+		conn_params->usb_to_ipa_xferrscidx = d_port->out_xfer_rsc_index;
+		conn_params->usb_to_ipa_xferrscidx_valid = true;
+	}
 	conn_params->ipa_to_usb_xferrscidx_valid = true;
 	conn_params->teth_prot = gsi->prot_id;
-	conn_params->teth_prot_params.max_xfer_size_bytes_to_dev = 23700;
 	conn_params->teth_prot_params.max_xfer_size_bytes_to_dev
 				= d_port->out_aggr_size;
 	conn_params->teth_prot_params.max_xfer_size_bytes_to_host
@@ -632,19 +590,6 @@ static int ipa_connect_channels(struct gsi_data_port *d_port)
 		DEFAULT_MAX_PKT_PER_XFER;
 	conn_params->max_supported_bandwidth_mbps =
 		(cdev->gadget->speed >= USB_SPEED_SUPER) ? 3600 : 400;
-
-	memset(&ipa_in_channel_out_params, 0x0,
-				sizeof(ipa_in_channel_out_params));
-	memset(&ipa_out_channel_out_params, 0x0,
-				sizeof(ipa_out_channel_out_params));
-
-	ret = wait_for_completion_timeout(&wait_for_ipa_ready,
-				msecs_to_jiffies(GSI_IPA_READY_TIMEOUT));
-	if (!ret) {
-		log_event_err("%s: ipa ready timeout", __func__);
-		ret = -ETIMEDOUT;
-		goto end_xfer_ep_out;
-	}
 
 	log_event_dbg("%s: Calling xdci_connect", __func__);
 	ret = d_port->ipa_ops->xdci_connect(out_params, in_params,
@@ -686,18 +631,9 @@ static int ipa_connect_channels(struct gsi_data_port *d_port)
 
 end_xfer_ep_out:
 	if (d_port->out_ep)
-		usb_gsi_ep_op(d_port->out_ep, NULL,
-			GSI_EP_OP_ENDXFER);
-free_trb_ep_out:
-	if (d_port->out_ep)
-		usb_gsi_ep_op(d_port->out_ep, &d_port->out_request,
-			GSI_EP_OP_FREE_TRBS);
+		gsi_stop_channel(d_port->out_ep, &d_port->out_request);
 end_xfer_ep_in:
-	usb_gsi_ep_op(d_port->in_ep, NULL,
-		GSI_EP_OP_ENDXFER);
-free_trb_ep_in:
-	usb_gsi_ep_op(d_port->in_ep, &d_port->in_request,
-		GSI_EP_OP_FREE_TRBS);
+	gsi_stop_channel(d_port->in_ep, &d_port->in_request);
 	return ret;
 }
 
@@ -853,42 +789,43 @@ static void ipa_resume_work_handler(struct gsi_data_port *d_port)
 			GSI_EP_OP_SET_CLR_BLOCK_DBL);
 }
 
-static int gsi_ep_enable(struct f_gsi *gsi)
+static int gsi_config_ep(struct f_gsi *gsi, struct usb_ep *ep,
+			 struct usb_gsi_request *req)
 {
 	int ret;
 
-	if (gsi->d_port.in_ep && !gsi->d_port.in_ep->desc) {
-		ret = config_ep_by_speed(gsi->d_port.gadget, &gsi->function,
-						gsi->d_port.in_ep);
-		if (ret)
-			return ret;
-
-		log_event_dbg("%s: Enable IN ep", __func__);
-		ret = usb_gsi_ep_op(gsi->d_port.in_ep,
-				&gsi->d_port.in_request, GSI_EP_OP_CONFIG);
-		if (ret)
-			return ret;
+	if (ep->desc)
+		return 0;
+	ret = msm_ep_set_mode(ep, USB_EP_GSI);
+	if (ret)
+		return ret;
+	ret = config_ep_by_speed(gsi->d_port.gadget, &gsi->function, ep);
+	if (!ret)
+		ret = usb_gsi_ep_op(ep, req, GSI_EP_OP_CONFIG);
+	if (ret) {
+		ep->desc = NULL;
+		ep->comp_desc = NULL;
+		msm_ep_set_mode(ep, USB_EP_NONE);
 	}
+	return ret;
+}
 
-	if (gsi->d_port.out_ep && !gsi->d_port.out_ep->desc) {
-		ret = config_ep_by_speed(gsi->d_port.gadget, &gsi->function,
-						gsi->d_port.out_ep);
-		if (ret)
-			return ret;
+static int gsi_ep_enable(struct f_gsi *gsi)
+{
+	struct gsi_data_port *port = &gsi->d_port;
+	int ret;
 
-		log_event_dbg("%s: Enable OUT ep", __func__);
-		ret = usb_gsi_ep_op(gsi->d_port.out_ep,
-				&gsi->d_port.out_request, GSI_EP_OP_CONFIG);
-		if (ret) {
-			if (gsi->d_port.in_ep)
-				usb_gsi_ep_op(gsi->d_port.in_ep,
-					&gsi->d_port.in_request,
-					GSI_EP_OP_DISABLE);
-			return ret;
-		}
+	if (!port->in_ep)
+		return -EINVAL;
+	ret = gsi_config_ep(gsi, port->in_ep, &port->in_request);
+	if (ret || !port->out_ep)
+		return ret;
+	ret = gsi_config_ep(gsi, port->out_ep, &port->out_request);
+	if (ret) {
+		usb_gsi_ep_op(port->in_ep, &port->in_request, GSI_EP_OP_DISABLE);
+		msm_ep_set_mode(port->in_ep, USB_EP_NONE);
 	}
-
-	return 0;
+	return ret;
 }
 
 static void ipa_work_handler(struct work_struct *w)
