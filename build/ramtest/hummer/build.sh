@@ -3,7 +3,12 @@
 set -euo pipefail
 umask 022
 here="$(dirname "$(readlink -f "$0")")"
-[[ $# == 1 ]] || { echo "usage: $0 NEW_OUTPUT_DIRECTORY" >&2; exit 2; }
+console=()
+if [[ ${1:-} == --console ]]; then
+    console=(--console)
+    shift
+fi
+[[ $# == 1 ]] || { echo "usage: $0 [--console] NEW_OUTPUT_DIRECTORY" >&2; exit 2; }
 export USE_CCACHE=0 LC_ALL=C PYTHONDONTWRITEBYTECODE=1
 export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-yuioto}" KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-yukire}"
 JOBS="${JOBS:-4}"
@@ -25,8 +30,6 @@ cmp "$DIST/Image" "$KOUT/arch/arm64/boot/Image"
 test -z "$(git --no-optional-locks -C "$KSRC" status --porcelain)"
 mkdir "$out"
 sha256sum "$DIST/SHA256SUMS" "$KOUT"/{.config,Module.symvers,arch/arm64/boot/Image} >"$out/before"
-python3 "$here/smoke_stage.py" "$DIST" "$out"
-test -x "$root/init"
 cp -a --reflink=auto -- "$KOUT" "$tree"
 [[ ! "$tree/.config" -ef "$KOUT/.config" ]]
 "$KSRC/scripts/config" --file "$tree/.config" --set-str INITRAMFS_SOURCE "$root" \
@@ -40,7 +43,16 @@ if grep -Ev '^ *[-+]?(INITRAMFS_|RD_GZIP)' "$out/config-diff"; then echo 'config
 for sym in CONFIG_INITRAMFS_FORCE=y CONFIG_INITRAMFS_COMPRESSION_GZIP=y CONFIG_WERROR=y CONFIG_ARM64_4K_PAGES=y CONFIG_STATIC_USERMODEHELPER_PATH=\"\" '# CONFIG_SCSI_UFS_QCOM is not set' '# CONFIG_MMC_SDHCI_MSM is not set' '# CONFIG_PSTORE_BLK is not set'; do
     grep -Fxq "$sym" "$tree/.config" || { echo "missing $sym";exit 1; }
 done
-make "${args[@]}" CC="$CLANG" KBUILD_PROCMACROLDFLAGS="$KBUILD_PROCMACROLDFLAGS" Image
+args+=(CC="$CLANG" KBUILD_PROCMACROLDFLAGS="$KBUILD_PROCMACROLDFLAGS")
+if (( ${#console[@]} )); then
+    cp -r "$here/console" "$out/console"
+    make "${args[@]}" modules_prepare
+    make "${args[@]}" M="$out/console" modules
+    llvm-strip --strip-debug "$out/console/hummer_console.ko"
+fi
+python3 "$here/smoke_stage.py" "$DIST" "$out" "${console[@]}"
+test -x "$root/init"
+make "${args[@]}" Image
 cmp "$DIST/kernel.release" "$tree/include/config/kernel.release"
 python3 "$here/check_archive.py" "$tree/usr/initramfs_inc_data" "$root"
 cp --reflink=auto "$tree/arch/arm64/boot/Image" "$out/Image"
@@ -53,4 +65,7 @@ sha256sum -c "$out/before"
 cd "$out"
 cp "$here"/{smoke_init.c,smoke.list} .
 sha256sum boot-ram.img Image config root/init initramfs.cpio.gz smoke_modules.h smoke_init.c smoke.list > SHA256SUMS
+if (( ${#console[@]} )); then
+    sha256sum console/{Kbuild,hummer_console.c,hummer_console.ko} >> SHA256SUMS
+fi
 head -2 SHA256SUMS

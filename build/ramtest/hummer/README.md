@@ -36,6 +36,27 @@ configuration, cpio contents and v4 envelope. Use only local trusted build
 outputs. This detects stale files and mixed builds. It cannot authenticate
 an arbitrary directory received from someone else.
 
+## Optional restart log
+
+Add `--console` before the new output directory in the build command to
+test the daily kernel's RAM console layout. This variant requires the
+measured daily memory reservation at preflight. It replaces the dynamic
+ramoops module in this private archive only. The first 256 KiB are used
+for the console. It leaves the 2 MiB pmsg area alone.
+
+The module claims all 64 normal pages through the page allocator before
+passing them to ramoops. A failed allocation or an incompatible board
+prevents registration. Do not set a fixed physical pointer on the kernel
+command line. The address reserved by the running daily system can be
+ordinary memory in another kernel. The console may be corrupted or lost
+at reboot. The host requires the build ID in the module summary before
+printing diagnostic and selected USB driver lines. The ID covers the
+command line as well as the input module release, init source and list.
+
+Keep the default restart mode. On this board a previous diagnostic with
+a warm restart request did not return to Android automatically. Do not
+retry a stalled boot unattended.
+
 ## Connected checks
 
 ```sh

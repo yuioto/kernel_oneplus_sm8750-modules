@@ -38,6 +38,8 @@ class TestRAMBoot(unittest.TestCase):
         self.props = f"PKR110\n_b\n1\n{DAILY}"
         self.board = MODEL + "\0"
         self.battery = "100\n325"
+        self.layout = "36507222016\n2359296\n262144\n2097152\n0\n0"
+        self.reserved = "880000000-88023ffff : reserved"
         self.abl = p.ABL_B
         self.update = "onStatusUpdate(UPDATE_STATUS_IDLE (0), 0)"
         self.calls = []
@@ -66,7 +68,7 @@ class TestRAMBoot(unittest.TestCase):
             self.state(p.ANDROID)
             self.boot_seen = True
 
-    def command(self, *args, timeout=0):
+    def command(self, *args, timeout=0, errors="strict"):
         self.calls.append(args)
         if args == ("adb", "-d", "get-serialno"):
             return SERIAL
@@ -99,6 +101,12 @@ class TestRAMBoot(unittest.TestCase):
             return self.board
         if cmd == "su -c 'sha256sum /dev/block/by-name/abl_b'":
             return self.abl + "  /dev/block/by-name/abl_b"
+        if "/sys/module/ramoops" in cmd:
+            return self.layout
+        if "/proc/iomem" in cmd:
+            return self.reserved
+        if "/sys/fs/pstore" in cmd:
+            return f"HUMMER-SMOKE {ID} modules=72/72 first=0.0"
         if "service call " in cmd:
             tx = cmd.split(p.BOOT + " ")[1].rstrip("'")
             return f"Result: Parcel(\t00000000 {self.transactions[tx]:08x}   '........')"
@@ -134,6 +142,34 @@ class TestRAMBoot(unittest.TestCase):
                   self.assertRaises(ValueError)):
                 self.run_probe()
         self.assertFalse(any("reboot" in a or "boot" in a for a in self.calls))
+
+    def test_console_requires_the_matching_daily_layout(self):
+        for attr, value in (("reserved", "880000000-88023ffff : System RAM"),
+                            ("layout", self.layout.replace("262144", "327680")),
+                            ("layout", self.layout.replace("36507222016", "36507226112")),
+                            ("layout", self.layout.replace("2097152", "0"))):
+            with self.subTest(attr=attr, value=value), mock.patch.object(self, attr, value), self.assertRaises(ValueError):
+                p.run(self.image, ID, KERNEL, 72, console=True)
+        self.assertFalse(any("reboot" in a for a in self.calls))
+        p.run(self.image, ID, KERNEL, 72, console=True)
+        self.assertTrue(self.boot_seen)
+
+    def test_console_is_scoped_and_cannot_substitute_for_usb(self):
+        output = io.StringIO()
+        marker = f"HUMMER-SMOKE {ID} modules=72/72 first=0.0"
+        with mock.patch.object(p, "command", return_value=marker), contextlib.redirect_stdout(output):
+            self.assertFalse(p.read_console(SERIAL, "123456789012"))
+            self.assertEqual(output.getvalue(), "")
+            with self.assertRaises(ValueError):
+                p.read_console(SERIAL, "not a build")
+        damaged = marker + "\nother log\nHUMMER-SMOKE abc\x1b[33m\ufffd"
+        with mock.patch.object(p, "command", return_value=damaged), contextlib.redirect_stdout(output):
+            self.assertTrue(p.read_console(SERIAL, ID))
+            self.assertEqual(output.getvalue(), marker + "\nHUMMER-SMOKE abc?[33m?\n")
+        self.descriptor = ""
+        with self.assertRaisesRegex(ValueError, "descriptor missing"):
+            p.run(self.image, ID, KERNEL, 72, console=True)
+        self.assertTrue(self.boot_seen)
 
     def test_boot_control_blockers(self):
         for tx, value in self.transactions.items():

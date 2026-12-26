@@ -114,6 +114,8 @@ static int max_temperature(void)
 	return max;
 }
 
+static long long now_ms(void);
+
 static unsigned int load_modules(int *first, int *error)
 {
 	unsigned int ok = 0;
@@ -127,12 +129,16 @@ static unsigned int load_modules(int *first, int *error)
 		log_line(modules[i]);
 		int fd = open(modules[i], O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 		int err = fd < 0 ? errno : 0;
+		long long start = now_ms();
 
 		if (fd >= 0) {
 			if (syscall(SYS_finit_module, fd, "", 0))
 				err = errno;
 			close(fd);
 		}
+		long long elapsed = now_ms() - start;
+		if (elapsed >= 100)
+			dprintf(kmsg, "<5>HUMMER-SMOKE slow %s %lld ms\n", modules[i], elapsed);
 		if (!err)
 			ok++;
 		else {
@@ -161,6 +167,57 @@ static int create_label(const char *label, const char *details)
 	    set_attr(C "/MaxPower", "100"))
 		return -1;
 	return symlink(G "/functions/acm.usb0", C "/acm.usb0");
+}
+
+static const char *const usb_devices[] = {
+	"100000.clock-controller", "139004.qcom,gdsc", "15000000.apps-smmu",
+	"88e0000.qcom,msm-eud", "88e3000.hsphy", "soc:usb_nop_phy",
+	"a8c000.i2c", "a600000.ssusb", UDC, UDC_ALT,
+};
+
+static void log_usb_devices(const char *stage)
+{
+	char path[160], line[240];
+	FILE *deferred;
+
+	dprintf(kmsg, "<5>HUMMER-SMOKE " SMOKE_ID " devices %s\n", stage);
+	for (size_t i = 0; i < COUNT(usb_devices); i++) {
+		const char *name = usb_devices[i];
+		snprintf(path, sizeof(path), DEVICES "%s", name);
+		if (access(path, F_OK)) {
+			dprintf(kmsg, "<5>HUMMER-SMOKE %s missing\n", name);
+			continue;
+		}
+		snprintf(path, sizeof(path), DEVICES "%s/driver", name);
+		if (!access(path, F_OK)) {
+			dprintf(kmsg, "<5>HUMMER-SMOKE %s bound\n", name);
+			continue;
+		}
+		snprintf(path, sizeof(path), DEVICES "%s/waiting_for_supplier", name);
+		read_text(path, line, sizeof(line));
+		dprintf(kmsg, "<5>HUMMER-SMOKE %s unbound waiting=%.1s\n", name, line);
+	}
+	log_line(access("/sys/bus/i2c/devices/9-000e/driver", F_OK) ?
+		 "WCD not bound" : "WCD bound");
+
+	if (mount("debugfs", "/sys/kernel/debug", "debugfs",
+		  MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL))
+		return;
+	deferred = fopen("/sys/kernel/debug/devices_deferred", "re");
+	if (deferred) {
+		while (fgets(line, sizeof(line), deferred)) {
+			size_t n = strcspn(line, " \t\n");
+			for (size_t i = 0; i < COUNT(usb_devices); i++) {
+				if (n == strlen(usb_devices[i]) && !strncmp(line, usb_devices[i], n)) {
+					line[strcspn(line, "\r\n")] = 0;
+					dprintf(kmsg, "<5>HUMMER-SMOKE deferred %.170s\n", line);
+					break;
+				}
+			}
+		}
+		fclose(deferred);
+	}
+	umount("/sys/kernel/debug");
 }
 
 static void select_usb_device(void)
@@ -204,6 +261,7 @@ static const char *wait_controller(void)
 {
 	const long long start = now_ms();
 	long long retry = 0;
+	bool logged = false;
 	const char *name;
 
 	for (;;) {
@@ -213,6 +271,10 @@ static const char *wait_controller(void)
 			retry = elapsed + (elapsed < 2200 ? 200 : 2000);
 			if (has_storage() || max_temperature() >= 90000)
 				return NULL;
+		}
+		if (!logged && elapsed >= 5500) {
+			log_usb_devices("waiting");
+			logged = true;
 		}
 		name = controller();
 		if (name)
@@ -264,9 +326,11 @@ static int probe(void)
 	if (!vm) {
 		log_line("start " SMOKE_ID);
 		ok = load_modules(&first, &error);
-		dprintf(kmsg, "<5>HUMMER-SMOKE modules=%u/%zu first=%d.%d\n",
+		dprintf(kmsg, "<5>HUMMER-SMOKE " SMOKE_ID " modules=%u/%zu first=%d.%d\n",
 			ok, COUNT(modules), first, error);
+		log_usb_devices("loaded");
 		udc = wait_controller();
+		log_usb_devices(udc ? "ready" : "timeout");
 		if (!udc)
 			return 8;
 		log_line(udc);

@@ -34,10 +34,13 @@ def sha(data):
 
 
 def check_files(out, dist, work):
-    key, release, modules, header = smoke_stage.recipe(dist)
-    for item in FILES:
+    console = (out / "console").exists()
+    files = FILES + (("console/Kbuild", "console/hummer_console.c", "console/hummer_console.ko")
+                     if console else ())
+    key, release, modules, header = smoke_stage.recipe(dist, out, console)
+    for item in files:
         require((out / item).is_file() and not (out / item).is_symlink(), f"bad file {item}")
-    sums = "".join(f"{sha((out / n).read_bytes())}  {n}\n" for n in FILES)
+    sums = "".join(f"{sha((out / n).read_bytes())}  {n}\n" for n in files)
     require(sums == (out / "SHA256SUMS").read_text(), "rebuild this incomplete or modified image")
     for item in ("smoke_init.c", "smoke.list"):
         require((out / item).read_bytes() == (HERE / item).read_bytes(), f"outdated {item}")
@@ -55,7 +58,7 @@ def check_files(out, dist, work):
     require(not root.is_symlink() and not any(p.is_symlink() for p in root.rglob("*")), "symlink")
     for name in modules:
         require((root / "modules" / name).read_bytes() ==
-                (dist / "vendor_boot/lib/modules" / name).read_bytes(), f"module mismatch {name}")
+                smoke_stage.module_source(dist, out, name).read_bytes(), f"module mismatch {name}")
     # Reject stale or substituted userspace even if the staged checksums were refreshed.
     smoke_stage.android_cc.build(HERE / "smoke_init.c", work / "init", cflags=("-I", str(out)))
     require((work / "init").read_bytes() == (root / "init").read_bytes(), "different init or NDK")
@@ -79,14 +82,14 @@ def check_files(out, dist, work):
     image.write_bytes(data)
     image.chmod(0o400)
     print(f"Validated {release} ID {key} modules={len(modules)} SHA256={sha(data)}", flush=True)
-    return image, key, release, len(modules)
+    return image, key, release, len(modules), console
 
 
-def command(*args, timeout=8):
+def command(*args, timeout=8, errors="strict"):
     # Avoid including a USB serial in exceptions or transcripts.
     try:
         result = subprocess.run(args, check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=timeout, text=True)
+                                stderr=subprocess.STDOUT, timeout=timeout, text=True, errors=errors)
     except subprocess.TimeoutExpired:
         raise ValueError(f"{args[0]} timed out") from None
     require(result.returncode == 0, f"{args[0]} failed (exit {result.returncode})")
@@ -127,7 +130,7 @@ def service(serial, tx):
     return int(match[1], 16)
 
 
-def android(port, serial, before=True):
+def android(port, serial, before=True, console=False):
     require(identity(port) == ANDROID and field(port, "serial") == serial and
             command("adb", "-d", "get-serialno") == serial, "phone or port changed")
     def read(cmd):
@@ -144,6 +147,14 @@ def android(port, serial, before=True):
     require(service(serial, "16777215") == 1, "unexpected BootControl version")
     require([service(serial, x) for x in ("1", "2", "4", "6 i32 1", "7 i32 1")] == [1, 1, 0, 1, 1],
             "B is not active, successful and bootable, or an OTA is merging")
+    if before and console:
+        region = read("su -c 'cd /sys/module/ramoops/parameters && "
+                      "cat mem_address mem_size console_size pmsg_size record_size ftrace_size'")
+        require([int(n, 0) for n in region.split()] == [0x880000000, 0x240000, 0x40000, 0x200000, 0, 0],
+                "daily kernel log layout mismatch")
+        reserved = read("su -c 'grep -i ^880000000-88023ffff /proc/iomem'")
+        require(reserved.strip().lower() == "880000000-88023ffff : reserved",
+                "daily console memory reservation not found")
     if before:
         status = read("su -c 'timeout 2 /system/bin/update_engine_client --follow 2>&1"
                        " | grep onStatusUpdate'")
@@ -151,6 +162,7 @@ def android(port, serial, before=True):
                 "update engine not idle")
         level, temp = map(int, read("cmd battery get level; cmd battery get temp").splitlines())
         require(40 < level <= 100 and 50 <= temp < 400, "charge or temperature out of range")
+        print(f"Battery {level}% {temp / 10:.1f} C, update engine idle, console check={console}", flush=True)
     print("Daily kernel", props[3], "slot B successful, no merge, ABL matched", flush=True)
     return props[3]
 
@@ -212,9 +224,35 @@ def observe(port, key):
     raise ValueError("no return to ColorOS observed; check the phone before taking further action")
 
 
-def run(image, key, release, count):
+CONSOLE_MARKERS = ("HUMMER-SMOKE ", "msm-dwc3 a600000.ssusb:", "dwc3 a600000.dwc3:",
+                   "msm_m31_eusb2_phy 88e3000.hsphy:", "msm-eud 88e0000.qcom,msm-eud:")
+
+
+def read_console(serial, key):
+    # Only return diagnostic lines from the boot containing this run's marker.
+    require(re.fullmatch("[a-f0-9]{12}", key), "invalid build ID")
+    patterns = "|".join(CONSOLE_MARKERS).replace(".", "[.]")
+    cmd = ("su -c 'for f in /sys/fs/pstore/console-ramoops-*; do "
+           'test -r "$f" || continue; '
+           'grep -aqF "HUMMER-SMOKE ' + key + ' modules=" "$f" || continue; '
+           f'grep -aE "{patterns}" "$f" '
+           '| grep -vF "HUMMER-SMOKE /modules/" | cut -c1-215 | tail -90; done; exit 0' + "'")
+    try:
+        text = command("adb", "-s", serial, "shell", cmd, errors="replace")
+        lines = ["".join(c if " " <= c <= "~" else "?" for c in s) for s in text.split("\n")]
+    except ValueError:
+        return False
+    if not any(f"HUMMER-SMOKE {key} modules=" in line for line in lines):
+        return False
+    for line in lines:
+        if any(marker in line for marker in CONSOLE_MARKERS):
+            print(line[:215], flush=True)
+    return True
+
+
+def run(image, key, release, count, console=False):
     port, serial = locate()
-    original = android(port, serial)
+    original = android(port, serial, console=console)
     require(locate() == (port, serial), "device changed before reboot")
     print("Restarting PKR110 in hardware Fastboot", flush=True)
     command("adb", "-s", serial, "reboot", "bootloader", timeout=15)
@@ -227,24 +265,35 @@ def run(image, key, release, count):
         identify_fastboot(port, serial)
         command("fastboot", "-s", serial, "reboot")
         raise
+    print("Fastboot hardware, product sun, same port and unit, unlocked, B successful, no snapshot", flush=True)
     print("Temporary RAM diagnostic only", flush=True)
     try:
         command("fastboot", "-s", serial, "boot", image, timeout=35)
+        print("Fastboot accepted the RAM image", flush=True)
     except ValueError:
         if identity(port) == BOOTLOADER:
             identify_fastboot(port, serial)
             command("fastboot", "-s", serial, "reboot")
         raise
     product = observe(port, key)
+    captured = False
+    tried = False
 
     def ready():
+        nonlocal captured, tried
         try:
-            return shell("getprop sys.boot_completed", serial) == "1"
+            boot = shell("getprop sys.boot_completed", serial)
+            if console and not tried and identity(port) == ANDROID and field(port, "serial") == serial:
+                tried = True
+                captured = read_console(serial, key)
+            return boot == "1"
         except ValueError:
             return False
 
     wait_for(ready, 110, "Android did not finish booting or ADB was not authorized")
     require(android(port, serial, before=False) == original, "daily kernel changed")
+    if console and not captured and not read_console(serial, key):
+        print("No matching kernel console survived this restart.")
     print("User 0 CE available:", shell("getprop sys.user.0.ce_available", serial) == "true")
     result(product, key, release, count)
     print("PKR110 RAM kernel and USB enumeration confirmed")
@@ -262,7 +311,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         arguments = check_files(args.directory.resolve(strict=True), args.dist.resolve(strict=True), Path(tmp))
         if args.preflight:
-            android(*locate())
+            android(*locate(), console=arguments[-1])
         elif args.boot:
             run(*arguments)
 
