@@ -53,6 +53,8 @@ oplus_chg_strategy_alloc_by_node(const char *name, struct device_node *node);
 struct oplus_chg_strategy *
 oplus_chg_strategy_alloc_by_param_head(const char *name, const char *node_name, struct oplus_param_head *head);
 #endif
+int oplus_chg_strategy_alloc_lcf(struct device *dev, struct device_node *node,
+				 const char *prefix, struct oplus_chg_strategy ***out);
 int oplus_chg_strategy_init(struct oplus_chg_strategy *strategy);
 int oplus_chg_strategy_release(struct oplus_chg_strategy *strategy);
 int oplus_chg_strategy_get_data(struct oplus_chg_strategy *strategy, void *ret);

@@ -6698,108 +6698,41 @@ static void oplus_voocphy_monitor_timer_init (struct oplus_voocphy_manager *chip
         voocphy_dbg( "vooc: create timers successfully");
 }
 
-static int oplus_voocphy_parse_pcc_strategy(struct oplus_voocphy_manager *chip)
+static void voocphy_release_strategies(void *data)
 {
-	int rc = 0;
-	struct device_node *startegy_node;
-	const char *str;
+	struct oplus_voocphy_manager *chip = data;
 
-	startegy_node = of_get_child_by_name(oplus_get_node_by_type(chip->dev->of_node), "svooc_pcc_strategy");
-	if (!startegy_node) {
-		chg_info("can not find svooc_pcc_strategy node\n");
-		chip->svooc_pcc_strategy = NULL;
-		rc = -EINVAL;
-	} else {
-		rc = of_property_read_string(oplus_get_node_by_type(chip->dev->of_node),
-			"oplus,pcc_strategy_name", &str);
-		if (rc < 0) {
-			chg_err("oplus,pcc_strategy_name reading failed, rc=%d\n", rc);
-			str = "pcc_strategy";
-		}
-		if (!strncmp(str, "pcc_strategy_v2", strlen("pcc_strategy_v2")))
+	while (chip->lcf_num)
+		oplus_chg_strategy_release(chip->svooc_lcf_strategy[--chip->lcf_num]);
+	if (chip->svooc_pcc_strategy)
+		oplus_chg_strategy_release(chip->svooc_pcc_strategy);
+	if (chip->ccd_strategy)
+		oplus_chg_strategy_release(chip->ccd_strategy);
+	chip->svooc_pcc_strategy = NULL;
+	chip->ccd_strategy = NULL;
+}
+
+static int voocphy_parse_strategies(struct oplus_voocphy_manager *chip, struct device_node *node)
+{
+	struct device_node *pcc __free(device_node) = of_get_child_by_name(node, "svooc_pcc_strategy");
+	const char *name;
+	int rc;
+
+	rc = oplus_chg_strategy_alloc_lcf(chip->dev, node, "svooc_lcf_strategy", &chip->svooc_lcf_strategy);
+	if (rc < 0)
+		return rc;
+	chip->lcf_num = rc;
+	if (pcc) {
+		if (of_property_read_string(node, "oplus,pcc_strategy_name", &name))
+			name = "pcc_strategy";
+		chip->svooc_pcc_strategy = oplus_chg_strategy_alloc_by_node(name, pcc);
+		if (chip->svooc_pcc_strategy && str_has_prefix(name, "pcc_strategy_v2"))
 			chip->svooc_pcc_strategy_v2 = true;
-
-		chg_info("pcc_strategy_name=%s svooc_pcc_strategy_v2=%d\n", str, chip->svooc_pcc_strategy_v2);
-
-		chip->svooc_pcc_strategy = oplus_chg_strategy_alloc_by_node(str, startegy_node);
-		if (IS_ERR_OR_NULL(chip->svooc_pcc_strategy)) {
-			chg_err("alloc svooc_pcc_strategy error, rc=%ld", PTR_ERR(chip->svooc_pcc_strategy));
-			oplus_chg_strategy_release(chip->svooc_pcc_strategy);
-			chip->svooc_pcc_strategy = NULL;
-			chip->svooc_pcc_strategy_v2 = false;
-			rc = -EINVAL;
-		}
 	}
-
-	return rc;
-}
-
-#define LCF_NAME_LENGTH 32
-static int oplus_voocphy_parse_lcf_strategy(struct oplus_voocphy_manager *chip)
-{
-	struct device_node *startegy_node;
-	int i;
-	char lcf_name[LCF_NAME_LENGTH] = {0};
-	int rc = 0;
-	struct device_node *child_node;
-
-	chip->lcf_num = 0;
-	for_each_child_of_node(chip->dev->of_node, child_node) {
-		if (strncmp(child_node->name, "svooc_lcf_strategy", strlen("svooc_lcf_strategy")) == 0)
-			chip->lcf_num++;
-	}
-	chip->svooc_lcf_strategy = devm_kzalloc(chip->dev, sizeof(struct oplus_chg_strategy *) * chip->lcf_num, GFP_KERNEL);
-
-	startegy_node = of_get_child_by_name(oplus_get_node_by_type(chip->dev->of_node), "svooc_lcf_strategy");
-	if (!startegy_node) {
-		voocphy_err("Can not find svooc_lcf_strategy node\n");
-		return -EINVAL;
-	} else {
-		chip->svooc_lcf_strategy[0] = oplus_chg_strategy_alloc_by_node("low_curr_full_strategy", startegy_node);
-		if (IS_ERR_OR_NULL(chip->svooc_lcf_strategy[0])) {
-			voocphy_err("alloc svooc_lcf_strategy error, rc=%ld", PTR_ERR(chip->svooc_lcf_strategy[0]));
-			oplus_chg_strategy_release(chip->svooc_lcf_strategy[0]);
-			chip->svooc_lcf_strategy[0] = NULL;
-			return -EINVAL;
-		} else {
-			voocphy_info("svooc_lcf_strategy 0 alloc success");
-		}
-	}
-	for (i = 1; i < chip->lcf_num && rc >= 0; i++) {
-		snprintf(lcf_name, sizeof(lcf_name), "svooc_lcf_strategy_%d", i);
-		startegy_node = of_get_child_by_name(oplus_get_node_by_type(chip->dev->of_node), lcf_name);
-		if (!startegy_node) {
-			rc = -EINVAL;
-			break;
-		} else {
-			chip->svooc_lcf_strategy[i] = oplus_chg_strategy_alloc_by_node("low_curr_full_strategy", startegy_node);
-			if (IS_ERR_OR_NULL(chip->svooc_lcf_strategy[i])) {
-				voocphy_err("alloc svooc_lcf_strategy %d error, rc=%ld", i, PTR_ERR(chip->svooc_lcf_strategy[i]));
-				oplus_chg_strategy_release(chip->svooc_lcf_strategy[i]);
-				chip->svooc_lcf_strategy[i] = NULL;
-				rc = -EINVAL;
-				break;
-			} else {
-				voocphy_info("svooc_lcf_strategy %d alloc success", i);
-			}
-		}
-	}
-
-	voocphy_info("parse svooc_lcf_strategy succ num:%d\n", chip->lcf_num);
-
-	return rc;
-}
-
-static int oplus_voocphy_parse_ccd_strategy(struct oplus_voocphy_manager *chip)
-{
-	struct device_node *node = oplus_get_node_by_type(chip->dev->of_node);
-	if (node)
-		chip->ccd_strategy = oplus_chg_strategy_alloc_by_node("cycle_current_derating", node);
-	if (IS_ERR_OR_NULL(chip->ccd_strategy))
-		chip->ccd_strategy = NULL;
+	chip->ccd_strategy = oplus_chg_strategy_alloc_by_node("cycle_current_derating", node);
 	if (chip->ccd_strategy)
 		oplus_chg_strategy_set_process_data(chip->ccd_strategy, "temp_region_cnt", chip->temp_region_cnt);
-	return 0;
+	return devm_add_action_or_reset(chip->dev, voocphy_release_strategies, chip);
 }
 
 static int oplus_voocphy_parse_batt_curves(struct oplus_voocphy_manager *chip,
@@ -7391,12 +7324,7 @@ static int oplus_voocphy_parse_batt_curves(struct oplus_voocphy_manager *chip,
 	if (rc)
 		return rc;
 
-	oplus_voocphy_parse_lcf_strategy(chip);
-
-	oplus_voocphy_parse_pcc_strategy(chip);
-
-	oplus_voocphy_parse_ccd_strategy(chip);
-	return 0;
+	return voocphy_parse_strategies(chip, node);
 }
 
 static void oplus_apvphy_set_usb_dischg_enable(struct device *dev, bool enable)

@@ -674,6 +674,56 @@ static struct oplus_chg_strategy_desc lcf_strategy_desc = {
 	.strategy_get_custom_data = lcf_strategy_get_custom_data,
 };
 
+int oplus_chg_strategy_alloc_lcf(struct device *dev, struct device_node *node,
+				 const char *prefix, struct oplus_chg_strategy ***out)
+{
+	struct oplus_chg_strategy **group;
+	struct device_node *child;
+	int i, count = 0;
+	char name[48];
+
+	*out = NULL;
+	for_each_child_of_node(node, child) {
+		size_t len = str_has_prefix(child->name, prefix);
+
+		if (len && (!child->name[len] || child->name[len] == '_'))
+			count++;
+	}
+	if (!count)
+		return 0;
+	/* The caller reports one bit per battery in an int. */
+	if (count > (int)BITS_PER_TYPE(int))
+		return -EINVAL;
+	group = devm_kcalloc(dev, count, sizeof(*group), GFP_KERNEL);
+	if (!group)
+		return -ENOMEM;
+
+	for (i = 0; i < count; i++) {
+		struct device_node *lcf __free(device_node) = NULL;
+		const char *key = prefix;
+
+		if (i) {
+			if (snprintf(name, sizeof(name), "%s_%d", prefix, i) >= (int)sizeof(name))
+				goto err;
+			key = name;
+		}
+		lcf = of_get_child_by_name(node, key);
+		if (!lcf)
+			goto err;
+		group[i] = oplus_chg_strategy_alloc_by_node("low_curr_full_strategy", lcf);
+		if (!group[i])
+			goto err;
+	}
+
+	*out = group;
+	return count;
+err:
+	while (i)
+		oplus_chg_strategy_release(group[--i]);
+	devm_kfree(dev, group);
+	return -EINVAL;
+}
+
 int lcf_strategy_register(void)
 {
 	return oplus_chg_strategy_register(&lcf_strategy_desc);
