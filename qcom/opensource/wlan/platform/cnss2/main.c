@@ -6747,45 +6747,17 @@ static struct attribute_group cnss_attr_group = {
 	.attrs = cnss_attrs,
 };
 
-static int cnss_create_sysfs_link(struct cnss_plat_data *plat_priv)
+static void cnss_sysfs_names(struct cnss_plat_data *plat_priv, char *cnss_name,
+			     char *shutdown_name)
 {
-	struct device *dev = &plat_priv->plat_dev->dev;
-	int ret;
-	char cnss_name[CNSS_FS_NAME_SIZE];
-	char shutdown_name[32];
-
 	if (cnss_is_dual_wlan_enabled()) {
 		snprintf(cnss_name, CNSS_FS_NAME_SIZE,
-			 CNSS_FS_NAME "_%d", plat_priv->plat_idx);
-		snprintf(shutdown_name, sizeof(shutdown_name),
-			 "shutdown_wlan_%d", plat_priv->plat_idx);
+			 CNSS_FS_NAME "_%u", plat_priv->plat_idx);
+		snprintf(shutdown_name, 32, "shutdown_wlan_%u", plat_priv->plat_idx);
 	} else {
-		snprintf(cnss_name, CNSS_FS_NAME_SIZE, CNSS_FS_NAME);
-		snprintf(shutdown_name, sizeof(shutdown_name),
-			 "shutdown_wlan");
+		strscpy(cnss_name, CNSS_FS_NAME, CNSS_FS_NAME_SIZE);
+		strscpy(shutdown_name, "shutdown_wlan", 32);
 	}
-
-	ret = sysfs_create_link(kernel_kobj, &dev->kobj, cnss_name);
-	if (ret) {
-		cnss_pr_err("Failed to create cnss link, err = %d\n",
-			    ret);
-		goto out;
-	}
-
-	/* This is only for backward compatibility. */
-	ret = sysfs_create_link(kernel_kobj, &dev->kobj, shutdown_name);
-	if (ret) {
-		cnss_pr_err("Failed to create shutdown_wlan link, err = %d\n",
-			    ret);
-		goto rm_cnss_link;
-	}
-
-	return 0;
-
-rm_cnss_link:
-	sysfs_remove_link(kernel_kobj, cnss_name);
-out:
-	return ret;
 }
 
 static void cnss_remove_sysfs_link(struct cnss_plat_data *plat_priv)
@@ -6793,43 +6765,42 @@ static void cnss_remove_sysfs_link(struct cnss_plat_data *plat_priv)
 	char cnss_name[CNSS_FS_NAME_SIZE];
 	char shutdown_name[32];
 
-	if (cnss_is_dual_wlan_enabled()) {
-		snprintf(cnss_name, CNSS_FS_NAME_SIZE,
-			 CNSS_FS_NAME "_%d", plat_priv->plat_idx);
-		snprintf(shutdown_name, sizeof(shutdown_name),
-			 "shutdown_wlan_%d", plat_priv->plat_idx);
-	} else {
-		snprintf(cnss_name, CNSS_FS_NAME_SIZE, CNSS_FS_NAME);
-		snprintf(shutdown_name, sizeof(shutdown_name),
-			 "shutdown_wlan");
+	cnss_sysfs_names(plat_priv, cnss_name, shutdown_name);
+	if (plat_priv->shutdown_link) {
+		sysfs_remove_link(kernel_kobj, shutdown_name);
+		plat_priv->shutdown_link = false;
 	}
-
-	sysfs_remove_link(kernel_kobj, shutdown_name);
 	sysfs_remove_link(kernel_kobj, cnss_name);
 }
 
 static int cnss_create_sysfs(struct cnss_plat_data *plat_priv)
 {
-	int ret = 0;
+	struct kobject *kobj = &plat_priv->plat_dev->dev.kobj;
+	char cnss_name[CNSS_FS_NAME_SIZE];
+	char shutdown_name[32];
+	int ret;
 
-	ret = devm_device_add_group(&plat_priv->plat_dev->dev,
-				    &cnss_attr_group);
-	if (ret) {
-		cnss_pr_err("Failed to create cnss device group, err = %d\n",
-			    ret);
-		goto out;
-	}
+	cnss_sysfs_names(plat_priv, cnss_name, shutdown_name);
+	ret = sysfs_create_link(kernel_kobj, kobj, cnss_name);
+	if (ret)
+		return ret;
 
-	cnss_create_sysfs_link(plat_priv);
+	/* Other WLAN transports can already own the legacy shutdown alias. */
+	ret = sysfs_create_link_nowarn(kernel_kobj, kobj, shutdown_name);
+	plat_priv->shutdown_link = !ret;
+	if (ret && ret != -EEXIST)
+		cnss_pr_err("Cannot create %s: %d\n", shutdown_name, ret);
 
-	return 0;
-out:
+	ret = sysfs_create_group(kobj, &cnss_attr_group);
+	if (ret)
+		cnss_remove_sysfs_link(plat_priv);
 	return ret;
 }
 
 static void cnss_remove_sysfs(struct cnss_plat_data *plat_priv)
 {
 	cnss_remove_sysfs_link(plat_priv);
+	sysfs_remove_group(&plat_priv->plat_dev->dev.kobj, &cnss_attr_group);
 }
 
 static int cnss_event_work_init(struct cnss_plat_data *plat_priv)
@@ -7365,6 +7336,13 @@ static void cnss_sram_dump_deinit(struct cnss_plat_data *plat_priv)
 	}
 }
 #endif
+
+static void cnss_drain_device_work(struct cnss_plat_data *plat_priv)
+{
+	cnss_stop_reg_work(plat_priv);
+	disable_work_sync(&plat_priv->recovery_work);
+	flush_work(&plat_priv->event_work);
+}
 
 static void cnss_misc_deinit(struct cnss_plat_data *plat_priv)
 {
@@ -8313,10 +8291,6 @@ static int cnss_probe(struct platform_device *plat_dev)
 	if (ret)
 		goto out_unset_drvdata;
 
-	ret = cnss_create_sysfs(plat_priv);
-	if (ret)
-		goto deinit_event_work;
-
 	cnss_power_ctrl_mode_init(plat_priv);
 	cnss_enable_direct_cx_pmic_pbs(plat_priv);
 	cnss_get_nvmem_cells(plat_priv);
@@ -8353,7 +8327,7 @@ static int cnss_probe(struct platform_device *plat_dev)
 
 	ret = cnss_get_resources(plat_priv);
 	if (ret)
-		goto remove_sysfs;
+		goto deinit_pm;
 
 	/* FMD WAR for Ganges/Fig, disable BT_EN GPIO */
 	if (plat_priv &&
@@ -8378,13 +8352,9 @@ static int cnss_probe(struct platform_device *plat_dev)
 	if (ret)
 		goto unreg_bus_scale;
 
-	ret = cnss_debugfs_create(plat_priv);
-	if (ret)
-		goto deinit_dms;
-
 	ret = cnss_misc_init(plat_priv);
 	if (ret)
-		goto destroy_debugfs;
+		goto deinit_dms;
 
 	ret = cnss_wlan_hw_disable_check(plat_priv);
 	if (ret)
@@ -8413,6 +8383,14 @@ static int cnss_probe(struct platform_device *plat_dev)
 	mutex_init(&plat_priv->tcdev_lock);
 	INIT_LIST_HEAD(&plat_priv->cnss_tcdev_list);
 
+	ret = cnss_create_sysfs(plat_priv);
+	if (ret)
+		goto deinit_services;
+
+	ret = cnss_debugfs_create(plat_priv);
+	if (ret)
+		cnss_pr_dbg("Debugfs unavailable: %d\n", ret);
+
 	#ifdef OPLUS_FEATURE_WIFI_DCS_SWITCH
 	//Add for wifi switch monitor
 	cnssprobestate = CNSS_PROBE_SUCCESS;
@@ -8422,10 +8400,15 @@ static int cnss_probe(struct platform_device *plat_dev)
 
 	return 0;
 
+deinit_services:
+	cnss_drain_device_work(plat_priv);
+	cnss_unregister_ims_service(plat_priv);
+	cnss_unregister_coex_service(plat_priv);
+	if (!test_bit(CNSS_WLAN_HW_DISABLED, &plat_priv->driver_state) &&
+	    !test_bit(SKIP_DEVICE_BOOT, &plat_priv->ctrl_params.quirks))
+		cnss_bus_deinit(plat_priv);
 deinit_misc:
 	cnss_misc_deinit(plat_priv);
-destroy_debugfs:
-	cnss_debugfs_destroy(plat_priv);
 deinit_dms:
 	cnss_cancel_dms_work(plat_priv);
 	cnss_dms_deinit(plat_priv);
@@ -8435,11 +8418,9 @@ unreg_esoc:
 	cnss_unregister_esoc(plat_priv);
 free_res:
 	cnss_put_resources(plat_priv);
-remove_sysfs:
-	cnss_remove_sysfs(plat_priv);
+deinit_pm:
 	cnss_pm_notifier_deinit(plat_priv);
 	cnss_aop_interface_deinit(plat_priv);
-deinit_event_work:
 	cnss_event_work_deinit(plat_priv);
 out_unset_drvdata:
 	platform_set_drvdata(plat_dev, NULL);
@@ -8485,6 +8466,10 @@ static void cnss_remove(struct platform_device *plat_dev)
 		goto out;
 	}
 
+	cnss_remove_sysfs(plat_priv);
+	cnss_debugfs_destroy(plat_priv);
+	cnss_drain_device_work(plat_priv);
+
 	plat_priv->audio_iommu_domain = NULL;
 	#ifdef OPLUS_FEATURE_WIFI_BDF
 	//Add for: select BDF by device-tree , bug id 7902090
@@ -8496,11 +8481,9 @@ static void cnss_remove(struct platform_device *plat_dev)
 	cnss_unregister_coex_service(plat_priv);
 	cnss_bus_deinit(plat_priv);
 	cnss_misc_deinit(plat_priv);
-	cnss_debugfs_destroy(plat_priv);
 	cnss_cancel_dms_work(plat_priv);
 	cnss_dms_deinit(plat_priv);
 	cnss_event_work_deinit(plat_priv);
-	cnss_remove_sysfs(plat_priv);
 	cnss_unregister_bus_scale(plat_priv);
 	cnss_unregister_esoc(plat_priv);
 	cnss_put_resources(plat_priv);

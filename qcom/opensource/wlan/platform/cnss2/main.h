@@ -862,6 +862,7 @@ struct cnss_plat_data {
 	struct mutex wlfw_lock;
 	u32 wlfw_generation;
 	bool wlfw_active;
+	bool shutdown_link;
 };
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
