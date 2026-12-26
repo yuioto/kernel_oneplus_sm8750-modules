@@ -24,7 +24,7 @@ static DEFINE_MUTEX(syna_health_lock);
 
 static DEFINE_MUTEX(touchpanel_kevent_lock);
 
-int upload_touchpanel_kevent_data(unsigned char *payload)
+static int upload_touchpanel_kevent_data(unsigned char *payload)
 {
 	struct kernel_packet_info *user_msg_info;
 	char log_tag[] = KEVENT_LOG_TAG;
@@ -67,7 +67,7 @@ int upload_touchpanel_kevent_data(unsigned char *payload)
 }
 /*EXPORT_SYMBOL(upload_touchpanel_kevent_data);*/
 #else
-int upload_touchpanel_kevent_data(unsigned char *payload)
+static int upload_touchpanel_kevent_data(unsigned char *payload)
 {
 	return 0;
 }
@@ -90,7 +90,7 @@ u64 check_healthinfo_time_counter_timeout(u64 time_counter, int ms)
 	}
 }
 
-int print_swipe_from_record(struct seq_file *s,
+static int print_swipe_from_record(struct seq_file *s,
 			    struct swipes_record *swipes_record, char *prefix)
 {
 	int i = 0;
@@ -123,7 +123,7 @@ int print_swipe_from_record(struct seq_file *s,
 	return 0;
 }
 
-int update_value_count_list(struct list_head *list, void *value,
+static int update_value_count_list(struct list_head *list, void *value,
 			    value_record_type value_type)
 {
 	struct list_head *pos = NULL;
@@ -212,7 +212,7 @@ int update_value_count_list(struct list_head *list, void *value,
 	return 0;
 }
 
-int clear_value_count_list(struct list_head *list)
+static int clear_value_count_list(struct list_head *list)
 {
 	struct list_head *pos = NULL;
 	struct health_value_count *vc = NULL;
@@ -227,7 +227,7 @@ int clear_value_count_list(struct list_head *list)
 	return 0;
 }
 
-int print_value_count_list(struct seq_file *s, struct list_head *list,
+static int print_value_count_list(struct seq_file *s, struct list_head *list,
 			   value_record_type value_type, char *prefix)
 {
 	struct list_head *pos = NULL;
@@ -266,7 +266,7 @@ int print_value_count_list(struct seq_file *s, struct list_head *list,
 	return 0;
 }
 
-char *print_as_matrix(struct seq_file *s, void *value, int len, int linebreak,
+static char *print_as_matrix(struct seq_file *s, void *value, int len, int linebreak,
 		      bool need_feedback)
 {
 	uint8_t *tmp_uint8 = NULL;
@@ -354,7 +354,7 @@ out:
 	return tmp_str_feedback;
 }
 
-char *record_buffer_data(struct list_head *list, char *record,
+static char *record_buffer_data(struct list_head *list, char *record,
 			 uint16_t recordlen, int max_num)
 {
 	struct list_head *pos = NULL;
@@ -458,7 +458,7 @@ char *record_buffer_data(struct list_head *list, char *record,
 	return feedback;
 }
 
-void print_buffer_list(struct seq_file *s, struct list_head *list, char *prefix)
+static void print_buffer_list(struct seq_file *s, struct list_head *list, char *prefix)
 {
 	struct list_head *pos = NULL;
 	struct health_value_count *vc = NULL;
@@ -474,7 +474,7 @@ void print_buffer_list(struct seq_file *s, struct list_head *list, char *prefix)
 	}
 }
 
-void print_delta_data(struct seq_file *s, int32_t *delta_data, int tx_num,
+static void print_delta_data(struct seq_file *s, int32_t *delta_data, int tx_num,
 		      int rx_num)
 {
 	char *tmp_str = NULL;
@@ -528,7 +528,7 @@ void print_delta_data(struct seq_file *s, int32_t *delta_data, int tx_num,
 	tp_kfree((void **)&tmp_str_child);
 }
 
-void clear_delta_data(int32_t *delta_data, int tx_num, int rx_num)
+static void clear_delta_data(int32_t *delta_data, int tx_num, int rx_num)
 {
 	int i = 0, j = 0;
 
@@ -539,7 +539,7 @@ void clear_delta_data(int32_t *delta_data, int tx_num, int rx_num)
 	}
 }
 
-bool is_delta_data_allzero(int32_t *delta_data, int tx_num, int rx_num)
+static bool is_delta_data_allzero(int32_t *delta_data, int tx_num, int rx_num)
 {
 	int i = 0;
 
@@ -552,7 +552,7 @@ bool is_delta_data_allzero(int32_t *delta_data, int tx_num, int rx_num)
 	return true;
 }
 
-int tp_gesture_healthinfo_handle(struct monitor_data *monitor_data,
+static int tp_gesture_healthinfo_handle(struct monitor_data *monitor_data,
 				 int gesture_type)
 {
 	if (!monitor_data) {
@@ -571,7 +571,7 @@ int tp_gesture_healthinfo_handle(struct monitor_data *monitor_data,
 	return 0;
 }
 
-int tp_gesture_read_healthinfo_handle(struct monitor_data *monitor_data,
+static int tp_gesture_read_healthinfo_handle(struct monitor_data *monitor_data,
 				 int gesture_type)
 {
 	if (!monitor_data) {
@@ -595,7 +595,7 @@ int tp_gesture_read_healthinfo_handle(struct monitor_data *monitor_data,
 	return 0;
 }
 
-int tp_fingerprint_healthinfo_handle(struct monitor_data *monitor_data,
+static int tp_fingerprint_healthinfo_handle(struct monitor_data *monitor_data,
 				     uint8_t area_rate)
 {
 	int rate_rate = 0;
@@ -610,7 +610,7 @@ int tp_fingerprint_healthinfo_handle(struct monitor_data *monitor_data,
 				       TYPE_RECORD_INT);
 }
 
-int tp_face_detect_healthinfo_handle(struct monitor_data *monitor_data,
+static int tp_face_detect_healthinfo_handle(struct monitor_data *monitor_data,
 				     int ps_state)
 {
 	if (!ps_state) {
@@ -621,7 +621,7 @@ int tp_face_detect_healthinfo_handle(struct monitor_data *monitor_data,
 				       TYPE_RECORD_INT);
 }
 
-int tp_report_healthinfo_handle(struct monitor_data *monitor_data, char *report)
+static int tp_report_healthinfo_handle(struct monitor_data *monitor_data, char *report)
 {
 	int ret = 0;
 
@@ -635,7 +635,7 @@ int tp_report_healthinfo_handle(struct monitor_data *monitor_data, char *report)
 	return ret;
 }
 
-int tp_irq_interval_handle(struct monitor_data *monitor_data, int count)
+static int tp_irq_interval_handle(struct monitor_data *monitor_data, int count)
 {
 	if (!monitor_data) {
 		return 0;
@@ -646,7 +646,7 @@ int tp_irq_interval_handle(struct monitor_data *monitor_data, int count)
 	return 0;
 }
 
-int tp_probe_healthinfo_handle(struct monitor_data *monitor_data,
+static int tp_probe_healthinfo_handle(struct monitor_data *monitor_data,
 			       u64 start_time)
 {
 	if (!monitor_data) {
@@ -662,7 +662,7 @@ int tp_probe_healthinfo_handle(struct monitor_data *monitor_data,
 	return 0;
 }
 
-int update_max_time(struct monitor_data *monitor_data, u64 *max_time,
+static int update_max_time(struct monitor_data *monitor_data, u64 *max_time,
 		    u64 start_time)
 {
 	u64 time_cost = 0;
@@ -680,7 +680,7 @@ int update_max_time(struct monitor_data *monitor_data, u64 *max_time,
 	return 0;
 }
 
-int tp_resume_healthinfo_handle(struct monitor_data *monitor_data,
+static int tp_resume_healthinfo_handle(struct monitor_data *monitor_data,
 				u64 start_time)
 {
 	if (!monitor_data) {
@@ -701,7 +701,7 @@ int tp_resume_healthinfo_handle(struct monitor_data *monitor_data,
 	return 0;
 }
 
-int tp_suspend_healthinfo_handle(struct monitor_data *monitor_data,
+static int tp_suspend_healthinfo_handle(struct monitor_data *monitor_data,
 				 u64 start_time)
 {
 	u64 screenon_time = 0;
@@ -721,7 +721,7 @@ int tp_suspend_healthinfo_handle(struct monitor_data *monitor_data,
 	return 0;
 }
 
-int tp_test_healthinfo_handle(struct monitor_data *monitor_data,
+static int tp_test_healthinfo_handle(struct monitor_data *monitor_data,
 			      healthinfo_type test_type, int error_count)
 {
 	int ret = 0;
@@ -765,7 +765,7 @@ int tp_test_healthinfo_handle(struct monitor_data *monitor_data,
 	return ret;
 }
 
-int tp_bus_err_healthinfo_handle(struct monitor_data *monitor_data, int errno,
+static int tp_bus_err_healthinfo_handle(struct monitor_data *monitor_data, int errno,
 				 unsigned char *writebuf, uint16_t writelen)
 {
 	char *report = NULL;
@@ -797,7 +797,7 @@ int tp_bus_err_healthinfo_handle(struct monitor_data *monitor_data, int errno,
 				       TYPE_RECORD_INT);
 }
 
-int tp_alloc_healthinfo_handle(struct monitor_data *monitor_data,
+static int tp_alloc_healthinfo_handle(struct monitor_data *monitor_data,
 			       long alloc_size, bool alloc_success)
 {
 	int ret = 0;
@@ -830,7 +830,7 @@ int tp_alloc_healthinfo_handle(struct monitor_data *monitor_data,
 	return ret;
 }
 
-int tp_fw_update_healthinfo_handle(struct monitor_data *monitor_data,
+static int tp_fw_update_healthinfo_handle(struct monitor_data *monitor_data,
 				   char *result)
 {
 	int ret = 0;
@@ -857,7 +857,7 @@ int tp_fw_update_healthinfo_handle(struct monitor_data *monitor_data,
 }
 
 
-int tp_voltage_healthinfo_handle(struct monitor_data *monitor_data,
+static int tp_voltage_healthinfo_handle(struct monitor_data *monitor_data,
 			      healthinfo_type test_type, int volt)
 {
 	int ret = 0;
