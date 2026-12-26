@@ -27,12 +27,7 @@
 #define UNINIT_SERVICE -1
 
 static bool service_early_down;
-static struct platform_device *adsp_private;
-
-struct adsp_notify_private {
-	struct rproc *rproc_h;
-	bool notifier_probe_complete;
-};
+static struct rproc *audio_rproc;
 
 /*
  * Used for each client registered with audio notifier
@@ -113,8 +108,9 @@ static struct service_info service_data[AUDIO_NOTIFIER_MAX_SERVICES]
 };
 
 /* Master list of all audio notifier clients */
-LIST_HEAD(client_list);
-struct mutex       notifier_mutex;
+static LIST_HEAD(client_list);
+static DEFINE_MUTEX(client_lock);
+static DEFINE_MUTEX(notifier_mutex);
 
 static int audio_notifier_get_default_service(int domain)
 {
@@ -154,32 +150,14 @@ static void audio_notifier_init_service(int service)
 }
 #endif
 
-static bool audio_notifier_is_service_enabled(int service)
-{
-	int i;
-
-	for (i = 0; i < AUDIO_NOTIFIER_MAX_DOMAINS; i++)
-		if (service_data[service][i].state != NO_SERVICE)
-			return true;
-	return false;
-}
-
 static int audio_notifier_reg_service(int service, int domain)
 {
 	void *handle;
 	int ret = 0;
-	int curr_state = AUDIO_NOTIFIER_SERVICE_DOWN;
-	struct platform_device *pdev = adsp_private;
-	struct adsp_notify_private *priv = NULL;
-	struct rproc *rproc;
+	struct rproc *rproc = audio_rproc;
 
-	priv = platform_get_drvdata(pdev);
-	if (!priv) {
-		dev_err_ratelimited(&pdev->dev, " %s: Private data get failed\n", __func__);
-		return ret;;
-	}
-
-	rproc = priv->rproc_h;
+	if (!rproc)
+		return -EPROBE_DEFER;
 
 	switch (service) {
 	case AUDIO_NOTIFIER_SSR_SERVICE:
@@ -191,7 +169,6 @@ static int audio_notifier_reg_service(int service, int domain)
 			service_data[service][domain].domain_id,
 			service_data[service][domain].hook.cb);
 
-		curr_state = AUDIO_NOTIFIER_SERVICE_DOWN;
 		break;
 	default:
 		pr_err_ratelimited("%s: Invalid service %d\n",
@@ -205,7 +182,6 @@ static int audio_notifier_reg_service(int service, int domain)
 		ret = -EINVAL;
 		goto done;
 	}
-	service_data[service][domain].state = curr_state;
 	service_data[service][domain].handle = handle;
 
 	pr_info("%s: service %s is in use\n",
@@ -251,177 +227,68 @@ static int audio_notifier_dereg_service(int service, int domain)
 	mutex_lock(&notifier_mutex);
 	service_data[service][domain].state = AUDIO_NOTIFIER_SERVICE_DOWN;
 	service_data[service][domain].handle = NULL;
+	if (service == AUDIO_NOTIFIER_PDR_SERVICE)
+		service_early_down = false;
 	mutex_unlock(&notifier_mutex);
 done:
 	return ret;
 }
 
-static int audio_notifier_reg_client_service(struct client_data *client_data,
-					    int service)
+static int audio_notifier_reg_client(struct client_data *client)
 {
-	int ret = 0;
-	int domain = client_data->domain;
+	int domain = client->domain;
+	int service = audio_notifier_get_default_service(domain);
 	struct audio_notifier_cb_data data;
+	struct service_info *info;
+	int ret = -EINVAL;
 
-	switch (service) {
-	case AUDIO_NOTIFIER_SSR_SERVICE:
-	case AUDIO_NOTIFIER_PDR_SERVICE:
-		if (service_data[service][domain].num_of_clients == 0)
-			ret = audio_notifier_reg_service(service, domain);
-		break;
-	default:
-		pr_err_ratelimited("%s: Invalid service for client %s, service %d, domain %d\n",
-			__func__, client_data->client_name, service, domain);
-		ret = -EINVAL;
-		goto done;
-	}
-
-	if (ret < 0) {
-		pr_err_ratelimited("%s: service registration failed on service %s for client %s\n",
-			__func__, service_data[service][domain].name,
-			client_data->client_name);
-		goto done;
-	}
-
-	client_data->service = service;
-	srcu_notifier_chain_register(
-		&service_data[service][domain].client_nb_list,
-		client_data->nb);
-	service_data[service][domain].num_of_clients++;
-
-	pr_debug("%s: registered client %s on service %s, current state 0x%x\n",
-		__func__, client_data->client_name,
-		service_data[service][domain].name,
-		service_data[service][domain].state);
-
-	/*
-	 * PDR registration returns current state
-	 * Force callback of client with current state for PDR
-	 */
-	if (client_data->service == AUDIO_NOTIFIER_PDR_SERVICE) {
-		data.service = service;
-		data.domain = domain;
-		(void)client_data->nb->notifier_call(client_data->nb,
-			service_data[service][domain].state, &data);
-	}
-done:
-	return ret;
-}
-
-static int audio_notifier_reg_client(struct client_data *client_data)
-{
-	int ret = 0;
-	int service;
-	int domain = client_data->domain;
-
-	service = audio_notifier_get_default_service(domain);
-	if (service < 0) {
-		pr_err_ratelimited("%s: service %d is incorrect\n", __func__, service);
-		ret = -EINVAL;
-		goto done;
-	}
-
-	/* Search through services to find a valid one to register client on. */
 	for (; service >= 0; service--) {
-		/* If a service is not initialized, wait for it to come up. */
-		if (service_data[service][domain].state == UNINIT_SERVICE) {
-			pr_err_ratelimited("%s: failed in client registration to PDR\n",
-				 __func__);
-			ret = -EINVAL;
-			goto done;
+		info = &service_data[service][domain];
+		if (READ_ONCE(info->state) < 0)
+			continue;
+
+		if (!info->handle) {
+			ret = audio_notifier_reg_service(service, domain);
+			if (ret)
+				continue;
 		}
-		/* Skip unsupported service and domain combinations. */
-		if (service_data[service][domain].state < 0)
-			continue;
-		/* Only register clients who have not acquired a service. */
-		if (client_data->service != NO_SERVICE)
-			continue;
 
-		/*
-		 * Only register clients, who have not acquired a service, on
-		 * the best available service for their domain. Uninitialized
-		 * services will try to register all of their clients after
-		 * they initialize correctly or will disable their service and
-		 * register clients on the next best avaialable service.
-		 */
-		pr_debug("%s: register client %s on service %s",
-				__func__, client_data->client_name,
-				service_data[service][domain].name);
-
-		ret = audio_notifier_reg_client_service(client_data, service);
-		if (ret < 0)
-			pr_err_ratelimited("%s: client %s failed to register on service %s",
-				__func__, client_data->client_name,
-				service_data[service][domain].name);
+		mutex_lock(&notifier_mutex);
+		ret = srcu_notifier_chain_register(&info->client_nb_list, client->nb);
+		if (ret) {
+			mutex_unlock(&notifier_mutex);
+			if (!info->num_of_clients)
+				audio_notifier_dereg_service(service, domain);
+			return ret;
+		}
+		client->service = service;
+		info->num_of_clients++;
+		if (service == AUDIO_NOTIFIER_PDR_SERVICE) {
+			data.service = service;
+			data.domain = domain;
+			client->nb->notifier_call(client->nb, info->state, &data);
+		}
+		mutex_unlock(&notifier_mutex);
+		return 0;
 	}
-
-done:
 	return ret;
 }
 
-static int audio_notifier_dereg_client(struct client_data *client_data)
+static int audio_notifier_dereg_client(struct client_data *client)
 {
-	int ret = 0;
-	int service = client_data->service;
-	int domain = client_data->domain;
-
-	switch (client_data->service) {
-	case AUDIO_NOTIFIER_SSR_SERVICE:
-	case AUDIO_NOTIFIER_PDR_SERVICE:
-		if (service_data[service][domain].num_of_clients == 1)
-			ret = audio_notifier_dereg_service(service, domain);
-		break;
-	case NO_SERVICE:
-		goto done;
-	default:
-		pr_err_ratelimited("%s: Invalid service for client %s, service %d\n",
-			__func__, client_data->client_name,
-			client_data->service);
-		ret = -EINVAL;
-		goto done;
-	}
-
-	if (ret < 0) {
-		pr_err_ratelimited("%s: deregister failed for client %s on service %s, ret %d\n",
-			__func__, client_data->client_name,
-			service_data[service][domain].name, ret);
-		goto done;
-	}
-
-	ret = srcu_notifier_chain_unregister(&service_data[service][domain].
-					     client_nb_list, client_data->nb);
-	if (ret < 0) {
-		pr_err_ratelimited("%s: srcu_notifier_chain_unregister failed, ret %d\n",
-			__func__, ret);
-		goto done;
-	}
-
-	pr_debug("%s: deregistered client %s on service %s\n",
-		__func__, client_data->client_name,
-		service_data[service][domain].name);
-
-	client_data->service = NO_SERVICE;
-	if (service_data[service][domain].num_of_clients > 0)
-		service_data[service][domain].num_of_clients--;
-done:
-	return ret;
-}
-
-static void audio_notifier_reg_all_clients(void)
-{
-	struct list_head *ptr, *next;
-	struct client_data *client_data;
+	struct service_info *info = &service_data[client->service][client->domain];
 	int ret;
 
-	list_for_each_safe(ptr, next, &client_list) {
-		client_data = list_entry(ptr, struct client_data, list);
+	ret = srcu_notifier_chain_unregister(&info->client_nb_list, client->nb);
+	if (ret)
+		return ret;
 
-		ret = audio_notifier_reg_client(client_data);
-		if (ret < 0)
-			pr_err_ratelimited("%s: audio_notifier_reg_client failed for client %s, \
-				ret %d\n", __func__, client_data->client_name,
-				ret);
-	}
+	/* Transport shutdown can wait for an in-flight notification. */
+	if (!--info->num_of_clients)
+		ret = audio_notifier_dereg_service(client->service, client->domain);
+	list_del(&client->list);
+	kfree(client);
+	return ret;
 }
 
 static int audio_notifier_convert_opcode(unsigned long opcode,
@@ -438,6 +305,8 @@ static int audio_notifier_convert_opcode(unsigned long opcode,
 		break;
 	case QCOM_SSR_AFTER_POWERUP:
 	case SERVREG_SERVICE_STATE_UP:
+		if (opcode == SERVREG_SERVICE_STATE_UP)
+			service_early_down = false;
 		*notifier_opcode = AUDIO_NOTIFIER_SERVICE_UP;
 		break;
 	case SERVREG_SERVICE_STATE_DOWN:
@@ -466,6 +335,7 @@ static int audio_notifier_service_cb(unsigned long opcode,
 	unsigned long notifier_opcode;
 	struct audio_notifier_cb_data data;
 
+	guard(mutex)(&notifier_mutex);
 	if (audio_notifier_convert_opcode(opcode, &notifier_opcode) < 0)
 		return NOTIFY_OK;
 
@@ -475,12 +345,10 @@ static int audio_notifier_service_cb(unsigned long opcode,
 	pr_info("%s: service %s, opcode 0x%lx\n",
 		__func__, service_data[service][domain].name, notifier_opcode);
 
-	mutex_lock(&notifier_mutex);
-	service_data[service][domain].state = notifier_opcode;
+	WRITE_ONCE(service_data[service][domain].state, notifier_opcode);
 
 	ret = srcu_notifier_call_chain(&service_data[service][domain].
 		client_nb_list, notifier_opcode, &data);
-	mutex_unlock(&notifier_mutex);
 	if (ret < 0)
 		pr_err_ratelimited("%s: srcu_notifier_call_chain returned %d, service %s, \
 			opcode 0x%lx\n", __func__, ret, service_data[service][domain].name,
@@ -513,33 +381,21 @@ static int audio_notifier_ssr_modem_cb(struct notifier_block *this,
 
 int audio_notifier_deregister(char *client_name)
 {
+	struct client_data *client, *next;
 	int ret = 0;
-	int ret2;
-	struct list_head *ptr, *next;
-	struct client_data *client_data = NULL;
 
-	if (client_name == NULL) {
-		pr_err_ratelimited("%s: client_name is NULL\n", __func__);
-		ret = -EINVAL;
-		goto done;
-	}
-	list_for_each_safe(ptr, next, &client_list) {
-		client_data = list_entry(ptr, struct client_data, list);
-		if (!strcmp(client_name, client_data->client_name)) {
-			ret2 = audio_notifier_dereg_client(client_data);
-			if (ret2 < 0) {
-				pr_err_ratelimited("%s: audio_notifier_dereg_client failed, \
-					ret %d\n, service %d, domain %d",
-					__func__, ret2, client_data->service,
-					client_data->domain);
-				ret = ret2;
-				continue;
-			}
-			list_del(&client_data->list);
-			kfree(client_data);
+	if (!client_name)
+		return -EINVAL;
+
+	guard(mutex)(&client_lock);
+	list_for_each_entry_safe(client, next, &client_list, list) {
+		if (!strcmp(client_name, client->client_name)) {
+			int err = audio_notifier_dereg_client(client);
+
+			if (err)
+				ret = err;
 		}
 	}
-done:
 	return ret;
 }
 EXPORT_SYMBOL(audio_notifier_deregister);
@@ -547,149 +403,92 @@ EXPORT_SYMBOL(audio_notifier_deregister);
 int audio_notifier_register(char *client_name, int domain,
 			    struct notifier_block *nb)
 {
+	struct client_data *client;
 	int ret;
-	struct client_data *client_data;
 
-	if (client_name == NULL) {
-		pr_err_ratelimited("%s: client_name is NULL\n", __func__);
-		ret = -EINVAL;
-		goto done;
-	} else if (nb == NULL) {
-		pr_err_ratelimited("%s: Notifier block is NULL\n", __func__);
-		ret = -EINVAL;
-		goto done;
-	}
+	if (!client_name || !nb || !nb->notifier_call ||
+	    domain < 0 || domain >= AUDIO_NOTIFIER_MAX_DOMAINS)
+		return -EINVAL;
 
-	client_data = kmalloc(sizeof(*client_data), GFP_KERNEL);
-	if (client_data == NULL) {
-		ret = -ENOMEM;
-		goto done;
-	}
-	INIT_LIST_HEAD(&client_data->list);
-	client_data->nb = nb;
-	strscpy(client_data->client_name, client_name,
-		sizeof(client_data->client_name));
-	client_data->service = NO_SERVICE;
-	client_data->domain = domain;
+	guard(mutex)(&client_lock);
+	if (!audio_rproc)
+		return -EPROBE_DEFER;
+	list_for_each_entry(client, &client_list, list)
+		if (client->nb == nb)
+			return -EEXIST;
 
-	mutex_lock(&notifier_mutex);
-	ret = audio_notifier_reg_client(client_data);
-	if (ret < 0) {
-		mutex_unlock(&notifier_mutex);
-		pr_err_ratelimited("%s: audio_notifier_reg_client for client %s failed ret = %d\n",
-			__func__, client_data->client_name,
-			ret);
-		kfree(client_data);
-		goto done;
+	client = kzalloc(sizeof(*client), GFP_KERNEL);
+	if (!client)
+		return -ENOMEM;
+	if (strscpy(client->client_name, client_name, sizeof(client->client_name)) < 0) {
+		kfree(client);
+		return -ENAMETOOLONG;
 	}
-	list_add_tail(&client_data->list, &client_list);
-	mutex_unlock(&notifier_mutex);
-done:
+	client->nb = nb;
+	client->domain = domain;
+	ret = audio_notifier_reg_client(client);
+	if (ret)
+		kfree(client);
+	else
+		list_add_tail(&client->list, &client_list);
 	return ret;
 }
 EXPORT_SYMBOL(audio_notifier_register);
 
-static int audio_notifier_subsys_init(void)
-{
-	int i, j;
-
-	mutex_init(&notifier_mutex);
-	for (i = 0; i < AUDIO_NOTIFIER_MAX_SERVICES; i++) {
-		for (j = 0; j < AUDIO_NOTIFIER_MAX_DOMAINS; j++) {
-			if (service_data[i][j].state <= NO_SERVICE)
-				continue;
-
-			srcu_init_notifier_head(
-				&service_data[i][j].client_nb_list);
-		}
-	}
-
-	return 0;
-}
-
-static int audio_notifier_late_init(void)
-{
-	/*
-	 * If pdr registration failed, register clients on next service
-	 * Do in late init to ensure that SSR subsystem is initialized
-	 */
-	mutex_lock(&notifier_mutex);
-	if (!audio_notifier_is_service_enabled(AUDIO_NOTIFIER_PDR_SERVICE))
-		audio_notifier_reg_all_clients();
-
-	mutex_unlock(&notifier_mutex);
-	return 0;
-}
-
 bool audio_notifier_probe_status(void)
 {
-	struct adsp_notify_private *priv = NULL;
-	struct platform_device *pdev = NULL;
-
-	if (!adsp_private)
-		goto exit;
-
-	pdev = adsp_private;
-	priv = platform_get_drvdata(pdev);
-	if (!priv) {
-		dev_err(&pdev->dev," %s: Private data get failed\n", __func__);
-		goto exit;
-	}
-	if (priv->notifier_probe_complete) {
-		dev_dbg(&pdev->dev, "%s: audio notify probe successfully completed\n",
-			__func__);
-		return true;
-	}
-exit:
-	return false;
+	return smp_load_acquire(&audio_rproc) != NULL;
 }
 EXPORT_SYMBOL(audio_notifier_probe_status);
 
 static int audio_notify_probe(struct platform_device *pdev)
 {
-	int ret = -EINVAL;
-	struct adsp_notify_private *priv = NULL;
-	struct property *prop;
-	int size;
-	phandle rproc_phandle;
+	struct rproc *rproc;
+	u32 handle;
+	int i, j, ret;
 
-	adsp_private = NULL;
-	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
-	if (!priv) {
-		ret = -ENOMEM;
+	ret = of_property_read_u32(pdev->dev.of_node, "qcom,rproc-handle", &handle);
+	if (ret)
 		return ret;
-	}
-	priv->notifier_probe_complete = false;
-	platform_set_drvdata(pdev, priv);
-	prop = of_find_property(pdev->dev.of_node, "qcom,rproc-handle", &size);
-	if (!prop) {
-		dev_err(&pdev->dev, "Missing remotproc handle\n");
-		return ret;
-	}
-	rproc_phandle = be32_to_cpup(prop->value);
 
-	priv->rproc_h = rproc_get_by_phandle(rproc_phandle);
-	if (!priv->rproc_h) {
-		dev_info_ratelimited(&pdev->dev, "remotproc handle NULL\n");
-		ret = -EPROBE_DEFER;
-		return ret;
-	}
-
-	adsp_private = pdev;
-
-	audio_notifier_subsys_init();
+	guard(mutex)(&client_lock);
+	if (audio_rproc)
+		return -EBUSY;
+	rproc = rproc_get_by_phandle(handle);
+	if (!rproc)
+		return -EPROBE_DEFER;
 
 	audio_notifier_init_service(AUDIO_NOTIFIER_PDR_SERVICE);
-	/* Do not return error since PDR enablement is not critical */
-	audio_notifier_late_init();
+	for (i = 0; i < AUDIO_NOTIFIER_MAX_SERVICES; i++)
+		for (j = 0; j < AUDIO_NOTIFIER_MAX_DOMAINS; j++)
+			srcu_init_notifier_head(&service_data[i][j].client_nb_list);
 
-	priv->notifier_probe_complete = true;
-
+	smp_store_release(&audio_rproc, rproc);
 	return 0;
 }
 
 static void audio_notify_remove(struct platform_device *pdev)
 {
+	struct client_data *client, *next;
+	struct rproc *rproc;
+	int i, j;
+
+	guard(mutex)(&client_lock);
+	rproc = audio_rproc;
+	smp_store_release(&audio_rproc, NULL);
+	list_for_each_entry_safe(client, next, &client_list, list)
+		audio_notifier_dereg_client(client);
+
+	for (i = 0; i < AUDIO_NOTIFIER_MAX_SERVICES; i++) {
+		for (j = 0; j < AUDIO_NOTIFIER_MAX_DOMAINS; j++) {
+			struct service_info *info = &service_data[i][j];
+
+			if (info->handle)
+				audio_notifier_dereg_service(i, j);
+			srcu_cleanup_notifier_head(&info->client_nb_list);
+		}
+	}
+	rproc_put(rproc);
 }
 
 static const struct of_device_id adsp_notify_dt_match[] = {
