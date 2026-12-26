@@ -627,15 +627,16 @@ int syna_testing_create_dir(struct syna_tcm *tcm,
 		return -EINVAL;
 	}
 
+	g_tcm_ptr = tcm;
 	retval = sysfs_create_group(g_testing_dir, &attr_testing_group);
 	if (retval < 0) {
 		LOGE("Fail to create sysfs group\n");
 
 		kobject_put(g_testing_dir);
+		g_testing_dir = NULL;
+		g_tcm_ptr = NULL;
 		return retval;
 	}
-
-	g_tcm_ptr = tcm;
 
 	return 0;
 }
@@ -656,5 +657,7 @@ void syna_testing_remove_dir(void)
 		sysfs_remove_group(g_testing_dir, &attr_testing_group);
 
 		kobject_put(g_testing_dir);
+		g_testing_dir = NULL;
+		g_tcm_ptr = NULL;
 	}
 }
