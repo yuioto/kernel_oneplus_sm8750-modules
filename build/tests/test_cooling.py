@@ -68,19 +68,20 @@ static cpumask_t online;
 """
 
 
-class CoolingTests(unittest.TestCase):
-    def exercise(self, *parts):
-        with tempfile.TemporaryDirectory() as folder:
-            binary = Path(folder) / "actuator"
-            subprocess.run([os.environ.get("HOSTCC", "clang"), "-O1", "-g", "-Werror",
-                            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                            "-x", "c", "-", "-o", binary],
-                           input="\n".join((PRELUDE, *parts)), text=True, timeout=30, check=True)
-            subprocess.run([binary], cwd=folder, timeout=15, check=True)
+def exercise(*parts):
+    with tempfile.TemporaryDirectory() as folder:
+        binary = Path(folder) / "actuator"
+        subprocess.run([os.environ.get("HOSTCC", "clang"), "-O1", "-g", "-Werror",
+                        "-pthread", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        "-x", "c", "-", "-o", binary],
+                       input="\n".join((PRELUDE, *parts)), text=True, timeout=30, check=True)
+        subprocess.run([binary], cwd=folder, timeout=15, check=True)
 
+
+class CoolingTests(unittest.TestCase):
     def test_display(self):
         code = (BASE / "qti_userspace_cdev.c").read_text()
-        self.exercise(code[code.index("struct userspace_cdev {"):code.index("static const struct")],
+        exercise(code[code.index("struct userspace_cdev {"):code.index("static const struct")],
                       r"""
 struct device_node { const char *name; int index, limit; };
 struct device { struct device_node *of_node; };
@@ -133,7 +134,7 @@ int main(void) {
 
     def test_hotplug(self):
         code = (BASE / "cpu_hotplug.c").read_text()
-        self.exercise(CPU, code[code.index("#define HOTPLUG_RETRIES"):code.index("static int cpu_hot_get_max_state")],
+        exercise(CPU, code[code.index("#define HOTPLUG_RETRIES"):code.index("static int cpu_hot_get_max_state")],
                       r"""
 static int fail, tries, queued, counter, cpuhp_tasks_frozen, ordering;
 static cpumask_t race, changed_during_call;
@@ -224,7 +225,7 @@ int main(void) {
 
     def test_pause(self):
         code = (BASE / "thermal_pause.c").read_text()
-        self.exercise(CPU, code[code.index("struct pause_cpu {"):code.index("static int pause_get_max_state")],
+        exercise(CPU, code[code.index("struct pause_cpu {"):code.index("static int pause_get_max_state")],
                       r"""
 struct idle_inject_device { int cpu; bool active, registered; };
 struct device_node { int count, list[8]; };
@@ -318,7 +319,7 @@ int main(void) {
 
     def test_ddr(self):
         code = (BASE / "ddr_cdev.c").read_text()
-        self.exercise(r"""
+        exercise(r"""
 struct device_node {int count; u32 rates[16];};
 struct device {struct device_node *of_node;};
 struct platform_device {struct device dev;};
