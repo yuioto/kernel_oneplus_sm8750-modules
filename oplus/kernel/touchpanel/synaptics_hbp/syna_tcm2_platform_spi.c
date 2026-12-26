@@ -56,7 +56,7 @@ static void *saved_controller_data;
 
 static struct spi_transfer *xfer;
 
-struct platform_device *syna_spi_device;
+static struct platform_device *syna_spi_device;
 
 /**
  * @brief FOR TUNE DEBUG LOG

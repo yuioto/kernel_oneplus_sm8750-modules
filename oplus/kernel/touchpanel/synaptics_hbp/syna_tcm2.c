@@ -97,7 +97,6 @@
 
 static DECLARE_WAIT_QUEUE_HEAD(state_waiter);
 
-extern struct platform_device *syna_spi_device;
 /**
  * @section: USE_CUSTOM_TOUCH_REPORT_CONFIG
  *           Open if willing to set up the format of touch report.
@@ -2935,46 +2934,31 @@ err_detect_dev:
 #if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY) || IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
 static struct drm_panel *syna_dev_get_panel(struct device_node *of_node)
 {
-	int i;
-	int count;
-	struct device_node *node;
-	struct drm_panel *panel;
-	struct device_node *np;
-	char disp_node[32] = {0};
+	const char *property = "oplus,dsi-panel-primary";
+	struct device_node *np, *node;
+	struct drm_panel *panel = NULL;
+	int i, count;
 
 	np = of_find_node_by_name(NULL, "oplus,dsi-display-dev");
 	if (!np) {
-		LOGI("[oplus,dsi-display-dev] is missing, try to find [panel] node \n");
-		np = of_node;
-		LOGI("np full name = %s \n", np->full_name);
-		strscpy(disp_node, "panel", sizeof("panel"));
-	} else {
-		LOGI("[oplus,dsi-display-dev] node found \n");
-		/* for primary panel */
-		strscpy(disp_node, "oplus,dsi-panel-primary", sizeof("oplus,dsi-panel-primary"));
-		/* for secondary panel later... */
-		//strscpy(disp_node, "oplus,dsi-panel-secondary", sizeof("oplus,dsi-panel-secondary"));
+		np = of_node_get(of_node);
+		property = "panel";
 	}
-	LOGI("disp_node = %s \n", disp_node);
-
-	count = of_count_phandle_with_args(np, disp_node, NULL);
-	if (count <= 0) {
-		LOGI("can not find [%s] node in dts \n", disp_node);
+	if (!np)
 		return NULL;
-	}
 
+	count = of_count_phandle_with_args(np, property, NULL);
 	for (i = 0; i < count; i++) {
-		node = of_parse_phandle(np, disp_node, i);
+		node = of_parse_phandle(np, property, i);
+		if (!node)
+			continue;
 		panel = of_drm_find_panel(node);
-		LOGI("panel[%d] IS_ERR =%d \n", i, IS_ERR(panel));
 		of_node_put(node);
-		if (!IS_ERR(panel)) {
-			LOGI("Find available panel\n");
-			return panel;
-		}
+		if (!IS_ERR_OR_NULL(panel))
+			break;
 	}
-
-	return NULL;
+	of_node_put(np);
+	return IS_ERR(panel) ? NULL : panel;
 }
 #endif
 
@@ -3425,12 +3409,12 @@ static int syna_dev_probe(struct platform_device *pdev)
 	struct syna_tcm *tcm = NULL;
 	struct tcm_dev *tcm_dev = NULL;
 	struct syna_hw_interface *hw_if = NULL;
-#if (IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY) || IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER) || IS_ENABLED(CONFIG_OPLUS_MTK_DRM_GKI_NOTIFY))
-	struct device * syna_spi_pdev;
+	struct device *parent = pdev->dev.parent;
+#if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY) || IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
+	struct drm_panel *panel;
 #endif
 #if IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
 	void *cookie = NULL;
-	u8 retry;
 #endif
 	u64 time_counter = 0;
 
@@ -3439,10 +3423,16 @@ static int syna_dev_probe(struct platform_device *pdev)
 	reset_healthinfo_time_counter(&time_counter);
 
 	hw_if = pdev->dev.platform_data;
-	if (!hw_if) {
+	if (!parent || !hw_if) {
 		LOGE("Fail to find hardware configuration\n");
 		return -EINVAL;
 	}
+
+#if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY) || IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
+	panel = syna_dev_get_panel(parent->of_node);
+	if (!panel)
+		return -EPROBE_DEFER;
+#endif
 
 	tcm = syna_pal_mem_alloc(1, sizeof(struct syna_tcm));
 	if (!tcm) {
@@ -3492,9 +3482,10 @@ static int syna_dev_probe(struct platform_device *pdev)
 	tcm_dev->monitor_data = &tcm->monitor_data;
 	tcm->frame_over_cnt_report_en = 1;
 
-	syna_spi_pdev = syna_spi_device->dev.parent;
-
-	retval = init_chip_dts(syna_spi_pdev, tcm);
+#if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY) || IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
+	tcm->active_panel = panel;
+#endif
+	retval = init_chip_dts(parent, tcm);
 
 	if (retval < 0) {
 		TP_INFO(tcm->tp_index, "%s: dts init failed.\n", __func__);
@@ -3584,24 +3575,6 @@ static int syna_dev_probe(struct platform_device *pdev)
 
 	tcm->is_update_log = 0;
 	init_probe_status_proc(tcm);
-
-/* ts check panel dt */
-#if IS_ENABLED(CONFIG_DRM_OPLUS_PANEL_NOTIFY) || IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
-	/* get spi of_node from spi_register_driver */
-	for(retry = 0; retry < 10; retry++) {
-		tcm->active_panel = syna_dev_get_panel(syna_spi_pdev->of_node);
-		if (tcm->active_panel) {
-			LOGI("Success to get panel info\n");
-			break;
-		}
-	}
-
-	if (retry == 10) {
-		LOGE("ts check panel dt failed\n");
-		retval = -EPROBE_DEFER; /* retry */
-		goto err_create_cdev;
-	}
-#endif
 
 #if defined(TCM_CONNECT_IN_PROBE)
 	/* connect to target device */
