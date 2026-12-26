@@ -378,7 +378,7 @@ static int ipa3_nat_ipv6ct_init_device(
 		goto alloc_chrdev_region_fail;
 	}
 
-	dev->dev = device_create(dev->class, NULL, dev->dev_num, NULL, name);
+	dev->dev = device_create(dev->class, NULL, dev->dev_num, NULL, "%s", name);
 
 	if (IS_ERR(dev->dev)) {
 		IPAERR("device_create err:%ld\n", PTR_ERR(dev->dev));

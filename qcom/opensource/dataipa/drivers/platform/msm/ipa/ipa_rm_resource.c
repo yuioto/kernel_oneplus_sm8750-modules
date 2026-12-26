@@ -1127,7 +1127,7 @@ int ipa_rm_resource_producer_print_stat(
 	if (!buf || size < 0)
 		return -EINVAL;
 
-	nbytes = scnprintf(buf + cnt, size - cnt,
+	nbytes = scnprintf(buf + cnt, size - cnt, "%s",
 		ipa_rm_resource_str(resource->name));
 	cnt += nbytes;
 	nbytes = scnprintf(buf + cnt, size - cnt, "[%d, ", resource->max_bw);
@@ -1164,7 +1164,7 @@ int ipa_rm_resource_producer_print_stat(
 			i,
 			resource->peers_list);
 		if (consumer) {
-			nbytes = scnprintf(buf + cnt, size - cnt,
+			nbytes = scnprintf(buf + cnt, size - cnt, "%s",
 				ipa_rm_resource_str(consumer->name));
 			cnt += nbytes;
 			nbytes = scnprintf(buf + cnt, size - cnt, "[%d, ",
