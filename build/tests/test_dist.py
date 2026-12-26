@@ -143,6 +143,25 @@ class PayloadTests(unittest.TestCase):
     def test_complete_dist(self):
         self.assertFalse(check.verify(self.dist)["errors"])
 
+    def test_development_template(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "core/certs"
+            source.mkdir(parents=True)
+            (source / "default_x509.genkey").write_text(
+                "keyUsage=digitalSignature\nauthorityKeyIdentifier=keyid\n")
+            gki_signing.prepare_config(root / "core", root / "out")
+            dest = root / "out/certs/x509.genkey"
+            self.assertEqual(dest.read_text(),
+                             "keyUsage=critical,digitalSignature\nauthorityKeyIdentifier=keyid:always\n")
+            dest.write_text("custom")
+            gki_signing.prepare_config(root / "core", root / "out")
+            self.assertEqual(dest.read_text(), "custom")
+            dest.unlink()
+            (dest.parent / "signing_key.pem").touch()
+            gki_signing.prepare_config(root / "core", root / "out")
+            self.assertFalse(dest.exists())
+
     def test_gki_signatures(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

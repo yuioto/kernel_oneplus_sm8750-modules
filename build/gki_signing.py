@@ -5,6 +5,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -12,6 +13,22 @@ CERTIFICATE = "gki-signing.x509"
 MARKER = b"~Module signature appended~\n"
 HEADER = struct.Struct(">8sI")  # include/uapi/linux/module_signature.h
 OPENSSL = os.environ.get("KERNEL_OPENSSL", "openssl")
+
+
+def prepare_config(ksrc, kout):
+    # ACK rounds the certificate list up to eight bytes, but parses the padding as another DER entry.
+    directory = kout / "certs"
+    directory.mkdir(parents=True, exist_ok=True)
+    if any((directory / name).exists() for name in ("x509.genkey", "signing_key.pem", "signing_key.x509")):
+        return
+    template = (ksrc / "certs/default_x509.genkey").read_text().splitlines()
+    changes = {"keyUsage=digitalSignature": "keyUsage=critical,digitalSignature",
+               "authorityKeyIdentifier=keyid": "authorityKeyIdentifier=keyid:always"}
+    if not changes.keys() <= set(template):
+        raise ValueError("check the new ACK signing template before generating a development key")
+    with (directory / "x509.genkey").open("x") as output:
+        for line in template:
+            print(changes.get(line, line), file=output)
 
 
 def check_certificate(image, certificate):
@@ -70,3 +87,10 @@ def verify(dist):
         for path in modules:
             verify_module(path, pem, work)
     return len(modules)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit("usage: gki_signing.py KSRC KOUT")
+    os.umask(0o022)
+    prepare_config(Path(sys.argv[1]), Path(sys.argv[2]))

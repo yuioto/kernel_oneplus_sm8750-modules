@@ -50,6 +50,7 @@ for sym in CONFIG_RUST=y CONFIG_ANDROID_BINDER_IPC_RUST=y CONFIG_ASHMEM_RUST=y \
 done
 
 echo "==> Building Image + in-tree GKI modules (Module.symvers)"
+python3 -B "$BUILD_DIR/gki_signing.py" "$KSRC" "$KOUT"
 MAKE_ARGS+=(CC="$CC_CMD")
 if [[ -n "${KBUILD_PROCMACROLDFLAGS:-}" ]]; then
   MAKE_ARGS+=(KBUILD_PROCMACROLDFLAGS="$KBUILD_PROCMACROLDFLAGS")
