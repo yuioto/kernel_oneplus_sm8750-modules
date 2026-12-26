@@ -129,21 +129,6 @@ void msm_drm_put_initial_vote(struct drm_device *ddev)
 		pm_runtime_put_sync(ddev->dev);
 }
 
-static void msm_fb_output_poll_changed(struct drm_device *dev)
-{
-	struct msm_drm_private *priv = NULL;
-
-	if (!dev) {
-		DRM_ERROR("output_poll_changed failed, invalid input\n");
-		return;
-	}
-
-	priv = dev->dev_private;
-
-	if (priv->fbdev)
-		DRM_DEBUG("fbdev hotplug ignored\n");
-}
-
 static int msm_display_worker(void *worker)
 {
 	struct sched_param param = { .sched_priority = 16 };

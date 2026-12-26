@@ -177,8 +177,6 @@ int msm_dss_get_pmic_io_mem(struct platform_device *pdev,
 	struct list_head temp_head;
 	struct msm_io_mem_entry *io_mem;
 	struct resource *res = NULL;
-	struct property *prop;
-	const __be32 *cur;
 	int rc = 0;
 	u32 val;
 
