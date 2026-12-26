@@ -966,6 +966,7 @@ struct oplus_voocphy_manager {
 	bool twice_request_current_enable;
 	bool ufcs_enable;
 	int fcs_icl_ma;
+	struct oplus_voocphy_qos *qos;
 };
 
 struct oplus_voocphy_operations {
@@ -1038,16 +1039,6 @@ void oplus_voocphy_slave_init(struct oplus_voocphy_manager *chip);
 void oplus_voocphy_get_chip(struct oplus_voocphy_manager **chip);
 int oplus_register_voocphy(struct oplus_voocphy_manager *chip);
 irqreturn_t oplus_voocphy_interrupt_handler(struct oplus_voocphy_manager *chip);
-
-int __attribute__((weak)) ppm_sys_boost_min_cpu_freq_set(int freq_min, int freq_mid, int freq_max, unsigned int clear_time)
-{
-	return 0;
-}
-
-int __attribute__((weak)) ppm_sys_boost_min_cpu_freq_clear(void)
-{
-	return 0;
-}
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) || IS_ENABLED(CONFIG_QGKI))
 #if IS_ENABLED(CONFIG_OPLUS_CHG_AP_VOOCPHY)

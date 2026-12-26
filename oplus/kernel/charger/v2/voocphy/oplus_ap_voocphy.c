@@ -208,8 +208,17 @@ struct batt_sys_curves vooc_curves_soc75_2_85[BATT_SYS_MAX] = {0};
 /* 85~90 */
 struct batt_sys_curves vooc_curves_soc85_2_90[BATT_SYS_MAX] = {0};
 
-extern int ppm_sys_boost_min_cpu_freq_set(int freq_min, int freq_mid, int freq_max, unsigned int clear_time);
-extern int ppm_sys_boost_min_cpu_freq_clear(void);
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0))
+int __weak ppm_sys_boost_min_cpu_freq_set(int freq_min, int freq_mid, int freq_max, unsigned int clear_time)
+{
+	return 0;
+}
+
+int __weak ppm_sys_boost_min_cpu_freq_clear(void)
+{
+	return 0;
+}
+#endif
 static void oplus_voocphy_set_status_and_notify_ap(struct oplus_voocphy_manager *chip, int fastchg_notify_status);
 static int oplus_voocphy_commu_process_handle(struct device *dev, unsigned long enable);
 static void oplus_voocphy_reset_fastchg_after_usbout(struct oplus_voocphy_manager *chip);
@@ -223,130 +232,132 @@ static int oplus_voocphy_slave_get_chg_enable(struct oplus_voocphy_manager *chip
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
 #define MAX_SUPPORT_CLUSTER 8
 #define MAX_BOOST_TIME	    15000
-#define LITTER_CLUSTER	    0
-#define MIN_CLUSTER	    1
-#define BIG_CLUSTER	    2
+struct oplus_voocphy_qos {
+	struct mutex lock;
+	struct cpufreq_policy *policy[MAX_SUPPORT_CLUSTER];
+	struct freq_qos_request request[MAX_SUPPORT_CLUSTER];
+	int freq[MAX_SUPPORT_CLUSTER];
+	unsigned int count;
+	unsigned long expires;
+	bool stopping;
+};
 
-static bool is_clear_timer_clear = true;
-unsigned long last_jiffies = 0;
-struct freq_qos_request charger_boost_req[MAX_SUPPORT_CLUSTER];
-int charger_boost_req_freq[MAX_SUPPORT_CLUSTER];
-int max_cluster_num;
-bool initialized = false;
-static DEFINE_MUTEX(charger_boost);
-
-bool get_freq_limit_info(void)
+static void voocphy_drop_policies(struct oplus_voocphy_qos *qos)
 {
-	return is_clear_timer_clear;
+	while (qos->count) {
+		unsigned int i = --qos->count;
+
+		freq_qos_remove_request(&qos->request[i]);
+		cpufreq_cpu_put(qos->policy[i]);
+		qos->policy[i] = NULL;
+	}
 }
 
-static bool oplus_voocphy_pm_qos_init(void)
+static int voocphy_boost_policies(struct oplus_voocphy_qos *qos)
 {
-	int i, ret, cur_cluster;
-	int last_cluster = -1;
+	struct cpumask covered;
 	struct cpufreq_policy *policy;
-	struct freq_qos_request *req;
+	unsigned int cpu, index;
+	int cluster, ret = 0;
 
-	for_each_possible_cpu(i) {
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
-		cur_cluster = topology_cluster_id(i);
-#else
-		cur_cluster = topology_physical_package_id(i);
-#endif
-		if (cur_cluster == last_cluster)
+	cpumask_clear(&covered);
+	cpus_read_lock();
+	for_each_online_cpu(cpu) {
+		if (cpumask_test_cpu(cpu, &covered))
 			continue;
-
-		if (cur_cluster > last_cluster + 1)
-			return false;
-
-		if (cur_cluster >= MAX_SUPPORT_CLUSTER)
+		if (qos->count == ARRAY_SIZE(qos->policy)) {
+			ret = -E2BIG;
 			break;
-
-		req = &charger_boost_req[cur_cluster];
-		policy = cpufreq_cpu_get(i);
+		}
+		policy = cpufreq_cpu_get(cpu);
 		if (!policy) {
-			continue;
+			ret = -ENODEV;
+			break;
 		}
 
-		ret = freq_qos_add_request(&policy->constraints, req, FREQ_QOS_MIN, policy->cpuinfo.min_freq);
+		/* A shared cpufreq policy needs just one minimum-frequency vote. */
+		index = qos->count;
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
+		cluster = topology_cluster_id(cpu);
+#else
+		cluster = topology_physical_package_id(cpu);
+#endif
+		if (cluster < 0 || cluster >= MAX_SUPPORT_CLUSTER)
+			cluster = index;
+		ret = freq_qos_add_request(&policy->constraints, &qos->request[index],
+					   FREQ_QOS_MIN, qos->freq[cluster]);
 		if (ret < 0) {
-			continue;
+			cpufreq_cpu_put(policy);
+			break;
 		}
 
-		last_cluster = cur_cluster;
+		qos->policy[index] = policy;
+		qos->count++;
+		cpumask_or(&covered, &covered, policy->related_cpus);
 	}
-	max_cluster_num = cur_cluster + 1;
+	cpus_read_unlock();
 
-	return true;
+	if (ret < 0) {
+		voocphy_drop_policies(qos);
+		return ret;
+	}
+
+	return qos->count ? 0 : -ENODEV;
 }
 
-static int charger_boost_min_cpu_freq_set(struct oplus_voocphy_manager *chip,
-					  int *freq, unsigned int clear_time)
+static void voocphy_apply_boost(struct oplus_voocphy_manager *chip, unsigned int duration_ms)
 {
-	int i;
+	struct oplus_voocphy_qos *qos = chip->qos;
+	unsigned long delay;
+	int ret;
 
-	if (!chip) {
-		voocphy_err("voocphy_chip is null !\n");
-		return -ENODEV;
-	}
+	mutex_lock(&qos->lock);
+	if (qos->stopping)
+		goto out;
 
-	if (!initialized)
-		initialized = oplus_voocphy_pm_qos_init();
-
-	if (!initialized)
-		return -EINVAL;
-
-	for (i = 0; i < max_cluster_num; i++) {
-		freq_qos_update_request(&charger_boost_req[i], freq[i]);
-	}
-
-	clear_time = clear_time > MAX_BOOST_TIME ? MAX_BOOST_TIME : clear_time;
-	cancel_delayed_work(&chip->clear_boost_work);
-
-	mutex_lock(&charger_boost);
-	is_clear_timer_clear = false;
-	last_jiffies = jiffies + msecs_to_jiffies(clear_time);
-	schedule_delayed_work(&chip->clear_boost_work, msecs_to_jiffies(clear_time));
-	mutex_unlock(&charger_boost);
-
-	return 0;
-}
-
-static int charger_boost_min_cpu_freq_clear(struct oplus_voocphy_manager *chip)
-{
-	int i;
-
-	if (!chip) {
-		voocphy_err("voocphy_chip is null !\n");
-		return -ENODEV;
-	}
-
-	if (!initialized)
-		return -EINVAL;
-
-	for (i = 0; i < max_cluster_num; i++) {
-		freq_qos_update_request(&charger_boost_req[i], 0);
-	}
-
-	mutex_lock(&charger_boost);
-
-	is_clear_timer_clear = true;
-	if (jiffies < last_jiffies)
+	if (!atomic_read(&chip->voocphy_freq_state)) {
 		cancel_delayed_work(&chip->clear_boost_work);
+		voocphy_drop_policies(qos);
+		goto out;
+	}
 
-	mutex_unlock(&charger_boost);
+	if (!qos->count) {
+		ret = voocphy_boost_policies(qos);
+		if (ret < 0)
+			goto out;
+	}
 
-	return 0;
+	delay = msecs_to_jiffies(min_t(unsigned int, duration_ms, MAX_BOOST_TIME));
+	qos->expires = jiffies + delay;
+	mod_delayed_work(system_percpu_wq, &chip->clear_boost_work, delay);
+out:
+	mutex_unlock(&qos->lock);
 }
 
 static void oplus_voocphy_clear_boost_work(struct work_struct *work)
 {
-	struct oplus_voocphy_manager *chip = container_of(work,
-			struct oplus_voocphy_manager, clear_boost_work.work);
+	struct oplus_voocphy_manager *chip =
+		container_of(work, struct oplus_voocphy_manager, clear_boost_work.work);
+	struct oplus_voocphy_qos *qos = chip->qos;
 
-	if (!is_clear_timer_clear) {
-		charger_boost_min_cpu_freq_clear(chip);
-	}
+	/* An earlier timeout can run concurrently with an extension. */
+	mutex_lock(&qos->lock);
+	if (qos->count && time_after_eq(jiffies, qos->expires))
+		voocphy_drop_policies(qos);
+	mutex_unlock(&qos->lock);
+}
+
+static void voocphy_stop_boost(void *data)
+{
+	struct oplus_voocphy_manager *chip = data;
+	struct oplus_voocphy_qos *qos = chip->qos;
+
+	disable_delayed_work_sync(&chip->modify_cpufeq_work);
+	disable_delayed_work_sync(&chip->clear_boost_work);
+	mutex_lock(&qos->lock);
+	qos->stopping = true;
+	voocphy_drop_policies(qos);
+	mutex_unlock(&qos->lock);
 }
 #endif
 
@@ -372,12 +383,7 @@ static void oplus_voocphy_modify_cpufeq_work(struct work_struct *work)
 		ppm_sys_boost_min_cpu_freq_clear();
 	}
 #else
-	if (atomic_read(&chip->voocphy_freq_state) == 1) {
-		charger_boost_min_cpu_freq_set(chip, charger_boost_req_freq,
-					chip->voocphy_current_change_timeout);
-	} else {
-		charger_boost_min_cpu_freq_clear(chip);
-	}
+	voocphy_apply_boost(chip, chip->voocphy_current_change_timeout);
 #endif
 }
 
@@ -519,14 +525,16 @@ static void voocphy_cpufreq_init(struct oplus_voocphy_manager *chip)
 {
 	voocphy_info("%s \n", __func__);
 	atomic_set(&chip->voocphy_freq_state, 1);
-	charger_boost_min_cpu_freq_set(chip, charger_boost_req_freq, MAX_BOOST_TIME);
+	voocphy_apply_boost(chip, MAX_BOOST_TIME);
 }
 
 static void voocphy_cpufreq_release(struct oplus_voocphy_manager *chip)
 {
-	voocphy_info("%s RESET_DELAY_30S\n", __func__);
+	mutex_lock(&chip->qos->lock);
 	atomic_set(&chip->voocphy_freq_state, 0);
-	ppm_sys_boost_min_cpu_freq_clear();
+	cancel_delayed_work(&chip->clear_boost_work);
+	voocphy_drop_policies(chip->qos);
+	mutex_unlock(&chip->qos->lock);
 }
 
 static void voocphy_cpufreq_update(struct oplus_voocphy_manager *chip, int flag)
@@ -7399,9 +7407,9 @@ static int oplus_voocphy_parse_batt_curves(struct oplus_voocphy_manager *chip)
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
 	length = 0;
 	rc = of_property_count_elems_of_size(node, "oplus_spec,voocphy_req_freq", sizeof(u32));
-	if (rc > 0 && rc < MAX_SUPPORT_CLUSTER) {
+	if (rc > 0 && rc <= MAX_SUPPORT_CLUSTER) {
 		length = rc;
-		rc = of_property_read_u32_array(node, "oplus_spec,voocphy_req_freq", (u32 *)charger_boost_req_freq, length);
+		rc = of_property_read_u32_array(node, "oplus_spec,voocphy_req_freq", (u32 *)chip->qos->freq, length);
 		if (rc < 0) {
 			voocphy_info("read oplus_spec,voocphy_req_freq failed, rc=%d\n", rc);
 			length = 0;
@@ -7411,16 +7419,16 @@ static int oplus_voocphy_parse_batt_curves(struct oplus_voocphy_manager *chip)
 	}
 
 	if (length < 3) {
-		charger_boost_req_freq[0] = chip->voocphy_freq_mincore;
-		charger_boost_req_freq[1] = chip->voocphy_freq_midcore;
-		charger_boost_req_freq[2] = chip->voocphy_freq_maxcore;
+		chip->qos->freq[0] = chip->voocphy_freq_mincore;
+		chip->qos->freq[1] = chip->voocphy_freq_midcore;
+		chip->qos->freq[2] = chip->voocphy_freq_maxcore;
 		length = 3;
 	}
 
-	for (i = 0; i< MAX_SUPPORT_CLUSTER; i++) {
+	for (i = 0; i < MAX_SUPPORT_CLUSTER; i++) {
 		if (i >= length)
-			charger_boost_req_freq[i] = charger_boost_req_freq[i - 1];
-		voocphy_info("charger_boost_req_freq[%d]=%d\n", i, charger_boost_req_freq[i]);
+			chip->qos->freq[i] = chip->qos->freq[i - 1];
+		voocphy_info("charger_boost_req_freq[%d]=%d\n", i, chip->qos->freq[i]);
 	}
 #endif
 
@@ -7705,6 +7713,12 @@ static int oplus_voocphy_init(struct oplus_voocphy_manager *chip)
 		return -EINVAL;
 	}
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
+	chip->qos = devm_kzalloc(chip->dev, sizeof(*chip->qos), GFP_KERNEL);
+	if (!chip->qos)
+		return -ENOMEM;
+	mutex_init(&chip->qos->lock);
+#endif
 	init_completion(&vooc_init_check_ack);
 	oplus_voocphy_parse_dt(chip);
 	oplus_voocphy_parse_batt_curves(chip);
@@ -7720,6 +7734,8 @@ static int oplus_voocphy_init(struct oplus_voocphy_manager *chip)
 	INIT_DELAYED_WORK(&chip->voocphy_send_ongoing_notify, oplus_ap_voocphy_send_ongoing_notify);
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
 	INIT_DELAYED_WORK(&(chip->clear_boost_work), oplus_voocphy_clear_boost_work);
+	if (devm_add_action_or_reset(chip->dev, voocphy_stop_boost, chip))
+		return -ENOMEM;
 #endif
 	INIT_DELAYED_WORK(&(chip->recovery_system_work), oplus_voocphy_recovery_system_work);
 	INIT_DELAYED_WORK(&(chip->pcc_work), oplus_voocphy_pcc_work);
@@ -7939,10 +7955,8 @@ static void oplus_apvphy_switch_chg_mode(struct device *dev, int mode)
 						FAST_NOTIFY_SWITCH_TEMP_RANGE);
 		}
 
-		if (atomic_read(&chip->voocphy_freq_state) != 0) {
-			voocphy_cpufreq_release(chip);
-			oplus_voocphy_pm_qos_update(PM_QOS_DEFAULT_VALUE);
-		}
+		voocphy_cpufreq_release(chip);
+		oplus_voocphy_pm_qos_update(PM_QOS_DEFAULT_VALUE);
 	} else {
 		/* not need handle */
 	}
