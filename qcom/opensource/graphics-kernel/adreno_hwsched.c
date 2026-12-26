@@ -2589,6 +2589,130 @@ bool adreno_hwsched_log_nonfatal_gpu_fault(struct adreno_device *adreno_dev,
 	return non_fatal;
 }
 
+#define HFI_QUEUE_DWORDS (HFI_QUEUE_SIZE / sizeof(u32))
+
+static int adreno_hfi_queue_state(struct kgsl_memdesc *mem, u32 idx, u32 *read, u32 *write)
+{
+	struct hfi_queue_table *tbl;
+	struct hfi_queue_header *hdr;
+
+	if (!mem || !mem->hostptr || idx >= HFI_QUEUE_HDR_MAX ||
+	    mem->size < HFI_QUEUE_OFFSET(idx) + HFI_QUEUE_SIZE)
+		return -EINVAL;
+
+	tbl = mem->hostptr;
+	hdr = &tbl->qhdr[idx];
+	if (READ_ONCE(hdr->status) == HFI_QUEUE_STATUS_DISABLED ||
+	    READ_ONCE(hdr->queue_size) != HFI_QUEUE_DWORDS)
+		return -EINVAL;
+
+	*read = hdr->read_index;
+	*write = hdr->write_index;
+	if (*read >= HFI_QUEUE_DWORDS || *write >= HFI_QUEUE_DWORDS ||
+	    !IS_ALIGNED(*read | *write, SZ_4))
+		return -EINVAL;
+
+	return 0;
+}
+
+bool adreno_hfi_queue_pending(struct kgsl_memdesc *mem, u32 idx)
+{
+	u32 read, write;
+
+	return !adreno_hfi_queue_state(mem, idx, &read, &write) && read != write;
+}
+
+int adreno_hfi_queue_read(struct kgsl_memdesc *mem, u32 idx, u32 *output,
+		u32 max_size, u32 *ctxt_bad)
+{
+	struct hfi_queue_header *hdr;
+	u32 *queue, *dest = output;
+	u32 i, read, write, size, available, packet, advance;
+	bool ack;
+	int ret;
+
+	ret = adreno_hfi_queue_state(mem, idx, &read, &write);
+	if (ret)
+		return ret;
+	if (read == write)
+		return -ENODATA;
+
+	hdr = &((struct hfi_queue_table *)mem->hostptr)->qhdr[idx];
+	queue = HOST_QUEUE_START_ADDR(mem, idx);
+
+	/* The firmware publishes a complete packet before moving its producer index. */
+	rmb();
+	packet = READ_ONCE(queue[read]);
+	size = MSG_HDR_GET_SIZE(packet);
+	advance = ALIGN(size, SZ_4);
+	available = (write - read) & (HFI_QUEUE_DWORDS - 1);
+	if (!size || advance > available) {
+		hfi_update_read_idx(hdr, write);
+		return -EBADMSG;
+	}
+
+	ack = MSG_HDR_GET_TYPE(packet) == HFI_MSG_ACK;
+	if (ctxt_bad && !ack && MSG_HDR_GET_ID(packet) == F2H_MSG_CONTEXT_BAD) {
+		if (size * sizeof(u32) < sizeof(struct hfi_context_bad_cmd_legacy)) {
+			hfi_update_read_idx(hdr, (read + advance) % HFI_QUEUE_DWORDS);
+			return -EBADMSG;
+		}
+		dest = ctxt_bad;
+		max_size = HFI_MAX_MSG_SIZE;
+	}
+
+	if (size > max_size / sizeof(u32) || (ack && size < 2)) {
+		hfi_update_read_idx(hdr, (read + advance) % HFI_QUEUE_DWORDS);
+		return -EMSGSIZE;
+	}
+
+	dest[0] = packet;
+	for (i = 1; i < size; i++)
+		dest[i] = queue[(read + i) % HFI_QUEUE_DWORDS];
+	memset(dest + size, 0, max_size - size * sizeof(u32));
+	if (dest != output)
+		output[0] = packet;
+	hfi_update_read_idx(hdr, (read + advance) % HFI_QUEUE_DWORDS);
+
+	if (ack)
+		packet = dest[1];
+	trace_kgsl_hfi_receive(MSG_HDR_GET_ID(packet), MSG_HDR_GET_SIZE(packet),
+			       MSG_HDR_GET_SEQNUM(packet));
+	return size;
+}
+
+int adreno_hfi_queue_write(struct kgsl_memdesc *mem, u32 idx, u32 *msg, u32 size_bytes)
+{
+	struct hfi_queue_header *hdr;
+	u32 *queue;
+	u32 i, read, write, space, size = size_bytes / sizeof(u32);
+	u32 padded = ALIGN(size, SZ_4);
+	int ret;
+
+	if (!size || size_bytes > HFI_MAX_MSG_SIZE || !IS_ALIGNED(size_bytes, sizeof(u32)))
+		return -EINVAL;
+
+	ret = adreno_hfi_queue_state(mem, idx, &read, &write);
+	if (ret)
+		return ret;
+
+	space = HFI_QUEUE_DWORDS - ((write - read) & (HFI_QUEUE_DWORDS - 1));
+	if (space <= padded)
+		return -ENOSPC;
+
+	hdr = &((struct hfi_queue_table *)mem->hostptr)->qhdr[idx];
+	queue = HOST_QUEUE_START_ADDR(mem, idx);
+
+	for (i = 0; i < size; i++)
+		queue[(write + i) % HFI_QUEUE_DWORDS] = msg[i];
+	for (; i < padded; i++)
+		queue[(write + i) % HFI_QUEUE_DWORDS] = 0xfafafafa;
+
+	trace_kgsl_hfi_send(MSG_HDR_GET_ID(msg[0]), size, MSG_HDR_GET_SEQNUM(msg[0]));
+	hfi_update_write_idx(&hdr->write_index, (write + padded) % HFI_QUEUE_DWORDS);
+	return 0;
+}
+
 int adreno_hwsched_poll_msg_queue_write_index(struct kgsl_memdesc *hfi_mem)
 {
 	struct hfi_queue_table *tbl = hfi_mem->hostptr;

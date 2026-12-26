@@ -744,44 +744,6 @@ static bool log_gpu_fault(struct adreno_device *adreno_dev)
 	return true;
 }
 
-static bool is_queue_empty(struct adreno_device *adreno_dev, u32 queue_idx)
-{
-	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
-	struct kgsl_memdesc *mem_addr = gmu->hfi.hfi_mem;
-	struct hfi_queue_table *tbl = mem_addr->hostptr;
-	struct hfi_queue_header *hdr = &tbl->qhdr[queue_idx];
-
-	if (hdr->status == HFI_QUEUE_STATUS_DISABLED)
-		return true;
-
-	if (hdr->read_index == hdr->write_index)
-		return true;
-
-	/*
-	 * This is to ensure that the queue is not read speculatively before the queue empty
-	 * condition is evaluated
-	 */
-	rmb();
-
-	return false;
-}
-
-static u32 peek_next_header(struct adreno_device *adreno_dev, struct gen7_gmu_device *gmu,
-	u32 queue_idx)
-{
-	struct kgsl_memdesc *mem_addr = gmu->hfi.hfi_mem;
-	struct hfi_queue_table *tbl = mem_addr->hostptr;
-	struct hfi_queue_header *hdr = &tbl->qhdr[queue_idx];
-	u32 *queue;
-
-	if (is_queue_empty(adreno_dev, queue_idx))
-		return 0;
-
-	queue = HOST_QUEUE_START_ADDR(mem_addr, queue_idx);
-
-	return queue[hdr->read_index];
-}
-
 static void process_ctx_bad(struct adreno_device *adreno_dev)
 {
 	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
@@ -1239,26 +1201,19 @@ void gen7_hwsched_process_msgq(struct adreno_device *adreno_dev)
 {
 	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
 	struct gen7_hwsched_hfi *hw_hfi = to_gen7_hwsched_hfi(adreno_dev);
-	u32 rcvd[MAX_RCVD_SIZE], next_hdr, type;
+	u32 rcvd[MAX_RCVD_SIZE], type;
 
 	if (!(hw_hfi->irq_mask & HFI_IRQ_MSGQ_MASK))
 		return;
 
 	mutex_lock(&hw_hfi->msgq_mutex);
 
-	for (;;) {
-		next_hdr = peek_next_header(adreno_dev, gmu, HFI_MSG_ID);
-
-		if (!next_hdr)
-			break;
-
-		if (MSG_HDR_GET_TYPE(next_hdr) == HFI_MSG_ACK)
+	while (adreno_hfi_queue_read(gmu->hfi.hfi_mem, HFI_MSG_ID, rcvd, sizeof(rcvd),
+				     adreno_dev->hwsched.ctxt_bad) > 0) {
+		if (MSG_HDR_GET_TYPE(rcvd[0]) == HFI_MSG_ACK)
 			type = HFI_MSG_ACK;
 		else
-			type = MSG_HDR_GET_ID(next_hdr);
-
-		if (type != F2H_MSG_CONTEXT_BAD)
-			gen7_hfi_queue_read(gmu, HFI_MSG_ID, rcvd, sizeof(rcvd));
+			type = MSG_HDR_GET_ID(rcvd[0]);
 
 		switch (type) {
 		case HFI_MSG_ACK:
@@ -1273,8 +1228,6 @@ void gen7_hwsched_process_msgq(struct adreno_device *adreno_dev)
 				gen7_receive_ack_async(adreno_dev, rcvd);
 			break;
 		case F2H_MSG_CONTEXT_BAD:
-			gen7_hfi_queue_read(gmu, HFI_MSG_ID, (u32 *)adreno_dev->hwsched.ctxt_bad,
-						HFI_MAX_MSG_SIZE);
 			process_ctx_bad(adreno_dev);
 			break;
 		case F2H_MSG_TS_RETIRE:
@@ -2642,11 +2595,11 @@ static int hfi_f2h_main(void *arg)
 		wait_event_interruptible(hfi->f2h_wq, kthread_should_stop() ||
 			/* If msgq irq is enabled and msgq has messages to process */
 			(((hfi->irq_mask & HFI_IRQ_MSGQ_MASK) &&
-			!is_queue_empty(adreno_dev, HFI_MSG_ID)) ||
+			adreno_hfi_queue_pending(gmu->hfi.hfi_mem, HFI_MSG_ID)) ||
 			/* Trace buffer has messages to process */
 			!gmu_core_is_trace_empty(gmu->trace.md->hostptr) ||
 			/* Dbgq has messages to process */
-			!is_queue_empty(adreno_dev, HFI_DBG_ID)));
+			adreno_hfi_queue_pending(gmu->hfi.hfi_mem, HFI_DBG_ID)));
 
 		if (kthread_should_stop())
 			break;

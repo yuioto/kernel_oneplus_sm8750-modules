@@ -1331,6 +1331,11 @@ struct payload_section {
 /* GPU encountered an unknown CP error */
 #define GMU_CP_UNKNOWN_ERROR 700
 
+bool adreno_hfi_queue_pending(struct kgsl_memdesc *mem, u32 idx);
+int adreno_hfi_queue_read(struct kgsl_memdesc *mem, u32 idx, u32 *output,
+		u32 max_size, u32 *ctxt_bad);
+int adreno_hfi_queue_write(struct kgsl_memdesc *mem, u32 idx, u32 *msg, u32 size_bytes);
+
 /**
  * hfi_update_read_idx - Update the read index of an hfi queue
  * hdr: Pointer to the hfi queue header

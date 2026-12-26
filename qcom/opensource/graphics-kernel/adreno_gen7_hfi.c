@@ -21,9 +21,6 @@
 #define HFIMEM_SIZE (sizeof(struct hfi_queue_table) + 16 + \
 		(HFI_QUEUE_SIZE * HFI_QUEUE_MAX))
 
-#define HOST_QUEUE_START_ADDR(hfi_mem, i) \
-	((hfi_mem)->hostptr + HFI_QUEUE_OFFSET(i))
-
 struct gen7_hfi *to_gen7_hfi(struct adreno_device *adreno_dev)
 {
 	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
@@ -31,117 +28,18 @@ struct gen7_hfi *to_gen7_hfi(struct adreno_device *adreno_dev)
 	return &gmu->hfi;
 }
 
-/* Size in below functions are in unit of dwords */
 int gen7_hfi_queue_read(struct gen7_gmu_device *gmu, u32 queue_idx,
 		unsigned int *output, unsigned int max_size)
 {
-	struct kgsl_device *device = KGSL_DEVICE(gen7_gmu_to_adreno(gmu));
-	struct kgsl_memdesc *mem_addr = gmu->hfi.hfi_mem;
-	struct hfi_queue_table *tbl = mem_addr->hostptr;
-	struct hfi_queue_header *hdr = &tbl->qhdr[queue_idx];
-	u32 *queue;
-	u32 msg_hdr;
-	u32 i, read;
-	u32 size;
-	int result = 0;
-
-	if (hdr->status == HFI_QUEUE_STATUS_DISABLED)
-		return -EINVAL;
-
-	if (hdr->read_index == hdr->write_index)
-		return -ENODATA;
-
-	/* Clear the output data before populating */
-	memset(output, 0, max_size);
-
-	queue = HOST_QUEUE_START_ADDR(mem_addr, queue_idx);
-	msg_hdr = queue[hdr->read_index];
-	size = MSG_HDR_GET_SIZE(msg_hdr);
-
-	if (size > (max_size >> 2)) {
-		dev_err(GMU_PDEV_DEV(device),
-		"HFI message too big: hdr:0x%x rd idx=%d\n",
-			msg_hdr, hdr->read_index);
-		result = -EMSGSIZE;
-		goto done;
-	}
-
-	read = hdr->read_index;
-
-	if (read < hdr->queue_size) {
-		for (i = 0; i < size && i < (max_size >> 2); i++) {
-			output[i] = queue[read];
-			read = (read + 1)%hdr->queue_size;
-		}
-		result = size;
-	} else {
-		/* In case FW messed up */
-		dev_err(GMU_PDEV_DEV(device),
-			"Read index %d greater than queue size %d\n",
-			hdr->read_index, hdr->queue_size);
-		result = -ENODATA;
-	}
-
-	read = ALIGN(read, SZ_4) % hdr->queue_size;
-
-	hfi_update_read_idx(hdr, read);
-
-	/* For acks, trace the packet for which this ack was sent */
-	if (MSG_HDR_GET_TYPE(msg_hdr) == HFI_MSG_ACK)
-		trace_kgsl_hfi_receive(MSG_HDR_GET_ID(output[1]),
-			MSG_HDR_GET_SIZE(output[1]),
-			MSG_HDR_GET_SEQNUM(output[1]));
-	else
-		trace_kgsl_hfi_receive(MSG_HDR_GET_ID(msg_hdr),
-			MSG_HDR_GET_SIZE(msg_hdr), MSG_HDR_GET_SEQNUM(msg_hdr));
-
-done:
-	return result;
+	return adreno_hfi_queue_read(gmu->hfi.hfi_mem, queue_idx, output, max_size, NULL);
 }
 
 int gen7_hfi_queue_write(struct adreno_device *adreno_dev, u32 queue_idx,
 		u32 *msg, u32 size_bytes)
 {
 	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
-	struct hfi_queue_table *tbl = gmu->hfi.hfi_mem->hostptr;
-	struct hfi_queue_header *hdr = &tbl->qhdr[queue_idx];
-	u32 *queue;
-	u32 i, write_idx, read_idx, empty_space;
-	u32 size_dwords = size_bytes >> 2;
-	u32 align_size = ALIGN(size_dwords, SZ_4);
-	u32 id = MSG_HDR_GET_ID(*msg);
 
-	if (hdr->status == HFI_QUEUE_STATUS_DISABLED || !IS_ALIGNED(size_bytes, sizeof(u32)))
-		return -EINVAL;
-
-	queue = HOST_QUEUE_START_ADDR(gmu->hfi.hfi_mem, queue_idx);
-
-	write_idx = hdr->write_index;
-	read_idx = hdr->read_index;
-
-	empty_space = (write_idx >= read_idx) ?
-			(hdr->queue_size - (write_idx - read_idx))
-			: (read_idx - write_idx);
-
-	if (empty_space <= align_size)
-		return -ENOSPC;
-
-	for (i = 0; i < size_dwords; i++) {
-		queue[write_idx] = msg[i];
-		write_idx = (write_idx + 1) % hdr->queue_size;
-	}
-
-	/* Cookify any non used data at the end of the write buffer */
-	for (; i < align_size; i++) {
-		queue[write_idx] = 0xfafafafa;
-		write_idx = (write_idx + 1) % hdr->queue_size;
-	}
-
-	trace_kgsl_hfi_send(id, size_dwords, MSG_HDR_GET_SEQNUM(*msg));
-
-	hfi_update_write_idx(&hdr->write_index, write_idx);
-
-	return 0;
+	return adreno_hfi_queue_write(gmu->hfi.hfi_mem, queue_idx, msg, size_bytes);
 }
 
 int gen7_hfi_cmdq_write(struct adreno_device *adreno_dev, u32 *msg, u32 size_bytes)
