@@ -247,9 +247,30 @@ def check_sdam(tree):
             raise ValueError(f"{node} invalid PMK8550 SDAM routing")
 
 
+def check_ddr(tree):
+    ddr, table, mc, trip = tree.symbols("ddr_cdev", "thermal_ddr_freq_table", "mc_virt", "ddr_config0")
+    link = "/soc/thermal-zones/ddr/cooling-maps/ddr_cdev"
+    tree.enabled(ddr, table, mc, link, trip)
+    ids = tree.props([(node, "phandle") for node in (ddr, table, mc, trip)])
+    if len(set(ids)) != len(ids) or any(len(v) != 1 or v[0] in (0, 0xffffffff) for v in ids):
+        raise ValueError("invalid DDR cooling phandles")
+    cdev, freq, (provider,), target = ids
+    if tree.props([(ddr, "compatible"), (mc, "compatible")], "s") != [
+            "qcom,ddr-cooling-device", "qcom,sun-mc_virt"]:
+        raise ValueError("wrong DDR cooling provider")
+    cells = tree.props([(ddr, "qcom,freq-table"), (ddr, "interconnects"), (link, "trip"),
+                        (link, "cooling-device"), (ddr, "#cooling-cells")])
+    if cells != [freq, (provider, 3, provider, 513), target, (*cdev, 1, 1), (2,)]:
+        raise ValueError(f"incorrect DDR cooling links {cells}")
+    (width,), rates = tree.props([(ddr, "qcom,bus-width"), (table, "qcom,freq-tbl")])
+    if not rates or not all(0 < rate * width <= 0xffffffff for rate in rates):
+        raise ValueError(f"invalid DDR bandwidth {width} x {rates}")
+
+
 def check(tree):
     check_bcl(tree)
     check_sdam(tree)
+    check_ddr(tree)
     check_ufs(tree)
     check_tlmm(tree)
     gpu, gmu, iommu, pdc = tree.symbols("msm_gpu", "gmu", "kgsl_msm_iommu", "pcie_pdc")

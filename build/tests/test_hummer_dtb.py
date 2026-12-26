@@ -38,6 +38,17 @@ class AppliedTreeTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         verify(dt.Tree(self.tree.fdtget, path))
 
+    def test_ddr(self):
+        ddr, table = self.tree.symbols("ddr_cdev", "thermal_ddr_freq_table")
+        link = "/soc/thermal-zones/ddr/cooling-maps/ddr_cdev"
+        self.reject(dt.check_ddr, [
+            (ddr, "qcom,freq-table", 1), (ddr, "qcom,bus-width", 0),
+            (ddr, "interconnects", 2, 3, 2, 514), (ddr, "#cooling-cells", 1),
+            (table, "qcom,freq-tbl", 0), (table, "qcom,freq-tbl", 0xffffffff),
+            (table, "status", "disabled"), (link, "trip", 0),
+            (link, "cooling-device", 0, 1, 1),
+        ])
+
     def test_sdam(self):
         bank, ocp, alarm, restart, cell = self.tree.symbols(
             "pmk8550_sdam_1", "ocp_log", "alarm_log", "restart_reason", "xo_calib_data")

@@ -316,6 +316,96 @@ int main(void) {
 }
 """)
 
+    def test_ddr(self):
+        code = (BASE / "ddr_cdev.c").read_text()
+        self.exercise(r"""
+struct device_node {int count; u32 rates[16];};
+struct device {struct device_node *of_node;};
+struct platform_device {struct device dev;};
+struct icc_path {int calls; u32 peak;};
+struct icc_path path;
+struct device_node dst, src, *of_root;
+static int fail, sun;
+static void *allocation;
+static struct thermal_cooling_device cdev;
+static struct thermal_cooling_device *ddr_registered=&cdev;
+#define __free(x)
+#define of_find_node_by_phandle(id) ((id)==854 ? &dst : NULL)
+#define of_device_is_compatible(n,k) (sun)
+#define of_device_is_available(n) (fail!=1)
+#define of_property_count_u32_elems(n,k) ((n)->count)
+#define check_mul_overflow __builtin_mul_overflow
+#define struct_size(p,a,n) (sizeof(*(p))+(n)*sizeof((p)->a[0]))
+#define devm_kzalloc(dev,s,f) (fail==2 ? NULL : (allocation=calloc(1,s)))
+#define IS_ERR_OR_NULL(x) (!(x)||IS_ERR(x))
+#define devm_of_icc_get(dev,s) (fail==4 ? NULL : fail==5 ? (void *)(intptr_t)-517 : &path)
+#define devm_thermal_of_cooling_device_register(dev,id,k,p,ops) \
+    (fail==6 ? (void *)(intptr_t)-ENODEV : (ddr_registered->devdata=(p), ddr_registered))
+static u32 width;
+static int of_property_read_u32(struct device_node *n,const char *key,u32 *out) {
+    if (!strcmp(key,"qcom,bus-width")) {*out=width;return 0;}
+    assert(!strcmp(key,"qcom,freq-table"));
+    if (n->count<=0) return -ENOENT;
+    *out=n->rates[0];return 0;
+}
+static int of_property_read_u32_array(struct device_node *n,const char *key,u32 *out,int count) {
+    assert(!strcmp(key,n==&dst ? "qcom,freq-tbl" : "qcom,freq-table"));
+    assert(count==n->count);
+    if (fail==3) return -EIO;
+    memcpy(out,n->rates,count*sizeof(*out));
+    return 0;
+}
+static int icc_set_bw(struct icc_path *p,u32 avg,u32 peak) {
+    assert(p==&path && avg==0);
+    if (fail==7) return -EIO;
+    p->calls++;p->peak=peak;return 0;
+}
+""", code[code.index("struct ddr_cdev {"):code.index("static const struct thermal_cooling")],
+                      functions(code, "ddr_cdev_probe"), r"""
+static void exercise(int error,struct device_node *table) {
+    struct platform_device p={{&src}};
+    allocation=NULL; path=(struct icc_path){0};
+    assert(ddr_cdev_probe(&p)==error);
+    if (!error) {
+        unsigned long state;
+        assert(!ddr_get_max_state(&cdev,&state) && state==table->count);
+        assert(!ddr_get_cur_state(&cdev,&state) && !state);
+        assert(path.calls==1 && !path.peak);
+        for (int i=1;i<=table->count;i++) {
+            fail=7; assert(ddr_set_cur_state(&cdev,i)==-EIO); fail=0;
+            assert(!ddr_get_cur_state(&cdev,&state) && state==i-1);
+            assert(!ddr_set_cur_state(&cdev,i));
+            assert(!ddr_set_cur_state(&cdev,i));
+            assert(path.calls==i+1 && path.peak==width*table->rates[i-1]);
+            if (sun && width==4 && table->rates[i-1]==2092800) assert(path.peak==8371200);
+        }
+        assert(ddr_set_cur_state(&cdev,table->count+1)==-EINVAL);
+        assert(ddr_set_cur_state(&cdev,ULONG_MAX)==-EINVAL);
+        assert(!ddr_set_cur_state(&cdev,0) && !path.peak);
+    }
+    free(allocation);
+}
+int main(void) {
+    sun=1; width=4;
+    src=(struct device_node){1,{854}};
+    dst=(struct device_node){1,{2092800}};
+    int errors[]={0,-EINVAL,-ENOMEM,-EIO,-ENODEV,-517,-ENODEV,-EIO};
+    for (fail=0;fail<8;fail++) exercise(errors[fail],&dst);
+    fail=0;
+    src.count=2; exercise(-EINVAL,&dst); src.count=1;
+    dst.count=-EINVAL; exercise(-EINVAL,&dst); dst.count=1;
+    dst.rates[0]=UINT_MAX; exercise(-ERANGE,&dst);
+    dst.rates[0]=0; exercise(-ERANGE,&dst);
+    src.rates[0]=777; exercise(-EINVAL,&dst);
+    width=0; exercise(-EINVAL,&src);
+    sun=0;
+    for (int i=0;i<16;i++) src.rates[i]=547200+i*100000;
+    for (width=1;width<=32;width++)
+        for (src.count=1;src.count<=16;src.count++) exercise(0,&src);
+    return 0;
+}
+""")
+
 
 if __name__ == "__main__":
     unittest.main()
