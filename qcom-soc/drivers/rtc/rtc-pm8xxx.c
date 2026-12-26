@@ -18,7 +18,6 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
-#include <linux/suspend.h>
 
 /* RTC_CTRL register bit fields */
 #define PM8xxx_RTC_ENABLE		BIT(7)
@@ -491,7 +490,7 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 
 	rtc_dd->alarm_irq = platform_get_irq(pdev, 0);
 	if (rtc_dd->alarm_irq < 0)
-		return -ENXIO;
+		return rtc_dd->alarm_irq;
 
 	rtc_dd->allow_set_time = of_property_read_bool(pdev->dev.of_node,
 						      "allow-set-time");
@@ -519,7 +518,9 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, rtc_dd);
 
-	device_init_wakeup(&pdev->dev, 1);
+	rc = devm_device_init_wakeup(&pdev->dev);
+	if (rc)
+		return rc;
 
 	rtc_dd->rtc = devm_rtc_allocate_device(&pdev->dev);
 	if (IS_ERR(rtc_dd->rtc))
@@ -535,93 +536,23 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	if (rc < 0)
 		return rc;
 
-	rc = devm_rtc_register_device(rtc_dd->rtc);
+	rc = devm_pm_set_wake_irq(&pdev->dev, rtc_dd->alarm_irq);
 	if (rc)
 		return rc;
 
-	rc = dev_pm_set_wake_irq(&pdev->dev, rtc_dd->alarm_irq);
-	if (rc)
-		return rc;
-
-	return 0;
+	return devm_rtc_register_device(rtc_dd->rtc);
 }
-
-static int pm8xxx_rtc_restore(struct device *dev)
-{
-	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
-	int rc;
-
-	/* Request the alarm IRQ */
-	rc = devm_request_any_context_irq(rtc_dd->dev,
-					  rtc_dd->alarm_irq,
-					  pm8xxx_alarm_trigger,
-					  IRQF_TRIGGER_RISING,
-					  "pm8xxx_rtc_alarm", rtc_dd);
-	if (rc < 0) {
-		dev_err(rtc_dd->dev, "Request IRQ failed (%d)\n", rc);
-		return rc;
-	}
-
-	return pm8xxx_rtc_enable(rtc_dd);
-}
-
-static int pm8xxx_rtc_freeze(struct device *dev)
-{
-	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
-
-	devm_free_irq(rtc_dd->dev, rtc_dd->alarm_irq, rtc_dd);
-
-	return 0;
-}
-
-static int pm8xxx_rtc_resume(struct device *dev)
-{
-	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
-
-	if (pm_suspend_target_state == PM_SUSPEND_MEM)
-		return pm8xxx_rtc_restore(dev);
-
-	if (device_may_wakeup(dev))
-		disable_irq_wake(rtc_dd->alarm_irq);
-
-	return 0;
-}
-
-static int pm8xxx_rtc_suspend(struct device *dev)
-{
-	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
-
-	if (pm_suspend_target_state == PM_SUSPEND_MEM)
-		return pm8xxx_rtc_freeze(dev);
-
-	if (device_may_wakeup(dev))
-		enable_irq_wake(rtc_dd->alarm_irq);
-
-	return 0;
-}
-
-static void pm8xxx_remove(struct platform_device *pdev)
-{
-	dev_pm_clear_wake_irq(&pdev->dev);
-}
-
-static const struct dev_pm_ops pm8xxx_rtc_pm_ops = {
-	.freeze = pm8xxx_rtc_freeze,
-	.restore = pm8xxx_rtc_restore,
-	.suspend = pm8xxx_rtc_suspend,
-	.resume = pm8xxx_rtc_resume,
-};
 
 static void pm8xxx_rtc_shutdown(struct platform_device *pdev)
 {
 	struct pm8xxx_rtc *rtc_dd = platform_get_drvdata(pdev);
 
+	dev_pm_clear_wake_irq(rtc_dd->dev);
 	devm_free_irq(rtc_dd->dev, rtc_dd->alarm_irq, rtc_dd);
 }
 
 static struct platform_driver pm8xxx_rtc_driver = {
 	.probe		= pm8xxx_rtc_probe,
-	.remove		= pm8xxx_remove,
 	.driver	= {
 		.name		= "rtc-pm8xxx",
 		.of_match_table	= pm8xxx_id_table,
