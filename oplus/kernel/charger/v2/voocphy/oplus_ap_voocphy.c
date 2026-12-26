@@ -125,23 +125,23 @@ enum {
 #define PCC_DELAY_MS				1500
 #define VOOC_45W_MODEL_VER			(0x1c)
 
-int voocphy_log_level = 3;
+static int voocphy_log_level = 1;
 static struct completion vooc_init_check_ack;
 #define voocphy_info(fmt, ...)	\
 do {						\
-	if (voocphy_log_level >= 3)	\
+	if (READ_ONCE(voocphy_log_level) >= 3)	\
 		printk(KERN_INFO "%s:" fmt, __func__, ##__VA_ARGS__);\
 } while (0)
 
 #define voocphy_dbg(fmt, ...)	\
 do {					\
-	if (voocphy_log_level >= 2)	\
+	if (READ_ONCE(voocphy_log_level) >= 2)	\
 		printk(KERN_DEBUG "%s:" fmt, __func__, ##__VA_ARGS__);\
 } while (0)
 
 #define voocphy_err(fmt, ...)   \
 do {                                    \
-	if (voocphy_log_level >= 1)     \
+	if (READ_ONCE(voocphy_log_level) >= 1)     \
 		printk(KERN_ERR "%s:" fmt, __func__, ##__VA_ARGS__);\
 } while (0)
 
@@ -556,7 +556,7 @@ static void voocphy_cpufreq_update(struct oplus_voocphy_manager *chip, int flag)
 
 static int oplus_voocphy_batt_fake_temp_show(struct seq_file *seq_filp, void *v)
 {
-	seq_printf(seq_filp, "%d\n", g_voocphy_chip->batt_fake_temp);
+	seq_printf(seq_filp, "%d\n", READ_ONCE(g_voocphy_chip->batt_fake_temp));
 
 	return 0;
 }
@@ -573,20 +573,14 @@ static int oplus_voocphy_batt_fake_temp_open(struct inode *inode, struct file *f
 static ssize_t oplus_voocphy_batt_fake_temp_write(struct file *filp,
         const char __user *buff, size_t len, loff_t *data)
 {
-	int batt_fake_temp;
-	char temp[16];
+	int value, rc;
 
-	if (len > sizeof(temp)) {
+	if (!len || len > 16)
 		return -EINVAL;
-	}
-	if (copy_from_user(temp, buff, len)) {
-		voocphy_info("%s error.\n", __func__);
-		return -EFAULT;
-	}
-	sscanf(temp, "%d", &batt_fake_temp);
-	g_voocphy_chip->batt_fake_temp = batt_fake_temp;
-	voocphy_info("batt_fake_temp is %d\n", batt_fake_temp);
-
+	rc = kstrtoint_from_user(buff, len, 10, &value);
+	if (rc)
+		return rc;
+	WRITE_ONCE(g_voocphy_chip->batt_fake_temp, value);
 	return len;
 }
 
@@ -595,6 +589,7 @@ static const struct file_operations oplus_voocphy_batt_fake_temp_fops = {
 	.open = oplus_voocphy_batt_fake_temp_open,
 	.write = oplus_voocphy_batt_fake_temp_write,
 	.read = seq_read,
+	.release = single_release,
 };
 #else
 static const struct proc_ops oplus_voocphy_batt_fake_temp_fops = {
@@ -602,12 +597,13 @@ static const struct proc_ops oplus_voocphy_batt_fake_temp_fops = {
 	.proc_write = oplus_voocphy_batt_fake_temp_write,
 	.proc_read = seq_read,
 	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
 };
 #endif
 
 static int oplus_voocphy_batt_fake_soc_show(struct seq_file *seq_filp, void *v)
 {
-	seq_printf(seq_filp, "%d\n", g_voocphy_chip->batt_fake_soc);
+	seq_printf(seq_filp, "%d\n", READ_ONCE(g_voocphy_chip->batt_fake_soc));
 
 	return 0;
 }
@@ -624,20 +620,14 @@ static int oplus_voocphy_batt_fake_soc_open(struct inode *inode, struct file *fi
 static ssize_t oplus_voocphy_batt_fake_soc_write(struct file *filp,
         const char __user *buff, size_t len, loff_t *data)
 {
-	int batt_fake_soc;
-	char temp[16];
+	int value, rc;
 
-	if (len > sizeof(temp)) {
+	if (!len || len > 16)
 		return -EINVAL;
-	}
-	if (copy_from_user(temp, buff, len)) {
-		voocphy_info("voocphy_batt_fake_soc_write error.\n");
-		return -EFAULT;
-	}
-	sscanf(temp, "%d", &batt_fake_soc);
-	g_voocphy_chip->batt_fake_soc = batt_fake_soc;
-	voocphy_info("batt_fake_soc is %d\n", batt_fake_soc);
-
+	rc = kstrtoint_from_user(buff, len, 10, &value);
+	if (rc)
+		return rc;
+	WRITE_ONCE(g_voocphy_chip->batt_fake_soc, value);
 	return len;
 }
 
@@ -646,6 +636,7 @@ static const struct file_operations oplus_voocphy_batt_fake_soc_fops = {
 	.open = oplus_voocphy_batt_fake_soc_open,
 	.write = oplus_voocphy_batt_fake_soc_write,
 	.read = seq_read,
+	.release = single_release,
 };
 #else
 static const struct proc_ops oplus_voocphy_batt_fake_soc_fops = {
@@ -653,12 +644,13 @@ static const struct proc_ops oplus_voocphy_batt_fake_soc_fops = {
 	.proc_write = oplus_voocphy_batt_fake_soc_write,
 	.proc_read = seq_read,
 	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
 };
 #endif
 
 static int oplus_voocphy_loglevel_show(struct seq_file *seq_filp, void *v)
 {
-	seq_printf(seq_filp, "%d\n", voocphy_log_level);
+	seq_printf(seq_filp, "%d\n", READ_ONCE(voocphy_log_level));
 	return 0;
 }
 static int oplus_voocphy_loglevel_open(struct inode *inode, struct file *file)
@@ -671,18 +663,14 @@ static int oplus_voocphy_loglevel_open(struct inode *inode, struct file *file)
 static ssize_t oplus_voocphy_loglevel_write(struct file *filp,
         const char __user *buff, size_t len, loff_t *data)
 {
-	char temp[16];
+	int value, rc;
 
-	if (len > sizeof(temp)) {
+	if (!len || len > 16)
 		return -EINVAL;
-	}
-	if (copy_from_user(temp, buff, len)) {
-		voocphy_info("voocphy_loglevel_write error.\n");
-		return -EFAULT;
-	}
-	sscanf(temp, "%d", &voocphy_log_level);
-	voocphy_info("voocphy_log_level is %d\n", voocphy_log_level);
-
+	rc = kstrtoint_from_user(buff, len, 10, &value);
+	if (rc)
+		return rc;
+	WRITE_ONCE(voocphy_log_level, value);
 	return len;
 }
 
@@ -691,6 +679,7 @@ static const struct file_operations oplus_voocphy_loglevel_fops = {
 	.open = oplus_voocphy_loglevel_open,
 	.write = oplus_voocphy_loglevel_write,
 	.read = seq_read,
+	.release = single_release,
 };
 #else
 static const struct proc_ops oplus_voocphy_loglevel_fops = {
@@ -698,36 +687,30 @@ static const struct proc_ops oplus_voocphy_loglevel_fops = {
 	.proc_write = oplus_voocphy_loglevel_write,
 	.proc_read = seq_read,
 	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
 };
 #endif
 
-void init_proc_voocphy_debug(struct oplus_voocphy_manager *chip)
+static void voocphy_remove_proc(void *entry)
 {
-	struct proc_dir_entry *p_batt_fake_temp = NULL;
-	struct proc_dir_entry *p_batt_fake_soc = NULL;
-	struct proc_dir_entry *p_batt_loglevel = NULL;
+	proc_remove(entry);
+}
 
-	p_batt_fake_temp = proc_create("voocphy_batt_fake_temp", 0664, NULL,
-	                               &oplus_voocphy_batt_fake_temp_fops);
-	if (!p_batt_fake_temp) {
-		voocphy_info("proc_create voocphy_batt_fake_temp_fops fail!\n");
-	}
-	chip->batt_fake_temp = 0;
+static void init_proc_voocphy_debug(struct oplus_voocphy_manager *chip)
+{
+	struct proc_dir_entry *entry;
 
-	p_batt_fake_soc = proc_create("voocphy_batt_fake_soc", 0664, NULL,
-	                              &oplus_voocphy_batt_fake_soc_fops);
-	if (!p_batt_fake_soc) {
-		voocphy_info("proc_create voocphy_batt_fake_soc_fops fail!\n");
-	}
-	chip->batt_fake_soc = 0;
-
-
-	p_batt_loglevel = proc_create("voocphy_loglevel", 0664, NULL,
-	                              &oplus_voocphy_loglevel_fops);
-	if (!p_batt_loglevel) {
-		voocphy_info("proc_create voocphy_loglevel_fops fail!\n");
-	}
-
+	entry = proc_create("voocphy_batt_fake_temp", 0664, NULL,
+			    &oplus_voocphy_batt_fake_temp_fops);
+	if (entry)
+		devm_add_action_or_reset(chip->dev, voocphy_remove_proc, entry);
+	entry = proc_create("voocphy_batt_fake_soc", 0664, NULL,
+			    &oplus_voocphy_batt_fake_soc_fops);
+	if (entry)
+		devm_add_action_or_reset(chip->dev, voocphy_remove_proc, entry);
+	entry = proc_create("voocphy_loglevel", 0664, NULL, &oplus_voocphy_loglevel_fops);
+	if (entry)
+		devm_add_action_or_reset(chip->dev, voocphy_remove_proc, entry);
 }
 
 static void oplus_voocphy_reset_temp_range(struct oplus_voocphy_manager *chip)
@@ -1579,7 +1562,7 @@ chg_exception:
 		}
 	}
 
-	voocphy_err("voocphydbg data[%d %d %d %d %d], status[%d, %d], init[%d, %d], set[%d, %d]"
+	voocphy_dbg("voocphydbg data[%d %d %d %d %d], status[%d, %d], init[%d, %d], set[%d, %d]"
 		    "comm[rcv:%d, 0x%0x, 0x%0x, %d, 0x%0x, 0x%0x reply:0x%0x 0x%0x], "
 		    "irqinfo[%d, %d, %d, %d, %d, %d, %d, %d] other[%d]\n",
 		    chip->cp_vsys, chip->cp_ichg, chip->icharging, chip->cp_vbus,chip->gauge_vbatt,
