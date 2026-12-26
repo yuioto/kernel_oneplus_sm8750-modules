@@ -203,6 +203,7 @@ struct mms_subscribe *oplus_mms_subscribe(
 int oplus_mms_unsubscribe(struct mms_subscribe *subs);
 int oplus_mms_subs_move_to_top(struct mms_subscribe *subs);
 int oplus_mms_subs_move_to_down(struct mms_subscribe *subs);
+void oplus_mms_cancel_waits(void *data);
 int oplus_mms_wait_topic(const char *name, mms_callback_t call, void *data);
 int oplus_mms_set_publish_interval(struct oplus_mms *mms, int time_ms);
 int oplus_mms_stop_publish(struct oplus_mms *mms);

@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/completion.h>
 #include <linux/refcount.h>
+#include <linux/srcu.h>
 #include <linux/types.h>
 #include <linux/init.h>
 #include <linux/slab.h>
@@ -32,6 +33,7 @@ struct oplus_mms_call_head {
 static struct device_type oplus_mms_dev_type;
 static struct workqueue_struct	*mms_wq;
 static DEFINE_MUTEX(wait_list_lock);
+DEFINE_STATIC_SRCU(wait_srcu);
 static LIST_HEAD(oplus_mms_wait_list);
 static void oplus_mms_call(struct oplus_mms *topic);
 static struct mms_item *oplus_mms_get_item(struct oplus_mms *mms, u32 id)
@@ -692,39 +694,35 @@ int oplus_mms_analysis_ic_err_msg(char *buf, size_t buf_size, int *name_index,
 
 int oplus_mms_wait_topic(const char *name, mms_callback_t call, void *data)
 {
-	struct oplus_mms *topic;
 	struct oplus_mms_call_head *head;
+	struct oplus_mms *topic;
+	int index;
 
+	if (!name || !call)
+		return -EINVAL;
+
+	/* Registration drains the same list after publishing the initialized topic. */
+	mutex_lock(&wait_list_lock);
 	topic = oplus_mms_get_by_name(name);
-	if (topic != NULL) {
+	if (topic) {
+		index = srcu_read_lock(&wait_srcu);
+		mutex_unlock(&wait_list_lock);
 		call(topic, data);
+		oplus_mms_put(topic);
+		srcu_read_unlock(&wait_srcu, index);
 		return 0;
 	}
 
-	head = kzalloc(sizeof(struct oplus_mms_call_head), GFP_KERNEL);
-	if (head == NULL) {
-		chg_err("alloc call_head memory error\n");
-		return -ENODEV;
+	head = kzalloc(sizeof(*head), GFP_KERNEL);
+	if (!head) {
+		mutex_unlock(&wait_list_lock);
+		return -ENOMEM;
 	}
 	head->name = name;
 	head->call = call;
 	head->data = data;
-	mutex_lock(&wait_list_lock);
-	list_add(&head->list, &oplus_mms_wait_list);
+	list_add_tail(&head->list, &oplus_mms_wait_list);
 	mutex_unlock(&wait_list_lock);
-
-	/*
-	 * The topic here may have been registered, but the registered
-	 * callback function has not been called, so we need to check
-	 * again here.
-	 */
-	topic = oplus_mms_get_by_name(name);
-	if (topic == NULL)
-		return 0;
-	if (!topic->initialized)
-		return 0;
-	oplus_mms_call(topic);
-
 	return 0;
 }
 
@@ -732,13 +730,13 @@ static void oplus_mms_call(struct oplus_mms *topic)
 {
 	struct oplus_mms_call_head *head, *tmp;
 	LIST_HEAD(tmp_list);
+	int index;
 
 	mutex_lock(&wait_list_lock);
+	index = srcu_read_lock(&wait_srcu);
 	list_for_each_entry_safe(head, tmp, &oplus_mms_wait_list, list) {
-		if (strcmp(head->name, topic->desc->name) != 0)
-			continue;
-		list_del(&head->list);
-		list_add(&head->list, &tmp_list);
+		if (!strcmp(head->name, topic->desc->name))
+			list_move_tail(&head->list, &tmp_list);
 	}
 	mutex_unlock(&wait_list_lock);
 
@@ -747,6 +745,23 @@ static void oplus_mms_call(struct oplus_mms *topic)
 		list_del(&head->list);
 		kfree(head);
 	}
+	srcu_read_unlock(&wait_srcu, index);
+}
+
+/* Stop registering new waits for this owner before calling from teardown. */
+void oplus_mms_cancel_waits(void *data)
+{
+	struct oplus_mms_call_head *head, *tmp;
+
+	mutex_lock(&wait_list_lock);
+	list_for_each_entry_safe(head, tmp, &oplus_mms_wait_list, list) {
+		if (data && head->data != data)
+			continue;
+		list_del(&head->list);
+		kfree(head);
+	}
+	mutex_unlock(&wait_list_lock);
+	synchronize_srcu(&wait_srcu);
 }
 
 __printf(4, 5)
@@ -1328,7 +1343,8 @@ static int oplus_mms_match_device_by_name(struct device *dev, const void *data)
 	const char *name = data;
 	struct oplus_mms *mms = dev_get_drvdata(dev);
 
-	return strcmp(mms->desc->name, name) == 0;
+	return smp_load_acquire(&mms->initialized) && !READ_ONCE(mms->removing) &&
+	       !strcmp(mms->desc->name, name);
 }
 
 struct oplus_mms *oplus_mms_get_by_name(const char *name)
@@ -1448,7 +1464,7 @@ __oplus_mms_register(struct device *parent, const struct oplus_mms_desc *desc,
 #endif /* CONFIG_OPLUS_CHG_MMS_DEBUG */
 
 	atomic_inc(&mms->use_cnt);
-	mms->initialized = true;
+	smp_store_release(&mms->initialized, true);
 
 #if IS_ENABLED(CONFIG_OPLUS_CHG_MMS_PUBLISH_USERSPACE)
 	mms->userspace_subs =
@@ -1606,6 +1622,7 @@ static __init int oplus_mms_class_init(void)
 
 static __exit void oplus_mms_class_exit(void)
 {
+	oplus_mms_cancel_waits(NULL);
 	destroy_workqueue(mms_wq);
 	class_destroy(oplus_mms_class);
 }
