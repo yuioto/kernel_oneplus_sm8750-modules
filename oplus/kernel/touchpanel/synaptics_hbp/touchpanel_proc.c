@@ -874,7 +874,7 @@ EXIT:
 
 DECLARE_PROC_OPS(proc_aging_test_ops, simple_open, proc_aging_test_read, proc_aging_test_write, NULL);
 
-void syna_dev_update_lpwg_mode(struct syna_tcm *tcm)
+static void syna_dev_update_lpwg_mode(struct syna_tcm *tcm)
 {
 	struct syna_hw_interface *hw_if;
 	bool lpwg_enabled = false;
@@ -918,6 +918,7 @@ void syna_dev_update_lpwg_mode(struct syna_tcm *tcm)
 				TPD_INFO("Fail to enter deep sleep\n");
 				return;
 			}
+			syna_dev_set_irq_wake(tcm, false);
 			/* once lpwg is enabled, irq should be alive.
 			* otherwise, disable irq in suspend.
 			*/

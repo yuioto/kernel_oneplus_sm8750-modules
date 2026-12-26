@@ -648,6 +648,7 @@ struct syna_tcm {
 	/* ISR-related variables */
 	pid_t isr_pid;
 	bool irq_wake;
+	bool pm_irq_masked;
 	int irq_cost_time;
 
 	/* fp variables */
@@ -797,8 +798,6 @@ struct syna_tcm {
 	wait_queue_head_t wait;
 
 	struct hrtimer insert_timestamp_timer;
-	struct task_struct *suspend_task;
-	int supspend_task_error_cnt;
 	/* the pointer of userspace application info data */
 	void *userspace_app_info;
 
@@ -887,6 +886,7 @@ int syna_dev_disable_hbp_mode(struct syna_tcm *tcm);
  *    none
  */
 void syna_dev_update_lpwg_status(struct syna_tcm *tcm);
+int syna_dev_set_irq_wake(struct syna_tcm *tcm, bool enable);
 
 void syna_send_signal(struct syna_tcm *tcm, int signal_num);
 

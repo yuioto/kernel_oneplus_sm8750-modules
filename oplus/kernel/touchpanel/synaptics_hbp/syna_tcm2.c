@@ -37,7 +37,6 @@
  * through TouchComm command-response protocol.
  */
 
-#include <linux/sched/debug.h> /* for sched_show_task */
 #include "syna_tcm2.h"
 #include "syna_tcm2_platform.h"
 #include "tcm/synaptics_touchcom_core_dev.h"
@@ -252,7 +251,8 @@ bool inline is_ftm_boot_mode(struct syna_tcm *tcm)
  */
 void syna_dev_update_lpwg_status(struct syna_tcm *tcm)
 {
-	tcm->lpwg_enabled = (tcm->gesture_type || tcm->touch_and_hold || (tcm->fp_active && !tcm->fp_prevent) || tcm->under_water_detect) ? true : false;
+	WRITE_ONCE(tcm->lpwg_enabled, !!(tcm->gesture_type || tcm->touch_and_hold ||
+		(tcm->fp_active && !tcm->fp_prevent) || tcm->under_water_detect));
 	return;
 }
 
@@ -324,6 +324,41 @@ static void syna_dev_helper_work(struct work_struct *work)
 }
 
 #endif
+int syna_dev_set_irq_wake(struct syna_tcm *tcm, bool enable)
+{
+	struct syna_hw_attn_data *attn = &tcm->hw_if->bdata_attn;
+	int ret = 0;
+
+	syna_pal_mutex_lock(&attn->irq_en_mutex);
+	if (attn->irq_id > 0 && tcm->irq_wake != enable) {
+		ret = irq_set_irq_wake(attn->irq_id, enable);
+		if (!ret)
+			tcm->irq_wake = enable;
+		else
+			LOGE("Cannot set IRQ wake to %d: %d\n", enable, ret);
+	}
+	syna_pal_mutex_unlock(&attn->irq_en_mutex);
+	return ret;
+}
+
+static void syna_dev_pm_mask_irq(struct syna_tcm *tcm, bool mask)
+{
+	struct syna_hw_attn_data *attn = &tcm->hw_if->bdata_attn;
+
+	/* Keep the PM disable depth independent of display and daemon requests. */
+	syna_pal_mutex_lock(&attn->irq_en_mutex);
+	if (attn->irq_id > 0 && tcm->pm_irq_masked != mask) {
+		if (mask && attn->irq_enabled) {
+			disable_irq_nosync(attn->irq_id);
+			tcm->pm_irq_masked = true;
+		} else if (!mask) {
+			enable_irq(attn->irq_id);
+			tcm->pm_irq_masked = false;
+		}
+	}
+	syna_pal_mutex_unlock(&attn->irq_en_mutex);
+}
+
 /**
  * syna_dev_enable_lowpwr_gesture()
  *
@@ -345,50 +380,19 @@ int syna_dev_enable_lowpwr_gesture(struct syna_tcm *tcm, bool en)
 	unsigned short config = 0;
 	struct syna_hw_attn_data *attn = &tcm->hw_if->bdata_attn;
 
-	if (!tcm->lpwg_enabled)
+	if (attn->irq_id <= 0 || (en && !READ_ONCE(tcm->lpwg_enabled)))
 		return 0;
 
-	if (attn->irq_id == 0)
-		return 0;
-
-	if (en) {
-		if (!tcm->irq_wake) {
-			enable_irq_wake(attn->irq_id);
-			tcm->irq_wake = true;
-		}
-
-		/* enable wakeup gesture mode
-		 *
-		 * the wakeup gesture control may result from by finger event;
-		 * therefore, it's better to use ATTN driven mode here
-		 */
-		retval = syna_tcm_set_dynamic_config(tcm->tcm_dev,
-				DC_ENABLE_WAKEUP_GESTURE_MODE,
-				1,
-				RESP_IN_ATTN);
-		if (retval < 0) {
-			LOGE("Fail to enable wakeup gesture via DC command\n");
+	if (!en) {
+		retval = syna_dev_set_irq_wake(tcm, false);
+		if (retval)
 			return retval;
-		}
-	} else {
-		if (tcm->irq_wake) {
-			disable_irq_wake(attn->irq_id);
-			tcm->irq_wake = false;
-		}
-
-		/* disable wakeup gesture mode
-		 *
-		 * the wakeup gesture control may result from by finger event;
-		 * therefore, it's better to use ATTN driven mode here
-		 */
-		retval = syna_tcm_set_dynamic_config(tcm->tcm_dev,
-				DC_ENABLE_WAKEUP_GESTURE_MODE,
-				0,
-				RESP_IN_ATTN);
-		if (retval < 0) {
-			LOGE("Fail to disable wakeup gesture via DC command\n");
-			return retval;
-		}
+	}
+	retval = syna_tcm_set_dynamic_config(tcm->tcm_dev,
+			DC_ENABLE_WAKEUP_GESTURE_MODE, en, RESP_IN_ATTN);
+	if (retval < 0) {
+		LOGE("Fail to set wakeup gesture to %d\n", en);
+		return retval;
 	}
 
 	retval = syna_tcm_get_dynamic_config(tcm->tcm_dev,
@@ -424,7 +428,6 @@ int syna_dev_enable_lowpwr_gesture(struct syna_tcm *tcm, bool en)
 		}
 		LOGI("read back gesture mode is %d\n", config);
 	}
-	LOGI("set wakeup gesture(0x09) mode to %d\n", en);
 
 	if (retry < GESTURE_MODE_SWITCH_RETRY_TIMES) {
 		report = devm_kzalloc(&tcm->pdev->dev, MAX_HEALTH_REPORT_LEN, GFP_KERNEL);
@@ -437,10 +440,12 @@ int syna_dev_enable_lowpwr_gesture(struct syna_tcm *tcm, bool en)
 		if (config != !!en && retry == 0) {
 			LOGE("Detected: Failed to %s gesture mode over retry times!!\n", en ? "enter" : "exit");
 			tp_exception_report(&tcm->exception_data, EXCEP_GESTURE, "Gesture_Mode_Switch_Failed", sizeof("Gesture_Mode_Switch_Failed"));
+			return -EIO;
 		}
 	}
 
-	return retval;
+	LOGI("set wakeup gesture(0x09) mode to %d\n", en);
+	return en ? syna_dev_set_irq_wake(tcm, true) : 0;
 }
 
 /**
@@ -574,7 +579,7 @@ exit:
  * @return
  *      on success, 0; otherwise, negative value on error.
  */
-int syna_dev_disable_lbp_mode(struct syna_tcm *tcm)
+static int syna_dev_disable_lbp_mode(struct syna_tcm *tcm)
 {
 	int retval = 0;
 
@@ -757,7 +762,7 @@ static void syna_dev_report_input_events(struct syna_tcm *tcm)
 	object_data = &tcm->tp_data.object_data[0];
 
 #ifdef ENABLE_WAKEUP_GESTURE
-	if (tcm->pwr_state == LOW_PWR/* && tcm->irq_wake*/) {
+	if (tcm->pwr_state == LOW_PWR) {
 		if (touch_data->gesture_id) {
 			LOGD("Gesture detected, id:%d\n",
 				touch_data->gesture_id);
@@ -1203,16 +1208,10 @@ static bool monitor_irq_bus_ready(struct syna_tcm *tcm)
 	moni = &tcm->monitor_data;
 
 	/*device suspend start*/
-	if (false == tcm->bus_ready) {
+	if (!READ_ONCE(tcm->bus_ready)) {
 		moni->irq_need_dev_resume_all_count++;
 		moni->irq_bus_not_ready_count++;
 		TP_INFO(tcm->tp_index, "The device not resume %d ms!", tcm->irq_need_dev_resume_time);
-		/*
-		if (tcm->suspend_task && tcm->supspend_task_error_cnt < MAX_SUSPEND_TASK_DUMP_COUNT) {
-			tcm->supspend_task_error_cnt++;
-			sched_show_task(tcm->suspend_task);
-		}
-		*/
 		if (tcm->exception_upload_support) {
 			tp_exception_report(&tcm->exception_data, EXCEP_BUS_READY, "device not resume", sizeof("device not resume"));
 		}
@@ -1353,10 +1352,10 @@ static irqreturn_t syna_dev_isr(int irq, void *data)
 #endif
 
 	/*for check bus i2c/spi is ready or not*/
-	if (tcm->bus_ready == false) {
+	if (!READ_ONCE(tcm->bus_ready)) {
 		/*TP_INFO(tcm->tp_index, "Wait device resume!");*/
 		wait_event_interruptible_timeout(tcm->wait,
-						 tcm->bus_ready,
+						 READ_ONCE(tcm->bus_ready),
 						 msecs_to_jiffies(tcm->irq_need_dev_resume_time));
 		/*TP_INFO(tcm->tp_index, "Device maybe resume!");*/
 	}
@@ -1553,6 +1552,9 @@ static void syna_dev_release_irq(struct syna_tcm *tcm)
 
 	if (attn->irq_id <= 0)
 		return;
+
+	syna_dev_set_irq_wake(tcm, false);
+	syna_dev_pm_mask_irq(tcm, false);
 
 	if (tcm->hw_if->ops_enable_irq)
 		tcm->hw_if->ops_enable_irq(tcm->hw_if, false);
@@ -1984,7 +1986,7 @@ static int syna_dev_enter_normal_sensing(struct syna_tcm *tcm)
 	}
 	LOGI("low power gesture mode disabled\n");
 
-	return 0;
+	return syna_dev_set_irq_wake(tcm, false);
 }
 /*#endif*/
 #ifdef POWER_ALIVE_AT_SUSPEND
@@ -2023,6 +2025,9 @@ static int syna_dev_enter_lowpwr_sensing(struct syna_tcm *tcm)
 		LOGI("low power gesture mode enabled\n");
 	} else {
 	/* enter sleep mode for non-LPWG cases */
+		retval = syna_dev_set_irq_wake(tcm, false);
+		if (retval)
+			return retval;
 		if (!tcm->slept_in_early_suspend) {
 			retval = syna_tcm_sleep(tcm->tcm_dev, true);
 			if (retval < 0) {
@@ -2087,7 +2092,7 @@ static int syna_dev_resume(struct device *dev)
 	struct syna_tcm *tcm = dev_get_drvdata(dev);
 	LOGI("[TP]touchpanel: tp_resume start.\n");
 
-	if (tcm->health_monitor_support && (false == tcm->bus_ready)) {
+	if (tcm->health_monitor_support && !READ_ONCE(tcm->bus_ready)) {
 		tcm->monitor_data.bus_not_ready_event_count++;
 	}
 
@@ -2134,6 +2139,7 @@ static void syna_speedup_resume(struct work_struct *work)
 	};
 
 	tcm->sub_pwr_state = SUB_PWR_RESUMING;
+	syna_dev_set_irq_wake(tcm, false);
 	if ((tcm->gesture_type) || (tcm->touch_and_hold)) {
 		retval = syna_tcm_get_dynamic_config(tcm->tcm_dev, DC_GESTURE_TYPE_ENABLE, &config, 0);
 		if (retval < 0) {
@@ -2284,7 +2290,7 @@ static int syna_dev_suspend(struct device *dev)
 
 	if (tcm->health_monitor_support) {
 		reset_healthinfo_time_counter(&start_time);
-		if (false == tcm->bus_ready) {
+		if (!READ_ONCE(tcm->bus_ready)) {
 			tcm->monitor_data.bus_not_ready_off_event_count++;
 		}
 	}
@@ -2356,7 +2362,7 @@ static int syna_dev_suspend(struct device *dev)
 
 	if (tcm->health_monitor_support) {
 		tp_healthinfo_report(&tcm->monitor_data, HEALTH_SUSPEND, &start_time);
-		if (false == tcm->bus_ready) {
+		if (!READ_ONCE(tcm->bus_ready)) {
 			tcm->monitor_data.bus_not_ready_tp_suspend_count++;
 		}
 	}
@@ -2392,7 +2398,7 @@ static int syna_dev_early_suspend(struct device *dev)
 	if (tcm->pwr_state != PWR_ON || tcm->sub_pwr_state > SUB_PWR_RESUME_DONE)
 		return 0;
 
-	if (tcm->health_monitor_support && (false == tcm->bus_ready)) {
+	if (tcm->health_monitor_support && !READ_ONCE(tcm->bus_ready)) {
 		tcm->monitor_data.bus_not_ready_off_early_event_count++;
 	}
 
@@ -2488,7 +2494,7 @@ static void ts_panel_notifier_callback(enum panel_event_notifier_tag tag,
 				notification->notif_data.early_trigger);
 	}
 
-	if (tcm->bus_ready == false) {
+	if (!READ_ONCE(tcm->bus_ready)) {
 		if (tcm->health_monitor_support) {
 			tcm->monitor_data.bus_not_ready_notify_count++;
 		}
@@ -4478,82 +4484,42 @@ static void syna_delta_snr_read(struct seq_file *s, void *chip_data, uint32_t co
 static int syna_spi_suspend(struct device *dev)
 {
 	struct syna_tcm *tcm = dev_get_drvdata(dev);
-	struct syna_hw_attn_data *attn;
+	bool wake;
+	int ret;
 
-	TPD_INFO("%s: is called\n", __func__);
-	if (!tcm) {
+	if (!tcm || !tcm->hw_if || tcm->hw_if->bdata_attn.irq_id <= 0)
 		return 0;
+
+	WRITE_ONCE(tcm->bus_ready, false);
+	wake = READ_ONCE(tcm->lpwg_enabled);
+	ret = syna_dev_set_irq_wake(tcm, wake);
+	if (ret) {
+		WRITE_ONCE(tcm->bus_ready, true);
+		wake_up_interruptible(&tcm->wait);
+		return ret;
 	}
-	if (!tcm->hw_if) {
-		return 0;
-	}
-
-	attn = &tcm->hw_if->bdata_attn;
-
-	if (attn->irq_id == 0)
-		return 0;
-
-	tcm->bus_ready = false;
-	if (tcm->health_monitor_support) {
+	if (!wake)
+		syna_dev_pm_mask_irq(tcm, true);
+	if (tcm->health_monitor_support)
 		tcm->monitor_data.pm_suspend_count++;
-	}
-
-	if (tcm->lpwg_enabled) {
-		/*enable gpio wake system through interrupt*/
-		if (!tcm->irq_wake) {
-			enable_irq_wake(attn->irq_id);
-			tcm->irq_wake = true;
-		}
-		return 0;
-	}
-
-	/* disable irq */
-	if (tcm->hw_if->ops_enable_irq)
-		tcm->hw_if->ops_enable_irq(tcm->hw_if, false);
-
-	tcm->suspend_task = get_current();
-
 	return 0;
 }
 
 static int syna_spi_resume(struct device *dev)
 {
 	struct syna_tcm *tcm = dev_get_drvdata(dev);
-	struct syna_hw_attn_data *attn;
+	int ret;
 
-	TPD_INFO("%s: is called\n", __func__);
-	if (!tcm) {
-		return 0;
-	}
-	if (!tcm->hw_if) {
-		return 0;
-	}
-
-	attn = &tcm->hw_if->bdata_attn;
-
-	if (attn->irq_id == 0)
+	if (!tcm || !tcm->hw_if || tcm->hw_if->bdata_attn.irq_id <= 0)
 		return 0;
 
-	if (tcm->lpwg_enabled) {
-		/*enable gpio wake system through interrupt*/
-		if (tcm->irq_wake) {
-			disable_irq_wake(attn->irq_id);
-			tcm->irq_wake = false;
-		}
-		goto OUT;
-	}
-	if (tcm->hw_if->ops_enable_irq)
-		tcm->hw_if->ops_enable_irq(tcm->hw_if, true);
-OUT:
-	tcm->bus_ready = true;
-	if (tcm->health_monitor_support) {
+	ret = syna_dev_set_irq_wake(tcm, false);
+	WRITE_ONCE(tcm->bus_ready, true);
+	wake_up_interruptible(&tcm->wait);
+	syna_dev_pm_mask_irq(tcm, false);
+	if (tcm->health_monitor_support)
 		tcm->monitor_data.pm_resume_count++;
-	}
-
-	if (tcm->lpwg_enabled) {
-		wake_up_interruptible(&tcm->wait);
-	}
-	return 0;
+	return ret;
 }
 
 /**
