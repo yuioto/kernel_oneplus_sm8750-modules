@@ -197,93 +197,47 @@ static void glink_pkt_clear_queues(struct glink_pkt_device *gpdev)
 		glink_pkt_kfree_skb(gpdev, skb);
 }
 
-static int glink_pkt_rpdev_no_copy_cb(struct rpmsg_device *rpdev, void *buf,
-				      int len, void *priv, u32 addr)
-{
-	struct glink_pkt_device *gpdev = dev_get_drvdata(&rpdev->dev);
-	unsigned long flags;
-	struct sk_buff *skb;
-
-	if (!gpdev) {
-		GLINK_PKT_ERR("channel is in reset\n");
-		return -ENETRESET;
-	}
-
-	GLINK_PKT_INFO("Data received on:%s len:%d\n", gpdev->ch_name, len);
-
-	skb = alloc_skb(0, GFP_ATOMIC);
-	if (!skb) {
-		GLINK_PKT_ERR("Failed to allocate skb\n");
-		return -ENOMEM;
-	}
-
-	skb->data = buf;
-	skb_reset_tail_pointer(skb);
-	/* For external buffer, skb->tail and skb->len calculation does not match */
-	skb->len += len;
-
-	spin_lock_irqsave(&gpdev->queue_lock, flags);
-	skb_queue_tail(&gpdev->queue, skb);
-	spin_unlock_irqrestore(&gpdev->queue_lock, flags);
-
-	/* wake up any blocking processes, waiting for new data */
-	wake_up_interruptible(&gpdev->readq);
-
-	GLINK_PKT_INFO("Data queued on:%s len:%d\n", gpdev->ch_name, len);
-
-	return RPMSG_DEFER;
-}
-
-static int glink_pkt_rpdev_copy_cb(struct rpmsg_device *rpdev, void *buf,
-				   int len, void *priv, u32 addr)
-{
-	struct glink_pkt_device *gpdev = dev_get_drvdata(&rpdev->dev);
-	unsigned long flags;
-	struct sk_buff *skb;
-
-	GLINK_PKT_INFO("Data received on:%s len:%d\n", gpdev->ch_name, len);
-
-	if (!gpdev) {
-		GLINK_PKT_ERR("channel is in reset\n");
-		return -ENETRESET;
-	}
-
-	skb = alloc_skb(len, GFP_ATOMIC);
-	if (!skb) {
-		GLINK_PKT_ERR("Failed to allocate skb\n");
-		return -ENOMEM;
-	}
-
-	skb_put_data(skb, buf, len);
-
-	spin_lock_irqsave(&gpdev->queue_lock, flags);
-	skb_queue_tail(&gpdev->queue, skb);
-	spin_unlock_irqrestore(&gpdev->queue_lock, flags);
-
-	/* wake up any blocking processes, waiting for new data */
-	wake_up_interruptible(&gpdev->readq);
-
-	GLINK_PKT_INFO("Data queued on:%s len:%d\n", gpdev->ch_name, len);
-
-	return 0;
-}
-
 static int glink_pkt_rpdev_cb(struct rpmsg_device *rpdev, void *buf, int len,
-			      void *priv, u32 addr)
+			       void *priv, u32 addr)
 {
 	struct glink_pkt_device *gpdev = dev_get_drvdata(&rpdev->dev);
-	rpmsg_rx_cb_t cb = (gpdev->rx_done) ? glink_pkt_rpdev_no_copy_cb : glink_pkt_rpdev_copy_cb;
+	struct sk_buff *skb;
+	unsigned long flags;
+	bool defer;
 
-	return cb(rpdev, buf, len, priv, addr);
+	if (!gpdev)
+		return -ENETRESET;
+	if (len < 0 || (!buf && len))
+		return -EINVAL;
+
+	defer = gpdev->rx_done;
+	skb = alloc_skb(defer ? 0 : len, GFP_ATOMIC);
+	if (!skb)
+		return -ENOMEM;
+	if (defer) {
+		skb->data = buf;
+		skb_reset_tail_pointer(skb);
+		skb->len = len;
+	} else {
+		skb_put_data(skb, buf, len);
+	}
+
+	spin_lock_irqsave(&gpdev->queue_lock, flags);
+	skb_queue_tail(&gpdev->queue, skb);
+	spin_unlock_irqrestore(&gpdev->queue_lock, flags);
+	wake_up_interruptible(&gpdev->readq);
+
+	return defer ? RPMSG_DEFER : 0;
 }
 
 static int glink_pkt_rpdev_sigs(struct rpmsg_device *rpdev, void *priv,
-				u32 old, u32 new)
+			       u32 old, u32 new)
 {
-	struct device_driver *drv = rpdev->dev.driver;
-	struct rpmsg_driver *rpdrv = drv_to_rpdrv(drv);
-	struct glink_pkt_device *gpdev = rpdrv_to_gpdev(rpdrv);
+	struct glink_pkt_device *gpdev = dev_get_drvdata(&rpdev->dev);
 	unsigned long flags;
+
+	if (!gpdev)
+		return -ENETRESET;
 
 	GLINK_PKT_INFO("Received signal new:0x%x old:0x%x on channel:%s\n",
 			new, old, gpdev->ch_name);

@@ -1229,7 +1229,7 @@ static void qcom_glink_rx_data_handler(struct qcom_glink *glink,
 		}
 
 		spin_lock(&channel->recv_lock);
-		if (channel->ept.cb) {
+		if (READ_ONCE(channel->channel_ready) && channel->ept.cb) {
 			ret = channel->ept.cb(channel->ept.rpdev,
 					intent->data,
 					intent->offset,
@@ -1565,16 +1565,15 @@ static int qcom_glink_handle_signals(struct qcom_glink *glink,
 				     unsigned int rcid, unsigned int signals)
 {
 	struct glink_channel *channel;
+	unsigned long flags;
 	u32 old;
 
 	qcom_glink_rx_advance(glink, ALIGN(sizeof(struct glink_msg), 8));
 	channel = qcom_glink_channel_ref_get(glink, true, rcid);
 	if (!channel) {
-		dev_err(glink->dev, "signal for non-existing channel\n");
-		return -EINVAL;
+		dev_dbg(glink->dev, "signal for non-existing channel\n");
+		return 0;
 	}
-
-	old = channel->remote_signals;
 
 	/* convert signals from NATIVE to TIOCM */
 	if (signals & NATIVE_DTR_SIG)
@@ -1587,12 +1586,12 @@ static int qcom_glink_handle_signals(struct qcom_glink *glink,
 		signals |= TIOCM_RI;
 	signals &= 0x0fff;
 
-	channel->remote_signals = signals;
-
-	CH_INFO(channel, "old:%d new:%d\n", old, channel->remote_signals);
-	if (channel->signals_cb)
-		channel->signals_cb(channel->ept.rpdev, channel->ept.priv,
-				    old, channel->remote_signals);
+	spin_lock_irqsave(&channel->recv_lock, flags);
+	old = channel->remote_signals;
+	WRITE_ONCE(channel->remote_signals, signals);
+	if (READ_ONCE(channel->channel_ready) && channel->signals_cb)
+		channel->signals_cb(channel->ept.rpdev, channel->ept.priv, old, signals);
+	spin_unlock_irqrestore(&channel->recv_lock, flags);
 
 	qcom_glink_channel_ref_put(channel);
 	return 0;
@@ -1806,10 +1805,9 @@ static int qcom_glink_start_rx(struct glink_channel *channel, struct device_node
 	if (np && of_property_read_bool(np, "qcom,ch-sched-rt"))
 		sched_set_fifo_low(task);
 	channel->rx_task = task;
+	WRITE_ONCE(channel->channel_ready, true);
 
 	if (!glink->intentless) {
-		WRITE_ONCE(channel->channel_ready, true);
-
 		/* Serve any pending intent request. */
 		spin_lock_irqsave(&channel->intent_lock, flags);
 		idr_for_each_entry(&channel->liids, tmp, iid) {
@@ -1855,8 +1853,14 @@ static int qcom_glink_announce_create(struct rpmsg_device *rpdev)
 static void qcom_glink_stop_rx(struct glink_channel *channel)
 {
 	struct task_struct *task = xchg(&channel->rx_task, NULL);
+	unsigned long flags;
 
+	/* Drain IRQ callbacks before the rpmsg driver releases its private data. */
+	spin_lock_irqsave(&channel->recv_lock, flags);
 	WRITE_ONCE(channel->channel_ready, false);
+	channel->signals_cb = NULL;
+	spin_unlock_irqrestore(&channel->recv_lock, flags);
+
 	if (task)
 		kthread_stop(task);
 }
@@ -2069,7 +2073,7 @@ int qcom_glink_get_signals(struct rpmsg_endpoint *ept)
 
 	channel = to_glink_channel(ept);
 
-	return channel->remote_signals;
+	return READ_ONCE(channel->remote_signals);
 }
 EXPORT_SYMBOL_GPL(qcom_glink_get_signals);
 
@@ -2113,12 +2117,15 @@ int qcom_glink_register_signals_cb(struct rpmsg_endpoint *ept,
 				   int (*cb)(struct rpmsg_device *, void *, u32, u32))
 {
 	struct glink_channel *channel;
+	unsigned long flags;
 
 	if (!ept || !cb)
 		return -EINVAL;
 
 	channel = to_glink_channel(ept);
+	spin_lock_irqsave(&channel->recv_lock, flags);
 	channel->signals_cb = cb;
+	spin_unlock_irqrestore(&channel->recv_lock, flags);
 
 	return 0;
 }
