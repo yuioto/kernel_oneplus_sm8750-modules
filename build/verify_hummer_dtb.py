@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Validate PKR110 storage, power, cooling and IOMMU links on the applied device trees."""
+"""Validate PKR110 storage, audio, power, cooling and IOMMU links on applied device trees."""
 
 import argparse
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 
 class Tree:
@@ -138,8 +138,39 @@ def check_ufs(tree):
     })
 
 
+def check_tlmm(tree):
+    tlmm, ufs, i2c = tree.symbols("tlmm", "ufshc_mem", "qupv3_hub_i2c4")
+    tree.enabled(tlmm, i2c)
+    (provider,), reserved, reset = tree.props(
+        [(tlmm, "phandle"), (tlmm, "qcom,gpios-reserved"), (ufs, "reset-gpios")]
+    )
+    if not provider or provider == 0xffffffff or reset != (provider, 215, 1) or 215 in reserved:
+        raise ValueError(f"invalid UFS reset {reset} on TLMM {provider}")
+    seen = {0, 0xffffffff, provider}
+    for channel, (side, gpio, addr) in enumerate((("L", 2, 0x6c), ("R", 164, 0x6d))):
+        state, amp, codec = tree.symbols(f"sia91xx_gpio_{side}", f"sia91xx_{side}", f"sipa_i2c_{side}")
+        tree.enabled(amp, codec)
+        if gpio in reserved or not state.startswith(tlmm + "/") or not codec.startswith(i2c + "/"):
+            raise ValueError(f"invalid {side} speaker wiring")
+        mux, config = state + "/mux", state + "/config"
+        pins = tree.props([(mux, "pins"), (mux, "function"), (config, "pins")], "s")
+        if pins != [f"gpio{gpio}", "gpio", f"gpio{gpio}"]:
+            raise ValueError(f"invalid {side} speaker pin group {pins}")
+        state_id, amp_id = tree.props([(state, "phandle"), (amp, "phandle")])
+        for (handle,) in (state_id, amp_id):
+            if handle in seen:
+                raise ValueError(f"invalid {side} speaker phandle {handle}")
+            seen.add(handle)
+        wiring = tree.props([(config, "drive-strength"), (amp, "channel_num"),
+                             (amp, "si,si_pa_reset"), (amp, "pinctrl-0"),
+                             (codec, "reg"), (codec, "si,sipa-dev")])
+        if wiring != [(6,), (channel,), (provider, gpio, 0), state_id, (addr,), amp_id]:
+            raise ValueError(f"invalid {side} speaker GPIO or I2C link {wiring}")
+
+
 def check(tree):
     check_ufs(tree)
+    check_tlmm(tree)
     gpu, gmu, iommu, pdc = tree.symbols("msm_gpu", "gmu", "kgsl_msm_iommu", "pcie_pdc")
     cpu_cdev = "/soc/qcom,cpufreq-cdev"
     gpu_cdev = "/soc/qcom,devfreq-cdev"
@@ -197,7 +228,8 @@ def check(tree):
         if initial >= len(levels):
             raise ValueError(f"{path} initial GPU level {initial} is out of range")
         counts.append(f"{len(freqs)}/{len(set(freqs))}")
-    print(f"{tree.path.name} CPU 6+2, GPU levels/OPPs {', '.join(counts)}, IOMMU, PDC and UFS OK")
+    print(f"{tree.path.name} CPU 6+2, GPU levels/OPPs {', '.join(counts)}, "
+          "IOMMU, PDC, UFS and speaker GPIOs OK")
 
 
 def main():
