@@ -100,7 +100,7 @@ struct ipa3_usb_teth_prot_context {
 
 struct ipa3_usb_pm_context {
 	struct ipa_pm_register_params reg_params;
-	struct work_struct *remote_wakeup_work;
+	struct work_struct remote_wakeup_work;
 	u32 hdl;
 };
 
@@ -168,6 +168,7 @@ struct ipa3_usb_transport_type_ctx {
 	void *user_data;
 	enum ipa3_usb_state state;
 	bool rwakeup_pending;
+	bool rwakeup_queued;
 	struct ipa_usb_xdci_chan_params ul_ch_params;
 	struct ipa_usb_xdci_chan_params dl_ch_params;
 	struct ipa3_usb_teth_prot_conn_params teth_conn_params;
@@ -235,13 +236,6 @@ struct ipa3_usb_status_dbg_info {
 	const char *teth_connected_prot;
 	const char *dpl_connected_prot;
 };
-
-static void ipa3_usb_wq_notify_remote_wakeup(struct work_struct *work);
-static void ipa3_usb_wq_dpl_notify_remote_wakeup(struct work_struct *work);
-static DECLARE_WORK(ipa3_usb_notify_remote_wakeup_work,
-	ipa3_usb_wq_notify_remote_wakeup);
-static DECLARE_WORK(ipa3_usb_dpl_notify_remote_wakeup_work,
-	ipa3_usb_wq_dpl_notify_remote_wakeup);
 
 static struct ipa3_usb_context *ipa3_usb_ctx;
 
@@ -394,6 +388,7 @@ static bool ipa3_usb_set_state(enum ipa3_usb_state new_state, bool err_permit,
 				ipa3_usb_state_to_string(state),
 				ipa3_usb_state_to_string(new_state));
 			ipa3_usb_ctx->ttype_ctx[ttype].state = new_state;
+			ipa3_usb_ctx->ttype_ctx[ttype].rwakeup_queued = false;
 			ipa3_usb_ctx->ttype_ctx[ttype].rwakeup_pending =
 				rwakeup_pending;
 		}
@@ -525,45 +520,23 @@ static void ipa3_usb_device_ready_notify_cb(void)
 
 static void ipa3_usb_wq_notify_remote_wakeup(struct work_struct *work)
 {
-	bool rwakeup_pending;
+	struct ipa3_usb_transport_type_ctx *ctx =
+		container_of(work, struct ipa3_usb_transport_type_ctx,
+			     pm_ctx.remote_wakeup_work);
 	unsigned long flags;
-	enum ipa3_usb_transport_type ttype =
-		IPA_USB_TRANSPORT_TETH;
-
 
 	spin_lock_irqsave(&ipa3_usb_ctx->state_lock, flags);
-	rwakeup_pending =
-		ipa3_usb_ctx->ttype_ctx[ttype].rwakeup_pending;
-	if (!rwakeup_pending) {
-		rwakeup_pending = true;
-		ipa3_usb_notify_do(ttype,
-			IPA_USB_REMOTE_WAKEUP);
+	if (ctx->state != IPA_USB_SUSPENDED || !ctx->rwakeup_queued ||
+	    ctx->rwakeup_pending) {
+		spin_unlock_irqrestore(&ipa3_usb_ctx->state_lock, flags);
+		return;
 	}
-	ipa3_usb_ctx->ttype_ctx[ttype].rwakeup_pending =
-		rwakeup_pending;
+	ctx->rwakeup_queued = false;
+	ctx->rwakeup_pending = true;
 	spin_unlock_irqrestore(&ipa3_usb_ctx->state_lock, flags);
+
+	ipa3_usb_notify_do(ctx - ipa3_usb_ctx->ttype_ctx, IPA_USB_REMOTE_WAKEUP);
 }
-
-static void ipa3_usb_wq_dpl_notify_remote_wakeup(struct work_struct *work)
-{
-	bool rwakeup_pending;
-	unsigned long flags;
-	enum ipa3_usb_transport_type ttype =
-		IPA_USB_TRANSPORT_DPL;
-
-	spin_lock_irqsave(&ipa3_usb_ctx->state_lock, flags);
-	rwakeup_pending =
-		ipa3_usb_ctx->ttype_ctx[ttype].rwakeup_pending;
-	if (!rwakeup_pending) {
-		rwakeup_pending = true;
-		ipa3_usb_notify_do(ttype,
-			IPA_USB_REMOTE_WAKEUP);
-	}
-	ipa3_usb_ctx->ttype_ctx[ttype].rwakeup_pending =
-		rwakeup_pending;
-	spin_unlock_irqrestore(&ipa3_usb_ctx->state_lock, flags);
-}
-
 
 static void ipa3_usb_pm_cb(void *p, enum ipa_pm_cb_event event)
 {
@@ -582,9 +555,10 @@ static void ipa3_usb_pm_cb(void *p, enum ipa_pm_cb_event event)
 	spin_lock_irqsave(&ipa3_usb_ctx->state_lock, flags);
 	IPA_USB_DBG("state is %s\n",
 		ipa3_usb_state_to_string(ttype_ctx->state));
-	if (ttype_ctx->state == IPA_USB_SUSPENDED)
-		queue_work(ipa3_usb_ctx->wq,
-			ttype_ctx->pm_ctx.remote_wakeup_work);
+	if (ttype_ctx->state == IPA_USB_SUSPENDED && !ttype_ctx->rwakeup_pending) {
+		ttype_ctx->rwakeup_queued = true;
+		queue_work(ipa3_usb_ctx->wq, &ttype_ctx->pm_ctx.remote_wakeup_work);
+	}
 	spin_unlock_irqrestore(&ipa3_usb_ctx->state_lock, flags);
 	IPA_USB_DBG_LOW("exit\n");
 }
@@ -699,6 +673,7 @@ static int ipa3_usb_register_pm(enum ipa3_usb_transport_type ttype)
 fail_pm_cons:
 	ipa_pm_deregister(ttype_ctx->pm_ctx.hdl);
 fail_pm_reg:
+	ttype_ctx->pm_ctx.hdl = ~0U;
 	memset(&ttype_ctx->pm_ctx.reg_params, 0,
 		sizeof(ttype_ctx->pm_ctx.reg_params));
 	return result;
@@ -714,6 +689,8 @@ static int ipa3_usb_deregister_pm(enum ipa3_usb_transport_type ttype)
 	if (result)
 		return result;
 
+	cancel_work_sync(&pm_ctx->remote_wakeup_work);
+	pm_ctx->hdl = ~0U;
 	memset(&pm_ctx->reg_params, 0, sizeof(pm_ctx->reg_params));
 	return 0;
 }
@@ -2725,7 +2702,6 @@ static struct ipa_usb_ops usb_ops = {
 int ipa3_usb_init(void)
 {
 	int i;
-	unsigned long flags;
 	int res;
 	struct ipa3_usb_pm_context *pm_ctx;
 
@@ -2736,8 +2712,6 @@ int ipa3_usb_init(void)
 		pr_err(":ipa_usb init failed\n");
 		return -ENOMEM;
 	}
-	memset(ipa3_usb_ctx, 0, sizeof(struct ipa3_usb_context));
-
 	for (i = 0; i < IPA_USB_MAX_TETH_PROT_SIZE; i++)
 		ipa3_usb_ctx->teth_prot_ctx[i].state =
 			IPA_USB_TETH_PROT_INVALID;
@@ -2749,24 +2723,12 @@ int ipa3_usb_init(void)
 	mutex_init(&ipa3_usb_ctx->general_mutex);
 
 	/* init PM related members */
-	pm_ctx = &ipa3_usb_ctx->ttype_ctx[IPA_USB_TRANSPORT_TETH].pm_ctx;
-	pm_ctx->hdl = ~0;
-	pm_ctx->remote_wakeup_work = &ipa3_usb_notify_remote_wakeup_work;
-	pm_ctx = &ipa3_usb_ctx->ttype_ctx[IPA_USB_TRANSPORT_TETH_2].pm_ctx;
-	pm_ctx->hdl = ~0;
-	pm_ctx->remote_wakeup_work = &ipa3_usb_notify_remote_wakeup_work;
-	pm_ctx = &ipa3_usb_ctx->ttype_ctx[IPA_USB_TRANSPORT_DPL].pm_ctx;
-	pm_ctx->hdl = ~0;
-	pm_ctx->remote_wakeup_work = &ipa3_usb_dpl_notify_remote_wakeup_work;
-
-	for (i = 0; i < IPA_USB_TRANSPORT_MAX; i++)
-		ipa3_usb_ctx->ttype_ctx[i].user_data = NULL;
-
-	spin_lock_irqsave(&ipa3_usb_ctx->state_lock, flags);
-	for (i = 0; i < IPA_USB_TRANSPORT_MAX; i++)
+	for (i = 0; i < IPA_USB_TRANSPORT_MAX; i++) {
+		pm_ctx = &ipa3_usb_ctx->ttype_ctx[i].pm_ctx;
+		pm_ctx->hdl = ~0U;
+		INIT_WORK(&pm_ctx->remote_wakeup_work, ipa3_usb_wq_notify_remote_wakeup);
 		ipa3_usb_ctx->ttype_ctx[i].state = IPA_USB_INVALID;
-
-	spin_unlock_irqrestore(&ipa3_usb_ctx->state_lock, flags);
+	}
 
 	ipa3_usb_ctx->wq = create_singlethread_workqueue("ipa_usb_wq");
 	if (!ipa3_usb_ctx->wq) {
@@ -2778,8 +2740,11 @@ int ipa3_usb_init(void)
 	ipa_usb_debugfs_init();
 
 	res = ipa3_usb_register_ready_cb();
-	if (res < 0)
+	if (res < 0) {
+		ipa_usb_debugfs_remove();
+		destroy_workqueue(ipa3_usb_ctx->wq);
 		goto ipa_usb_workqueue_fail;
+	}
 
 	pr_info("exit: IPA_USB init success!\n");
 
@@ -2788,6 +2753,7 @@ int ipa3_usb_init(void)
 ipa_usb_workqueue_fail:
 	pr_err("init failed (%d)\n", -res);
 	kfree(ipa3_usb_ctx);
+	ipa3_usb_ctx = NULL;
 	return res;
 }
 
@@ -2807,7 +2773,9 @@ void ipa3_usb_exit(void)
 	ipa_exit_callback();
 #endif
 	ipa_usb_debugfs_remove();
+	destroy_workqueue(ipa3_usb_ctx->wq);
 	kfree(ipa3_usb_ctx);
+	ipa3_usb_ctx = NULL;
 }
 
 int ipa3_usb_register_ready_cb(void)
