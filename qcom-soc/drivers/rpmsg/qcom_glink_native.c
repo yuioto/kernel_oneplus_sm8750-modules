@@ -128,8 +128,8 @@ struct glink_core_rx_intent {
  * @name:	remote subsystem name
  * @rx_pipe:	pipe object for receive FIFO
  * @tx_pipe:	pipe object for transmit FIFO
- * @kworker:	kworker to handle rx_done work
- * @task:	kthread running @kworker
+ * @kworker:	reserved for module ABI compatibility
+ * @task:	reserved for module ABI compatibility
  * @rx_work:	worker for handling received control messages
  * @rx_lock:	protects the @rx_queue
  * @rx_queue:	queue of received control messages to be processed in @rx_work
@@ -1725,6 +1725,9 @@ void qcom_glink_native_rx(struct qcom_glink *glink)
 EXPORT_SYMBOL(qcom_glink_native_rx);
 
 /* Locally initiated rpmsg_create_ept */
+static int qcom_glink_start_rx(struct glink_channel *channel, struct device_node *np);
+static void qcom_glink_destroy_ept(struct rpmsg_endpoint *ept);
+
 static struct rpmsg_endpoint *qcom_glink_create_ept(struct rpmsg_device *rpdev,
 						    rpmsg_rx_cb_t cb, void *priv,
 						    struct rpmsg_channel_info chinfo)
@@ -1775,6 +1778,12 @@ static struct rpmsg_endpoint *qcom_glink_create_ept(struct rpmsg_device *rpdev,
 	channel->ept.ops = &glink_endpoint_ops;
 	WRITE_ONCE(channel->ept.cb, cb);
 	spin_unlock_irqrestore(&channel->recv_lock, flags);
+
+	/* Endpoints created via rpmsg_ctrl do not get an announce_create. */
+	if (rpdev->ept != &channel->ept && qcom_glink_start_rx(channel, NULL)) {
+		qcom_glink_destroy_ept(&channel->ept);
+		return NULL;
+	}
 	return &channel->ept;
 
 close:
@@ -1785,32 +1794,37 @@ put:
 	return NULL;
 }
 
-static int qcom_glink_announce_create(struct rpmsg_device *rpdev)
+static int qcom_glink_start_rx(struct glink_channel *channel, struct device_node *np)
 {
-	struct glink_channel *channel = to_glink_channel(rpdev->ept);
-	struct device_node *np = rpdev->dev.of_node;
+	struct task_struct *task;
 	struct qcom_glink *glink = channel->glink;
 	struct glink_core_rx_intent *intent;
 	struct glink_core_rx_intent *tmp;
 	const struct property *prop = NULL;
 	__be32 defaults[] = { cpu_to_be32(0), cpu_to_be32(2),
 			      cpu_to_be32(SZ_1K), cpu_to_be32(5) };
-	int num_intents;
-	int num_groups = 2;
-	__be32 *val = defaults;
+	unsigned int num_intents;
+	unsigned int num_groups = 2;
+	const __be32 *val = defaults;
 	unsigned long flags;
 	int iid;
-	int size;
-	int rc = 0;
+	u32 size;
 
-	CH_INFO(channel, "Entered\n");
-	if (!completion_done(&channel->open_ack))
-		return 0;
+	if (READ_ONCE(glink->abort_tx) || !completion_done(&channel->open_ack))
+		return -ECONNRESET;
+
+	task = kthread_create(qcom_glink_rx_thread, channel, "glink-%s", channel->name);
+	if (IS_ERR(task))
+		return PTR_ERR(task);
+
+	if (np && of_property_read_bool(np, "qcom,ch-sched-rt"))
+		sched_set_fifo_low(task);
+	channel->rx_task = task;
 
 	if (!glink->intentless) {
 		WRITE_ONCE(channel->channel_ready, true);
 
-		/*Serve any pending intent request*/
+		/* Serve any pending intent request. */
 		spin_lock_irqsave(&channel->intent_lock, flags);
 		idr_for_each_entry(&channel->liids, tmp, iid) {
 			if (!tmp->reuse && !tmp->advertised) {
@@ -1822,8 +1836,9 @@ static int qcom_glink_announce_create(struct rpmsg_device *rpdev)
 		}
 		spin_unlock_irqrestore(&channel->intent_lock, flags);
 
-		prop = of_find_property(np, "qcom,intents", NULL);
-		if (prop) {
+		if (np)
+			prop = of_find_property(np, "qcom,intents", NULL);
+		if (prop && prop->length && !(prop->length % (2 * sizeof(u32)))) {
 			val = prop->value;
 			num_groups = prop->length / sizeof(u32) / 2;
 		}
@@ -1832,39 +1847,37 @@ static int qcom_glink_announce_create(struct rpmsg_device *rpdev)
 		while (num_groups--) {
 			size = be32_to_cpup(val++);
 			num_intents = be32_to_cpup(val++);
-			while (num_intents--)
-				qcom_glink_queue_rx_intent_alloc(glink, channel, size, true, false);
+			if (num_intents > U16_MAX || size > INT_MAX)
+				continue;
+			while (num_intents--) {
+				if (qcom_glink_queue_rx_intent_alloc(glink, channel, size,
+								     true, false))
+					break;
+			}
 		}
 	}
 
-	channel->rx_task = kthread_run(qcom_glink_rx_thread, channel, "glink-%s", channel->name);
-	if (IS_ERR(channel->rx_task)) {
-		CH_ERR(channel, "channel thread failed to run\n");
-		rc = PTR_ERR(channel->rx_task);
-		channel->rx_task = NULL;
-		goto exit;
-	}
+	wake_up_process(task);
+	return 0;
+}
 
-	if (of_property_read_bool(np, "qcom,ch-sched-rt"))
-		sched_set_fifo_low(channel->rx_task);
+static int qcom_glink_announce_create(struct rpmsg_device *rpdev)
+{
+	return qcom_glink_start_rx(to_glink_channel(rpdev->ept), rpdev->dev.of_node);
+}
 
-exit:
-	CH_INFO(channel, "Exit\n");
-	return rc;
+static void qcom_glink_stop_rx(struct glink_channel *channel)
+{
+	struct task_struct *task = xchg(&channel->rx_task, NULL);
+
+	WRITE_ONCE(channel->channel_ready, false);
+	if (task)
+		kthread_stop(task);
 }
 
 static int qcom_glink_announce_destroy(struct rpmsg_device *rpdev)
 {
-	struct glink_channel *channel = to_glink_channel(rpdev->ept);
-
-	CH_INFO(channel, "Entered\n");
-
-	if (channel->rx_task) {
-		kthread_stop(channel->rx_task);
-		channel->rx_task = NULL;
-	}
-
-	CH_INFO(channel, "Exit\n");
+	qcom_glink_stop_rx(to_glink_channel(rpdev->ept));
 	return 0;
 }
 
@@ -1874,6 +1887,7 @@ static void qcom_glink_destroy_ept(struct rpmsg_endpoint *ept)
 	struct qcom_glink *glink = channel->glink;
 	unsigned long flags;
 
+	qcom_glink_stop_rx(channel);
 	spin_lock_irqsave(&channel->recv_lock, flags);
 	if (!channel->ept.cb) {
 		spin_unlock_irqrestore(&channel->recv_lock, flags);
@@ -2411,7 +2425,9 @@ static struct attribute *qcom_glink_attrs[] = {
 	&dev_attr_rpmsg_name.attr,
 	NULL
 };
-ATTRIBUTE_GROUPS(qcom_glink);
+static const struct attribute_group qcom_glink_group = {
+	.attrs = qcom_glink_attrs,
+};
 
 static void qcom_glink_device_release(struct device *dev)
 {
@@ -2477,24 +2493,13 @@ struct qcom_glink *qcom_glink_native_probe(struct device *dev,
 	idr_init(&glink->lcids);
 	idr_init(&glink->rcids);
 
-	glink->dev->groups = qcom_glink_groups;
-
-	ret = device_add_groups(dev, qcom_glink_groups);
+	ret = devm_device_add_group(dev, &qcom_glink_group);
 	if (ret)
 		dev_err(dev, "failed to add groups\n");
 
 	ret = of_property_read_string(dev->of_node, "label", &glink->name);
 	if (ret < 0)
 		glink->name = dev->of_node->name;
-
-	kthread_init_worker(&glink->kworker);
-	glink->task = kthread_run(kthread_worker_fn, &glink->kworker,
-				  "glink_%s", glink->name);
-	if (IS_ERR(glink->task)) {
-		dev_err(dev, "failed to spawn intent kthread %ld\n",
-			PTR_ERR(glink->task));
-		return ERR_CAST(glink->task);
-	}
 
 	glink->ilc = ipc_log_context_create(GLINK_LOG_PAGE_CNT, glink->name, 0);
 
@@ -2562,9 +2567,6 @@ void qcom_glink_native_remove(struct qcom_glink *glink)
 
 	idr_destroy(&glink->lcids);
 	idr_destroy(&glink->rcids);
-
-	kthread_flush_worker(&glink->kworker);
-	kthread_stop(glink->task);
 }
 EXPORT_SYMBOL_GPL(qcom_glink_native_remove);
 
