@@ -50,6 +50,9 @@ static unsigned char *rx_buf;
 static unsigned char *tx_buf;
 
 static unsigned int buf_size;
+static unsigned int xfer_count;
+static DEFINE_MUTEX(syna_spi_bind_lock);
+static void *saved_controller_data;
 
 static struct spi_transfer *xfer;
 
@@ -135,7 +138,7 @@ exit:
  * @return
  *     a device pointer allocated previously
  */
-#if defined(DEV_MANAGED_API) || defined(USE_DRM_PANEL_NOTIFIER)
+#ifdef DEV_MANAGED_API
 struct device *syna_request_managed_device(void)
 {
 	if (!syna_spi_device)
@@ -780,6 +783,8 @@ static int syna_spi_parse_dt(struct syna_hw_interface *hw_if,
 		attn->irq_gpio = of_get_named_gpio(np,
 				"synaptics,irq-gpio", 0);
 		ret = of_property_read_u32_array(np, "irq-gpio", buf, 3);
+		if (ret)
+			ret = of_property_read_u32_array(np, "synaptics,irq-gpio", buf, 3);
 		if (ret) {
 				LOGE("attn->irq_flags %lu\n", attn->irq_flags);
 				attn->irq_flags = 0x2008;
@@ -792,6 +797,8 @@ static int syna_spi_parse_dt(struct syna_hw_interface *hw_if,
 				"synaptics,irq-gpio", 0,
 				(enum of_gpio_flags *)&attn->irq_flags);
 #endif
+		if (attn->irq_gpio < 0)
+			return attn->irq_gpio;
 	} else {
 		attn->irq_gpio = -1;
 	}
@@ -848,6 +855,8 @@ static int syna_spi_parse_dt(struct syna_hw_interface *hw_if,
 		pwr->vdd_gpio = of_get_named_gpio_flags(np,
 				"synaptics,vdd-gpio", 0, NULL);
 #endif
+		if (pwr->vdd_gpio < 0)
+			return pwr->vdd_gpio;
 	} else {
 		pwr->vdd_gpio = -1;
 	}
@@ -862,6 +871,8 @@ static int syna_spi_parse_dt(struct syna_hw_interface *hw_if,
 		pwr->avdd_gpio = of_get_named_gpio_flags(np,
 				"synaptics,avdd-gpio", 0, NULL);
 #endif
+		if (pwr->avdd_gpio < 0)
+			return pwr->avdd_gpio;
 	} else {
 		pwr->avdd_gpio = -1;
 	}
@@ -907,6 +918,8 @@ static int syna_spi_parse_dt(struct syna_hw_interface *hw_if,
 		rst->reset_gpio = of_get_named_gpio_flags(np,
 				"synaptics,reset-gpio", 0, NULL);
 #endif
+		if (rst->reset_gpio < 0)
+			return rst->reset_gpio;
 	} else {
 		rst->reset_gpio = -1;
 	}
@@ -1010,6 +1023,8 @@ static int syna_spi_parse_dt(struct syna_hw_interface *hw_if,
 		bus->switch_gpio = of_get_named_gpio_flags(np,
 				"synaptics,io-switch-gpio", 0, NULL);
 #endif
+		if (bus->switch_gpio < 0)
+			return bus->switch_gpio;
 	} else {
 		bus->switch_gpio = -1;
 	}
@@ -1032,12 +1047,16 @@ static int syna_spi_parse_dt(struct syna_hw_interface *hw_if,
 	bus->pinctrl = devm_pinctrl_get(dev);
 
 	if (IS_ERR_OR_NULL(bus->pinctrl)) {
+		if (PTR_ERR(bus->pinctrl) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
 		LOGI("Getting pinctrl handle failed");
 	} else {
 		/* active spi mode */
 		bus->pin_spi_mode_active = pinctrl_lookup_state(bus->pinctrl, "ts_spi_active");
 		if (IS_ERR_OR_NULL(bus->pin_spi_mode_active)) {
 			retval = PTR_ERR(bus->pin_spi_mode_active);
+			if (retval == -EPROBE_DEFER)
+				return retval;
 			LOGI("Failed to get pinctrl state:%s, r:%d",
 					"ts_spi_active", retval);
 			bus->pin_spi_mode_active = NULL;
@@ -1047,6 +1066,8 @@ static int syna_spi_parse_dt(struct syna_hw_interface *hw_if,
 		bus->pin_spi_mode_suspend = pinctrl_lookup_state(bus->pinctrl, "ts_spi_suspend");
 		if (IS_ERR_OR_NULL(bus->pin_spi_mode_suspend)) {
 			retval = PTR_ERR(bus->pin_spi_mode_suspend);
+			if (retval == -EPROBE_DEFER)
+				return retval;
 			LOGI("Failed to get pinctrl state:%s, r:%d",
 					"ts_spi_suspend", retval);
 			bus->pin_spi_mode_suspend = NULL;
@@ -1071,7 +1092,6 @@ static int syna_spi_parse_dt(struct syna_hw_interface *hw_if,
  */
 static int syna_spi_alloc_mem(unsigned int count, unsigned int size)
 {
-	static unsigned int xfer_count;
 
 	if (count > xfer_count) {
 		syna_pal_mem_free((void *)xfer);
@@ -1294,7 +1314,8 @@ exit:
  * Provide the hardware specific settings in defaults.
  * Be noted the followings could be changed after .dtsi is parsed
  */
-static struct syna_hw_interface syna_spi_hw_if = {
+static struct syna_hw_interface syna_spi_hw_if;
+static const struct syna_hw_interface syna_spi_defaults = {
 	.bdata_io = {
 		.type = BUS_TYPE_SPI,
 		.rd_chunk_size = RD_CHUNK_SIZE,
@@ -1325,6 +1346,34 @@ const struct mtk_chip_config st_spi_ctrdata = {
 	.tick_delay = 0,
 };
 #endif
+static void syna_spi_put_device(struct spi_device *spi)
+{
+	if (rx_buf) {
+		syna_pal_mem_free((void *)rx_buf);
+		rx_buf = NULL;
+	}
+
+	if (tx_buf) {
+		syna_pal_mem_free((void *)tx_buf);
+		tx_buf = NULL;
+	}
+
+	if (xfer) {
+		syna_pal_mem_free((void *)xfer);
+		xfer = NULL;
+	}
+
+	buf_size = 0;
+	xfer_count = 0;
+	spi->controller_data = saved_controller_data;
+	saved_controller_data = NULL;
+	syna_spi_hw_if.pdev = NULL;
+	/* The child borrows our static platform data. */
+	syna_spi_device->dev.platform_data = NULL;
+	platform_device_put(syna_spi_device);
+	syna_spi_device = NULL;
+}
+
 /**
  * syna_spi_probe()
  *
@@ -1353,17 +1402,24 @@ static int syna_spi_probe(struct spi_device *spi)
 	}
 #endif
 
-	/* allocate an spi platform device */
+	mutex_lock(&syna_spi_bind_lock);
+	if (syna_spi_device) {
+		retval = -EBUSY;
+		goto err_unlock;
+	}
 	syna_spi_device = platform_device_alloc(PLATFORM_DRIVER_NAME, 0);
 	if (!syna_spi_device) {
-		LOGE("Fail to allocate platform device\n");
-		return _ENODEV;
+		retval = -ENOMEM;
+		goto err_unlock;
 	}
-
+	syna_spi_hw_if = syna_spi_defaults;
+	syna_spi_device->dev.parent = &spi->dev;
+	saved_controller_data = spi->controller_data;
 #ifdef CONFIG_OF
-	syna_spi_parse_dt(&syna_spi_hw_if, &spi->dev);
+	retval = syna_spi_parse_dt(&syna_spi_hw_if, &spi->dev);
+	if (retval < 0)
+		goto err_device;
 #endif
-
 	ret = of_property_read_u32_array(np, "spi-cs-setup", cs_setup, 2);
 	if (ret) {
 		LOGE("spi-cs-setup is null\n");
@@ -1409,7 +1465,6 @@ static int syna_spi_probe(struct spi_device *spi)
 	/* keep the i/o device */
 	syna_spi_hw_if.pdev = spi;
 
-	syna_spi_device->dev.parent = &spi->dev;
 	syna_spi_device->dev.platform_data = &syna_spi_hw_if;
 
 	spi->bits_per_word = 8;
@@ -1422,7 +1477,7 @@ static int syna_spi_probe(struct spi_device *spi)
 	retval = spi_setup(spi);
 	if (retval < 0) {
 		LOGE("Fail to set up SPI protocol driver\n");
-		return retval;
+		goto err_mutex;
 	}
 #endif
 
@@ -1430,21 +1485,21 @@ static int syna_spi_probe(struct spi_device *spi)
 	retval = syna_spi_config_psu(&syna_spi_hw_if);
 	if (retval < 0) {
 		LOGE("Fail to config power unit\n");
-		return retval;
+		goto err_mutex;
 	}
 
 	/* initialize the gpio pins */
 	retval = syna_spi_config_gpio(&syna_spi_hw_if);
 	if (retval < 0) {
 		LOGE("Fail to config gpio\n");
-		return retval;
+		goto err_psu;
 	}
 
 	/* initialize the pinctrl pins */
 	retval = syna_spi_active_pinctrl(&syna_spi_hw_if);
 	if (retval < 0) {
 		LOGE("Fail to config gpio\n");
-		return retval;
+		goto err_gpio;
 	}
 
 	/* do i/o switch if defined */
@@ -1455,11 +1510,26 @@ static int syna_spi_probe(struct spi_device *spi)
 	retval = platform_device_add(syna_spi_device);
 	if (retval < 0) {
 		LOGE("Fail to add platform device\n");
-		return retval;
+		goto err_gpio;
 	}
 
+	mutex_unlock(&syna_spi_bind_lock);
 	LOGI("syna_spi_probe end.\n");
 	return 0;
+
+err_gpio:
+	syna_spi_release_gpio(&syna_spi_hw_if);
+err_psu:
+	syna_spi_release_psu(&syna_spi_hw_if);
+err_mutex:
+	syna_pal_mutex_free(&rst->reset_en_mutex);
+	syna_pal_mutex_free(&bus->io_mutex);
+	syna_pal_mutex_free(&attn->irq_en_mutex);
+err_device:
+	syna_spi_put_device(spi);
+err_unlock:
+	mutex_unlock(&syna_spi_bind_lock);
+	return retval;
 }
 
 /**
@@ -1483,6 +1553,9 @@ static int syna_spi_remove(struct spi_device *spi)
 	struct syna_hw_bus_data *bus = &syna_spi_hw_if.bdata_io;
 	struct syna_hw_rst_data *rst = &syna_spi_hw_if.bdata_rst;
 
+	mutex_lock(&syna_spi_bind_lock);
+	platform_device_del(syna_spi_device);
+
 	/* release gpios */
 	syna_spi_release_gpio(&syna_spi_hw_if);
 
@@ -1495,8 +1568,8 @@ static int syna_spi_remove(struct spi_device *spi)
 	syna_pal_mutex_free(&rst->reset_en_mutex);
 
 	/* remove the platform device */
-	syna_spi_device->dev.platform_data = NULL;
-	platform_device_unregister(syna_spi_device);
+	syna_spi_put_device(spi);
+	mutex_unlock(&syna_spi_bind_lock);
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
 #else
@@ -1568,21 +1641,6 @@ int syna_hw_interface_init(void)
  */
 void syna_hw_interface_exit(void)
 {
-	if (rx_buf) {
-		syna_pal_mem_free((void *)rx_buf);
-		rx_buf = NULL;
-	}
-
-	if (tx_buf) {
-		syna_pal_mem_free((void *)tx_buf);
-		tx_buf = NULL;
-	}
-
-	if (xfer) {
-		syna_pal_mem_free((void *)xfer);
-		xfer = NULL;
-	}
-
 	spi_unregister_driver(&syna_spi_driver);
 }
 
