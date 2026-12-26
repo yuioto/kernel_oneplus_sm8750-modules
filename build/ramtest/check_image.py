@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Boot the exact distribution with one read-only Android image on QEMU virt."""
+"""Boot a verified ACK distribution or a separate upstream build on QEMU virt."""
 import argparse
 import json
 import os
@@ -33,22 +33,47 @@ def guest_lines(console):
     return userspace.splitlines()
 
 
-def make_ramdisk(args, work):
-    android_cc.build(BASE / "virt_init.c", work / "init", ndk=args.ndk, prebuilts=args.prebuilts)
+def cpio_tool(kout):
+    for directory in ("scripts", "usr"):
+        tool = kout / directory / "gen_init_cpio"
+        if tool.is_file() and os.access(tool, os.X_OK):
+            return tool
+    raise ValueError(f"missing gen_init_cpio in {kout}")
+
+
+def upstream_image(kout):
+    config = set((kout / ".config").read_text().splitlines())
+    required = ("ARM64_4K_PAGES", "VIRTIO_PCI", "VIRTIO_BLK", "BLK_DEV_INITRD",
+                "ZSMALLOC", "ZRAM", "ZRAM_BACKEND_LZ4", "ANDROID_BINDER_IPC_RUST",
+                "CPUSETS_V1", "UCLAMP_TASK_GROUP", "BLK_CGROUP", "MEMCG", "PSI")
+    missing = [name for name in required if f"CONFIG_{name}=y" not in config]
+    if missing:
+        raise ValueError(f"upstream VM requires built-in options: {', '.join(missing)}")
+    image = kout / "arch/arm64/boot/Image"
+    release = kout / "include/config/kernel.release"
+    if not image.is_file() or not release.read_text().strip():
+        raise ValueError(f"incomplete upstream build in {kout}")
+    return image, release
+
+
+def make_ramdisk(args, work, *, upstream=False):
+    flags = ("-DPKR110_VM_MAINLINE",) if upstream else ()
+    android_cc.build(BASE / "virt_init.c", work / "init", ndk=args.ndk, prebuilts=args.prebuilts,
+                     cflags=flags)
     entries = ["file /init init 755 0 0", "dir /dev 755 0 0", "dir /dev/binderfs 755 0 0",
                "dir /proc 755 0 0", "dir /sys 755 0 0", "dir /image 755 0 0",
                "nod /dev/console 600 0 0 c 5 1"]
-    for name in DRIVERS:
+    for name in (() if upstream else DRIVERS):
         filename = name + ".ko"
         (work / filename).symlink_to(args.dist / "system_dlkm/lib/modules" / filename)
         entries.append(f"file /{filename} {filename} 600 0 0")
     (work / "initramfs.list").write_text("\n".join(entries) + "\n")
-    subprocess.run([args.kout / "usr/gen_init_cpio", "-t", "0", "-o", "init.cpio", "initramfs.list"],
+    subprocess.run([cpio_tool(args.kout), "-t", "0", "-o", "init.cpio", "initramfs.list"],
                    check=True, cwd=work)
     return work / "init.cpio"
 
 
-def run_guest(dist, ramdisk, image):
+def run_guest(dist, ramdisk, image, *, upstream=False):
     if not image.is_file():
         raise ValueError(f"expected a regular raw image: {image}")
     with image.open("rb") as stream:
@@ -71,8 +96,14 @@ def run_guest(dist, ramdisk, image):
                 "PKR110_VM zram=lz4 bytes=4294967296 verified_pages=32",
                 *(f"PKR110_VM binder={name} protocol=8" for name in BINDERS),
                 *(f"PKR110_VM ipc={name} rounds=32" for name in BINDERS)}
+    expected.add("PKR110_VM drivers=builtin" if upstream else "PKR110_VM drivers=modules")
     try:
         lines = guest_lines(result.stdout)
+        hints = {line for line in lines if line.startswith("PKR110_VM cpu.uclamp.latency_sensitive=")}
+        active = {"PKR110_VM cpu.uclamp.latency_sensitive=1"}
+        absent = {"PKR110_VM cpu.uclamp.latency_sensitive=absent"}
+        if hints != active and not (upstream and hints == absent):
+            raise ValueError(f"unexpected latency hint report: {hints}")
         missing = expected.difference(lines)
         mounts = {f"PKR110_VM mounted={fs} bytes={image.stat().st_size} read_only=1"
                   for fs in ("ext4", "erofs")}
@@ -94,20 +125,33 @@ def main():
     os.umask(0o022)
     root = BASE.parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dist", type=Path, default=root / "out/dist")
-    parser.add_argument("--kout", type=Path, default=root / "out/ack-7.3")
+    parser.add_argument("--dist", type=Path)
+    parser.add_argument("--kout", type=Path)
+    parser.add_argument("--upstream-out", type=Path,
+                        help="independent ARM64 Linux build with built-in virtio, Binder and zram")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--ndk", type=Path, help="full Android NDK, defaults to ANDROID_NDK_HOME")
     group.add_argument("--prebuilts", type=Path, help="OnePlus kernel platform prebuilts")
     parser.add_argument("image", type=Path, nargs="+")
     args = parser.parse_args()
-    args.dist = args.dist.resolve()
-    args.kout = args.kout.resolve()
-    verify_dist.verify(args.dist)
+    upstream = args.upstream_out is not None
+    if upstream and (args.dist is not None or args.kout is not None):
+        parser.error("--upstream-out cannot be combined with --dist or --kout")
     with tempfile.TemporaryDirectory(prefix="hummer-virt-") as tmp:
-        ramdisk = make_ramdisk(args, Path(tmp))
+        work = Path(tmp)
+        if upstream:
+            args.kout = args.upstream_out.resolve()
+            kernel, release = upstream_image(args.kout)
+            args.dist = work
+            (work / "Image").symlink_to(kernel)
+            (work / "kernel.release").symlink_to(release)
+        else:
+            args.dist = (args.dist or root / "out/dist").resolve()
+            args.kout = (args.kout or root / "out/ack-7.3").resolve()
+            verify_dist.verify(args.dist)
+        ramdisk = make_ramdisk(args, work, upstream=upstream)
         for image in args.image:
-            run_guest(args.dist, ramdisk, image.resolve())
+            run_guest(args.dist, ramdisk, image.resolve(), upstream=upstream)
 
 
 if __name__ == "__main__":

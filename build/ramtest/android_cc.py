@@ -47,11 +47,11 @@ def compiler(ndk=None, prebuilts=None):
     return [clang, "--target=" + target, "--sysroot=" + str(sysroot)]
 
 
-def build(source, output, *, ndk=None, prebuilts=None):
+def build(source, output, *, ndk=None, prebuilts=None, cflags=()):
     cmd = compiler(ndk, prebuilts)
     print(f"ARM64 probe compiler: {cmd[0]} {cmd[1]}", flush=True)
     subprocess.run([*cmd, "-fuse-ld=lld", "-static", "-O2", "-Wall", "-Wextra", "-Werror",
-                    "-s", source, "-o", output], check=True)
+                    *cflags, "-s", source, "-o", output], check=True)
 
 
 if __name__ == "__main__":

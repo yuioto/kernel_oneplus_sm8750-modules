@@ -44,6 +44,7 @@ static void mount_fs(const char *name, const char *dir, const char *type,
 		fail(dir);
 }
 
+#ifndef PKR110_VM_MAINLINE
 static void load_driver(const char *name)
 {
 	int fd = open(name, O_RDONLY | O_CLOEXEC);
@@ -52,6 +53,7 @@ static void load_driver(const char *name)
 		fail(name);
 	close(fd);
 }
+#endif
 
 static void create_node(const char *sysfs, const char *node, mode_t mode)
 {
@@ -107,6 +109,22 @@ static void expect_value(const char *path, const char *expected)
 	}
 }
 
+static void check_latency_hint(void)
+{
+	const char *path = "/dev/cpuctl/top-app/cpu.uclamp.latency_sensitive";
+
+#ifdef PKR110_VM_MAINLINE
+	/* Upstream sched/core.c has no Android latency hint. */
+	if (access(path, F_OK) && errno == ENOENT) {
+		puts("PKR110_VM cpu.uclamp.latency_sensitive=absent");
+		return;
+	}
+#endif
+	write_setting(path, "1");
+	expect_value(path, "1");
+	puts("PKR110_VM cpu.uclamp.latency_sensitive=1");
+}
+
 static void check_cgroups(void)
 {
 	const unsigned long flags = MS_NOSUID | MS_NODEV | MS_NOEXEC;
@@ -125,8 +143,7 @@ static void check_cgroups(void)
 	expect_value("/dev/cpuctl/top-app/cpu.shares", "20480");
 	write_setting("/dev/cpuctl/top-app/cpu.uclamp.min", "1");
 	expect_value("/dev/cpuctl/top-app/cpu.uclamp.min", "1.00");
-	write_setting("/dev/cpuctl/top-app/cpu.uclamp.latency_sensitive", "1");
-	expect_value("/dev/cpuctl/top-app/cpu.uclamp.latency_sensitive", "1");
+	check_latency_hint();
 	write_setting("/dev/cpuset/background/cpus", "0");
 	write_setting("/dev/cpuset/background/mems", "0");
 	expect_value("/dev/cpuset/background/cpus", "0");
@@ -171,8 +188,10 @@ static void check_zram(void)
 	FILE *file;
 	int fd;
 
+#ifndef PKR110_VM_MAINLINE
 	load_driver("/zsmalloc.ko");
 	load_driver("/zram.ko");
+#endif
 	create_node("/sys/class/block/zram0/dev", "/dev/zram0", S_IFBLK);
 	if (mount(NULL, "/sys", NULL, flags, NULL))
 		fail("remount guest sysfs");
@@ -467,10 +486,15 @@ int main(void)
 	check_cgroups();
 	mount_fs("binder", "/dev/binderfs", "binder", MS_NOSUID | MS_NOEXEC, "");
 	check_binder();
+#ifdef PKR110_VM_MAINLINE
+	puts("PKR110_VM drivers=builtin");
+#else
 	load_driver("/virtio_pci_legacy_dev.ko");
 	load_driver("/virtio_pci_modern_dev.ko");
 	load_driver("/virtio_pci.ko");
 	load_driver("/virtio_blk.ko");
+	puts("PKR110_VM drivers=modules");
+#endif
 	check_disk();
 	check_zram();
 	check_android();

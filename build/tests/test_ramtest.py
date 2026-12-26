@@ -8,8 +8,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ramtest import android_cc, audit_platform as audit
-from ramtest import check_image, make_stage0
+from ramtest import android_cc, check_image, make_stage0
+from ramtest import audit_platform as audit
 
 
 class PlatformTests(unittest.TestCase):
@@ -157,6 +157,7 @@ class PlatformTests(unittest.TestCase):
             image.write_bytes(bytes(1024))
             lines = ["PKR110_VM release=7.3.example arch=aarch64 page=4096",
                      "PKR110_VM mounted=erofs bytes=1024 read_only=1",
+                     "PKR110_VM drivers=modules", "PKR110_VM cpu.uclamp.latency_sensitive=1",
                      "PKR110_VM cgroups=hybrid shares=20480 uclamp=1 memcg_depth=3 psi=1",
                      "PKR110_VM zram=lz4 bytes=4294967296 verified_pages=32",
                      "PKR110_VM Android init libraries resolved",
@@ -171,6 +172,41 @@ class PlatformTests(unittest.TestCase):
                 run.return_value.stdout = "\n".join(line for line in lines if line != missing)
                 with self.subTest(missing=missing), self.assertRaises(ValueError):
                     check_image.run_guest(work, work, image)
+
+            report = "\n".join(lines).replace("drivers=modules", "drivers=builtin")
+            run.return_value.stdout = report.replace("latency_sensitive=1", "latency_sensitive=absent")
+            check_image.run_guest(work, work, image, upstream=True)
+            with self.assertRaises(ValueError):
+                check_image.run_guest(work, work, image)
+            run.return_value.stdout = run.return_value.stdout.replace("builtin", "modules")
+            with self.assertRaises(ValueError):
+                check_image.run_guest(work, work, image)
+            with self.assertRaises(ValueError):
+                check_image.run_guest(work, work, image, upstream=True)
+
+    def test_cpio_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaises(ValueError):
+                check_image.cpio_tool(root)
+            for folder in ("usr", "scripts"):
+                script = root / folder / "gen_init_cpio"
+                script.parent.mkdir()
+                script.touch(mode=0o755)
+                self.assertEqual(check_image.cpio_tool(root), script)
+
+    def test_no_external_modules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            (out / ".config").write_text("CONFIG_VIRTIO_BLK=m\n")
+            with self.assertRaisesRegex(ValueError, "VIRTIO_BLK"):
+                check_image.upstream_image(out)
+            args = mock.Mock(kout=out, dist=None)
+            with mock.patch.object(check_image.android_cc, "build"), \
+                    mock.patch.object(check_image, "cpio_tool"), mock.patch("subprocess.run"):
+                check_image.make_ramdisk(args, out, upstream=True)
+            self.assertNotIn(".ko", (out / "initramfs.list").read_text())
+            self.assertEqual(list(out.glob("*.ko")), [])
 
     def test_nonraw_input(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch("subprocess.run") as run:
