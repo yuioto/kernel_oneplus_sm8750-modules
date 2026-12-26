@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Compile SM8750 (sun / sun-v2) base DTBs and PKR110 (hummer-24811) overlays
-# using Android DTC 1.6.0, compose SoC DTBs (dtb.img) and merged DTBOs (dtbo.img),
+# using the Android tree's DTC, compose SoC DTBs (dtb.img) and merged DTBOs (dtbo.img),
 # and verify full fdtoverlay application.
 set -euo pipefail
 umask 022
@@ -15,11 +15,12 @@ for req_var in VENDOR_DTC FDTOVERLAY FDTOVERLAYMERGE MKDTBOIMG FDTGET FDTPUT; do
   fi
 done
 
-dtc_version="$("$VENDOR_DTC" -v)"
-if [[ "$dtc_version" != "Version: DTC 1.6.0-Android-build" ]]; then
-  echo "ERROR: SM8750 needs Android DTC 1.6.0, got '$dtc_version' ($VENDOR_DTC). Set VENDOR_DTC or OPLUS_HOST_REF." >&2
+if [[ "$VENDOR_DTC" -ef /usr/bin/dtc ]]; then
+  echo "ERROR: select an Android vendor DTC with VENDOR_DTC or KBT_BIN" >&2
   exit 1
 fi
+echo "==> Vendor DTS compiler: $VENDOR_DTC"
+"$VENDOR_DTC" -v
 
 mkdir -p "$DTBOUT/base" "$DTBOUT/soc" "$DTBOUT/board" "$DTBOUT/merged"
 

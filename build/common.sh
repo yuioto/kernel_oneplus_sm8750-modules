@@ -85,8 +85,7 @@ if [[ -z "${KCFLAGS_OOT:-}" ]]; then
   KCFLAGS_OOT+=" -Werror=macro-redefined -Werror=enum-compare -Werror=ignored-qualifiers"
 fi
 
-# Prefer Android DTC 1.6.0 / fdtoverlay / fdtoverlaymerge / mkdtboimg from AOSP
-# kernel-build-tools (or an optional OPLUS_HOST_REF tree) before falling back to PATH.
+# Use the Android tree's tools first, with OnePlus host tools for standalone builds.
 KBT_BIN="${KBT_BIN:-$PREBUILTS/kernel-build-tools/linux-x86/bin}"
 OPLUS_HOST_REF="${OPLUS_HOST_REF:-}"
 
@@ -106,8 +105,8 @@ _find_tool() {
 VENDOR_DTC="${VENDOR_DTC:-${DTC:-}}"
 if [[ -z "$VENDOR_DTC" ]]; then
   VENDOR_DTC="$(_find_tool "" \
-    "${OPLUS_HOST_REF:+$OPLUS_HOST_REF/device/qcom/sun-kernel/host/bin/dtc}" \
-    "$KBT_BIN/dtc" || true)"
+    "$KBT_BIN/dtc" \
+    "${OPLUS_HOST_REF:+$OPLUS_HOST_REF/device/qcom/sun-kernel/host/bin/dtc}" || true)"
 fi
 export VENDOR_DTC
 unset DTC
