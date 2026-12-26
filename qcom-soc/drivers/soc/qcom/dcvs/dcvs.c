@@ -261,11 +261,11 @@ static const struct kobj_type dcvs_hw_ktype = {
 static inline struct dcvs_path *get_dcvs_path(enum dcvs_hw_type hw,
 						enum dcvs_path_type path)
 {
-	if (dcvs_data && dcvs_data->hw_devs[hw] &&
-			dcvs_data->hw_devs[hw]->dcvs_paths[path])
-		return dcvs_data->hw_devs[hw]->dcvs_paths[path];
+	if (!dcvs_data || hw >= NUM_DCVS_HW_TYPES || path >= NUM_DCVS_PATHS ||
+	    !dcvs_data->hw_devs[hw])
+		return NULL;
 
-	return NULL;
+	return dcvs_data->hw_devs[hw]->dcvs_paths[path];
 }
 
 static u32 get_target_freq(struct dcvs_path *path, u32 freq)
@@ -372,8 +372,7 @@ static int qcom_dcvs_fp_update(const char *name, struct dcvs_freq *votes,
 			return -EINVAL;
 
 		/* should match one and only voter in list */
-		voter = list_first_entry(&path->voter_list, struct dcvs_voter,
-									node);
+		voter = list_first_entry_or_null(&path->voter_list, struct dcvs_voter, node);
 		if (!voter || strcmp(voter->name, name))
 			return -EINVAL;
 
@@ -417,8 +416,7 @@ static int qcom_dcvs_percpu_update(const char *name, struct dcvs_freq *votes,
 			return -EINVAL;
 
 		/* should match one and only voter in list */
-		voter = list_first_entry(&path->voter_list, struct dcvs_voter,
-									node);
+		voter = list_first_entry_or_null(&path->voter_list, struct dcvs_voter, node);
 		if (!voter || strcmp(voter->name, name))
 			return -EINVAL;
 
@@ -465,7 +463,7 @@ int qcom_dcvs_register_voter(const char *name, enum dcvs_hw_type hw_type,
 	if (!name || hw_type >= NUM_DCVS_HW_TYPES || path_type >= NUM_DCVS_PATHS)
 		return -EINVAL;
 
-	if (!dcvs_data->inited)
+	if (!dcvs_data || !dcvs_data->inited)
 		return -EPROBE_DEFER;
 
 	path = get_dcvs_path(hw_type, path_type);
@@ -542,7 +540,7 @@ struct kobject *qcom_dcvs_kobject_get(enum dcvs_hw_type type)
 	if (type > NUM_DCVS_HW_TYPES)
 		return ERR_PTR(-EINVAL);
 
-	if (!dcvs_data->inited)
+	if (!dcvs_data || !dcvs_data->inited)
 		return ERR_PTR(-EPROBE_DEFER);
 
 	if (type == NUM_DCVS_HW_TYPES)
@@ -563,10 +561,10 @@ int qcom_dcvs_hw_minmax_get(enum dcvs_hw_type hw_type, u32 *min, u32 *max)
 {
 	struct dcvs_hw *hw;
 
-	if (hw_type >= NUM_DCVS_HW_TYPES)
+	if (hw_type >= NUM_DCVS_HW_TYPES || !min || !max)
 		return -EINVAL;
 
-	if (!dcvs_data->inited)
+	if (!dcvs_data || !dcvs_data->inited)
 		return -EPROBE_DEFER;
 
 	hw = dcvs_data->hw_devs[hw_type];
@@ -667,21 +665,22 @@ out:
 static int qcom_dcvs_dev_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev, *dev_root;
+	struct qcom_dcvs_data *data;
 	int ret;
 
-	dcvs_data = devm_kzalloc(dev, sizeof(*dcvs_data), GFP_KERNEL);
-	if (!dcvs_data)
+	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+	if (!data)
 		return -ENOMEM;
 
-	dcvs_data->num_hw = of_get_available_child_count(dev->of_node);
-	if (!dcvs_data->num_hw) {
+	data->num_hw = of_get_available_child_count(dev->of_node);
+	if (!data->num_hw) {
 		dev_err(dev, "No dcvs hw nodes provided!\n");
 		return -ENODEV;
 	}
 
 	dev_root = bus_get_dev_root(&cpu_subsys);
 	if (dev_root) {
-		ret = kobject_init_and_add(&dcvs_data->kobj, &qcom_dcvs_ktype,
+		ret = kobject_init_and_add(&data->kobj, &qcom_dcvs_ktype,
 						&dev_root->kobj, "bus_dcvs");
 		put_device(dev_root);
 	} else {
@@ -690,10 +689,11 @@ static int qcom_dcvs_dev_probe(struct platform_device *pdev)
 	}
 	if (ret < 0) {
 		dev_err(dev, "failed to init qcom-dcvs kobj: %d\n", ret);
-		kobject_put(&dcvs_data->kobj);
+		kobject_put(&data->kobj);
 		return ret;
 	}
-	dev_dbg(dev, "Created kobj: %s\n", kobject_name(&dcvs_data->kobj));
+	dcvs_data = data;
+	dev_dbg(dev, "Created kobj: %s\n", kobject_name(&data->kobj));
 
 	return 0;
 }
@@ -735,7 +735,7 @@ static int qcom_dcvs_hw_probe(struct platform_device *pdev)
 
 	if (ret <= 0) {
 		dev_err(dev, "Error reading freq table: %d\n", ret);
-		return ret;
+		return ret ?: -EINVAL;
 	}
 	hw->table_len = ret;
 
@@ -786,6 +786,9 @@ static int qcom_dcvs_path_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
+	if (hw->dcvs_paths[path_type])
+		return -EEXIST;
+
 	path = devm_kzalloc(dev, sizeof(*path), GFP_KERNEL);
 	if (!path)
 		return -ENOMEM;
@@ -822,7 +825,7 @@ static int qcom_dcvs_path_probe(struct platform_device *pdev)
 			dev_err(dev, "Unsupported HW for path: %d\n", ret);
 			return -EINVAL;
 		}
-		path->percpu_cur_freqs = devm_kzalloc(dev, num_possible_cpus() *
+		path->percpu_cur_freqs = devm_kzalloc(dev, nr_cpu_ids *
 						sizeof(*path->percpu_cur_freqs),
 						GFP_KERNEL);
 		if (!path->percpu_cur_freqs)
@@ -843,13 +846,13 @@ static int qcom_dcvs_path_probe(struct platform_device *pdev)
 
 	/* start slow paths with boost_freq = max_freq for better boot perf */
 	if (path->type == DCVS_SLOW_PATH) {
-		hw->boost_freq = hw->hw_max_freq;
 		new_freqs[hw->type].ib = hw->hw_max_freq;
 		new_freqs[hw->type].ab = 0;
 		new_freqs[hw->type].hw_type = hw->type;
 		ret = path->commit_dcvs_freqs(path, &new_freqs[hw->type], 1);
 		if (ret < 0)
-			dev_err(dev, "Err committing freq for path=%d\n", ret);
+			return dev_err_probe(dev, ret, "cannot apply initial DCVS boost\n");
+		hw->boost_freq = hw->hw_max_freq;
 	}
 
 	hw->dcvs_paths[path_type] = path;

@@ -60,7 +60,9 @@ int setup_icc_sp_device(struct device *dev, struct dcvs_hw *hw,
 	sp_data = devm_kzalloc(dev, sizeof(*sp_data), GFP_KERNEL);
 	if (!sp_data)
 		return -ENOMEM;
-	sp_data->icc_path = of_icc_get(dev, NULL);
+	sp_data->icc_path = devm_of_icc_get(dev, NULL);
+	if (!sp_data->icc_path)
+		return -ENODEV;
 	if (IS_ERR(sp_data->icc_path)) {
 		ret = PTR_ERR(sp_data->icc_path);
 		if (ret != -EPROBE_DEFER)
