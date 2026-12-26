@@ -408,10 +408,6 @@ put_vdd_lpm:
 	if (ret < 0)
 		dev_err(phy->phy.dev, "Unable to set LPM of vdd\n");
 
-	/* case handling when regulator turning on failed */
-	if (!phy->power_enabled)
-		return -EINVAL;
-
 disable_vdd_refgen:
 	ret = regulator_disable(phy->vdd_refgen);
 	if (ret)
