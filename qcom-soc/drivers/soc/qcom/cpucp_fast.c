@@ -20,8 +20,6 @@ struct qcom_cpucp_fast {
 
 #define FAST_MBOX_CPUMASK 0xFF
 
-static struct qcom_cpucp_fast qcom_cpucp_fast;
-
 static inline
 struct qcom_cpucp_fast *to_qcom_cpucp_fast_info(struct mbox_client *cl)
 {
@@ -30,77 +28,66 @@ struct qcom_cpucp_fast *to_qcom_cpucp_fast_info(struct mbox_client *cl)
 
 static void qcom_cpucp_fast_rx(struct mbox_client *cl, void *msg)
 {
-	struct qcom_cpucp_fast *data = &qcom_cpucp_fast;
-	uint64_t mbox_rx_data = *((uint64_t *)msg);
-	uint32_t cpu = mbox_rx_data & FAST_MBOX_CPUMASK;
+	struct qcom_cpucp_fast *data = to_qcom_cpucp_fast_info(cl);
+	u32 cpu;
 
-	if (!cpumask_weight(&data->fast_cpus)) {
-		dev_dbg(cl->dev, "No CPUS are enabled for FAST\n");
+	if (!msg)
+		return;
+
+	cpu = *(u64 *)msg & FAST_MBOX_CPUMASK;
+	if (cpu == FAST_MBOX_CPUMASK) {
+		if (data->last_cpu == FAST_MBOX_CPUMASK)
+			return;
+	} else if (cpu >= nr_cpu_ids || !cpumask_test_cpu(cpu, &data->fast_cpus)) {
 		return;
 	}
 
-	if (cpumask_test_cpu(cpu, &data->fast_cpus) ||
-			((cpu == FAST_MBOX_CPUMASK) && (data->last_cpu < nr_cpu_ids))) {
-		data->last_cpu = cpu;
-		sched_walt_oscillate(cpu);
-	}
+	data->last_cpu = cpu;
+	sched_walt_oscillate(cpu);
 }
 
 static int qcom_cpucp_fast_probe(struct platform_device *pdev)
 {
-	struct qcom_cpucp_fast *data = &qcom_cpucp_fast;
+	struct qcom_cpucp_fast *data;
 	struct device *dev = &pdev->dev;
-	struct cpufreq_policy *policy = NULL;
-	int ret, cpu;
-
-	data->cl.dev = dev;
-	data->cl.rx_callback = qcom_cpucp_fast_rx;
-
-	data->ch = mbox_request_channel(&data->cl, 0);
-	if (IS_ERR(data->ch)) {
-		ret = PTR_ERR(data->ch);
-		if (ret != -EPROBE_DEFER) {
-			dev_err(dev, "Error getting mailbox %d\n", ret);
-			goto err_ch;
-		}
-	}
+	struct cpufreq_policy *policy;
+	u32 cpu;
+	int ret;
 
 	ret = of_property_read_u32(dev->of_node, "qcom,policy-cpus", &cpu);
-	if (ret) {
-		dev_err(dev, "Error getting policy%d CPU: %d\n", cpu, ret);
-		goto err;
-	}
+	if (ret)
+		return dev_err_probe(dev, ret, "Missing FAST policy CPU\n");
+	if (cpu >= nr_cpu_ids || !cpu_present(cpu))
+		return dev_err_probe(dev, -EINVAL, "Invalid FAST CPU %u\n", cpu);
 
-	if (cpu >= nr_cpu_ids || !cpu_present(cpu)) {
-		dev_err(dev, "Invalid CPU%d\n", cpu);
-		goto err;
-	}
+	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
 
 	policy = cpufreq_cpu_get(cpu);
-	if (!policy) {
-		dev_err(dev, "No policy for CPU:%d. Defer.\n", cpu);
-		ret = -EPROBE_DEFER;
-		goto err;
-	}
+	if (!policy)
+		return -EPROBE_DEFER;
 
 	cpumask_copy(&data->fast_cpus, policy->related_cpus);
 	cpufreq_cpu_put(policy);
 
-	dev_info(dev, "Probe successful, FAST cpus=0x%lx\n", cpumask_bits(&data->fast_cpus)[0]);
-	return 0;
+	data->last_cpu = FAST_MBOX_CPUMASK;
+	data->cl.dev = dev;
+	data->cl.rx_callback = qcom_cpucp_fast_rx;
+	data->ch = mbox_request_channel(&data->cl, 0);
+	if (IS_ERR(data->ch))
+		return dev_err_probe(dev, PTR_ERR(data->ch), "Cannot request FAST mailbox\n");
 
-err:
-	mbox_free_channel(data->ch);
-err_ch:
-	return ret;
+	platform_set_drvdata(pdev, data);
+	return 0;
 }
 
 static void qcom_cpucp_fast_remove(struct platform_device *pdev)
 {
-	struct qcom_cpucp_fast *data = &qcom_cpucp_fast;
+	struct qcom_cpucp_fast *data = platform_get_drvdata(pdev);
 
 	mbox_free_channel(data->ch);
-};
+}
 
 static const struct of_device_id qcom_cpucp_fast_match[] = {
 	{ .compatible = "qcom,cpucp_fast" },
