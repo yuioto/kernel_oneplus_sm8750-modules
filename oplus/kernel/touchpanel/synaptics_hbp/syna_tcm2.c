@@ -1490,7 +1490,12 @@ static int syna_dev_request_irq(struct syna_tcm *tcm)
 		goto exit;
 	}
 
-	attn->irq_id = gpio_to_irq(attn->irq_gpio);
+	retval = gpio_to_irq(attn->irq_gpio);
+	if (retval <= 0)
+		return retval ?: -EINVAL;
+
+	attn->irq_id = retval;
+	WRITE_ONCE(tcm->bus_ready, true);
 
 #ifdef DEV_MANAGED_API
 	retval = devm_request_threaded_irq(dev,
@@ -1509,12 +1514,13 @@ static int syna_dev_request_irq(struct syna_tcm *tcm)
 			tcm);
 #endif
 	if (retval < 0) {
+		attn->irq_id = 0;
+		WRITE_ONCE(tcm->bus_ready, false);
 		LOGE("Fail to request threaded irq\n");
 		goto exit;
 	}
 
 	attn->irq_enabled = true;
-	tcm->bus_ready = true;
 
 	LOGI("Interrupt handler registered\n");
 
@@ -2881,7 +2887,6 @@ static int syna_dev_connect(struct syna_tcm *tcm)
 
 	tcm->pwr_state = PWR_ON;
 	tcm->is_connected = true;
-	tcm->bus_ready = true;
 
 	LOGI("%s device connected\n", PLATFORM_DRIVER_NAME);
 
