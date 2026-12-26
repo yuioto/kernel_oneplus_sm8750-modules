@@ -68,7 +68,8 @@ bool sde_encoder_is_dsc_merge(struct drm_encoder *drm_enc)
 static int _dce_dsc_update_pic_dim(struct msm_display_dsc_info *dsc,
 		int pic_width, int pic_height)
 {
-	if (!dsc || !pic_width || !pic_height) {
+	if (!dsc || pic_width <= 0 || pic_height <= 0 ||
+			!dsc->config.slice_width || !dsc->config.slice_height) {
 		SDE_ERROR("invalid input: pic_width=%d pic_height=%d\n",
 			pic_width, pic_height);
 		return -EINVAL;
@@ -91,7 +92,8 @@ static int _dce_dsc_update_pic_dim(struct msm_display_dsc_info *dsc,
 static int _dce_vdc_update_pic_dim(struct msm_display_vdc_info *vdc,
 		int frame_width, int frame_height)
 {
-	if (!vdc || !frame_width || !frame_height) {
+	if (!vdc || frame_width <= 0 || frame_height <= 0 ||
+			!vdc->slice_width || !vdc->slice_height) {
 		SDE_ERROR("invalid input: frame_width=%d frame_height=%d\n",
 			frame_width, frame_height);
 		return -EINVAL;
@@ -347,7 +349,7 @@ static int _dce_dsc_setup_single(struct sde_encoder_virt *sde_enc,
 	hw_dsc = sde_enc->hw_dsc[index];
 	hw_dsc_pp = sde_enc->hw_dsc_pp[index];
 
-	if (!hw_pp || !hw_dsc) {
+	if (!hw_pp || !hw_dsc || (mode_3d && !hw_pp->merge_3d)) {
 		SDE_ERROR_DCE(sde_enc, "DSC: invalid params %d %d\n", !!hw_pp,
 				!!hw_dsc);
 		SDE_EVT32(DRMID(&sde_enc->base), !hw_pp, !hw_dsc,
@@ -413,7 +415,6 @@ static int _dce_dsc_setup_helper(struct sde_encoder_virt *sde_enc,
 	enum sde_3d_blend_mode mode_3d;
 	bool dsc_merge, merge_3d, dsc_4hsmerge;
 	bool disable_merge_3d = false;
-	int this_frame_slices;
 	int intf_ip_w, enc_ip_w;
 	int num_intf, num_dsc, num_lm;
 	int ich_res;
@@ -423,6 +424,8 @@ static int _dce_dsc_setup_helper(struct sde_encoder_virt *sde_enc,
 	bool widebus_en;
 
 	sde_kms = sde_encoder_get_kms(&sde_enc->base);
+	if (!sde_kms)
+		return -EINVAL;
 
 	def = sde_rm_topology_get_topology_def(&sde_kms->rm, topology);
 	if (IS_ERR_OR_NULL(def))
@@ -434,6 +437,9 @@ static int _dce_dsc_setup_helper(struct sde_encoder_virt *sde_enc,
 	num_lm = def->num_lm;
 	num_dsc = def->num_comp_enc;
 	num_intf = def->num_intf;
+	if (!num_intf || !num_dsc || num_dsc > MAX_CHANNELS_PER_ENC || !enc_master->hw_intf)
+		return -EINVAL;
+
 	mode_3d = (num_lm > num_dsc) ? BLEND_3D_H_ROW_INT : BLEND_3D_NONE;
 	merge_3d = ((mode_3d != BLEND_3D_NONE) && !(enc_master->hw_intf->cfg.split_link_en)) ?
 		true : false;
@@ -455,16 +461,15 @@ static int _dce_dsc_setup_helper(struct sde_encoder_virt *sde_enc,
 	 * If encoder is driving more than 2 DSCs, each DSC pair will operate
 	 * on half of the picture in tandem.
 	 */
-	if (num_dsc > 2) {
-		dsc_pic_width = roi->w / 2;
-		dsc->dsc_4hsmerge_en = dsc_4hsmerge;
-	} else
-		dsc_pic_width = roi->w;
+	if (num_dsc > 2 && (roi->w & 1))
+		return -EINVAL;
+	dsc_pic_width = num_dsc > 2 ? roi->w / 2 : roi->w;
+	rc = _dce_dsc_update_pic_dim(dsc, dsc_pic_width, roi->h);
+	if (rc)
+		return rc;
+	dsc->dsc_4hsmerge_en = dsc_4hsmerge;
 
-	_dce_dsc_update_pic_dim(dsc, dsc_pic_width, roi->h);
-
-	this_frame_slices = roi->w / dsc->config.slice_width;
-	intf_ip_w = this_frame_slices * dsc->config.slice_width;
+	intf_ip_w = roi->w;
 	enc_ip_w = intf_ip_w;
 
 	if (!dsc->half_panel_pu)
@@ -491,7 +496,9 @@ static int _dce_dsc_setup_helper(struct sde_encoder_virt *sde_enc,
 
 	widebus_en = sde_encoder_is_widebus_enabled(enc_master->parent);
 
-	sde_dsc_populate_dsc_private_params(dsc, intf_ip_w, widebus_en);
+	rc = sde_dsc_populate_dsc_private_params(dsc, intf_ip_w, widebus_en);
+	if (rc)
+		return rc;
 
 	_dce_dsc_initial_line_calc(dsc, enc_ip_w, dsc_common_mode);
 
@@ -539,6 +546,8 @@ static int _dce_dsc_setup(struct sde_encoder_virt *sde_enc,
 
 	SDE_DEBUG_DCE(sde_enc, "topology:%d\n", topology);
 
+	if (!sde_enc->crtc || !sde_enc->crtc->state)
+		return -EINVAL;
 	cstate = to_sde_crtc_state(sde_enc->crtc->state);
 	if (sde_kms_rect_is_equal(&sde_enc->cur_conn_roi,
 			&sde_enc->prv_conn_roi) &&
@@ -573,10 +582,8 @@ static int _dce_vdc_setup(struct sde_encoder_virt *sde_enc,
 	enum sde_3d_blend_mode mode_3d;
 	bool half_panel_partial_update, merge_3d;
 	bool disable_merge_3d = false;
-	int this_frame_slices;
-	int intf_ip_w, enc_ip_w;
 	const struct sde_rm_topology_def *def;
-	int num_intf, num_vdc, num_lm;
+	int num_vdc, num_lm;
 	bool is_video_mode = false;
 	int i;
 	int ret = 0;
@@ -616,13 +623,16 @@ static int _dce_vdc_setup(struct sde_encoder_virt *sde_enc,
 	vdc = &sde_enc->mode_info.comp_info.vdc_info;
 
 	sde_kms = sde_encoder_get_kms(&sde_enc->base);
+	if (!sde_kms)
+		return -EINVAL;
 
 	def = sde_rm_topology_get_topology_def(&sde_kms->rm, topology);
 	if (IS_ERR_OR_NULL(def))
 		return -EINVAL;
 
 	num_vdc = def->num_comp_enc;
-	num_intf = def->num_intf;
+	if (!num_vdc || num_vdc > MAX_VDC_PER_CTL_V1)
+		return -EINVAL;
 	mode_3d = (topology == SDE_RM_TOPOLOGY_DUALPIPE_3DMERGE_VDC) ?
 		BLEND_3D_H_ROW_INT : BLEND_3D_NONE;
 	num_lm = def->num_lm;
@@ -632,7 +642,9 @@ static int _dce_vdc_setup(struct sde_encoder_virt *sde_enc,
 	 * operate in tandem, same pic dimension needs to be used by
 	 * each of them.(pp-split is assumed to be not supported)
 	 */
-	_dce_vdc_update_pic_dim(vdc, roi->w, roi->h);
+	ret = _dce_vdc_update_pic_dim(vdc, roi->w, roi->h);
+	if (ret)
+		return ret;
 	merge_3d = (mode_3d != BLEND_3D_NONE) ? true : false;
 	half_panel_partial_update = _dce_check_half_panel_update(num_lm,
 		sde_enc);
@@ -640,12 +652,9 @@ static int _dce_vdc_setup(struct sde_encoder_virt *sde_enc,
 	if (half_panel_partial_update && merge_3d)
 		disable_merge_3d = true;
 
-	this_frame_slices = roi->w / vdc->slice_width;
-	intf_ip_w = this_frame_slices * vdc->slice_width;
-
-	sde_vdc_populate_config(vdc, intf_ip_w, vdc->traffic_mode);
-
-	enc_ip_w = intf_ip_w;
+	ret = sde_vdc_populate_config(vdc, roi->w, vdc->traffic_mode);
+	if (ret)
+		return ret;
 
 	SDE_DEBUG_DCE(sde_enc, "pic_w: %d pic_h: %d\n",
 				roi->w, roi->h);
@@ -668,7 +677,7 @@ static int _dce_vdc_setup(struct sde_encoder_virt *sde_enc,
 			hw_pp[i] = sde_enc->hw_pp[i];
 		hw_vdc[i] = sde_enc->hw_vdc[i];
 
-		if (!hw_vdc[i]) {
+		if (!hw_vdc[i] || !hw_pp[i] || (mode_3d && !hw_pp[i]->merge_3d)) {
 			SDE_ERROR_DCE(sde_enc, "invalid params for VDC\n");
 			SDE_EVT32(DRMID(&sde_enc->base), roi->w, roi->h,
 				i, active);
@@ -935,11 +944,19 @@ int sde_encoder_dce_setup(struct sde_encoder_virt *sde_enc,
 		return -EINVAL;
 
 	comp_type = sde_enc->mode_info.comp_info.comp_type;
+	if (comp_type != MSM_DISPLAY_COMPRESSION_DSC && comp_type != MSM_DISPLAY_COMPRESSION_VDC)
+		return 0;
 
-	if (comp_type == MSM_DISPLAY_COMPRESSION_DSC)
+	if (!sde_enc->cur_master || !sde_enc->cur_master->hw_ctl)
+		rc = -EINVAL;
+	else if (comp_type == MSM_DISPLAY_COMPRESSION_DSC)
 		rc = _dce_dsc_setup(sde_enc, params);
-	else if (comp_type == MSM_DISPLAY_COMPRESSION_VDC)
+	else
 		rc = _dce_vdc_setup(sde_enc, params);
+
+	/* A failed setup must be retried even if the next ROI is identical. */
+	if (rc)
+		memset(&sde_enc->cur_conn_roi, 0, sizeof(sde_enc->cur_conn_roi));
 
 	return rc;
 }
