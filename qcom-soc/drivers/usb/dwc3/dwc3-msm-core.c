@@ -3845,7 +3845,7 @@ static void msm_dwc3_perf_vote_enable(struct dwc3_msm *mdwc, bool enable);
 static void configure_usb_wakeup_interrupt(struct dwc3_msm *mdwc,
 	struct usb_irq *uirq, unsigned int polarity, bool enable)
 {
-	if (uirq && enable && !uirq->enable) {
+	if (uirq && uirq->irq > 0 && enable && !uirq->enable) {
 		dbg_event(0xFF, "PDC_IRQ_EN", uirq->irq);
 		dbg_event(0xFF, "PDC_IRQ_POL", polarity);
 		/* clear any pending interrupt */
@@ -3936,7 +3936,7 @@ disable_usb_irq:
 static void configure_nonpdc_usb_interrupt(struct dwc3_msm *mdwc,
 		struct usb_irq *uirq, bool enable)
 {
-	if (uirq && enable && !uirq->enable) {
+	if (uirq && uirq->irq > 0 && enable && !uirq->enable) {
 		dbg_event(0xFF, "IRQ_EN", uirq->irq);
 		enable_irq_wake(uirq->irq);
 		enable_irq(uirq->irq);
@@ -6250,7 +6250,10 @@ static int dwc3_msm_parse_core_params(struct dwc3_msm *mdwc, struct device_node 
 		ret = match_string(usb_dr_modes, ARRAY_SIZE(usb_dr_modes), prop_string);
 	mdwc->dr_mode = (ret < 0) ? USB_DR_MODE_UNKNOWN : ret;
 
-	mdwc->core_irq = of_irq_get(dwc3_node, 0);
+	ret = of_irq_get(dwc3_node, 0);
+	if (ret <= 0)
+		return ret ?: -ENXIO;
+	mdwc->core_irq = ret;
 
 	ret = dwc3_msm_get_phy(mdwc, dwc3_node);
 	if (ret)
@@ -6621,8 +6624,8 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 
 	mdwc->dwc3_wq = alloc_ordered_workqueue("dwc3_wq", 0);
 	if (!mdwc->dwc3_wq) {
-		pr_err("%s: Unable to create workqueue dwc3_wq\n", __func__);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto put_debug;
 	}
 
 	/*
@@ -6633,8 +6636,8 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 	 */
 	mdwc->sm_usb_wq = alloc_ordered_workqueue("k_sm_usb", WQ_FREEZABLE);
 	if (!mdwc->sm_usb_wq) {
-		destroy_workqueue(mdwc->dwc3_wq);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto put_workqueue;
 	}
 
 	ret = dwc3_msm_parse_params(pdev, node);
@@ -6708,13 +6711,18 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 put_dwc3:
 	dwc3_msm_stop_events(mdwc);
 	usb_role_switch_unregister(mdwc->role_switch);
+	if (of_property_read_bool(node, "qcom,disable-dev-mode-pm"))
+		pm_runtime_put_noidle(mdwc->dev);
+	device_init_wakeup(mdwc->dev, false);
+err:
 	for (i = 0; i < ARRAY_SIZE(mdwc->icc_paths); i++)
 		icc_put(mdwc->icc_paths[i]);
-
-err:
-	destroy_workqueue(mdwc->sm_usb_wq);
-	destroy_workqueue(mdwc->dwc3_wq);
 	usb_put_redriver(mdwc->redriver);
+	destroy_workqueue(mdwc->sm_usb_wq);
+put_workqueue:
+	destroy_workqueue(mdwc->dwc3_wq);
+put_debug:
+	dwc3_msm_debug_exit(mdwc);
 put_pd:
 	dwc3_msm_modeled_domain_detach(mdwc);
 	return ret;
@@ -6725,6 +6733,7 @@ static void dwc3_msm_remove(struct platform_device *pdev)
 	struct dwc3_msm	*mdwc = platform_get_drvdata(pdev);
 	struct dwc3 *dwc;
 	int i, ret_pm;
+	bool clocks_on = false;
 
 	dwc3_msm_stop_events(mdwc);
 	dwc = mdwc->dwc3 ? platform_get_drvdata(mdwc->dwc3) : NULL;
@@ -6732,6 +6741,12 @@ static void dwc3_msm_remove(struct platform_device *pdev)
 	if (diag_dload)
 		iounmap(diag_dload);
 	usb_role_switch_unregister(mdwc->role_switch);
+	if (of_property_read_bool(mdwc->dev->of_node, "qcom,disable-dev-mode-pm"))
+		pm_runtime_put_noidle(mdwc->dev);
+	if (!mdwc->dwc3) {
+		msm_dwc3_perf_vote_enable(mdwc, false);
+		goto release;
+	}
 
 	/*
 	 * In case of system suspend, pm_runtime_get_sync fails.
@@ -6750,14 +6765,20 @@ static void dwc3_msm_remove(struct platform_device *pdev)
 					ret_pm);
 			}
 		} else {
-			clk_prepare_enable(mdwc->noc_aggr_clk);
-			clk_prepare_enable(mdwc->utmi_clk);
-			clk_prepare_enable(mdwc->core_clk);
-			clk_prepare_enable(mdwc->iface_clk);
-			clk_prepare_enable(mdwc->sleep_clk);
-			clk_prepare_enable(mdwc->bus_aggr_clk);
-			clk_prepare_enable(mdwc->xo_clk);
+			clocks_on = !dwc3_clk_enable_disable(mdwc, true, true);
 		}
+	} else {
+		clocks_on = true;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(mdwc->wakeup_irq); i++) {
+		struct usb_irq *irq = &mdwc->wakeup_irq[i];
+
+		if (irq->irq <= 0)
+			continue;
+		if (irq->enable)
+			disable_irq_wake(irq->irq);
+		disable_irq(irq->irq);
 	}
 
 	msm_dwc3_perf_vote_enable(mdwc, false);
@@ -6767,47 +6788,30 @@ static void dwc3_msm_remove(struct platform_device *pdev)
 		dwc3_msm_notify_event(dwc, DWC3_GSI_EVT_BUF_FREE, 0);
 	usb_role_switch_put(mdwc->dwc3_drd_sw);
 	mdwc->dwc3_drd_sw = NULL;
-	if (mdwc->dwc3) {
-		of_platform_depopulate(&pdev->dev);
-		platform_device_put(mdwc->dwc3);
-		mdwc->dwc3 = NULL;
-	}
+	of_platform_depopulate(&pdev->dev);
+	platform_device_put(mdwc->dwc3);
+	mdwc->dwc3 = NULL;
 
-	usb_put_redriver(mdwc->redriver);
 
 	dbg_event(0xFF, "Remov put", 0);
 	pm_runtime_disable(mdwc->dev);
 	pm_runtime_barrier(mdwc->dev);
 	pm_runtime_put_sync(mdwc->dev);
 	pm_runtime_set_suspended(mdwc->dev);
-	device_wakeup_disable(mdwc->dev);
-
-	for (i = 0; i < ARRAY_SIZE(mdwc->icc_paths); i++)
-		icc_put(mdwc->icc_paths[i]);
-
-	if (mdwc->wakeup_irq[HS_PHY_IRQ].irq)
-		disable_irq(mdwc->wakeup_irq[HS_PHY_IRQ].irq);
-	if (mdwc->wakeup_irq[DP_HS_PHY_IRQ].irq)
-		disable_irq(mdwc->wakeup_irq[DP_HS_PHY_IRQ].irq);
-	if (mdwc->wakeup_irq[DM_HS_PHY_IRQ].irq)
-		disable_irq(mdwc->wakeup_irq[DM_HS_PHY_IRQ].irq);
-	if (mdwc->wakeup_irq[SS_PHY_IRQ].irq)
-		disable_irq(mdwc->wakeup_irq[SS_PHY_IRQ].irq);
-	disable_irq(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
-
 	if (!mdwc->fw_managed_pwr) {
-		clk_disable_unprepare(mdwc->utmi_clk);
-		clk_set_rate(mdwc->core_clk, 19200000);
-		clk_disable_unprepare(mdwc->core_clk);
-		clk_disable_unprepare(mdwc->iface_clk);
-		clk_disable_unprepare(mdwc->sleep_clk);
-		clk_disable_unprepare(mdwc->xo_clk);
+		if (clocks_on)
+			dwc3_clk_enable_disable(mdwc, false, true);
 		dwc3_msm_config_gdsc(mdwc, 0);
 	} else {
 		dwc3_msm_modeled_d0_to_d1(mdwc);
 		dwc3_msm_modeled_d0_to_d3(mdwc);
 	}
 
+release:
+	device_init_wakeup(mdwc->dev, false);
+	usb_put_redriver(mdwc->redriver);
+	for (i = 0; i < ARRAY_SIZE(mdwc->icc_paths); i++)
+		icc_put(mdwc->icc_paths[i]);
 	destroy_workqueue(mdwc->sm_usb_wq);
 	destroy_workqueue(mdwc->dwc3_wq);
 
@@ -7078,7 +7082,7 @@ static void msm_dwc3_perf_vote_work(struct work_struct *w)
 	if (!irq_desc)
 		return;
 
-	new = irq_desc->tot_count;
+	new = READ_ONCE(irq_desc->tot_count);
 	count = new - mdwc->irq_cnt;
 
 	if (mdwc->qos_rec_start && mdwc->qos_rec_index < PM_QOS_REC_MAX_RECORD)
@@ -7109,29 +7113,31 @@ static void msm_dwc3_perf_vote_work(struct work_struct *w)
 
 static void msm_dwc3_perf_vote_enable(struct dwc3_msm *mdwc, bool enable)
 {
-	struct irq_desc *irq_desc = irq_to_desc(mdwc->core_irq);
+	struct irq_desc *irq_desc;
 
 	if (mdwc->fw_managed_pwr)
 		return;
 
+	if (!enable) {
+		cancel_delayed_work_sync(&mdwc->perf_vote_work);
+		if (cpu_latency_qos_request_active(&mdwc->pm_qos_req_dma)) {
+			msm_dwc3_perf_vote_update(mdwc, false);
+			cpu_latency_qos_remove_request(&mdwc->pm_qos_req_dma);
+		}
+		return;
+	}
+
+	if (READ_ONCE(mdwc->removing) ||
+	    cpu_latency_qos_request_active(&mdwc->pm_qos_req_dma))
+		return;
+	irq_desc = irq_to_desc(mdwc->core_irq);
 	if (!irq_desc)
 		return;
-
-	if (enable) {
-		/* make sure when enable work, save a valid start irq count */
-		mdwc->irq_cnt = irq_desc->tot_count;
-
-		/* start default mode intially */
-		mdwc->perf_mode = false;
-		cpu_latency_qos_add_request(&mdwc->pm_qos_req_dma,
-					    PM_QOS_DEFAULT_VALUE);
-		schedule_delayed_work(&mdwc->perf_vote_work,
-				msecs_to_jiffies(PM_QOS_DEFAULT_SAMPLE_MS));
-	} else {
-		cancel_delayed_work_sync(&mdwc->perf_vote_work);
-		msm_dwc3_perf_vote_update(mdwc, false);
-		cpu_latency_qos_remove_request(&mdwc->pm_qos_req_dma);
-	}
+	mdwc->irq_cnt = READ_ONCE(irq_desc->tot_count);
+	mdwc->perf_mode = false;
+	cpu_latency_qos_add_request(&mdwc->pm_qos_req_dma, PM_QOS_DEFAULT_VALUE);
+	schedule_delayed_work(&mdwc->perf_vote_work,
+			      msecs_to_jiffies(PM_QOS_DEFAULT_SAMPLE_MS));
 }
 
 static bool is_m31eUSB2_present(struct dwc3_msm *mdwc)
