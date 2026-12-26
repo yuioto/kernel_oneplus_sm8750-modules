@@ -42,6 +42,62 @@ class DistTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing OF binding.*pm8550"):
                 check.check_bcl_modules(root, modules, modules)
 
+    def test_thermal_bindings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            index = root / "modules.alias"
+            for part, bindings in check.THERMAL_BINDINGS.items():
+                modules = {name: mod(name) for name in bindings}
+                for name, compatibles in bindings.items():
+                    modules[name].of_aliases = tuple("of:N*T*C" + c for c in compatibles)
+                rows = [f"alias {alias} {name}\n" for name, m in modules.items() for alias in m.of_aliases]
+                index.write_text("".join(rows))
+                check.check_thermal_modules(root, part, modules, modules)
+                for name in bindings:
+                    with self.subTest(module=name), self.assertRaisesRegex(ValueError, f"missing {part}"):
+                        check.check_thermal_modules(root, part, modules, modules.keys() - {name})
+                index.write_text("".join(rows[1:]))
+                with self.assertRaisesRegex(ValueError, "unindexed"):
+                    check.check_thermal_modules(root, part, modules, modules)
+                index.write_text("".join(rows))
+                bad = next(iter(modules.values()))
+                bad.of_aliases = ()
+                with self.assertRaisesRegex(ValueError, "missing OF binding"):
+                    check.check_thermal_modules(root, part, modules, modules)
+                bad.init_callbacks = (".rodata+0x80 -> .init.text+0x4",)
+                with self.assertRaisesRegex(ValueError, "persistent callbacks"):
+                    check.check_thermal_modules(root, part, modules, modules)
+
+    def test_callback_sections(self):
+        names = ["", ".symtab", ".rodata", ".init.text", ".rela.rodata", ".text"]
+        sections = [[0] * 10 for _ in names]
+        sections[2][2] = 2
+        sections[4][1] = 4
+        sections[4][6:8] = [1, 2]
+        sections[4][9] = check.RELA.size
+        syms = check.SYMBOL.pack
+        contents = {
+            1: syms(0, 0, 0, 0, 0, 0) + syms(0, 3, 0, 3, 4, 0) + syms(0, 2, 0, 5, 8, 16),
+            4: (check.RELA.pack(8, (1 << 32) | 257, 12) +
+                check.RELA.pack(16, (1 << 32) | 261, 0) +
+                check.RELA.pack(24, (2 << 32) | 257, 0)),
+        }
+
+        def refs():
+            return check.init_callbacks(sections, names, 1, contents.__getitem__)
+
+        self.assertEqual(refs(), (".rodata+0x8 -> .init.text+0x10",))
+        names[2] = ".data.rel.ro"
+        names[3] = ".init.text.foo"
+        self.assertEqual(refs(), (".data.rel.ro+0x8 -> .init.text.foo+0x10",))
+        for name in (".init.rodata", ".gnu.linkonce.this_module", "__jump_table", "_ftrace_eval_map"):
+            names[2] = name
+            self.assertFalse(refs())
+        names[2] = ".data"
+        sections[4][9] = 8
+        with self.assertRaisesRegex(ValueError, "relocation width"):
+            refs()
+
     def test_abi_failures(self):
         a, b = mod("a"), mod("b", ["a"])
         a.exports["driver"] = 42

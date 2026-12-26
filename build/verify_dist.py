@@ -18,6 +18,7 @@ MOUNTS = dict(zip(PARTS, ("/lib/modules/", "/system/lib/modules/", "/vendor/lib/
 ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 SECTION = struct.Struct("<IIQQQQIIQQ")
 SYMBOL = struct.Struct("<IBBHQQ")
+RELA = struct.Struct("<QQq")
 BASIC = struct.Struct("<Q56s")
 CRC = struct.Struct("<I")
 IMAGE_LIMIT = 39 * 1024 * 1024
@@ -59,6 +60,7 @@ class Module:
     depends: set
     softdeps: list
     of_aliases: tuple = ()
+    init_callbacks: tuple = ()
 
 
 def read_module(path):
@@ -67,6 +69,30 @@ def read_module(path):
         return parse_module(path.read_bytes())
     except (ValueError, struct.error, KeyError, IndexError) as exc:
         raise ValueError(f"{path}: {exc}") from exc
+
+
+def init_callbacks(sections, names, symtab, contents):
+    """Find arm64 pointer relocations from persistent data into discarded init code."""
+    result = []
+    targets = {i for i, name in enumerate(names) if name == ".init.text" or name.startswith(".init.text.")}
+    if not targets:
+        return ()
+    symbols = contents(symtab)
+    for index, row in enumerate(sections):
+        if row[1] != 4 or row[6] != symtab:  # SHT_RELA
+            continue
+        src = row[7]
+        if not sections[src][2] & 2 or not (names[src] in (".rodata", ".data") or
+                                            names[src].startswith((".rodata.", ".data."))):
+            continue
+        require(row[9] == RELA.size, "unexpected ELF relocation width")
+        for offset, info, addend in RELA.iter_unpack(contents(index)):
+            if info & 0xffffffff != 257:  # R_AARCH64_ABS64
+                continue
+            _, _, _, dest, value, _ = SYMBOL.unpack_from(symbols, (info >> 32) * SYMBOL.size)
+            if dest in targets:
+                result.append(f"{names[src]}+{offset:#x} -> {names[dest]}+{value + addend:#x}")
+    return tuple(result)
 
 
 def parse_module(data):
@@ -100,6 +126,7 @@ def parse_module(data):
             if sym.startswith("__ksymtab_"):
                 table[idx].append((value, sym[len("__ksymtab_"):]))
 
+    callbacks = init_callbacks(sections, names, indexes[".symtab"], contents)
     exports = {}
     for suffix in ("", "_gpl"):
         key = "__ksymtab" + suffix
@@ -144,7 +171,7 @@ def parse_module(data):
     require(len(info[b"name"]) == len(info[b"vermagic"]) == 1, "missing or duplicate module identity")
     depends = {module_name(d) for line in info[b"depends"] for d in line.split(",") if d}
     return Module(info[b"name"][0], info[b"vermagic"][0], required, weak,
-                  imports, exports, depends, info[b"softdep"], tuple(info[b"alias"]))
+                  imports, exports, depends, info[b"softdep"], tuple(info[b"alias"]), callbacks)
 
 
 def kernel_exports(path):
@@ -328,17 +355,50 @@ def closure(modules, name):
     return deps
 
 
-def check_bcl_modules(directory, modules, loaded):
+THERMAL_BINDINGS = {
+    "vendor_boot": {
+        "nvmem_qcom_spmi_sdam": ("qcom,spmi-sdam",),
+        "qcom_spmi_adc5_gen3": ("qcom,spmi-adc5-gen3",),
+        "qti_glink_adc": ("qcom,glink-adc",),
+        "qcom_spmi_temp_alarm": ("qcom,spmi-temp-alarm",),
+        "qcom_tsens": ("qcom,tsens-v2",),
+        "qcom_cpufreq_thermal": ("qcom,cpufreq-thermal",),
+        "cpu_hotplug": ("qcom,cpu-hotplug",),
+        "thermal_pause": ("qcom,thermal-pause",),
+    },
+    "vendor_dlkm": {
+        "qti_userspace_cdev": ("qcom,userspace-cooling-devices",),
+        "ddr_cdev": ("qcom,ddr-cooling-device",),
+        "qti_cpufreq_cdev": ("qcom,cpufreq-cdev",),
+        "qti_devfreq_cdev": ("qcom,devfreq-cdev",),
+        "qti_qmi_cdev": ("qcom,qmi-cooling-devices",),
+        "qti_qmi_sensor_v2": ("qcom,qmi-sensors",),
+    },
+}
+
+
+def check_of_modules(directory, modules, loaded, bindings, label):
     aliases = {tuple(row.split()) for row in lines(directory / "modules.alias")}
-    for name, compatibles in {
-        "bcl_pmic5": ("qcom,bcl-v5", "qcom,pm8550-bcl-v5"),
-        "bcl_soc": ("qcom,msm-bcl-soc",),
-    }.items():
-        require(name in loaded, f"missing early battery monitor {name}")
+    for name, compatibles in bindings.items():
+        require(name in loaded and name in modules, f"missing {label} {name}")
+        module = modules[name]
+        require(not module.init_callbacks, f"{name}: persistent callbacks into init text {module.init_callbacks}")
         for compatible in compatibles:
             alias = "of:N*T*C" + compatible
-            require(alias in modules[name].of_aliases, f"{name}: missing OF binding {compatible}")
+            require(alias in module.of_aliases, f"{name}: missing OF binding {compatible}")
             require(("alias", alias, name) in aliases, f"unindexed {name} binding {compatible}")
+
+
+def check_bcl_modules(directory, modules, loaded):
+    check_of_modules(directory, modules, loaded, {
+        "bcl_pmic5": ("qcom,bcl-v5", "qcom,pm8550-bcl-v5"),
+        "bcl_soc": ("qcom,msm-bcl-soc",),
+    }, "early battery monitor")
+
+
+def check_thermal_modules(directory, part, modules, loaded):
+    if part in THERMAL_BINDINGS:
+        check_of_modules(directory, modules, loaded, THERMAL_BINDINGS[part], f"{part} thermal module")
 
 
 def check_load_lists(dist, modules):
@@ -371,6 +431,7 @@ def check_load_lists(dist, modules):
             loaded[name] = len(loaded)
         if part == "vendor_boot":
             check_bcl_modules(directory, modules, loaded)
+        check_thermal_modules(directory, part, modules, {module_name(Path(f).stem) for f in load})
         counts[part] = {"installed": len(order), "load": len(load)}
 
     require(loaded.get("qcom_gki_compat") == 0, "qcom-gki-compat must be first")
