@@ -9,10 +9,25 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ramtest import audit_platform as audit
-from ramtest import check_image
+from ramtest import check_image, make_stage0
 
 
 class PlatformTests(unittest.TestCase):
+    def test_stage0(self):
+        normal = ["qcom-gki-compat.ko", "phy.ko", "dwc3-msm.ko"]
+        full = [*normal, "qcom-glink-spss.ko", "nxp-nci.ko", "display.ko"]
+        graph = {"qcom_gki_compat": set(), "phy": set(), "dwc3_msm": {"phy"},
+                 "qcom_glink_spss": set(), "nxp_nci": set(), "display": {"nxp_nci"}}
+        self.assertEqual(make_stage0.stage0(full, graph, normal[::-1]), normal)
+        for extra in full[3:] + ["missing.ko", "phy.ko"]:
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                make_stage0.stage0(full, graph, [*normal, extra])
+        for selected in ([], normal[:-1], [normal[0], normal[2]]):
+            with self.subTest(selected=selected), self.assertRaises(ValueError):
+                make_stage0.stage0(full, graph, selected)
+        with self.assertRaises(ValueError):
+            make_stage0.stage0(normal[::-1], graph, normal)
+
     def test_init(self):
         lines = list(audit.init_inventory(
             "# start vendor.soter \\\n"
