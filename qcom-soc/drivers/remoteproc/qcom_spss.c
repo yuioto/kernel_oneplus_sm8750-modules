@@ -14,6 +14,7 @@
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/io.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/regulator/consumer.h>
@@ -360,11 +361,12 @@ static bool check_status(struct qcom_spss *spss, int *ret_error)
 
 int get_spss_image_size(phys_addr_t base_addr)
 {
-	uint32_t spss_code_size_addr = 0;
+	phys_addr_t spss_code_size_addr;
 	void __iomem *spss_code_size_reg = NULL;
 	u32 pil_size = 0;
 
-	spss_code_size_addr = base_addr + SPSS_RMB_CODE_SIZE_REG_OFFSET;
+	if (check_add_overflow(base_addr, SPSS_RMB_CODE_SIZE_REG_OFFSET, &spss_code_size_addr))
+		return -EINVAL;
 	spss_code_size_reg = ioremap(spss_code_size_addr, sizeof(u32));
 	if (!spss_code_size_reg) {
 		pr_err("can't map spss_code_size_addr\n");
@@ -374,6 +376,8 @@ int get_spss_image_size(phys_addr_t base_addr)
 	iounmap(spss_code_size_reg);
 
 	/* Multiply the value read from code size register by factor to get the actual size. */
+	if (!pil_size || pil_size > INT_MAX / MCP_SIZE_MUL_FACTOR)
+		return -EINVAL;
 	pil_size *= MCP_SIZE_MUL_FACTOR;
 
 	if (pil_size % SZ_4K) {
@@ -392,15 +396,17 @@ static int manage_unused_pil_region_memory(struct qcom_spss *spss)
 	u64 src_vmid_list;
 	struct qcom_scm_vmperm newvm[2];
 	u8 *spss_rot_data;
+	void __iomem *tail;
 	int res;
 
 	spss_regs_base_addr = (SP_SCSR_MB0_SP2CL_GP0_ADDR & SPSS_BASE_ADDR_MASK);
 
 	spss_image_size = get_spss_image_size(spss_regs_base_addr);
-	if (spss_image_size < 0) {
-		dev_err(spss->dev, "failed to get pil_size.\n");
-		return -EFAULT;
-	}
+	if (spss_image_size < 0)
+		return spss_image_size;
+	if (spss->mem_size < MAX_ROT_DATA_SIZE_IN_BYTES ||
+	    spss_image_size > spss->mem_size - MAX_ROT_DATA_SIZE_IN_BYTES)
+		return -EINVAL;
 
 	spss_rot_data = kcalloc(MAX_ROT_DATA_SIZE_IN_BYTES, sizeof(*spss_rot_data), GFP_KERNEL);
 	if (!spss_rot_data)
@@ -410,9 +416,8 @@ static int manage_unused_pil_region_memory(struct qcom_spss *spss)
 	 * When assigning memory to different ownership, previous data is erased,
 	 * ROT data needs to remain in SPSS region as written by SPSS before.
 	 */
-	memcpy(spss_rot_data,
-		(uint8_t *)(uintptr_t)(spss->mem_region+spss->mem_size-MAX_ROT_DATA_SIZE_IN_BYTES),
-		MAX_ROT_DATA_SIZE_IN_BYTES);
+	tail = spss->mem_region + (spss->mem_size - MAX_ROT_DATA_SIZE_IN_BYTES);
+	memcpy_fromio(spss_rot_data, tail, MAX_ROT_DATA_SIZE_IN_BYTES);
 
 	src_vmid_list = BIT(QCOM_SCM_VMID_HLOS);
 
@@ -421,18 +426,16 @@ static int manage_unused_pil_region_memory(struct qcom_spss *spss)
 	newvm[1].vmid = QCOM_SCM_VMID_CP_SPSS_SP;
 	newvm[1].perm = QCOM_SCM_PERM_RW;
 
-	res = qcom_scm_assign_mem(spss->mem_phys + spss_image_size, spss->mem_size-spss_image_size,
-			&src_vmid_list, newvm, 2);
+	res = qcom_scm_assign_mem(spss->mem_phys + spss_image_size,
+				  spss->mem_size - spss_image_size,
+				  &src_vmid_list, newvm, ARRAY_SIZE(newvm));
 	if (res) {
 		dev_err(spss->dev, "qcom_scm_assign_mem failed %d\n", res);
-		kfree(spss_rot_data);
-		return res;
+	} else {
+		memcpy_toio(tail, spss_rot_data, MAX_ROT_DATA_SIZE_IN_BYTES);
 	}
 
-	memcpy((uint8_t *)(uintptr_t)(spss->mem_region+spss->mem_size-MAX_ROT_DATA_SIZE_IN_BYTES),
-		spss_rot_data, MAX_ROT_DATA_SIZE_IN_BYTES);
-
-	kfree(spss_rot_data);
+	kfree_sensitive(spss_rot_data);
 	return res;
 }
 
@@ -712,16 +715,15 @@ disable_xo_clk:
 
 static void *spss_da_to_va(struct rproc *rproc, u64 da, size_t len, bool *is_iomem)
 {
-	struct qcom_spss *spss = (struct qcom_spss *)rproc->priv;
-	int offset;
+	struct qcom_spss *spss = rproc->priv;
 
-	offset = da - spss->mem_reloc;
-	if (offset < 0 || offset + len > spss->mem_size) {
-		dev_err(&rproc->dev, "offset: %x, da: %llx, len: %zx\n", offset, da, len);
+	if (da < spss->mem_reloc || da - spss->mem_reloc > spss->mem_size ||
+	    len > spss->mem_size - (da - spss->mem_reloc))
 		return NULL;
-	}
 
-	return spss->mem_region + offset;
+	if (is_iomem)
+		*is_iomem = true;
+	return spss->mem_region + (da - spss->mem_reloc);
 }
 
 static const struct rproc_ops spss_ops = {
@@ -793,6 +795,10 @@ static int spss_alloc_memory_region(struct qcom_spss *spss)
 	of_node_put(node);
 	if (ret)
 		return ret;
+
+	if (!IS_ALIGNED(r.start, SZ_4K) || !IS_ALIGNED(resource_size(&r), SZ_4K) ||
+	    resource_size(&r) < SZ_4K + MAX_ROT_DATA_SIZE_IN_BYTES)
+		return -EINVAL;
 
 	spss->mem_phys = spss->mem_reloc = r.start;
 	spss->mem_size = resource_size(&r);
