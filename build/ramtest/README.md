@@ -14,7 +14,7 @@ python3 -B build/ramtest/check_image.py /path/to/system.img
 ```
 
 The runner boots a fresh 1 GiB QEMU guest per image using TCG and two
-virtual CPUs. It presents one read-only virtio disk and no network,
+virtual CPUs. By default it presents one read-only virtio disk and no network,
 USB devices or host directory shares. Guest init checks 4 KiB pages,
 three Binder IPC paths, the Android cgroup layout and a compressed zram
 round trip. It verifies the read-only system mount, resolves init's
@@ -22,11 +22,11 @@ libraries and starts a non-interactive shell as UID 65534.
 
 ## Optional ART test
 
-With a built YAAP checkout next to the kernel tree, use its JDK and D8.
+Set ANDROID_BUILD_TOP to a built Android checkout to use its JDK and D8.
 
 ```sh
 umask 022
-export PATH="$PWD/../yaap/prebuilts/jdk/jdk21/linux-x86/bin:$PWD/../yaap/out/host/linux-x86/bin:$PATH"
+export PATH="$ANDROID_BUILD_TOP/prebuilts/jdk/jdk21/linux-x86/bin:$ANDROID_BUILD_TOP/out/host/linux-x86/bin:$PATH"
 python3 -B build/ramtest/check_image.py --art /path/to/system.img
 ```
 
@@ -36,6 +36,31 @@ without a boot image. It checks ICU, time zones, direct buffers, a Java
 thread, and temporary file I/O on guest tmpfs. Like Android init it sets
 overcommit mode 1 in the throwaway guest for ART's virtual reservations.
 The host VM settings and input files stay unchanged.
+
+## Optional Hummer audio check
+
+Use a local extracted target_files tree containing `IMAGES/vendor.img`,
+`IMAGES/odm.img` and `VENDOR/etc/audio/vendor_audio_interfaces.xml`.
+The block images must be raw EROFS or ext4. Use only trusted builds.
+
+```sh
+umask 022
+target=/path/to/target_files
+python3 -B build/ramtest/check_image.py --art --audio-target "$target" \
+    "$target/IMAGES/system.img"
+```
+
+QEMU exposes two extra read-only virtio disks. Init matches each by
+serial, checks the block read-only flag and mounts it read-only. A
+separate linker configuration uses the AOSP vendor search order and the
+system image's LLNDK list. The guest checks the audio service dependencies,
+matches the XML bytes against the mounted vendor image, then loads every
+listed library with immediate relocation. It checks the provider of each
+registration function and loads the ODM recording plug-in. Library
+constructors run as UID 65534 inside the guest. The test never calls the
+registration functions. The service manager and physical audio devices
+are absent. This is a targeted linker check, separate from a complete
+Android linkerconfig, SELinux and hardware functionality test.
 
 Each guest must emit the expected records and `PKR110_VM_PASS`. This tests
 a subset of Android userspace. Android init, framework and vendor services

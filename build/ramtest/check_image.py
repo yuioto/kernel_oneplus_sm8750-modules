@@ -13,7 +13,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE.parent))
 import verify_dist
-from ramtest import android_cc
+from ramtest import android_cc, audio_probe
 
 DRIVERS = ("virtio_pci_legacy_dev", "virtio_pci_modern_dev", "virtio_pci", "virtio_blk",
            "zsmalloc", "zram")
@@ -66,10 +66,12 @@ def build_probe(work):
                    check=True, timeout=90)
 
 
-def make_ramdisk(args, work, *, upstream=False, art=False):
+def make_ramdisk(args, work, *, upstream=False, art=False, audio=False):
     flags = ("-DPKR110_VM_MAINLINE",) if upstream else ()
     if art:
         flags += ("-DPKR110_VM_ART",)
+    if audio:
+        flags += ("-DPKR110_VM_AUDIO",)
     android_cc.build(BASE / "virt_init.c", work / "init", ndk=args.ndk, prebuilts=args.prebuilts,
                      cflags=flags)
     entries = ["file /init init 755 0 0", "dir /dev 755 0 0", "dir /dev/binderfs 755 0 0",
@@ -78,6 +80,8 @@ def make_ramdisk(args, work, *, upstream=False, art=False):
     if art:
         build_probe(work)
         entries.append("file /probe.dex classes.dex 444 0 0")
+    if audio:
+        entries.append("file /audio audio 555 0 0")
     for name in (() if upstream else DRIVERS):
         filename = name + ".ko"
         (work / filename).symlink_to(args.dist / "system_dlkm/lib/modules" / filename)
@@ -88,20 +92,34 @@ def make_ramdisk(args, work, *, upstream=False, art=False):
     return work / "init.cpio"
 
 
-def run_guest(dist, ramdisk, image, *, upstream=False, art=False):
+def disk_options(image, name):
     if not image.is_file():
         raise ValueError(f"expected a regular raw image: {image}")
     with image.open("rb") as stream:
         if stream.read(4) == b"\x3a\xff\x26\xed":
             raise ValueError(f"convert Android sparse image to raw before testing: {image}")
-    disk = {"driver": "raw", "node-name": "testdisk", "read-only": True,
+    disk = {"driver": "raw", "node-name": name, "read-only": True,
             "file": {"driver": "file", "filename": str(image), "read-only": True}}
+    return ["-blockdev", json.dumps(disk),
+            "-device", f"virtio-blk-pci,drive={name},serial={name},disable-legacy=on"]
+
+
+def run_guest(dist, ramdisk, image, *, upstream=False, art=False, audio=None):
     command = ["qemu-system-aarch64", "-machine", "virt,gic-version=3,highmem=off",
                "-nodefaults", "-no-user-config", "-cpu", "max", "-accel", "tcg",
                "-m", "1024", "-smp", "2", "-kernel", dist / "Image", "-initrd", ramdisk,
                "-append", "console=ttyAMA0 panic=-1 loglevel=5", "-display", "none",
                "-nic", "none", "-no-reboot", "-serial", "stdio", "-monitor", "none",
-               "-blockdev", json.dumps(disk), "-device", "virtio-blk-pci,drive=testdisk,disable-legacy=on"]
+               *disk_options(image, "system")]
+    mounts = {"mounted": image.stat().st_size}
+    if audio:
+        if not art:
+            raise ValueError("audio check requires ART and APEX mounts")
+        target, libs = audio
+        for part in audio_probe.PARTS:
+            raw = target / "IMAGES" / f"{part}.img"
+            command.extend(disk_options(raw, part))
+            mounts[part] = raw.stat().st_size
     try:
         result = subprocess.run(command, timeout=240 if art else 90, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
@@ -121,6 +139,8 @@ def run_guest(dist, ramdisk, image, *, upstream=False, art=False):
         expected.update(f"PKR110_VM APEX com.android.{name} read_only=1"
                         for name in ("runtime", "art", "i18n", "tzdata", "os.statsd", "tethering", "conscrypt"))
         expected.add("PKR110_VM ART uid=65534 bits=64 icu=zh-CN tz=Asia/Shanghai thread=ok tmp=ok")
+    if audio:
+        expected.update(audio_probe.expected(libs))
     expected.add("PKR110_VM drivers=builtin" if upstream else "PKR110_VM drivers=modules")
     try:
         lines = guest_lines(result.stdout)
@@ -130,10 +150,12 @@ def run_guest(dist, ramdisk, image, *, upstream=False, art=False):
         if hints != active and not (upstream and hints == absent):
             raise ValueError(f"unexpected latency hint report: {hints}")
         missing = expected.difference(lines)
-        mounts = {f"PKR110_VM mounted={fs} bytes={image.stat().st_size} read_only=1"
-                  for fs in ("ext4", "erofs")}
-        if result.returncode or missing or not mounts.intersection(lines):
-            raise ValueError(f"status={result.returncode}, missing={sorted(missing)} or bad disk")
+        for name, size in mounts.items():
+            reports = {f"PKR110_VM {name}={fs} bytes={size} read_only=1" for fs in ("ext4", "erofs")}
+            if not reports.intersection(lines):
+                missing.add(f"{name} read-only disk report")
+        if result.returncode or missing:
+            raise ValueError(f"status={result.returncode}, missing={sorted(missing)}")
     except ValueError as exc:
         print(result.stdout, file=sys.stderr)
         raise ValueError(f"isolated boot check failed for {image.name}: {exc}") from exc
@@ -152,6 +174,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--art", action="store_true",
                         help="run a Java probe using the image's ART, ICU and time zones (needs javac and d8)")
+    parser.add_argument("--audio-target", type=Path,
+                        help="also test libraries in a Hummer target_files directory (requires --art)")
     parser.add_argument("--dist", type=Path)
     parser.add_argument("--kout", type=Path)
     parser.add_argument("--upstream-out", type=Path,
@@ -161,6 +185,8 @@ def main():
     group.add_argument("--prebuilts", type=Path, help="OnePlus kernel platform prebuilts")
     parser.add_argument("image", type=Path, nargs="+")
     args = parser.parse_args()
+    if args.audio_target and not args.art:
+        parser.error("--audio-target requires --art")
     upstream = args.upstream_out is not None
     if upstream and (args.dist is not None or args.kout is not None):
         parser.error("--upstream-out cannot be combined with --dist or --kout")
@@ -176,9 +202,13 @@ def main():
             args.dist = (args.dist or root / "out/dist").resolve()
             args.kout = (args.kout or root / "out/ack-7.3").resolve()
             verify_dist.verify(args.dist)
-        ramdisk = make_ramdisk(args, work, upstream=upstream, art=args.art)
+        audio = None
+        if args.audio_target:
+            target = args.audio_target.resolve()
+            audio = target, audio_probe.build(args, work, target)
+        ramdisk = make_ramdisk(args, work, upstream=upstream, art=args.art, audio=bool(audio))
         for image in args.image:
-            run_guest(args.dist, ramdisk, image.resolve(), upstream=upstream, art=args.art)
+            run_guest(args.dist, ramdisk, image.resolve(), upstream=upstream, art=args.art, audio=audio)
 
 
 if __name__ == "__main__":

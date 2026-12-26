@@ -389,16 +389,53 @@ static void check_binder(void)
 	}
 }
 
-static void check_disk(void)
+static void create_disks(void)
+{
+	static const char *const parts[] = {
+		"system",
+#ifdef PKR110_VM_AUDIO
+		"vendor", "odm",
+#endif
+	};
+	const unsigned int count = sizeof(parts) / sizeof(parts[0]);
+
+	for (unsigned int i = 0; i < count; ++i) {
+		char sysfs[64], node[32], name[32], serial[32];
+		FILE *fp;
+		unsigned int p;
+
+		snprintf(node, sizeof(node), "/dev/vd%c", 'a' + i);
+		snprintf(sysfs, sizeof(sysfs), "/sys/class/block/vd%c/dev", 'a' + i);
+		create_node(sysfs, node, S_IFBLK);
+		snprintf(sysfs, sizeof(sysfs), "/sys/class/block/vd%c/serial", 'a' + i);
+		fp = fopen(sysfs, "r");
+		if (!fp || fscanf(fp, "%31s", serial) != 1 || fclose(fp))
+			fail(sysfs);
+		for (p = 0; p < count; ++p)
+			if (!strcmp(parts[p], serial))
+				break;
+		if (p == count) {
+			errno = ENODEV;
+			fail("unexpected virtio disk");
+		}
+		snprintf(name, sizeof(name), "/dev/%s", parts[p]);
+		if (link(node, name))
+			fail(name);
+	}
+}
+
+static void check_disk(const char *device, const char *target, const char *report)
 {
 	const unsigned long flags = MS_RDONLY | MS_NOSUID | MS_NODEV;
 	unsigned long long bytes;
 	int ro = 0;
 	int fd;
 	const char *fs;
+	struct stat st;
 
-	create_node("/sys/class/block/vda/dev", "/dev/vda", S_IFBLK);
-	fd = open("/dev/vda", O_RDONLY | O_CLOEXEC);
+	if (lstat(target, &st) || !S_ISDIR(st.st_mode))
+		fail(target);
+	fd = open(device, O_RDONLY | O_CLOEXEC);
 	if (fd < 0 || ioctl(fd, BLKROGET, &ro) || !ro ||
 	    ioctl(fd, BLKGETSIZE64, &bytes) || !bytes)
 		fail("expected read-only virtio disk");
@@ -408,8 +445,8 @@ static void check_disk(void)
 		errno = EINVAL;
 		fail("unsupported or truncated Android filesystem");
 	}
-	mount_fs("/dev/vda", "/image", fs, flags, !strcmp(fs, "ext4") ? "noload" : "");
-	printf("PKR110_VM mounted=%s bytes=%llu read_only=%d\n", fs, bytes, ro);
+	mount_fs(device, target, fs, flags, !strcmp(fs, "ext4") ? "noload" : "");
+	printf("PKR110_VM %s=%s bytes=%llu read_only=%d\n", report, fs, bytes, ro);
 }
 
 static void check_android(void)
@@ -520,10 +557,19 @@ int main(void)
 	load_driver("/virtio_blk.ko");
 	puts("PKR110_VM drivers=modules");
 #endif
-	check_disk();
+	create_disks();
+	check_disk("/dev/system", "/image", "mounted");
+#ifdef PKR110_VM_AUDIO
+	check_disk("/dev/vendor", "/image/vendor", "vendor");
+	check_disk("/dev/odm", "/image/odm", "odm");
+#endif
 	check_zram();
 	check_android();
 	check_userspace();
+#ifdef PKR110_VM_AUDIO
+	if (umount("/image/odm") || umount("/image/vendor"))
+		fail("unmount audio images");
+#endif
 	if (umount("/image"))
 		fail("unmount image");
 	puts("PKR110_VM_PASS");

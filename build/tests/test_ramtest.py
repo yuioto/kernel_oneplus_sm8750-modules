@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ramtest import android_cc, check_image, make_stage0
+from ramtest import android_cc, audio_probe, check_image, make_stage0
 from ramtest import audit_platform as audit
 
 
@@ -150,6 +150,20 @@ class PlatformTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     android_cc.compiler(prebuilts=pre)
 
+    def test_audio_xml(self):
+        plugin = b'<library libraryName="libfoo.so" method="registerService" />'
+        odm = plugin.replace(b'libfoo', b'/odm/lib64/hw/libbar')
+        xml = b"<libraries>" + plugin + odm + b"</libraries>"
+        self.assertEqual(audio_probe.interfaces(xml), {"libfoo.so": "registerService",
+                                                      "/odm/lib64/hw/libbar.so": "registerService"})
+        for bad in (b"", b"<libraries/>", b"<bad>", b"<!DOCTYPE a>" + xml,
+                    xml.replace(odm, plugin), xml.replace(b"/odm/", b"../"),
+                    xml.replace(b"libfoo", b"/data/foo"), xml.replace(b"Service", b"&#10;"),
+                    xml.replace(b"/hw/", b"/../"), xml.replace(b"method=", b"ignored="),
+                    xml.replace(b"libfoo", b"libfoo&quot;"), xml + bytes(65536)):
+            with self.subTest(data=bad[:95]), self.assertRaises(ValueError):
+                audio_probe.interfaces(bad)
+
     def test_guest_report(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch("subprocess.run") as run, \
                 mock.patch("builtins.print"):
@@ -192,6 +206,36 @@ class PlatformTests(unittest.TestCase):
                 run.return_value.stdout = "\n".join(lines + [line for line in runtime if line != missing])
                 with self.subTest(missing=missing), self.assertRaises(ValueError):
                     check_image.run_guest(work, work, image, art=True)
+
+            images = work / "IMAGES"
+            images.mkdir()
+            libraries = {"libfoo.so": "registerPlugin"}
+            audio = work, libraries
+            reports = ["PKR110_VM audio=libfoo.so entry=registerPlugin",
+                       "PKR110_VM audio service libraries resolved",
+                       "PKR110_VM audio uid=65534 plugins=1 oprec=ok"]
+            with self.assertRaisesRegex(ValueError, "requires ART"):
+                check_image.run_guest(work, work, image, audio=audio)
+            for size, part in enumerate(("vendor", "odm"), 1):
+                with self.assertRaisesRegex(ValueError, f"{part}.img"):
+                    check_image.run_guest(work, work, image, art=True, audio=audio)
+                (images / f"{part}.img").write_bytes(bytes(size * 4096))
+                reports.append(f"PKR110_VM {part}=erofs bytes={size * 4096} read_only=1")
+            run.return_value.stdout = "\n".join(lines + runtime + reports)
+            check_image.run_guest(work, work, image, art=True, audio=audio)
+            command = run.call_args.args[0]
+            disks = [json.loads(command[i + 1]) for i, v in enumerate(command) if v == "-blockdev"]
+            self.assertEqual([d["node-name"] for d in disks], ["system", "vendor", "odm"])
+            for disk in disks:
+                self.assertTrue(disk["read-only"] and disk["file"]["read-only"])
+                self.assertTrue(any(f",serial={disk['node-name']}," in str(x) for x in command))
+            for missing in reports:
+                run.return_value.stdout = "\n".join(lines + runtime + [s for s in reports if s != missing])
+                with self.subTest(missing=missing), self.assertRaises(ValueError):
+                    check_image.run_guest(work, work, image, art=True, audio=audio)
+            (images / "odm.img").write_bytes(b"\x3a\xff\x26\xed")
+            with self.assertRaisesRegex(ValueError, "sparse"):
+                check_image.run_guest(work, work, image, art=True, audio=audio)
 
             report = "\n".join(lines).replace("drivers=modules", "drivers=builtin")
             run.return_value.stdout = report.replace("latency_sensitive=1", "latency_sensitive=absent")

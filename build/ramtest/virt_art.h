@@ -116,6 +116,10 @@ static void art_linker(void)
 		fail(path);
 }
 
+#ifdef PKR110_VM_AUDIO
+#include "virt_audio.h"
+#endif
+
 /* Run the image-free test mode used by AOSP art/tools/run-jdwp-tests.sh. */
 static void check_art(void)
 {
@@ -167,6 +171,9 @@ static void check_art(void)
 	write_setting("/proc/sys/vm/overcommit_memory", "1");
 	art_linker();
 	image_exec(args, env, -1);
+#ifdef PKR110_VM_AUDIO
+	check_audio();
+#endif
 	while (count) {
 		char path[100];
 
