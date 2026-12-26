@@ -20,6 +20,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/overflow.h>
 #include <linux/panic_notifier.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -465,68 +466,56 @@ static ssize_t txn_id_show(struct device *dev, struct device_attribute *attr, ch
 }
 static DEVICE_ATTR_RO(txn_id);
 
-static int adsp_custom_segment_dump(struct qcom_adsp *adsp,
-				    struct rproc_dump_segment *segment,
-				    void *dest, size_t offset, size_t size)
+static bool adsp_range_contains(phys_addr_t start, size_t len, u64 da, size_t size)
 {
-	int len = strlen("md_dbg_buf");
-	void __iomem *base;
-	int total_offset;
-	bool valid = false;
-	int i;
-
-	if (segment->priv && strnlen(segment->priv, len + 1) == len &&
-		    !strcmp(segment->priv, "md_dbg_buf"))
-		goto custom_segment_dump;
-
-	/*
-	 * Also, do second level of check for custom segments in
-	 * adsp_custom_segment_dump(), which checks if the segment
-	 * lies outside the subsystem region range.
-	 */
-	for (i = 0; i < adsp->region_assign_count; i++) {
-		total_offset = segment->da + segment->offset +
-				offset - adsp->region_assign_phys[i];
-		if (!(total_offset < 0 ||
-				total_offset + size > adsp->region_assign_size[i])) {
-			valid = true;
-			break;
-		}
-	}
-
-	if (!valid)
-		return -EINVAL;
-
-custom_segment_dump:
-	base = ioremap((unsigned long)le64_to_cpu(segment->da) + offset, size);
-	if (!base) {
-		dev_err(adsp->dev, "failed to map custom_segment region\n");
-		return -EINVAL;
-	}
-
-	memcpy_fromio(dest, base, size);
-	iounmap(base);
-
-	return 0;
+	return da >= start && da - start <= len && size <= len - (da - start);
 }
 
-void adsp_segment_dump(struct rproc *rproc, struct rproc_dump_segment *segment,
-		     void *dest, size_t offset, size_t size)
+static int adsp_region_index(struct qcom_adsp *adsp, u64 da, size_t size)
+{
+	int i;
+
+	for (i = 0; i < adsp->region_assign_count; i++)
+		if (adsp_range_contains(adsp->region_assign_phys[i],
+					adsp->region_assign_size[i], da, size))
+			return i;
+
+	return -EINVAL;
+}
+
+static void adsp_segment_dump(struct rproc *rproc, struct rproc_dump_segment *segment,
+			      void *dest, size_t offset, size_t size)
 {
 	struct qcom_adsp *adsp = rproc->priv;
-	int total_offset;
+	void __iomem *base;
+	u64 da;
+	int i;
 
-	total_offset = segment->da + segment->offset + offset - adsp->mem_phys;
-	if (!(total_offset < 0 || total_offset + size > adsp->mem_size)) {
-		memcpy_fromio(dest, adsp->mem_region + total_offset, size);
+	if (!size)
 		return;
-	} else if (!adsp_custom_segment_dump(adsp, segment, dest, offset, size)) {
+	if (segment->offset < 0 || offset > segment->size || size > segment->size - offset ||
+	    check_add_overflow(segment->da, (u64)segment->offset, &da) ||
+	    check_add_overflow(da, offset, &da))
+		goto invalid;
+
+	if (adsp_range_contains(adsp->mem_phys, adsp->mem_size, da, size)) {
+		memcpy_fromio(dest, adsp->mem_region + (da - adsp->mem_phys), size);
 		return;
 	}
 
-	dev_err(adsp->dev,
-		"invalid copy request for segment %pad with offset %zu and size %zu)\n",
-		&segment->da, offset, size);
+	i = adsp_region_index(adsp, da, size);
+	if (i < 0 || (!adsp->region_assign_shared && adsp->region_assigned[i]))
+		goto invalid;
+
+	base = ioremap(da, size);
+	if (!base)
+		goto invalid;
+	memcpy_fromio(dest, base, size);
+	iounmap(base);
+	return;
+
+invalid:
+	dev_err_ratelimited(adsp->dev, "invalid dump offset %zu size %zu\n", offset, size);
 	memset(dest, 0xff, size);
 }
 
@@ -689,8 +678,14 @@ static void adsp_add_coredump_segments(struct qcom_adsp *adsp, const struct firm
 		return;
 	}
 
-	list_for_each_entry(entry, &rproc->dump_segments, node)
-		entry->da = adsp->mem_phys + entry->da - adsp->mem_reloc;
+	list_for_each_entry(entry, &rproc->dump_segments, node) {
+		if (!adsp_range_contains(adsp->mem_reloc, adsp->mem_size,
+					 entry->da, entry->size)) {
+			rproc_coredump_cleanup(rproc);
+			return;
+		}
+		entry->da = adsp->mem_phys + (entry->da - adsp->mem_reloc);
+	}
 }
 
 static int adsp_load(struct rproc *rproc, const struct firmware *fw)
@@ -760,7 +755,8 @@ static void add_mpss_dsm_mem_ssr_dump(struct qcom_adsp *adsp)
 	struct device_node *np;
 	struct resource imem;
 	void __iomem *base;
-	int ret = 0, i;
+	size_t i;
+	int ret;
 	const char *prop = "qcom,msm-imem-mss-dsm";
 	dma_addr_t da;
 	size_t size;
@@ -781,6 +777,9 @@ static void add_mpss_dsm_mem_ssr_dump(struct qcom_adsp *adsp)
 		return;
 	}
 
+	if (!resource_size(&imem) || resource_size(&imem) % 4)
+		return;
+
 	base = ioremap(imem.start, resource_size(&imem));
 	if (!base) {
 		pr_err("failed to map MSS DSM region\n");
@@ -795,11 +794,15 @@ static void add_mpss_dsm_mem_ssr_dump(struct qcom_adsp *adsp)
 	 * Modem physical address range has to be in the low 4G (32 bits only) and low 2
 	 * bytes will be zeros, so, left shift by 16 to get proper address & size.
 	 */
-	for (i = 0; i < resource_size(&imem); i = i + 4) {
-		da = (u32)(__raw_readw(base + i) << 16);
-		size = (u32)(__raw_readw(base + (i + 2)) << 16);
-		if (da && size)
-			rproc_coredump_add_custom_segment(rproc, da, size, adsp_segment_dump, NULL);
+	for (i = 0; i < resource_size(&imem); i += 4) {
+		da = (u32)__raw_readw(base + i) << 16;
+		size = (u32)__raw_readw(base + i + 2) << 16;
+		if (!da || !size || adsp_region_index(adsp, da, size) < 0)
+			continue;
+
+		ret = rproc_coredump_add_custom_segment(rproc, da, size, adsp_segment_dump, NULL);
+		if (ret)
+			break;
 	}
 
 	iounmap(base);
@@ -1492,16 +1495,14 @@ static int adsp_stop(struct rproc *rproc)
 static void *adsp_da_to_va(struct rproc *rproc, u64 da, size_t len, bool *is_iomem)
 {
 	struct qcom_adsp *adsp = rproc->priv;
-	int offset;
 
-	offset = da - adsp->mem_phys;
-	if (offset < 0 || offset + len > adsp->mem_size)
+	if (!adsp_range_contains(adsp->mem_phys, adsp->mem_size, da, len))
 		return NULL;
 
 	if (is_iomem)
 		*is_iomem = true;
 
-	return adsp->mem_region + offset;
+	return adsp->mem_region + (da - adsp->mem_phys);
 }
 
 static unsigned long adsp_panic(struct rproc *rproc)
