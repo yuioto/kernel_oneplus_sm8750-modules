@@ -387,7 +387,6 @@ struct device_node *oplus_get_node_by_type(struct device_node *father_node);
 struct device_node *oplus_get_node_by_child_gauge(struct device_node *father_node);
 int oplus_gauge_get_battery_type_str(char *type);
 
-void oplus_power_supply_changed_gp(struct power_supply *psy, unsigned int grace_period_ms);
-void oplus_power_supply_changed(struct power_supply *psy);
+void oplus_gki_battery_changed(unsigned int grace_ms);
 
 #endif /* __OPLUS_CHG_CORE_H__ */

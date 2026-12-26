@@ -38,6 +38,9 @@ struct state_keep_info {
 };
 #endif
 
+#define BATT_UPDATE_MAX_MS 5000
+static DEFINE_OPLUS_MSG_FILTER(battery_filter);
+
 struct oplus_gki_device {
 	struct device *dev;
 	struct power_supply *usb_psy;
@@ -66,7 +69,6 @@ struct oplus_gki_device {
 #if IS_ENABLED(CONFIG_OPLUS_CHG_STATE_KEEP)
 	struct state_keep_info keep;
 #endif
-	struct oplus_msg_filter filter;
 	struct work_struct gauge_update_work;
 	struct work_struct wired_online_update_work;
 #if IS_ENABLED(CONFIG_OPLUS_CHG_STATE_KEEP)
@@ -955,7 +957,7 @@ static int battery_psy_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_TIME_TO_FULL_NOW:
 		chip->time_to_full = (pval->intval & TTF_VALUE_MASK) > 0 ? (pval->intval & TTF_VALUE_MASK) : 0;
 		if ((pval->intval & TTF_UPDATE_UEVENT_BIT) && (!IS_ERR_OR_NULL(chip->batt_psy)))
-			oplus_power_supply_changed_gp(chip->batt_psy, 0);
+			oplus_gki_battery_changed(0);
 		break;
 	default:
 		chg_err("set prop %d is not supported\n", prop);
@@ -1064,7 +1066,7 @@ static void oplus_gki_gauge_update_work(struct work_struct *work)
 	if (eng_version == AGING || eng_version == HIGH_TEMP_AGING ||
 	    eng_version == FACTORY) {
 		if (!IS_ERR_OR_NULL(chip->batt_psy))
-			oplus_power_supply_changed(chip->batt_psy);
+			oplus_gki_battery_changed(BATT_UPDATE_MAX_MS);
 	} else {
 #endif
 		if ((chip->temperature >= HIGH_TEMP_UPDATE_THD
@@ -1072,7 +1074,7 @@ static void oplus_gki_gauge_update_work(struct work_struct *work)
 		    (chip->temperature < HIGH_TEMP_UPDATE_THD
 		    && time_is_before_eq_jiffies(update_time + (unsigned long)(FORCE_UPDATE_TIME * HZ)))) {
 			if (!IS_ERR_OR_NULL(chip->batt_psy))
-				oplus_power_supply_changed(chip->batt_psy);
+				oplus_gki_battery_changed(BATT_UPDATE_MAX_MS);
 			update_time = jiffies;
 		}
 #ifndef CONFIG_DISABLE_OPLUS_FUNCTION
@@ -1102,7 +1104,7 @@ static void oplus_gki_gauge_subs_callback(struct mms_subscribe *subs,
 			else
 				chip->batt_exist = data.intval;
 			if (!IS_ERR_OR_NULL(chip->batt_psy))
-				oplus_power_supply_changed_gp(chip->batt_psy, 0);
+				oplus_gki_battery_changed(0);
 			break;
 		case GAUGE_ITEM_AUTH:
 			rc = oplus_mms_get_item_data(chip->gauge_topic, id,
@@ -1330,7 +1332,7 @@ static void oplus_gki_wired_online_update_work(struct work_struct *work)
 
 	if (!IS_ERR_OR_NULL(chip->batt_psy) && changed) {
 		chg_debug("charger info changed\n");
-		oplus_power_supply_changed_gp(chip->batt_psy, 0);
+		oplus_gki_battery_changed(0);
 	}
 }
 
@@ -1366,7 +1368,7 @@ static void oplus_gki_wired_subs_callback(struct mms_subscribe *subs,
 		case WIRED_ITEM_OTG_ENABLE:
 			chg_info("otg enable power supply changed.\n");
 			if (!IS_ERR_OR_NULL(chip->batt_psy))
-				oplus_power_supply_changed_gp(chip->batt_psy, 0);
+				oplus_gki_battery_changed(0);
 			break;
 		case WIRED_ITEM_PRESENT:
 			oplus_mms_get_item_data(chip->wired_topic, id, &data, false);
@@ -1505,7 +1507,7 @@ static void oplus_gki_wls_subs_callback(struct mms_subscribe *subs,
 			chip->wls_online = !!data.intval;
 			chg_info("wls_present=%d\n", chip->wls_online);
 			if (!IS_ERR_OR_NULL(chip->batt_psy))
-				oplus_power_supply_changed_gp(chip->batt_psy, 0);
+				oplus_gki_battery_changed(0);
 			break;
 		default:
 			break;
@@ -1573,7 +1575,7 @@ static void oplus_gki_comm_subs_callback(struct mms_subscribe *subs,
 				  chip->batt_status, chip->pre_batt_status, chip->wired_online);
 			if (!IS_ERR_OR_NULL(chip->batt_psy) && chip->pre_batt_status != chip->batt_status) {
 				chip->pre_batt_status = chip->batt_status;
-				oplus_power_supply_changed_gp(chip->batt_psy, 0);
+				oplus_gki_battery_changed(0);
 			}
 			break;
 		case COMM_ITEM_BATT_HEALTH:
@@ -1581,7 +1583,7 @@ static void oplus_gki_comm_subs_callback(struct mms_subscribe *subs,
 						false);
 			chip->batt_health = data.intval;
 			if (!IS_ERR_OR_NULL(chip->batt_psy))
-				oplus_power_supply_changed_gp(chip->batt_psy, 0);
+				oplus_gki_battery_changed(0);
 			break;
 		case COMM_ITEM_BATT_CHG_TYPE:
 			oplus_mms_get_item_data(chip->comm_topic, id, &data,
@@ -1599,7 +1601,7 @@ static void oplus_gki_comm_subs_callback(struct mms_subscribe *subs,
 				chip->ui_soc_ready = true;
 			}
 			if (!IS_ERR_OR_NULL(chip->batt_psy))
-				oplus_power_supply_changed_gp(chip->batt_psy, 0);
+				oplus_gki_battery_changed(0);
 			break;
 		case COMM_ITEM_LED_ON:
 			oplus_mms_get_item_data(chip->comm_topic, id, &data,
@@ -1618,7 +1620,7 @@ static void oplus_gki_comm_subs_callback(struct mms_subscribe *subs,
 			break;
 		case COMM_ITEM_NOTIFY_CODE:
 			if (!IS_ERR_OR_NULL(chip->batt_psy))
-				oplus_power_supply_changed_gp(chip->batt_psy, 0);
+				oplus_gki_battery_changed(0);
 			break;
 		case COMM_ITEM_TEMP_REGION:
 			oplus_mms_get_item_data(chip->comm_topic, id, &data,
@@ -1691,18 +1693,18 @@ static void oplus_gki_vooc_subs_callback(struct mms_subscribe *subs,
 						false);
 			chip->vooc_charging = data.intval;
 			if (!IS_ERR_OR_NULL(chip->batt_psy))
-				oplus_power_supply_changed_gp(chip->batt_psy, 0);
+				oplus_gki_battery_changed(0);
 			break;
 		case VOOC_ITEM_VOOC_STARTED:
 			oplus_mms_get_item_data(chip->vooc_topic, id, &data,
 						false);
 			chip->vooc_started = data.intval;
 			if (!IS_ERR_OR_NULL(chip->batt_psy))
-				oplus_power_supply_changed_gp(chip->batt_psy, 0);
+				oplus_gki_battery_changed(0);
 			break;
 		case VOOC_ITEM_SID:
 			if (!IS_ERR_OR_NULL(chip->batt_psy))
-				oplus_power_supply_changed_gp(chip->batt_psy, 0);
+				oplus_gki_battery_changed(0);
 			break;
 		case VOOC_ITEM_VOOC_BY_NORMAL_PATH:
 			oplus_mms_get_item_data(chip->vooc_topic, id, &data,
@@ -1774,7 +1776,7 @@ static void oplus_gki_ufcs_subs_callback(struct mms_subscribe *subs,
 			chip->ufcs_online = !!data.intval;
 			if ((!chip->pre_ufcs_online) && chip->ufcs_online &&
 			    (!IS_ERR_OR_NULL(chip->batt_psy)))
-				oplus_power_supply_changed_gp(chip->batt_psy, 0);
+				oplus_gki_battery_changed(0);
 			chip->pre_ufcs_online = chip->ufcs_online;
 			break;
 		default:
@@ -1818,7 +1820,7 @@ static void oplus_gki_retention_checkout_work(struct work_struct *work)
 	chip->retention_state = 0;
 	usb_psy_desc.type = POWER_SUPPLY_TYPE_UNKNOWN;
 	if (!IS_ERR_OR_NULL(chip->batt_psy))
-		oplus_power_supply_changed_gp(chip->batt_psy, 0);
+		oplus_gki_battery_changed(0);
 	chg_debug("gki_retention_state, usb_psy_desc.type =%d\n", usb_psy_desc.type);
 }
 
@@ -1844,7 +1846,7 @@ static void oplus_gki_retention_subs_callback(struct mms_subscribe *subs,
 				chip->retention_wired_plugout = true;
 				if (!IS_ERR_OR_NULL(chip->batt_psy) &&
 				    oplus_gki_get_batt_status(chip) != chip->batt_status)
-					oplus_power_supply_changed_gp(chip->batt_psy, 0);
+					oplus_gki_battery_changed(0);
 			}
 			break;
 		default:
@@ -1892,7 +1894,7 @@ static void oplus_gki_pps_subs_callback(struct mms_subscribe *subs,
 			chip->pps_online = !!data.intval;
 			if ((!chip->pre_pps_online) && chip->pps_online &&
 			    (!IS_ERR_OR_NULL(chip->batt_psy)))
-				oplus_power_supply_changed_gp(chip->batt_psy, 0);
+				oplus_gki_battery_changed(0);
 			chip->pre_pps_online = chip->pps_online;
 			break;
 		default:
@@ -1937,7 +1939,7 @@ static void oplus_gki_keep_wired_online_update_work(struct work_struct *work)
 	}
 
 	if (!IS_ERR_OR_NULL(chip->batt_psy))
-		oplus_power_supply_changed_gp(chip->batt_psy, 0);
+		oplus_gki_battery_changed(0);
 }
 
 static void oplus_gki_keep_wired_type_check(struct oplus_gki_device *chip)
@@ -1950,7 +1952,7 @@ static void oplus_gki_keep_wired_type_check(struct oplus_gki_device *chip)
 	}
 	chg_info("psy_type=%d, wired_type=%d\n", usb_psy_desc.type, chip->keep.wired_type);
 	if (!IS_ERR_OR_NULL(chip->batt_psy))
-		oplus_power_supply_changed_gp(chip->batt_psy, 0);
+		oplus_gki_battery_changed(0);
 }
 static void oplus_gki_keep_subs_callback(struct mms_subscribe *subs,
 					 enum mms_msg_type type, u32 id, bool sync)
@@ -1985,7 +1987,7 @@ static void oplus_gki_keep_subs_callback(struct mms_subscribe *subs,
 			chip->keep.batt_status = data.intval;
 			chip->batt_status = chip->keep.batt_status;
 			chg_info("keep.batt_status = %d\n", chip->keep.batt_status);
-			oplus_power_supply_changed_gp(chip->batt_psy, 0);
+			oplus_gki_battery_changed(0);
 			break;
 		default:
 			break;
@@ -2009,63 +2011,19 @@ static void oplus_gki_subscribe_keep_topic(struct oplus_mms *topic, void *prv_da
 }
 #endif
 
-static void oplus_chg_gki_power_supply_update(void *data)
+static void oplus_gki_battery_update(void)
 {
-	struct power_supply *psy = data;
-	if (psy != NULL)
+	struct power_supply *psy = power_supply_get_by_name("battery");
+
+	if (psy) {
 		power_supply_changed(psy);
+		power_supply_put(psy);
+	}
 }
 
-void oplus_power_supply_changed_gp(struct power_supply *psy, unsigned int grace_period_ms)
+void oplus_gki_battery_changed(unsigned int grace_ms)
 {
-	struct oplus_gki_device *gki_dev = g_gki_dev;
-	struct oplus_msg_queue *queue;
-	int rc;
-
-	if (psy == NULL) {
-		chg_err("psy is NULL\n");
-		return;
-	}
-	if (gki_dev == NULL) {
-		chg_err("g_gki_dev is NULL\n");
-		return;
-	}
-
-	queue = oplus_msg_filter_find_queue(&gki_dev->filter, psy->desc->name);
-	if (queue == NULL) {
-		rc = oplus_msg_filter_create_queue(&gki_dev->filter, psy->desc->name, psy);
-		if (rc < 0)
-			return;
-		oplus_msg_filter_update_by_name_gp(&gki_dev->filter, psy->desc->name, grace_period_ms);
-		return;
-	}
-	oplus_msg_filter_update_gp(queue, grace_period_ms);
-}
-
-void oplus_power_supply_changed(struct power_supply *psy)
-{
-	struct oplus_gki_device *gki_dev = g_gki_dev;
-	struct oplus_msg_queue *queue;
-	int rc;
-
-	if (psy == NULL) {
-		chg_err("psy is NULL\n");
-		return;
-	}
-	if (gki_dev == NULL) {
-		chg_err("g_gki_dev is NULL\n");
-		return;
-	}
-
-	queue = oplus_msg_filter_find_queue(&gki_dev->filter, psy->desc->name);
-	if (queue == NULL) {
-		rc = oplus_msg_filter_create_queue(&gki_dev->filter, psy->desc->name, psy);
-		if (rc < 0)
-			return;
-		oplus_msg_filter_update_by_name(&gki_dev->filter, psy->desc->name);
-		return;
-	}
-	oplus_msg_filter_update(queue);
+	oplus_msg_filter_update(&battery_filter, grace_ms);
 }
 
 static int oplus_gki_driver_probe(struct platform_device *pdev)
@@ -2154,7 +2112,7 @@ static __init int oplus_chg_gki_init(void)
 	INIT_DELAYED_WORK(&gki_dev->retention_checkout_work, oplus_gki_retention_checkout_work);
 	INIT_DELAYED_WORK(&gki_dev->usb_phy_suspend_recovery_work,
 		oplus_usb_phy_suspend_recovery_work);
-	oplus_msg_filter_init(&gki_dev->filter, 500, 5000, oplus_chg_gki_power_supply_update);
+	oplus_msg_filter_init(&battery_filter, 500, BATT_UPDATE_MAX_MS, oplus_gki_battery_update);
 
 	oplus_mms_wait_topic("gauge", oplus_gki_subscribe_gauge_topic, gki_dev);
 	oplus_mms_wait_topic("wired", oplus_gki_subscribe_wired_topic, gki_dev);
@@ -2177,6 +2135,7 @@ static __exit void oplus_chg_gki_exit(void)
 	if (g_gki_dev == NULL)
 		return;
 
+	oplus_msg_filter_stop(&battery_filter);
 	if (g_gki_dev->batt_psy)
 		power_supply_unregister(g_gki_dev->batt_psy);
 	if (g_gki_dev->usb_psy)
@@ -2203,7 +2162,6 @@ static __exit void oplus_chg_gki_exit(void)
 	if (!IS_ERR_OR_NULL(g_gki_dev->keep_subs))
 		oplus_mms_unsubscribe(g_gki_dev->keep_subs);
 #endif
-	oplus_msg_filter_release_queue(&g_gki_dev->filter);
 	kfree(g_gki_dev);
 	g_gki_dev = NULL;
 	platform_driver_unregister(&oplus_chg_gki_driver);

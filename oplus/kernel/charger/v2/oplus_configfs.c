@@ -3584,13 +3584,7 @@ static void oplus_configfs_plc_enable_work(struct work_struct *work)
 
 static void oplus_configfs_plc_status_change_work(struct work_struct *work)
 {
-	struct power_supply *batt_psy;
-
-	batt_psy = power_supply_get_by_name("battery");
-	if (batt_psy) {
-		oplus_power_supply_changed_gp(batt_psy, 0);
-		power_supply_put(batt_psy);
-	}
+	oplus_gki_battery_changed(0);
 }
 
 #define CLEAN_PLC_ENABLE_DELAY_MS 1600
