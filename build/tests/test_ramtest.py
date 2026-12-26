@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ramtest import audit_platform as audit
+from ramtest import android_cc, audit_platform as audit
 from ramtest import check_image, make_stage0
 
 
@@ -116,6 +116,37 @@ class PlatformTests(unittest.TestCase):
             kinds = [row["kind"] for row in report["findings"]]
             self.assertEqual(kinds.count("unresolved file"), 3)
             self.assertEqual(kinds.count("unparsed"), 2)
+
+    def test_ndk_selection(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict("os.environ", {}, clear=True):
+            root = Path(directory)
+            ndk = root / "ndk"
+            tools = ndk / android_cc.HOST
+            clang = tools / "bin/clang"
+            clang.parent.mkdir(parents=True)
+            clang.touch(mode=0o755)
+            static = tools / "sysroot/usr/lib/aarch64-linux-android/libc.a"
+            static.parent.mkdir(parents=True)
+            static.touch()
+            with mock.patch.dict("os.environ", {"ANDROID_NDK_HOME": str(ndk)}):
+                self.assertEqual(android_cc.compiler()[0], clang)
+                with self.assertRaises(ValueError):
+                    android_cc.compiler(root / "missing")
+                pre = root / "prebuilts"
+                constants = root / "common/build.config.constants"
+                constants.parent.mkdir()
+                constants.write_text('CLANG_VERSION="r700000"\nAARCH64_NDK_TRIPLE=aarch64-linux-android35\n')
+                legacy = pre / "clang/host/linux-x86/clang-r700000/bin/clang"
+                legacy.parent.mkdir(parents=True)
+                legacy.touch(mode=0o755)
+                (pre / "ndk-r29").symlink_to(ndk)
+                flags = android_cc.compiler(prebuilts=pre)
+                self.assertEqual(flags[:2], [legacy, "--target=aarch64-linux-android35"])
+                with self.assertRaises(ValueError):
+                    android_cc.compiler(ndk=ndk, prebuilts=pre)
+                (pre / "ndk-r30").symlink_to(ndk)
+                with self.assertRaises(ValueError):
+                    android_cc.compiler(prebuilts=pre)
 
     def test_nonraw_input(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch("subprocess.run") as run:

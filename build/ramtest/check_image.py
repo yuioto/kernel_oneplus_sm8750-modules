@@ -13,6 +13,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE.parent))
 import verify_dist
+from ramtest import android_cc
 
 DRIVERS = ("virtio_pci_legacy_dev", "virtio_pci_modern_dev", "virtio_pci", "virtio_blk",
            "zsmalloc", "zram")
@@ -32,11 +33,7 @@ def guest_lines(console):
 
 
 def make_ramdisk(args, work):
-    ndk = args.prebuilts / "ndk-r26/toolchains/llvm/prebuilt/linux-x86_64"
-    clang = args.prebuilts / "clang/host/linux-x86/clang-r510928/bin/clang"
-    subprocess.run([clang, "--target=aarch64-linux-android31", "--sysroot=" + str(ndk / "sysroot"),
-                    "-fuse-ld=lld", "-static", "-O2", "-Wall", "-Wextra", "-Werror", "-s",
-                    BASE / "virt_init.c", "-o", "init"], check=True, cwd=work)
+    android_cc.build(BASE / "virt_init.c", work / "init", ndk=args.ndk, prebuilts=args.prebuilts)
     entries = ["file /init init 755 0 0", "dir /dev 755 0 0", "dir /dev/binderfs 755 0 0",
                "dir /proc 755 0 0", "dir /sys 755 0 0", "dir /image 755 0 0",
                "nod /dev/console 600 0 0 c 5 1"]
@@ -93,16 +90,16 @@ def run_guest(dist, ramdisk, image):
 def main():
     os.umask(0o022)
     root = BASE.parents[2]
-    reference = Path(os.environ.get("OPLUS_HOST_REF", root.parent / "oneplusoss_sm8750"))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", type=Path, default=root / "out/dist")
     parser.add_argument("--kout", type=Path, default=root / "out/ack-7.3")
-    parser.add_argument("--prebuilts", type=Path, default=reference / "kernel_platform/prebuilts")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--ndk", type=Path, help="full Android NDK, defaults to ANDROID_NDK_HOME")
+    group.add_argument("--prebuilts", type=Path, help="OnePlus kernel platform prebuilts")
     parser.add_argument("image", type=Path, nargs="+")
     args = parser.parse_args()
     args.dist = args.dist.resolve()
     args.kout = args.kout.resolve()
-    args.prebuilts = args.prebuilts.resolve()
     verify_dist.verify(args.dist)
     with tempfile.TemporaryDirectory(prefix="hummer-virt-") as tmp:
         ramdisk = make_ramdisk(args, Path(tmp))
