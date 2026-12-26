@@ -1005,9 +1005,9 @@ static void qcom_glink_handle_rx_done(struct qcom_glink *glink,
 	spin_lock_irqsave(&channel->intent_lock, flags);
 	intent = idr_find(&channel->riids, iid);
 
-	if (!intent) {
+	if (!intent || !intent->in_use) {
 		spin_unlock_irqrestore(&channel->intent_lock, flags);
-		dev_err(glink->dev, "invalid intent id received\n");
+		dev_err_ratelimited(glink->dev, "invalid intent id received\n");
 		qcom_glink_channel_ref_put(channel);
 		return;
 	}
@@ -1457,74 +1457,60 @@ static void qcom_glink_rx_read_notif(struct qcom_glink *glink)
 	qcom_glink_tx_kick(glink);
 }
 
-static void qcom_glink_handle_intent(struct qcom_glink *glink,
-				     unsigned int cid,
-				     unsigned int count,
-				     size_t avail)
+static int qcom_glink_handle_intent(struct qcom_glink *glink, unsigned int cid,
+				    unsigned int count, size_t avail)
 {
 	struct glink_core_rx_intent *intent;
 	struct glink_channel *channel;
-	struct intent_pair {
+	struct {
 		__le32 size;
 		__le32 iid;
-	};
-
-	struct {
-		struct glink_msg msg;
-		struct intent_pair intents[];
-	} __packed * msg;
-
-	const size_t msglen = struct_size(msg, intents, count);
-	int ret;
-	int i;
+	} pair;
+	size_t offset = sizeof(struct glink_msg);
+	bool received = false;
 	unsigned long flags;
+	unsigned int i;
+	size_t msglen;
+	int ret;
+	u32 iid;
 
-	if (avail < msglen) {
-		dev_dbg(glink->dev, "Not enough data in fifo\n");
-		return;
-	}
+	if (avail < offset || count > (avail - offset) / sizeof(pair))
+		return -EAGAIN;
+	msglen = offset + count * sizeof(pair);
 
 	channel = qcom_glink_channel_ref_get(glink, true, cid);
-	if (!channel) {
-		dev_err(glink->dev, "intents for non-existing channel\n");
-		qcom_glink_rx_advance(glink, ALIGN(msglen, 8));
-		return;
-	}
+	if (!channel)
+		goto consume;
 
-	msg = kmalloc(msglen, GFP_ATOMIC);
-	if (!msg) {
-		qcom_glink_channel_ref_put(channel);
-		return;
-	}
+	for (i = 0; i < count; i++, offset += sizeof(pair)) {
+		qcom_glink_rx_peek(glink, &pair, offset, sizeof(pair));
+		iid = le32_to_cpu(pair.iid);
+		if (iid >= INT_MAX)
+			continue;
 
-	qcom_glink_rx_peek(glink, msg, 0, msglen);
-
-	for (i = 0; i < count; ++i) {
 		intent = kzalloc(sizeof(*intent), GFP_ATOMIC);
 		if (!intent)
 			break;
 
-		intent->id = le32_to_cpu(msg->intents[i].iid);
-		intent->size = le32_to_cpu(msg->intents[i].size);
-
-		CH_INFO(channel, "riid:%d size:%zd\n",
-			intent->id, intent->size);
-
+		intent->id = iid;
+		intent->size = le32_to_cpu(pair.size);
 		spin_lock_irqsave(&channel->intent_lock, flags);
-		ret = idr_alloc(&channel->riids, intent,
-				intent->id, intent->id + 1, GFP_ATOMIC);
+		ret = idr_alloc(&channel->riids, intent, iid, iid + 1, GFP_ATOMIC);
 		spin_unlock_irqrestore(&channel->intent_lock, flags);
-
 		if (ret < 0)
-			dev_err(glink->dev, "failed to store remote intent\n");
+			kfree(intent);
+		else
+			received = true;
 	}
 
-	WRITE_ONCE(channel->intent_received, true);
-	wake_up_all(&channel->intent_req_wq);
-
-	kfree(msg);
-	qcom_glink_rx_advance(glink, ALIGN(msglen, 8));
+	if (received) {
+		WRITE_ONCE(channel->intent_received, true);
+		wake_up_all(&channel->intent_req_wq);
+	}
 	qcom_glink_channel_ref_put(channel);
+consume:
+	qcom_glink_rx_advance(glink, msglen);
+	return 0;
 }
 
 static int qcom_glink_rx_open_ack(struct qcom_glink *glink, unsigned int lcid)
@@ -1691,7 +1677,7 @@ void qcom_glink_native_rx(struct qcom_glink *glink)
 			qcom_glink_rx_read_notif(glink);
 			break;
 		case GLINK_CMD_INTENT:
-			qcom_glink_handle_intent(glink, param1, param2, avail);
+			ret = qcom_glink_handle_intent(glink, param1, param2, avail);
 			break;
 		case GLINK_CMD_RX_DONE:
 			qcom_glink_handle_rx_done(glink, param1, param2, false);
