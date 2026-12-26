@@ -2478,17 +2478,11 @@ static const struct net_proto_family qrtr_family = {
 
 static void qrtr_update_node_id(void)
 {
-	const char *compat = "qcom,qrtr";
-	struct device_node *np = NULL;
 	u32 node_id;
-	int ret;
 
-	while ((np = of_find_compatible_node(np, NULL, compat))) {
-		ret = of_property_read_u32(np, "qcom,node-id", &node_id);
-		of_node_put(np);
-		if (ret)
+	for_each_compatible_node_scoped(np, NULL, "qcom,qrtr") {
+		if (of_property_read_u32(np, "qcom,node-id", &node_id))
 			continue;
-
 		qrtr_local_nid = node_id;
 		break;
 	}
@@ -2505,7 +2499,7 @@ static int __init qrtr_proto_init(void)
 
 	rc = proto_register(&qrtr_proto, 1);
 	if (rc)
-		return rc;
+		goto err_log;
 
 	rc = sock_register(&qrtr_family);
 	if (rc)
@@ -2523,6 +2517,8 @@ err_sock:
 	sock_unregister(qrtr_family.family);
 err_proto:
 	proto_unregister(&qrtr_proto);
+err_log:
+	ipc_log_context_destroy(qrtr_local_ilc);
 	return rc;
 }
 postcore_initcall(qrtr_proto_init);
@@ -2534,6 +2530,7 @@ static void __exit qrtr_proto_fini(void)
 	proto_unregister(&qrtr_proto);
 
 	qrtr_backup_deinit();
+	ipc_log_context_destroy(qrtr_local_ilc);
 }
 module_exit(qrtr_proto_fini);
 

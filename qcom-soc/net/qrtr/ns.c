@@ -808,6 +808,29 @@ static void qrtr_ns_stop(void)
 	kthread_stop(qrtr_ns.task);
 }
 
+static void qrtr_ns_free_resources(void)
+{
+	struct qrtr_lookup *lookup, *next;
+	struct qrtr_server *server;
+	struct qrtr_node *node;
+	unsigned long id, port;
+
+	list_for_each_entry_safe(lookup, next, &qrtr_ns.lookups, li) {
+		list_del(&lookup->li);
+		kfree(lookup);
+	}
+
+	xa_for_each(&nodes, id, node) {
+		xa_for_each(&node->servers, port, server)
+			kfree(server);
+		xa_destroy(&node->servers);
+		kfree(node);
+	}
+	xa_destroy(&nodes);
+	ipc_log_context_destroy(ns_ilc);
+	ns_ilc = NULL;
+}
+
 int qrtr_ns_init(void)
 {
 	struct sockaddr_qrtr sq;
@@ -823,7 +846,7 @@ int qrtr_ns_init(void)
 	ret = sock_create_kern(&init_net, AF_QIPCRTR, SOCK_DGRAM,
 			       PF_QIPCRTR, &qrtr_ns.sock);
 	if (ret < 0)
-		return ret;
+		goto err_resources;
 
 	ret = kernel_getsockname(qrtr_ns.sock, (struct sockaddr *)&sq);
 	if (ret < 0) {
@@ -834,8 +857,8 @@ int qrtr_ns_init(void)
 	qrtr_ns.task = kthread_run(kthread_worker_fn, &qrtr_ns.kworker,
 				   "qrtr_ns");
 	if (IS_ERR(qrtr_ns.task)) {
-		pr_err("failed to spawn worker thread %ld\n",
-		       PTR_ERR(qrtr_ns.task));
+		ret = PTR_ERR(qrtr_ns.task);
+		pr_err("failed to spawn worker thread %d\n", ret);
 		goto err_sock;
 	}
 
@@ -891,6 +914,8 @@ err_wq:
 	qrtr_ns_stop();
 err_sock:
 	sock_release(qrtr_ns.sock);
+err_resources:
+	qrtr_ns_free_resources();
 	return ret;
 }
 EXPORT_SYMBOL_GPL(qrtr_ns_init);
@@ -908,6 +933,7 @@ void qrtr_ns_remove(void)
 	__module_get(qrtr_ns.sock->ops->owner);
 	__module_get(qrtr_ns.sock->sk->sk_prot_creator->owner);
 	sock_release(qrtr_ns.sock);
+	qrtr_ns_free_resources();
 }
 EXPORT_SYMBOL_GPL(qrtr_ns_remove);
 
