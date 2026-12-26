@@ -185,6 +185,8 @@ struct bcl_peripheral_data {
 	int                     def_vbat_min_thresh;
 	struct mutex            state_trans_lock;
 	bool			irq_enabled;
+	bool			irq_wanted;
+	bool			wake_enabled;
 	enum bcl_dev_type	type;
 	struct thermal_zone_device_ops ops;
 	struct thermal_zone_device *tz_dev;
@@ -762,34 +764,51 @@ static int bcl_get_trend(struct thermal_zone_device *tz, const struct thermal_tr
 	return 0;
 }
 
+static void bcl_sync_lbat_irq(struct bcl_peripheral_data *data)
+{
+	int irq = data->irq_num;
+	int ret;
+
+	lockdep_assert_held(&data->state_trans_lock);
+	if (!irq)
+		return;
+
+	if (data->irq_wanted != data->irq_enabled) {
+		if (data->irq_wanted)
+			enable_irq(irq);
+		else
+			disable_irq_nosync(irq);
+		data->irq_enabled = data->irq_wanted;
+	}
+	if (data->wake_enabled == data->irq_wanted)
+		return;
+
+	ret = irq_set_irq_wake(irq, data->irq_wanted);
+	if (ret)
+		dev_warn_ratelimited(data->dev->dev, "IRQ %d wake change failed: %d\n",
+				     irq, ret);
+	else
+		data->wake_enabled = data->irq_wanted;
+}
+
 static int bcl_set_lbat(struct thermal_zone_device *tz, int low, int high)
 {
-	struct bcl_peripheral_data *bat_data =
-		(struct bcl_peripheral_data *)tz->devdata;
+	struct bcl_peripheral_data *data = tz->devdata;
 
-	mutex_lock(&bat_data->state_trans_lock);
-
-	if (high == INT_MAX &&
-		bat_data->irq_num && bat_data->irq_enabled) {
-		disable_irq_nosync(bat_data->irq_num);
-		disable_irq_wake(bat_data->irq_num);
-		bat_data->irq_enabled = false;
-		pr_debug("lbat[%d]: disable irq:%d\n",
-				bat_data->type,
-				bat_data->irq_num);
-	} else if (high != INT_MAX &&
-		bat_data->irq_num && !bat_data->irq_enabled) {
-		enable_irq(bat_data->irq_num);
-		enable_irq_wake(bat_data->irq_num);
-		bat_data->irq_enabled = true;
-		pr_debug("lbat[%d]: enable irq:%d\n",
-				bat_data->type,
-				bat_data->irq_num);
-	}
-
-	mutex_unlock(&bat_data->state_trans_lock);
-
+	guard(mutex)(&data->state_trans_lock);
+	data->irq_wanted = high != INT_MAX;
+	bcl_sync_lbat_irq(data);
 	return 0;
+}
+
+static void bcl_quiesce_lbat(void *arg)
+{
+	struct bcl_peripheral_data *data = arg;
+
+	guard(mutex)(&data->state_trans_lock);
+	data->irq_wanted = false;
+	bcl_sync_lbat_irq(data);
+	data->irq_num = 0;
 }
 
 static int bcl_read_lbat(struct thermal_zone_device *tz, int *adc_value)
@@ -1081,38 +1100,6 @@ static int bcl_get_devicetree_data(struct platform_device *pdev,
 	return ret;
 }
 
-static void bcl_fetch_trip(struct platform_device *pdev, enum bcl_dev_type type,
-		struct bcl_peripheral_data *data,
-		irqreturn_t (*handle)(int, void *))
-{
-	int ret = 0, irq_num = 0;
-	char *int_name = bcl_int_names[type];
-
-	mutex_lock(&data->state_trans_lock);
-	data->irq_num = 0;
-	data->irq_enabled = false;
-	irq_num = platform_get_irq_byname(pdev, int_name);
-	if (irq_num > 0 && handle) {
-		ret = devm_request_threaded_irq(&pdev->dev,
-				irq_num, NULL, handle,
-				IRQF_TRIGGER_RISING | IRQF_ONESHOT,
-				int_name, data);
-		if (ret) {
-			dev_err(&pdev->dev,
-				"Error requesting trip irq. err:%d\n",
-				ret);
-			mutex_unlock(&data->state_trans_lock);
-			return;
-		}
-		disable_irq_nosync(irq_num);
-		data->irq_num = irq_num;
-	} else if (irq_num > 0 && !handle) {
-		disable_irq_nosync(irq_num);
-		data->irq_num = irq_num;
-	}
-	mutex_unlock(&data->state_trans_lock);
-}
-
 static int vbat_get_default_min_threshold_limit(struct bcl_device *bcl_perph,
 				struct bcl_peripheral_data *vbat)
 {
@@ -1161,16 +1148,6 @@ static void bcl_vbat_init(struct platform_device *pdev,
 		pr_debug("vbat[%s] register failed. err:%ld\n",
 				bcl_int_names[type],
 				PTR_ERR(vbat->tz_dev));
-		vbat->tz_dev = NULL;
-		return;
-	}
-
-	ret = thermal_zone_device_enable(vbat->tz_dev);
-	if (ret) {
-#ifdef OPLUS_FEATURE_CHG_BASIC
-		pr_debug("enable thermal_zone_device failed\n");
-#endif
-		thermal_zone_device_unregister(vbat->tz_dev);
 		vbat->tz_dev = NULL;
 	}
 }
@@ -1260,42 +1237,64 @@ static void bcl_probe_ibat(struct platform_device *pdev,
 	}
 }
 
-static void bcl_lvl_init(struct platform_device *pdev,
-	enum bcl_dev_type type, int sts_bit_idx, struct bcl_device *bcl_perph)
+static int bcl_lvl_init(struct platform_device *pdev, enum bcl_dev_type type,
+			int sts_bit_idx, struct bcl_device *bcl_perph)
 {
 	struct bcl_peripheral_data *lbat = &bcl_perph->param[type];
+	const char *name = bcl_int_names[type];
+	int irq, ret;
+
+	irq = platform_get_irq_byname_optional(pdev, name);
+	if (irq < 0)
+		return irq == -ENXIO ? 0 : irq;
 
 	mutex_init(&lbat->state_trans_lock);
 	lbat->type = type;
 	lbat->dev = bcl_perph;
 	lbat->status_bit_idx = sts_bit_idx;
-	bcl_fetch_trip(pdev, type, lbat, bcl_handle_irq);
-	if (lbat->irq_num <= 0)
-		return;
-
 	lbat->ops.get_temp = bcl_read_lbat;
 	lbat->ops.set_trips = bcl_set_lbat;
 	lbat->ops.get_trend = bcl_get_trend;
 	lbat->ops.change_mode = qti_tz_change_mode;
 
-	lbat->tz_dev = devm_thermal_of_zone_register(&pdev->dev,
-				type, lbat, &lbat->ops);
+	lbat->tz_dev = devm_thermal_of_zone_register(&pdev->dev, type, lbat, &lbat->ops);
 	if (IS_ERR(lbat->tz_dev)) {
-		pr_debug("lbat:[%s] register failed. err:%ld\n",
-				bcl_int_names[type],
-				PTR_ERR(lbat->tz_dev));
+		ret = PTR_ERR(lbat->tz_dev);
 		lbat->tz_dev = NULL;
-		return;
+		return ret == -ENODEV ? 0 : ret;
+	}
+
+	/* Free the IRQ before the thermal core tears down the zone. */
+	ret = devm_request_threaded_irq(&pdev->dev, irq, NULL, bcl_handle_irq,
+					IRQF_TRIGGER_RISING | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+					name, lbat);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(&pdev->dev, bcl_quiesce_lbat, lbat);
+	if (ret)
+		return ret;
+
+	/* Registration can set trips before the IRQ is available. */
+	scoped_guard(mutex, &lbat->state_trans_lock) {
+		lbat->irq_num = irq;
+		bcl_sync_lbat_irq(lbat);
 	}
 	thermal_zone_device_update(lbat->tz_dev, THERMAL_DEVICE_UP);
+	return 0;
 }
 
-static void bcl_probe_lvls(struct platform_device *pdev,
-					struct bcl_device *bcl_perph)
+static int bcl_probe_lvls(struct platform_device *pdev, struct bcl_device *bcl_perph)
 {
-	bcl_lvl_init(pdev, BCL_LVL0, BCL_IRQ_L0, bcl_perph);
-	bcl_lvl_init(pdev, BCL_LVL1, BCL_IRQ_L1, bcl_perph);
-	bcl_lvl_init(pdev, BCL_LVL2, BCL_IRQ_L2, bcl_perph);
+	int ret;
+
+	ret = bcl_lvl_init(pdev, BCL_LVL0, BCL_IRQ_L0, bcl_perph);
+	if (ret)
+		return ret;
+	ret = bcl_lvl_init(pdev, BCL_LVL1, BCL_IRQ_L1, bcl_perph);
+	if (ret)
+		return ret;
+
+	return bcl_lvl_init(pdev, BCL_LVL2, BCL_IRQ_L2, bcl_perph);
 }
 
 static int bcl_version_init_and_check(struct bcl_device *bcl_perph)
@@ -1580,7 +1579,11 @@ static int bcl_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	bcl_probe_lvls(pdev, bcl_perph);
+	err = bcl_probe_lvls(pdev, bcl_perph);
+	if (err) {
+		bcl_device_ct--;
+		return dev_err_probe(&pdev->dev, err, "Failed to register BCL levels\n");
+	}
 	bcl_configure_bcl_peripheral(bcl_perph);
 
 	if (!bcl_perph->desc->vbat_zone_enabled) {
