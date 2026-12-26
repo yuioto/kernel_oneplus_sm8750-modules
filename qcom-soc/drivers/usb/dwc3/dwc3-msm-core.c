@@ -6169,8 +6169,9 @@ static int dwc3_msm_get_repeater_ver(struct dwc3_msm *mdwc)
 		return -ENODEV;
 
 	mdwc->repeater_rev = usb_repeater_get_version(ur);
+	usb_put_repeater(ur);
 
-	return 0;
+	return mdwc->repeater_rev < 0 ? mdwc->repeater_rev : 0;
 }
 
 static int dwc3_msm_get_phy(struct dwc3_msm *mdwc, struct device_node *dwc3_node)
