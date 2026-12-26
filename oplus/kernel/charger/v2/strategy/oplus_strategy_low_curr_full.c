@@ -100,72 +100,40 @@ __maybe_unused static bool is_gauge_topic_available_by_lcy(struct lcf_strategy *
 	return !!lcy->topic;
 }
 
-static int __read_signed_data_from_node(struct device_node *node,
-					const char *prop_str,
-					s32 *addr, int len_max)
+static int lcf_decode_curve(struct low_curr_full_curves_temp_range *out, const u32 *values, int count)
 {
-	int rc = 0, length;
+	int i;
 
-	if (!node || !prop_str || !addr) {
-		chg_err("Invalid parameters passed\n");
+	if (count <= 0 || count % 3 || count > 3 * LOW_CURR_FULL_SYS_MAX)
 		return -EINVAL;
+	for (i = 0; i < count; i += 3) {
+		if (values[i + 2] > 1)
+			return -EINVAL;
+		out->curves[i / 3] = (struct low_curr_full_curve) {
+			.iterm = values[i],
+			.vterm = values[i + 1],
+			.exit = values[i + 2],
+		};
 	}
-
-	rc = of_property_count_elems_of_size(node, prop_str, sizeof(s32));
-	if (rc < 0) {
-		chg_err("Count %s failed, rc=%d\n", prop_str, rc);
-		return rc;
-	}
-
-	length = rc;
-
-	if (length != len_max) {
-		chg_err("entries(%d) num error, only %d allowed\n", length,
-			len_max);
-		return -EINVAL;
-	}
-
-	rc = of_property_read_u32_array(node, prop_str, (u32 *)addr, length);
-	if (rc) {
-		chg_err("Read %s failed, rc=%d\n", prop_str, rc);
-		return rc;
-	}
-
-	return rc;
+	out->num = count / 3;
+	return 0;
 }
 
-static int __read_unsigned_data_from_node(struct device_node *node,
-					  const char *prop_str, u32 *addr,
-					  int len_max)
+static int lcf_read_curve(struct device_node *node, const char *name,
+			  struct low_curr_full_curves_temp_range *out)
 {
-	int rc = 0, length;
+	u32 values[3 * LOW_CURR_FULL_SYS_MAX];
+	int rc, count;
 
-	if (!node || !prop_str || !addr) {
-		chg_err("Invalid parameters passed\n");
+	count = of_property_count_u32_elems(node, name);
+	if (count < 0)
+		return count;
+	if (!count || count > (int)ARRAY_SIZE(values))
 		return -EINVAL;
-	}
-
-	rc = of_property_count_elems_of_size(node, prop_str, sizeof(u32));
-	if (rc < 0) {
-		chg_err("Count %s failed, rc=%d\n", prop_str, rc);
+	rc = of_property_read_u32_array(node, name, values, count);
+	if (rc)
 		return rc;
-	}
-
-	length = rc;
-
-	if (length != len_max) {
-		chg_err("entries(%d) num error, only %d allowed\n", length,
-			len_max);
-		return -EINVAL;
-	}
-
-	rc = of_property_read_u32_array(node, prop_str, (u32 *)addr, length);
-	if (rc < 0) {
-		chg_err("Read %s failed, rc=%d\n", prop_str, rc);
-		return rc;
-	}
-
-	return length;
+	return lcf_decode_curve(out, values, count);
 }
 
 static int lcf_strategy_get_temp(struct lcf_strategy *lcf, int *temp)
@@ -290,9 +258,8 @@ lcf_strategy_alloc_by_node(struct device_node *node)
 	struct lcf_strategy *lcf;
 	u32 data;
 	int rc;
-	int i, j;
-	int length;
-	struct device_node *curves_node;
+	int i;
+	struct device_node *curves_node __free(device_node) = NULL;
 	const char *topic_name;
 
 	if (node == NULL) {
@@ -340,24 +307,21 @@ lcf_strategy_alloc_by_node(struct device_node *node)
 		chg_err("get oplus,temp_range count error, rc=%d\n", rc);
 		goto base_info_err;
 	}
-	if (rc > STRATEGY_TEMP_RANGE_MAX) {
-		chg_err("oplus,temp_range has %d elements, exceeds max %d\n",
-			rc, STRATEGY_TEMP_RANGE_MAX);
+	if (rc < 2 || rc > STRATEGY_TEMP_RANGE_MAX) {
 		rc = -EINVAL;
 		goto base_info_err;
 	}
 	lcf->temp_range.range_num = rc;
-
-	rc = __read_signed_data_from_node(node, "oplus,temp_range",
-					  (s32 *)lcf->temp_range.range,
-					  lcf->temp_range.range_num);
-	if (rc < 0) {
-		chg_err("get oplus,temp_range property error, rc=%d\n", rc);
+	rc = of_property_read_u32_array(node, "oplus,temp_range", (u32 *)lcf->temp_range.range,
+					lcf->temp_range.range_num);
+	if (rc)
 		goto base_info_err;
+	for (i = 1; i < lcf->temp_range.range_num; i++) {
+		if (lcf->temp_range.range[i] <= lcf->temp_range.range[i - 1]) {
+			rc = -EINVAL;
+			goto base_info_err;
+		}
 	}
-	chg_debug("lcf->temp_range.range_num=%d, range: ", lcf->temp_range.range_num);
-	for (i = 0; i < lcf->temp_range.range_num; i++)
-		chg_debug("%d ", lcf->temp_range.range[i]);
 
 	curves_node = of_get_child_by_name(node, "strategy_temp_range_curves");
 	if (!curves_node) {
@@ -368,25 +332,9 @@ lcf_strategy_alloc_by_node(struct device_node *node)
 
 	/* Only parse curves for configured temperature ranges */
 	for (i = 0; i < lcf->temp_range.range_num - 1; i++) {
-		rc = of_property_count_elems_of_size(curves_node, lcf_strategy_temp_range_name[i], sizeof(u32));
-		if (rc < 0) {
-			chg_err("Count lcf_strategy_temp_range_name %s failed, rc=%d\n",
-				lcf_strategy_temp_range_name[i], rc);
+		rc = lcf_read_curve(curves_node, lcf_strategy_temp_range_name[i], &lcf->curves_temp_range[i]);
+		if (rc)
 			goto base_info_err;
-		}
-		length = rc;
-		rc = __read_unsigned_data_from_node(curves_node, lcf_strategy_temp_range_name[i],
-						(u32 *)lcf->curves_temp_range[i].curves, length);
-		if (rc < 0) {
-			chg_err("parse lcf->curves_temp_range[%d].curves failed, rc=%d\n", i, rc);
-			goto base_info_err;
-		}
-		lcf->curves_temp_range[i].num = length / 3;
-		for (j = 0; j < lcf->curves_temp_range[i].num; j++)
-			chg_debug("curves_temp_range[%d].curves[%d] iterm=%d vterm=%d exit=%d", i, j,
-				 lcf->curves_temp_range[i].curves[j].iterm,
-				 lcf->curves_temp_range[i].curves[j].vterm,
-				 lcf->curves_temp_range[i].curves[j].exit);
 	}
 
 	return (struct oplus_chg_strategy *)lcf;
@@ -397,7 +345,7 @@ base_info_err:
 }
 
 #if IS_ENABLED(CONFIG_OPLUS_DYNAMIC_CONFIG_CHARGER)
-#define LCF_CURVES_DATA_SIZE	sizeof(struct low_curr_full_curve)
+#define LCF_CURVES_DATA_SIZE	(3 * sizeof(u32))
 #define TMP_BUF_SIZE 		(STRATEGY_TEMP_RANGE_MAX + 1)
 static struct oplus_chg_strategy *lcf_strategy_alloc_by_param_head(const char *node_name, struct oplus_param_head *head)
 {
@@ -405,7 +353,9 @@ static struct oplus_chg_strategy *lcf_strategy_alloc_by_param_head(const char *n
 	int rc;
 	int i, j;
 	struct oplus_cfg_data_head *data_head;
-	int32_t buf[TMP_BUF_SIZE];
+	__le32 buf[TMP_BUF_SIZE];
+	__le32 raw[3 * LOW_CURR_FULL_SYS_MAX];
+	u32 values[ARRAY_SIZE(raw)];
 	ssize_t data_len;
 	char *str_buf;
 	int index = 0;
@@ -424,8 +374,7 @@ static struct oplus_chg_strategy *lcf_strategy_alloc_by_param_head(const char *n
 		chg_err("alloc strategy memory error\n");
 		return ERR_PTR(-ENOMEM);
 	}
-	/* Initialize range_num to 0, will be set when parsing temp_range */
-	lcf->temp_range.range_num = 0;
+	strscpy(lcf->topic_name, "gauge", sizeof(lcf->topic_name));
 	str_buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
 	if (str_buf == NULL) {
 		chg_err("alloc str_buf memory error\n");
@@ -466,10 +415,9 @@ static struct oplus_chg_strategy *lcf_strategy_alloc_by_param_head(const char *n
 		goto base_info_err;
 	}
 	data_len = oplus_cfg_get_data_size(data_head);
-	if (data_len / sizeof(buf[0]) > STRATEGY_TEMP_RANGE_MAX + 1) {
+	if (data_len <= 0 || data_len < 2 * sizeof(buf[0]) || data_len % sizeof(buf[0]) ||
+	    data_len > sizeof(buf)) {
 		rc = -EINVAL;
-		chg_err("configuration data size error, data_len=%ld exceeds max %d\n",
-			data_len / sizeof(buf[0]), STRATEGY_TEMP_RANGE_MAX + 1);
 		goto base_info_err;
 	}
 	lcf->temp_range.range_num = data_len / sizeof(buf[0]);
@@ -478,8 +426,13 @@ static struct oplus_chg_strategy *lcf_strategy_alloc_by_param_head(const char *n
 		chg_err("get oplus,temp_range data error, rc=%d\n", rc);
 		goto base_info_err;
 	}
-	for (i = 0; i < lcf->temp_range.range_num; i++)
-		lcf->temp_range.range[i] = (uint32_t)(le32_to_cpu(buf[i]));
+	for (i = 0; i < lcf->temp_range.range_num; i++) {
+		lcf->temp_range.range[i] = (s32)le32_to_cpu(buf[i]);
+		if (i && lcf->temp_range.range[i] <= lcf->temp_range.range[i - 1]) {
+			rc = -EINVAL;
+			goto base_info_err;
+		}
+	}
 	chg_info("oplus,temp_range_num = %d\n", lcf->temp_range.range_num);
 
 	/* Only parse curves for configured temperature ranges */
@@ -497,28 +450,21 @@ static struct oplus_chg_strategy *lcf_strategy_alloc_by_param_head(const char *n
 			goto base_info_err;
 		}
 		data_len = oplus_cfg_get_data_size(data_head);
-		if (data_len % LCF_CURVES_DATA_SIZE != 0) {
-			chg_err("%s:strategy_temp_range_curves:%s: buf size does not meet the requirements, size=%ld\n",
-				node_name, lcf_strategy_temp_range_name[i], data_len);
+		if (data_len <= 0 || data_len % LCF_CURVES_DATA_SIZE || data_len > sizeof(raw)) {
 			rc = -EINVAL;
 			goto base_info_err;
 		}
-		lcf->curves_temp_range[i].num = data_len / LCF_CURVES_DATA_SIZE;
-		rc = oplus_cfg_get_data(data_head, (u8 *)lcf->curves_temp_range[i].curves, data_len);
-		if (rc < 0) {
-			chg_err("get %s:%s data error, rc=%d\n", node_name, lcf_strategy_temp_range_name[i], rc);
+		rc = oplus_cfg_get_data(data_head, (u8 *)raw, data_len);
+		if (rc < 0)
 			goto base_info_err;
-		}
-		for (j = 0; j < lcf->curves_temp_range[i].num; j++) {
-			lcf->curves_temp_range[i].curves[j].iterm =
-				le32_to_cpu(lcf->curves_temp_range[i].curves[j].iterm);
-			lcf->curves_temp_range[i].curves[j].vterm =
-				le32_to_cpu(lcf->curves_temp_range[i].curves[j].vterm);
-			lcf->curves_temp_range[i].curves[j].exit =
-				le32_to_cpu(lcf->curves_temp_range[i].curves[j].exit);
-		}
+		for (j = 0; j < data_len / sizeof(raw[0]); j++)
+			values[j] = le32_to_cpu(raw[j]);
+		rc = lcf_decode_curve(&lcf->curves_temp_range[i], values, data_len / sizeof(raw[0]));
+		if (rc)
+			goto base_info_err;
 	}
 
+	kfree(str_buf);
 	return (struct oplus_chg_strategy *)lcf;
 
 base_info_err:
