@@ -594,8 +594,7 @@ struct dwc3_msm {
 	atomic_t                in_p3;
 	atomic_t		in_lpm;
 	unsigned int		lpm_to_suspend_delay;
-	struct dev_pm_ops	*dwc3_pm_ops;
-	struct dev_pm_ops	*xhci_pm_ops;
+	struct notifier_block	child_pm_nb;
 
 	u32			num_gsi_event_buffers;
 	struct dwc3_event_buffer *gsi_ev_buff;
@@ -5984,18 +5983,56 @@ static int dwc3_host_prepare(struct device *dev);
 static int dwc3_core_prepare(struct device *dev);
 static void dwc3_core_complete(struct device *dev);
 
-static void dwc3_msm_override_pm_ops(struct device *dev, struct dev_pm_ops *pm_ops,
-					bool is_host)
+static struct dev_pm_domain dwc3_msm_core_domain = {
+	.ops.prepare = dwc3_core_prepare,
+	.ops.complete = dwc3_core_complete,
+};
+
+static struct dev_pm_domain dwc3_msm_host_domain = {
+	.ops.prepare = dwc3_host_prepare,
+	.ops.complete = dwc3_host_complete,
+};
+
+/* Install the sleep policy before binding, without changing driver-wide ops. */
+static int dwc3_msm_child_pm_notify(struct notifier_block *nb,
+				    unsigned long action, void *data)
 {
-	if (!dev->driver || !dev->driver->pm) {
-		dev_err(dev, "can't override PM OPs\n");
-		return;
+	struct dwc3_msm *mdwc = container_of(nb, struct dwc3_msm, child_pm_nb);
+	struct device *dev = data, *parent = dev->parent;
+	struct dev_pm_domain *domain;
+	const char *driver;
+
+	if (!parent || (action != BUS_NOTIFY_BIND_DRIVER &&
+			action != BUS_NOTIFY_DRIVER_NOT_BOUND &&
+			action != BUS_NOTIFY_UNBOUND_DRIVER))
+		return NOTIFY_DONE;
+	if (parent == mdwc->dev && of_device_is_compatible(dev->of_node, "snps,dwc3")) {
+		domain = &dwc3_msm_core_domain;
+		driver = "dwc3";
+	} else if (parent->parent == mdwc->dev &&
+		   of_device_is_compatible(parent->of_node, "snps,dwc3") &&
+		   !strcmp(to_platform_device(dev)->name, "xhci-hcd")) {
+		domain = &dwc3_msm_host_domain;
+		driver = "xhci-hcd";
+	} else {
+		return NOTIFY_DONE;
 	}
 
-	(*pm_ops) = (*dev->driver->pm);
-	pm_ops->prepare = is_host ? dwc3_host_prepare : dwc3_core_prepare;
-	pm_ops->complete = is_host ? dwc3_host_complete : dwc3_core_complete;
-	dev->driver->pm = pm_ops;
+	if (action == BUS_NOTIFY_BIND_DRIVER) {
+		if (!dev->pm_domain && !device_property_present(dev, "power-domains") &&
+		    dev->driver && !strcmp(dev->driver->name, driver))
+			dev_pm_domain_set(dev, domain);
+	} else if (dev->pm_domain == domain) {
+		dev_pm_domain_set(dev, NULL);
+	}
+	return NOTIFY_DONE;
+}
+
+static void dwc3_msm_unregister_child_pm(void *data)
+{
+	struct dwc3_msm *mdwc = data;
+
+	bus_unregister_notifier(&platform_bus_type, &mdwc->child_pm_nb);
 }
 
 static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
@@ -6081,16 +6118,6 @@ static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
 		goto depopulate;
 	}
 
-	mdwc->dwc3_pm_ops = kzalloc(sizeof(struct dev_pm_ops), GFP_ATOMIC);
-	if (!mdwc->dwc3_pm_ops)
-		goto depopulate;
-
-	dwc3_msm_override_pm_ops(dwc->dev, mdwc->dwc3_pm_ops, false);
-
-	mdwc->xhci_pm_ops = kzalloc(sizeof(struct dev_pm_ops), GFP_ATOMIC);
-	if (!mdwc->xhci_pm_ops)
-		goto free_dwc_pm_ops;
-
 	val = dwc3_msm_read_reg(mdwc->base, DWC3_GSNPSID);
 	mdwc->ip = DWC3_GSNPS_ID(val);
 
@@ -6101,9 +6128,6 @@ static int dwc3_msm_core_init(struct dwc3_msm *mdwc)
 	pm_runtime_allow(dwc->dev);
 
 	return 0;
-
-free_dwc_pm_ops:
-	kfree(mdwc->dwc3_pm_ops);
 
 depopulate:
 	of_platform_depopulate(mdwc->dev);
@@ -6532,6 +6556,14 @@ static int dwc3_msm_probe(struct platform_device *pdev)
 		}
 	}
 
+	mdwc->child_pm_nb.notifier_call = dwc3_msm_child_pm_notify;
+	ret = bus_register_notifier(&platform_bus_type, &mdwc->child_pm_nb);
+	if (ret)
+		goto put_pd;
+	ret = devm_add_action_or_reset(dev, dwc3_msm_unregister_child_pm, mdwc);
+	if (ret)
+		goto put_pd;
+
 	INIT_LIST_HEAD(&mdwc->req_complete_list);
 	INIT_WORK(&mdwc->resume_work, dwc3_resume_work);
 	INIT_WORK(&mdwc->restart_usb_work, dwc3_restart_usb_work);
@@ -6731,8 +6763,6 @@ static void dwc3_msm_remove(struct platform_device *pdev)
 
 	dwc3_msm_modeled_domain_detach(mdwc);
 
-	kfree(mdwc->xhci_pm_ops);
-	kfree(mdwc->dwc3_pm_ops);
 }
 
 static int dwc3_msm_host_ss_powerdown(struct dwc3_msm *mdwc)
@@ -7157,7 +7187,6 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 		usb_role_switch_set_role(mdwc->dwc3_drd_sw, USB_ROLE_HOST);
 		if (dwc->dr_mode == USB_DR_MODE_OTG)
 			flush_work(&dwc->drd_work);
-		dwc3_msm_override_pm_ops(&dwc->xhci->dev, mdwc->xhci_pm_ops, true);
 		mdwc->in_host_mode = true;
 		pm_runtime_use_autosuspend(&dwc->xhci->dev);
 		pm_runtime_set_autosuspend_delay(&dwc->xhci->dev, 0);
@@ -7756,6 +7785,8 @@ static void dwc3_core_complete(struct device *dev)
 	 * needs to be executed. However, in DWC3 MSM case, we can allow changes
 	 * to cable status, or XHCI status to wake up the DWC3 core.
 	 */
+	if (!dev->power.direct_complete && dev->driver->pm && dev->driver->pm->complete)
+		dev->driver->pm->complete(dev);
 	dbg_event(0xFF, "Core PM complete", dev->power.direct_complete);
 
 	if (!mdwc->in_host_mode) {
