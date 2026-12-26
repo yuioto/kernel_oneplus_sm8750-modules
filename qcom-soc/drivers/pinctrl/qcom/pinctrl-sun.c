@@ -43,7 +43,7 @@
 		.intr_detection_width = 2,	\
 		.wake_reg = REG_BASE + wake_off,	\
 		.wake_bit = bit,		\
-		.funcs = (int[]){			\
+		.funcs = (unsigned int[]){			\
 			msm_mux_gpio, /* gpio mode */	\
 			msm_mux_##f1,			\
 			msm_mux_##f2,			\

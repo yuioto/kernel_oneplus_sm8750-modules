@@ -354,6 +354,12 @@ static const struct pinmux_ops msm_pinmux_ops = {
 	.set_mux		= msm_pinmux_set_mux,
 };
 
+/* Sun UFS_RESET encodes both absent fields as -1 in five-bit slots. */
+static bool msm_gpio_output_only(const struct msm_pingroup *g)
+{
+	return g->io_reg && g->oe_bit == GENMASK(4, 0) && g->in_bit == GENMASK(4, 0);
+}
+
 static int msm_config_reg(struct msm_pinctrl *pctrl,
 			  const struct msm_pingroup *g,
 			  unsigned param,
@@ -378,9 +384,14 @@ static int msm_config_reg(struct msm_pinctrl *pctrl,
 		*bit = g->drv_bit;
 		*mask = 7;
 		break;
-	case PIN_CONFIG_LEVEL:
 	case PIN_CONFIG_INPUT_ENABLE:
+		if (msm_gpio_output_only(g))
+			return -ENOTSUPP;
+		fallthrough;
+	case PIN_CONFIG_LEVEL:
 	case PIN_CONFIG_OUTPUT_ENABLE:
+		if (!g->io_reg)
+			return -ENOTSUPP;
 		*bit = g->oe_bit;
 		*mask = 1;
 		break;
@@ -425,8 +436,8 @@ static int msm_config_group_get(struct pinctrl_dev *pctldev,
 	int ret;
 	u32 val;
 
-	/* Pin information can only be requested from valid pin groups */
-	if (!gpiochip_line_is_valid(&pctrl->chip, group))
+	if (group >= pctrl->soc->ngroups ||
+	    (group < pctrl->soc->ngpios && !gpiochip_line_is_valid(&pctrl->chip, group)))
 		return -EINVAL;
 
 	g = &pctrl->soc->groups[group];
@@ -478,14 +489,15 @@ static int msm_config_group_get(struct pinctrl_dev *pctldev,
 		arg = msm_regval_to_drive(arg);
 		break;
 	case PIN_CONFIG_LEVEL:
-		/* Pin is not output */
-		if (!arg)
+		if (!arg && !msm_gpio_output_only(g))
 			return -EINVAL;
 
 		val = msm_readl_io(pctrl, g);
-		arg = !!(val & BIT(g->in_bit));
+		arg = !!(val & BIT(msm_gpio_output_only(g) ? g->out_bit : g->in_bit));
 		break;
 	case PIN_CONFIG_OUTPUT_ENABLE:
+		if (msm_gpio_output_only(g))
+			arg = 1;
 		if (!arg)
 			return -EINVAL;
 		break;
@@ -585,6 +597,8 @@ static int msm_config_group_set(struct pinctrl_dev *pctldev,
 			msm_writel_io(val, pctrl, g);
 			raw_spin_unlock_irqrestore(&pctrl->lock, flags);
 
+			if (msm_gpio_output_only(g))
+				continue;
 			/* enable output */
 			arg = 1;
 			break;
@@ -628,6 +642,11 @@ static int msm_config_group_set(struct pinctrl_dev *pctldev,
 			arg = 1;
 			break;
 		case PIN_CONFIG_OUTPUT_ENABLE:
+			if (msm_gpio_output_only(g)) {
+				if (!arg)
+					return -ENOTSUPP;
+				continue;
+			}
 			arg = !!arg;
 			break;
 		default:
@@ -686,6 +705,8 @@ static int msm_gpio_direction_input(struct gpio_chip *chip, unsigned offset)
 	u32 val;
 
 	g = &pctrl->soc->groups[offset];
+	if (msm_gpio_output_only(g))
+		return -ENOTSUPP;
 
 	raw_spin_lock_irqsave(&pctrl->lock, flags);
 
@@ -716,9 +737,11 @@ static int msm_gpio_direction_output(struct gpio_chip *chip, unsigned offset, in
 		val &= ~BIT(g->out_bit);
 	msm_writel_io(val, pctrl, g);
 
-	val = msm_readl_ctl(pctrl, g);
-	val |= BIT(g->oe_bit);
-	msm_writel_ctl(val, pctrl, g);
+	if (!msm_gpio_output_only(g)) {
+		val = msm_readl_ctl(pctrl, g);
+		val |= BIT(g->oe_bit);
+		msm_writel_ctl(val, pctrl, g);
+	}
 
 	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
 
@@ -732,6 +755,8 @@ static int msm_gpio_get_direction(struct gpio_chip *chip, unsigned int offset)
 	u32 val;
 
 	g = &pctrl->soc->groups[offset];
+	if (msm_gpio_output_only(g))
+		return GPIO_LINE_DIRECTION_OUT;
 
 	val = msm_readl_ctl(pctrl, g);
 
@@ -748,7 +773,7 @@ static int msm_gpio_get(struct gpio_chip *chip, unsigned offset)
 	g = &pctrl->soc->groups[offset];
 
 	val = msm_readl_io(pctrl, g);
-	return !!(val & BIT(g->in_bit));
+	return !!(val & BIT(msm_gpio_output_only(g) ? g->out_bit : g->in_bit));
 }
 
 static int msm_gpio_set(struct gpio_chip *chip, unsigned offset, int value)
@@ -783,12 +808,12 @@ static void msm_gpio_pin_status_get(struct msm_pinctrl *pctrl, const struct msm_
 	ctl_reg = msm_readl_ctl(pctrl, g);
 	io_reg = msm_readl_io(pctrl, g);
 
-	*is_out = !!(ctl_reg & BIT(g->oe_bit));
-	*func = (ctl_reg >> g->mux_bit) & 7;
+	*is_out = msm_gpio_output_only(g) || (ctl_reg & BIT(g->oe_bit));
+	*func = g->nfuncs ? (ctl_reg >> g->mux_bit) & (BIT(order_base_2(g->nfuncs)) - 1) : 0;
 	*drive = (ctl_reg >> g->drv_bit) & 7;
 	*pull = (ctl_reg >> g->pull_bit) & 3;
 	*egpio_enable = 0;
-	if (pctrl->soc->egpio_func && ctl_reg & BIT(g->egpio_present))
+	if (pctrl->soc->egpio_func && g->egpio_present && (ctl_reg & BIT(g->egpio_present)))
 		*egpio_enable = !(ctl_reg & BIT(g->egpio_enable));
 
 	if (*is_out)
@@ -1478,7 +1503,9 @@ static int msm_gpio_irq_reqres(struct irq_data *d)
 	ret = msm_pinmux_request_gpio(pctrl->pctrl, NULL, d->hwirq);
 	if (ret)
 		goto out;
-	msm_gpio_direction_input(gc, d->hwirq);
+	ret = msm_gpio_direction_input(gc, d->hwirq);
+	if (ret)
+		goto out;
 
 	if (gpiochip_lock_as_irq(gc, d->hwirq)) {
 		dev_err(gc->parent,
@@ -1616,6 +1643,9 @@ static int msm_gpio_wakeirq(struct gpio_chip *gc,
 	u32 intr_cfg;
 	int i;
 
+	if (child >= gc->ngpio || !pctrl->soc->groups[child].intr_cfg_reg)
+		return -EINVAL;
+
 	*parent = GPIO_NO_WAKE_IRQ;
 	*parent_type = IRQ_TYPE_EDGE_RISING;
 
@@ -1637,6 +1667,7 @@ static int msm_gpio_wakeirq(struct gpio_chip *gc,
 		if (!g->intr_wakeup_present_bit)
 			return 0;
 
+		guard(raw_spinlock_irqsave)(&pctrl->lock);
 		intr_cfg = msm_readl_intr_cfg(pctrl, g);
 		if (intr_cfg & BIT(g->intr_wakeup_present_bit)) {
 			intr_cfg |= BIT(g->intr_wakeup_enable_bit);
@@ -1682,6 +1713,17 @@ static const struct irq_chip msm_gpio_irq_chip = {
 				   IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND |
 				   IRQCHIP_IMMUTABLE),
 };
+
+static void msm_gpio_irq_init_valid_mask(struct gpio_chip *gc,
+					 unsigned long *valid_mask, unsigned int ngpios)
+{
+	struct msm_pinctrl *pctrl = gpiochip_get_data(gc);
+	unsigned int i;
+
+	for (i = 0; i < ngpios; i++)
+		if (!pctrl->soc->groups[i].intr_cfg_reg)
+			clear_bit(i, valid_mask);
+}
 
 static int msm_gpio_init(struct msm_pinctrl *pctrl)
 {
@@ -1730,6 +1772,7 @@ static int msm_gpio_init(struct msm_pinctrl *pctrl)
 	girq->parent_handler = msm_gpio_irq_handler;
 	girq->fwnode = dev_fwnode(pctrl->dev);
 	girq->num_parents = 1;
+	girq->init_valid_mask = msm_gpio_irq_init_valid_mask;
 	girq->parents = devm_kcalloc(pctrl->dev, 1, sizeof(*girq->parents),
 				     GFP_KERNEL);
 	if (!girq->parents)
