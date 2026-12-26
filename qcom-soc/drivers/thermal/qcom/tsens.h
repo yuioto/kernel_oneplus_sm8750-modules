@@ -562,9 +562,7 @@ enum regfield_ids {
  * @adc:      do the sensors only output adc code (instead of temperature)?
  * @srot_split: does the IP neatly splits the register space into SROT and TM,
  *              with SROT only being available to secure boot firmware?
- * @has_watchdog: does this IP support watchdog functionality?
  * @max_sensors: maximum sensors supported by this version of the IP
- * @persist_max_min: does this IP support persist max-min data?
  * @trip_min_temp: minimum trip temperature supported by this version of the IP
  * @trip_max_temp: maximum trip temperature supported by this version of the IP
  * @valid_bit: validate if read temperature is valid or not?
@@ -577,9 +575,7 @@ struct tsens_features {
 	unsigned int combo_int:1;
 	unsigned int adc:1;
 	unsigned int srot_split:1;
-	unsigned int has_watchdog:1;
 	unsigned int max_sensors;
-	unsigned int persist_max_min:1;
 	int trip_min_temp;
 	int trip_max_temp;
 	int valid_bit;
@@ -623,6 +619,8 @@ struct tsens_wake_irq {
  * @dev: pointer to struct device
  * @num_sensors: number of sensors enabled on this device
  * @ul_irq_cnt: upper lower irq triggered count
+ * @has_watchdog: watchdog registers are mapped for this controller
+ * @persist_max_min: persistence registers are mapped for this controller
  * @tm_map: pointer to TM register address space
  * @srot_map: pointer to SROT register address space
  * @tm_offset: deal with old device trees that don't address TM and SROT
@@ -649,13 +647,15 @@ struct tsens_priv {
 	struct regmap			*srot_map;
 	u32				tm_offset;
 	bool				need_trip_update;
+	bool				has_watchdog;
+	bool				persist_max_min;
 
 	/* lock for upper/lower threshold interrupts */
 	spinlock_t			ul_lock;
 
 	struct regmap_field		*rf[MAX_REGFIELDS];
 	struct tsens_context		ctx;
-	struct tsens_features		*feat;
+	const struct tsens_features	*feat;
 	const struct reg_field		*fields;
 	const struct tsens_ops		*ops;
 

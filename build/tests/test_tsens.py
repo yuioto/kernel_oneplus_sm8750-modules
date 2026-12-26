@@ -54,6 +54,7 @@ struct tsens_priv {
     struct device *dev;
     int ul_lock, ul_irq_cnt;
     void *ipc_log1;
+    bool persist_max_min, has_watchdog;
     struct tsens_features *feat;
     struct regmap_field *rf[MAX_REGFIELDS];
     struct tsens_sensor sensor[16];
@@ -433,7 +434,7 @@ static void thermal_zone_device_update(struct tsens_sensor *s,int event) {
 IRQ_MAIN = r"""
 int main(void) {
     setup();
-    v2.has_watchdog=1;
+    ctrl.has_watchdog=true;
     for (int i=0;i<16;i++)
         for (int wdog=0;wdog<=1;wdog++)
             for (int mask=0;mask<=1;mask++)
@@ -467,6 +468,35 @@ int main(void) {
 """
 
 
+PERSIST = r"""
+#define IS_ERR(field) ((field)==NULL)
+#define devm_regmap_field_alloc(dev,map,desc) (fail_idx==i ? NULL : &fields[i])
+"""
+
+PERSIST_MAIN = r"""
+int main(void) {
+    setup();
+    for (int major=0;major<5;major++)
+        for (int minor=0;minor<6;minor++)
+            for (int fail=TEMP_PERSIST_CTRL-1;fail<=TEMP_PERSIST_MIN_VALID;fail++) {
+                struct tsens_priv a={.feat=&v2}, b={.feat=&v2};
+                fail_idx=-1;
+                tsens_check_persist_data_feature(&a,3,1);
+                assert(a.persist_max_min);
+                fail_idx=fail;
+                tsens_check_persist_data_feature(&b,major,minor);
+                assert(b.persist_max_min==(major>2 && minor>0 && fail<TEMP_PERSIST_CTRL));
+                assert(a.persist_max_min);
+                for (int i=TEMP_PERSIST_CTRL;i<=TEMP_PERSIST_MIN_VALID;i++) {
+                    assert(a.rf[i]);
+                    if (b.persist_max_min) assert(b.rf[i]);
+                }
+            }
+    return 0;
+}
+"""
+
+
 class TsensTests(unittest.TestCase):
     def exercise(self, *parts):
         with tempfile.TemporaryDirectory() as folder:
@@ -482,6 +512,10 @@ class TsensTests(unittest.TestCase):
             CODE, "tsens_version", "code_to_degc", "tsens_hw_to_mC", "tsens_mC_to_hw",
             "tsens_set_interrupt_v1", "tsens_set_interrupt_v2", "tsens_set_interrupt",
             "tsens_threshold_violated", "tsens_read_irq_state", "tsens_set_trips"), WINDOW_MAIN)
+
+    def test_controller_features(self):
+        self.exercise(REGISTERS, PERSIST, functions(CODE, "tsens_check_persist_data_feature"),
+                      PERSIST_MAIN)
 
     def test_irq(self):
         self.exercise(REGISTERS, WINDOW, IRQ, functions(

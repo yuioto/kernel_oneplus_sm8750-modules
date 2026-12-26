@@ -576,7 +576,7 @@ static irqreturn_t tsens_critical_irq_thread(int irq, void *data)
 	struct tsens_priv *priv = data;
 	int i;
 
-	if (priv->feat->has_watchdog)
+	if (priv->has_watchdog)
 		tsens_check_watchdog(priv);
 
 	for (i = 0; i < priv->num_sensors; i++) {
@@ -645,7 +645,7 @@ static irqreturn_t tsens_irq_thread(int irq, void *data)
 		}
 	}
 
-	if (priv->feat->persist_max_min)
+	if (priv->persist_max_min)
 		tsens_dump_persist_data(priv, NULL);
 	else
 		TSENS_DBG_1(priv, "irq[%d] exit", irq);
@@ -868,7 +868,7 @@ static void tsens_debug_init(struct platform_device *pdev)
 	priv->debug = debugfs_create_dir(dev_name(&pdev->dev), priv->debug_root);
 	debugfs_create_file("version", 0444, priv->debug, pdev, &dbg_version_fops);
 	debugfs_create_file("sensors", 0444, priv->debug, pdev, &dbg_sensors_fops);
-	if (priv->feat->persist_max_min)
+	if (priv->persist_max_min)
 		debugfs_create_file("persist_max_min", 0444, priv->debug, pdev,
 					&dbg_persist_max_min_fops);
 
@@ -910,24 +910,22 @@ static void tsens_check_persist_data_feature(struct tsens_priv *priv,
 	struct device *dev = priv->dev;
 	int i;
 
-	if (ver_major > 2 && ver_minor > 0) {
-		priv->feat->persist_max_min = 1;
-		for (i = TEMP_PERSIST_CTRL; i <= TEMP_PERSIST_MIN_VALID; i++) {
-			priv->rf[i] = devm_regmap_field_alloc(dev, priv->tm_map,
-							      priv->fields[i]);
-			if (IS_ERR(priv->rf[i])) {
-				priv->feat->persist_max_min = 0;
-				break;
-			}
-		}
+	if (ver_major <= 2 || !ver_minor)
+		return;
+
+	for (i = TEMP_PERSIST_CTRL; i <= TEMP_PERSIST_MIN_VALID; i++) {
+		priv->rf[i] = devm_regmap_field_alloc(dev, priv->tm_map, priv->fields[i]);
+		if (IS_ERR(priv->rf[i]))
+			return;
 	}
+	priv->persist_max_min = true;
 }
 
 int init_common(struct tsens_priv *priv)
 {
 	void __iomem *tm_base, *srot_base;
 	struct device *dev = priv->dev;
-	u32 ver_minor, ver_major;
+	u32 ver_minor = 0, ver_major = 0;
 	struct resource *res;
 	u32 enabled;
 	int ret, i, j;
@@ -1082,9 +1080,8 @@ int init_common(struct tsens_priv *priv)
 		}
 	}
 
-	if (tsens_version(priv) > VER_1_X &&  ver_minor > 2) {
+	if (tsens_version(priv) > VER_1_X && ver_minor > 2) {
 		/* Watchdog is present only on v2.3+ */
-		priv->feat->has_watchdog = 1;
 		for (i = WDOG_BARK_STATUS; i <= CC_MON_MASK; i++) {
 			priv->rf[i] = devm_regmap_field_alloc(dev, priv->tm_map,
 							      priv->fields[i]);
@@ -1093,6 +1090,7 @@ int init_common(struct tsens_priv *priv)
 				goto err_put_device;
 			}
 		}
+		priv->has_watchdog = true;
 		/*
 		 * Watchdog is already enabled, unmask the bark.
 		 * Disable cycle completion monitoring
@@ -1104,8 +1102,11 @@ int init_common(struct tsens_priv *priv)
 	spin_lock_init(&priv->ul_lock);
 
 	/* VER_0 interrupt doesn't need to be enabled */
-	if (tsens_version(priv) >= VER_0_1)
-		tsens_enable_irq(priv);
+	if (tsens_version(priv) >= VER_0_1) {
+		ret = tsens_enable_irq(priv);
+		if (ret)
+			goto err_put_device;
+	}
 
 	tsens_check_persist_data_feature(priv, ver_major, ver_minor);
 
@@ -1280,13 +1281,13 @@ static int tsens_reinit(struct tsens_priv *priv)
 		 * Re-enable the watchdog, unmask the bark.
 		 * Disable cycle completion monitoring
 		 */
-		if (priv->feat->has_watchdog) {
+		if (priv->has_watchdog) {
 			regmap_field_write(priv->rf[WDOG_BARK_MASK], 0);
 			regmap_field_write(priv->rf[CC_MON_MASK], 1);
 		}
 
 		/* Re-enable interrupts */
-		tsens_enable_irq(priv);
+		return tsens_enable_irq(priv);
 	}
 
 	return 0;
@@ -1295,7 +1296,7 @@ static int tsens_reinit(struct tsens_priv *priv)
 int tsens_resume_common(struct tsens_priv *priv)
 {
 	if (pm_suspend_target_state == PM_SUSPEND_MEM)
-		tsens_reinit(priv);
+		return tsens_reinit(priv);
 
 	return 0;
 }
