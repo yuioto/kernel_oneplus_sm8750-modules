@@ -18,6 +18,7 @@ from ramtest import android_cc
 DRIVERS = ("virtio_pci_legacy_dev", "virtio_pci_modern_dev", "virtio_pci", "virtio_blk",
            "zsmalloc", "zram")
 RESULT = "PKR110_VM_PASS"
+BINDERS = ("binder", "hwbinder", "vndbinder")
 PRINTK = re.compile(r"\[\s*\d+\.\d{6}\]\[\s*[TC]\d+\] [^\r\n]*\r?\n")
 FAILURES = ("PKR110_VM_FAIL", "module verification failed", "Kernel panic", "BUG:", "Oops:",
             "Problem loading in-kernel X.509 certificate", "Problem parsing in-kernel X.509")
@@ -65,9 +66,10 @@ def run_guest(dist, ramdisk, image):
                             stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", check=False)
     release = (dist / "kernel.release").read_text().strip()
     expected = {RESULT, f"PKR110_VM release={release} arch=aarch64 page=4096",
-                "PKR110_VM Android init libraries resolved",
+                "PKR110_VM Android init libraries resolved", "PKR110_VM Android shell uid=65534",
                 "PKR110_VM zram=lz4 bytes=4294967296 verified_pages=32",
-                *(f"PKR110_VM binder={name} protocol=8" for name in ("binder", "hwbinder", "vndbinder"))}
+                *(f"PKR110_VM binder={name} protocol=8" for name in BINDERS),
+                *(f"PKR110_VM ipc={name} rounds=32" for name in BINDERS)}
     try:
         lines = guest_lines(result.stdout)
         missing = expected.difference(lines)

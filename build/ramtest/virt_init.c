@@ -6,10 +6,14 @@
 #include <linux/android/binder.h>
 #include <linux/fs.h>
 #include <linux/reboot.h>
+#include <poll.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -76,11 +80,22 @@ static void write_setting(const char *path, const char *value)
 		fail(path);
 }
 
+static void check_virt(void)
+{
+	static const char virt[] = "linux,dummy-virt";
+	char buf[256];
+	int fd;
+
+	fd = open("/sys/firmware/devicetree/base/compatible", O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || read(fd, buf, sizeof(buf)) != sizeof(virt) || memcmp(buf, virt, sizeof(virt)))
+		fail("expected QEMU virt");
+	close(fd);
+}
+
 static void check_zram(void)
 {
 	static const unsigned long flags = MS_REMOUNT | MS_NOSUID | MS_NODEV | MS_NOEXEC;
 	static const unsigned long long capacity = 4ULL << 30;
-	static const char virt[] = "linux,dummy-virt";
 	static unsigned char src[4096] __attribute__((aligned(4096)));
 	static unsigned char dst[4096] __attribute__((aligned(4096)));
 	unsigned long long bytes, stored, compressed;
@@ -88,11 +103,6 @@ static void check_zram(void)
 	FILE *file;
 	int fd;
 
-	/* Only exercise memory-backed I/O inside the QEMU virt guest. */
-	fd = open("/sys/firmware/devicetree/base/compatible", O_RDONLY | O_CLOEXEC);
-	if (fd < 0 || read(fd, buf, sizeof(buf)) != sizeof(virt) || memcmp(buf, virt, sizeof(virt)))
-		fail("expected QEMU virt");
-	close(fd);
 	load_driver("/zsmalloc.ko");
 	load_driver("/zram.ko");
 	create_node("/sys/class/block/zram0/dev", "/dev/zram0", S_IFBLK);
@@ -133,6 +143,140 @@ static void check_zram(void)
 	printf("PKR110_VM zram=lz4 bytes=%llu verified_pages=32\n", bytes);
 }
 
+#define BINDER_MAP_SIZE (1U << 20)
+#define BINDER_ROUNDS 32
+
+static int binder_open(const char *path, void **mapping)
+{
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+
+	if (fd < 0)
+		fail(path);
+	*mapping = mmap(NULL, BINDER_MAP_SIZE, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (*mapping == MAP_FAILED)
+		fail("binder mmap");
+	return fd;
+}
+
+static void binder_write(int fd, uint32_t cmd, const void *data, size_t bytes)
+{
+	unsigned char out[sizeof(cmd) + sizeof(struct binder_transaction_data)];
+	struct binder_write_read wr = {
+		.write_size = sizeof(cmd) + bytes,
+		.write_buffer = (uintptr_t)out,
+	};
+
+	if (_IOC_SIZE(cmd) != bytes || wr.write_size > sizeof(out)) {
+		errno = EINVAL;
+		fail("binder command size");
+	}
+	memcpy(out, &cmd, sizeof(cmd));
+	if (bytes)
+		memcpy(out + sizeof(cmd), data, bytes);
+	if (ioctl(fd, BINDER_WRITE_READ, &wr) || wr.write_consumed != wr.write_size)
+		fail("binder command");
+}
+
+static void binder_send(int fd, uint32_t cmd, const void *data, size_t bytes)
+{
+	struct binder_transaction_data tx = {
+		.code = 1,
+		.data_size = bytes,
+		.data.ptr.buffer = (uintptr_t)data,
+	};
+
+	binder_write(fd, cmd, &tx, sizeof(tx));
+}
+
+static void binder_receive(int fd, uint32_t expected, pid_t sender, const void *data, size_t bytes)
+{
+	struct pollfd pollfd = { .fd = fd, .events = POLLIN };
+	unsigned char buf[256];
+
+	for (;;) {
+		struct binder_write_read wr = {
+			.read_buffer = (uintptr_t)buf,
+			.read_size = sizeof(buf),
+		};
+		struct binder_transaction_data tx;
+		uint32_t cmd;
+		int ret = poll(&pollfd, 1, 8000);
+
+		if (ret < 0 && errno == EINTR)
+			continue;
+		if (ret <= 0 || !(pollfd.revents & POLLIN)) {
+			if (!ret)
+				errno = ETIMEDOUT;
+			fail("binder poll");
+		}
+		if (ioctl(fd, BINDER_WRITE_READ, &wr))
+			fail("binder read");
+		for (size_t off = 0; off + sizeof(cmd) <= wr.read_consumed;) {
+			memcpy(&cmd, buf + off, sizeof(cmd));
+			off += sizeof(cmd);
+			if (cmd == BR_NOOP || cmd == BR_TRANSACTION_COMPLETE || cmd == BR_SPAWN_LOOPER)
+				continue;
+			if (cmd != expected || off + sizeof(tx) > wr.read_consumed) {
+				errno = EPROTO;
+				fail("binder response");
+			}
+			memcpy(&tx, buf + off, sizeof(tx));
+			if ((sender && tx.sender_pid != sender) || tx.data_size != bytes ||
+			    tx.offsets_size || tx.flags & TF_STATUS_CODE ||
+			    memcmp((void *)(uintptr_t)tx.data.ptr.buffer, data, bytes)) {
+				errno = EPROTO;
+				fail("binder payload");
+			}
+			binder_write(fd, BC_FREE_BUFFER, &tx.data.ptr.buffer, sizeof(tx.data.ptr.buffer));
+			return;
+		}
+	}
+}
+
+static void binder_exchange(const char *path)
+{
+	static const size_t lengths[] = { 8, 64, 512, 4096 };
+	unsigned char payload[4096];
+	void *mapping;
+	int fd, status;
+	pid_t child;
+
+	fd = binder_open(path, &mapping);
+	if (ioctl(fd, BINDER_SET_CONTEXT_MGR, 0))
+		fail("binder manager");
+	binder_write(fd, BC_ENTER_LOOPER, NULL, 0);
+	child = fork();
+	if (child < 0)
+		fail("binder fork");
+	if (!child) {
+		close(fd);
+		fd = binder_open(path, &mapping);
+	}
+
+	for (uint32_t i = 0; i < BINDER_ROUNDS; ++i) {
+		size_t len = lengths[i % (sizeof(lengths) / sizeof(lengths[0]))];
+		uint32_t reply = i + 1;
+
+		for (size_t j = 0; j < len; ++j)
+			payload[j] = (unsigned char)(i + j * 11);
+		if (child) {
+			binder_receive(fd, BR_TRANSACTION, child, payload, len);
+			binder_send(fd, BC_REPLY, &reply, sizeof(reply));
+		} else {
+			binder_send(fd, BC_TRANSACTION, payload, len);
+			binder_receive(fd, BR_REPLY, 0, &reply, sizeof(reply));
+		}
+	}
+	if (munmap(mapping, BINDER_MAP_SIZE) || close(fd))
+		fail("binder close");
+	if (!child)
+		_exit(0);
+	if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) {
+		errno = EIO;
+		fail("binder peer");
+	}
+}
+
 static void check_binder(void)
 {
 	static const char *const names[] = {"binder", "hwbinder", "vndbinder"};
@@ -150,6 +294,8 @@ static void check_binder(void)
 		printf("PKR110_VM binder=%s protocol=%d\n", names[i],
 		       version.protocol_version);
 		close(fd);
+		binder_exchange(path);
+		printf("PKR110_VM ipc=%s rounds=%d\n", names[i], BINDER_ROUNDS);
 	}
 }
 
@@ -179,7 +325,7 @@ static void check_disk(void)
 static void check_android(void)
 {
 	static const char *const files[] = {
-		"/image/system/bin/init", "/image/system/bin/bootstrap/linker64",
+		"/image/system/bin/init", "/image/system/bin/sh", "/image/system/bin/bootstrap/linker64",
 		"/image/system/etc/init/hw/init.rc", "/image/system/build.prop",
 	};
 	struct stat st;
@@ -192,31 +338,48 @@ static void check_android(void)
 	}
 }
 
-/* Exercise the GSI's own Android linker without starting services. */
-static void check_linker(void)
+/* Execute only the image's linker and an unprivileged, non-interactive shell. */
+static void run_android(char *const argv[], bool bootstrap)
 {
+	char *const env[] = {
+		"PATH=", bootstrap ? "LD_LIBRARY_PATH=/system/lib64/bootstrap" : NULL, NULL
+	};
 	int status = 0;
-	pid_t child;
+	pid_t child = fork();
 
-	mount_fs("proc", "/image/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV | MS_RDONLY, "");
-	child = fork();
 	if (child < 0)
 		fail("fork");
 	if (!child) {
 		if (chroot("/image") || chdir("/") || setgid(65534) || setuid(65534))
 			_exit(125);
-		execl("/system/bin/bootstrap/linker64", "linker64", "--list", "/system/bin/init", NULL);
+		execve("/system/bin/bootstrap/linker64", argv, env);
 		_exit(126);
 	}
-
 	if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) {
-		fprintf(stderr, "linker check status=0x%x\n", status);
+		fprintf(stderr, "Android %s status=0x%x\n", argv[1], status);
 		errno = ENOEXEC;
-		fail("Android init dependency resolution");
+		fail("Android userspace check");
 	}
+}
+
+static void check_userspace(void)
+{
+	static char *const deps[] = { "linker64", "--list", "/system/bin/init", NULL };
+	static char *const shell[] = {
+		"linker64", "/system/bin/sh", "-c",
+		"while read -r key real effective rest; do "
+		"  [ \"$key\" = Uid: ] || continue; "
+		"  [ \"$real\" = 65534 ] && [ \"$effective\" = \"$real\" ] || exit 3; "
+		"  echo \"PKR110_VM Android shell uid=$effective\"; exit 0; "
+		"done </proc/self/status; exit 2", NULL,
+	};
+
+	mount_fs("proc", "/image/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV | MS_RDONLY, "");
+	run_android(deps, false);
+	puts("PKR110_VM Android init libraries resolved");
+	run_android(shell, true);
 	if (umount("/image/proc"))
 		fail("unmount /image/proc");
-	puts("PKR110_VM Android init libraries resolved");
 }
 
 int main(void)
@@ -232,6 +395,7 @@ int main(void)
 	printf("PKR110_VM release=%s arch=%s page=4096\n", uts.release, uts.machine);
 	mount_fs("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, "");
 	mount_fs("sysfs", "/sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NOEXEC | MS_NODEV, "");
+	check_virt();
 	mount_fs("binder", "/dev/binderfs", "binder", MS_NOSUID | MS_NOEXEC, "");
 	check_binder();
 	load_driver("/virtio_pci_legacy_dev.ko");
@@ -241,7 +405,7 @@ int main(void)
 	check_disk();
 	check_zram();
 	check_android();
-	check_linker();
+	check_userspace();
 	if (umount("/image"))
 		fail("unmount image");
 	puts("PKR110_VM_PASS");

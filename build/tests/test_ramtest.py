@@ -148,6 +148,29 @@ class PlatformTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     android_cc.compiler(prebuilts=pre)
 
+    def test_guest_report(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch("subprocess.run") as run, \
+                mock.patch("builtins.print"):
+            work = Path(directory)
+            (work / "kernel.release").write_text("7.3.example\n")
+            image = work / "system.img"
+            image.write_bytes(bytes(1024))
+            lines = ["PKR110_VM release=7.3.example arch=aarch64 page=4096",
+                     "PKR110_VM mounted=erofs bytes=1024 read_only=1",
+                     "PKR110_VM zram=lz4 bytes=4294967296 verified_pages=32",
+                     "PKR110_VM Android init libraries resolved",
+                     "PKR110_VM Android shell uid=65534", "PKR110_VM_PASS"]
+            for name in ("binder", "hwbinder", "vndbinder"):
+                lines.extend([f"PKR110_VM binder={name} protocol=8",
+                              f"PKR110_VM ipc={name} rounds=32"])
+            run.return_value.returncode = 0
+            run.return_value.stdout = "\n".join(lines)
+            check_image.run_guest(work, work, image)
+            for missing in lines:
+                run.return_value.stdout = "\n".join(line for line in lines if line != missing)
+                with self.subTest(missing=missing), self.assertRaises(ValueError):
+                    check_image.run_guest(work, work, image)
+
     def test_nonraw_input(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch("subprocess.run") as run:
             work = Path(directory)
