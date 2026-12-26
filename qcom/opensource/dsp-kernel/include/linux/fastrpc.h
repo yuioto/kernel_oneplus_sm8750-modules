@@ -122,7 +122,7 @@ void fastrpc_driver_unregister(struct fastrpc_driver *drv);
  *                (struct fastrpc_dev_unmap_dma *) for FASTRPC_DEV_UNMAP_DMA.
  */
 long fastrpc_driver_invoke(struct fastrpc_device *dev,
-	enum fastrpc_driver_invoke_nums invoke_num, unsigned long invoke_param);
+	unsigned int invoke_num, unsigned long invoke_param);
 
 /*
 #else
