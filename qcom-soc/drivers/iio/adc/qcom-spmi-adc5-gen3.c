@@ -538,11 +538,11 @@ static int adc5_gen3_do_conversion(struct adc5_chip *adc,
 			struct adc5_channel_prop *prop,
 			u16 *data_volt)
 {
-	int ret, i;
+	int ret, i, sample_ret = 0;
 	bool poll_eoc = false;
-	unsigned long rc;
+	unsigned long rc, flags;
 	unsigned int time_pending_ms;
-	u8 val, eoc_status, sdam_index = prop->sdam_index;
+	u8 val, conv_err, eoc_status, sdam_index = prop->sdam_index;
 
 	/* Reserve channel 0 of first SDAM for immediate conversions */
 	if (prop->adc_tm)
@@ -553,6 +553,9 @@ static int adc5_gen3_do_conversion(struct adc5_chip *adc,
 	if (ret < 0)
 		goto unlock;
 
+	spin_lock_irqsave(&adc->tm_lock, flags);
+	adc->conv_err[0] &= ~BIT(0);
+	spin_unlock_irqrestore(&adc->tm_lock, flags);
 	ret = adc5_gen3_configure(adc, prop);
 	if (ret < 0) {
 		pr_err("ADC configure failed with %d\n", ret);
@@ -564,6 +567,10 @@ static int adc5_gen3_do_conversion(struct adc5_chip *adc,
 		rc = wait_for_completion_timeout(&adc->complete,
 						msecs_to_jiffies(ADC5_GEN3_CONV_TIMEOUT_MS));
 		if (rc) {
+			if (READ_ONCE(adc->conv_err[0]) & BIT(0)) {
+				sample_ret = -EIO;
+				goto clear_eoc;
+			}
 			pr_debug("Got EOC interrupt after %d polling attempts\n", i);
 			break;
 		}
@@ -573,6 +580,20 @@ static int adc5_gen3_do_conversion(struct adc5_chip *adc,
 		if (ret < 0) {
 			pr_err("adc read eoc status failed with %d\n", ret);
 			goto unlock;
+		}
+
+		ret = adc5_read(adc, 0, ADC5_GEN3_CONV_ERROR_STS, &conv_err, 1);
+		if (ret < 0)
+			goto unlock;
+		if (conv_err & BIT(0)) {
+			val = BIT(0);
+			ret = adc5_write(adc, 0, ADC5_GEN3_CONV_ERR_CLR, &val, 1);
+			if (ret < 0)
+				goto unlock;
+		}
+		if ((conv_err | READ_ONCE(adc->conv_err[0])) & BIT(0)) {
+			sample_ret = -EIO;
+			goto clear_eoc;
 		}
 
 		if (eoc_status & ADC5_GEN3_EOC_CHAN_0) {
@@ -596,10 +617,9 @@ static int adc5_gen3_do_conversion(struct adc5_chip *adc,
 	pr_debug("ADC channel %s EOC took %u ms\n", prop->datasheet_name,
 		(i + 1) * ADC5_GEN3_CONV_TIMEOUT_MS - time_pending_ms);
 
-	ret = adc5_gen3_read_voltage_data(adc, data_volt, sdam_index, prop->generation);
-	if (ret < 0)
-		goto unlock;
+	sample_ret = adc5_gen3_read_voltage_data(adc, data_volt, sdam_index, prop->generation);
 
+clear_eoc:
 	val = BIT(0);
 	ret = adc5_write(adc, sdam_index, ADC5_GEN3_EOC_CLR, &val, 1);
 	if (ret < 0)
@@ -617,7 +637,7 @@ static int adc5_gen3_do_conversion(struct adc5_chip *adc,
 unlock:
 	mutex_unlock(&adc->lock);
 
-	return ret;
+	return ret ?: sample_ret;
 }
 
 static int get_sdam_from_irq(struct adc5_chip *adc, int irq)
@@ -656,6 +676,7 @@ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
 	struct adc5_chip *adc = dev_id;
 	u8 status, tm_status[2], eoc_status, conv_err;
 	int ret, sdam_num;
+	bool direct_done;
 
 	sdam_num = get_sdam_from_irq(adc, irq);
 	if (sdam_num < 0) {
@@ -681,10 +702,14 @@ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
 		goto handler_end;
 	}
 
-	/* Only channel 0 of the first SDAM is reserved for direct reads. */
-	if (!sdam_num && (status & ADC5_GEN3_STATUS1_EOC) &&
-	    (eoc_status & ADC5_GEN3_EOC_CHAN_0) && !(conv_err & BIT(0)))
-		complete(&adc->complete);
+	/* Preserve direct faults until the polling fallback has seen them. */
+	direct_done = !sdam_num && (status & ADC5_GEN3_STATUS1_EOC) &&
+		      (eoc_status & ADC5_GEN3_EOC_CHAN_0) && !(conv_err & BIT(0));
+	if (!sdam_num && (conv_err & BIT(0))) {
+		spin_lock(&adc->tm_lock);
+		adc->conv_err[0] |= BIT(0);
+		spin_unlock(&adc->tm_lock);
+	}
 
 	pr_debug("Interrupt status:%#x, EOC status:%#x, conv_err:%#x\n",
 		status, eoc_status, conv_err);
@@ -710,6 +735,9 @@ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
 			schedule_work(&adc->tm_err_handler_work);
 		}
 	}
+
+	if (direct_done)
+		complete(&adc->complete);
 
 	ret = adc5_read(adc, sdam_num, ADC5_GEN3_TM_HIGH_STS, tm_status, 2);
 	if (ret < 0) {
@@ -737,12 +765,14 @@ static void tm_err_handler_work(struct work_struct *work)
 	for (sdam_num = 0; sdam_num < adc->num_sdams; sdam_num++) {
 		spin_lock_irqsave(&adc->tm_lock, flags);
 		conv_err = adc->conv_err[sdam_num];
+		if (!sdam_num)
+			conv_err &= ~BIT(0);
 		if (!conv_err) {
 			spin_unlock_irqrestore(&adc->tm_lock, flags);
 			continue;
 		}
 
-		adc->conv_err[sdam_num] = 0;
+		adc->conv_err[sdam_num] &= ~conv_err;
 		spin_unlock_irqrestore(&adc->tm_lock, flags);
 
 		/* Reconfigure ADC TM channels */
