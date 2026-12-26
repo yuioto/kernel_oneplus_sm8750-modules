@@ -397,7 +397,7 @@ static int cluster_power_cb(struct notifier_block *nb,
 		for_each_cpu(cpu, cluster_gov->genpd->cpus) {
 			if (cpu_online(cpu)) {
 				cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
-				if (cpu_gov->ipi_pending)
+				if (READ_ONCE(cpu_gov->ipi_pending))
 					return NOTIFY_BAD;
 			}
 		}

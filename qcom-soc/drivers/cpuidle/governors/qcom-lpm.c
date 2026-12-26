@@ -67,7 +67,7 @@ static bool lpm_disallowed(s64 sleep_ns, int cpu)
 	uint64_t bias_time = 0;
 #endif
 
-	if (suspend_in_progress)
+	if (READ_ONCE(suspend_in_progress))
 		return true;
 
 	if (!check_cpu_isactive(cpu))
@@ -394,7 +394,7 @@ static void update_cpu_history(struct lpm_cpu *cpu_gov)
 		lpm_history->samples_idx = 0;
 }
 
-void update_ipi_history(int cpu, ktime_t now)
+static void update_ipi_history(int cpu, ktime_t now)
 {
 	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
 	struct history_ipi *history = &cpu_gov->ipi_history;
@@ -423,7 +423,7 @@ static int lpm_cpu_qos_notify(struct notifier_block *nfb,
 	struct lpm_cpu *cpu_gov = container_of(nfb, struct lpm_cpu, nb);
 	int cpu = cpu_gov->cpu;
 
-	if (!cpu_gov->enable)
+	if (!READ_ONCE(cpu_gov->enable))
 		return NOTIFY_OK;
 
 	preempt_disable();
@@ -477,18 +477,20 @@ static void ipi_raise(void *ignore, const struct cpumask *mask, const char *unus
 	struct lpm_cpu *cpu_gov;
 	unsigned long flags;
 
-	if (suspend_in_progress)
+	if (READ_ONCE(suspend_in_progress))
 		return;
 
 	ktime_t now = ktime_get();
 	for_each_cpu(cpu, mask) {
 		cpu_gov = &(per_cpu(lpm_cpu_data, cpu));
-		if (!cpu_gov->enable)
-			return;
+		if (!READ_ONCE(cpu_gov->enable))
+			continue;
 
 		spin_lock_irqsave(&cpu_gov->lock, flags);
-		cpu_gov->ipi_pending = true;
-		update_ipi_history(cpu, now);
+		if (READ_ONCE(cpu_gov->enable)) {
+			WRITE_ONCE(cpu_gov->ipi_pending, true);
+			update_ipi_history(cpu, now);
+		}
 		spin_unlock_irqrestore(&cpu_gov->lock, flags);
 	}
 }
@@ -499,16 +501,14 @@ static void ipi_entry(void *ignore, const char *unused)
 	struct lpm_cpu *cpu_gov;
 	unsigned long flags;
 
-	if (suspend_in_progress)
-		return;
-
+	/* An IPI raised before suspend still needs its completion. */
 	cpu = raw_smp_processor_id();
 	cpu_gov = &(per_cpu(lpm_cpu_data, cpu));
-	if (!cpu_gov->enable)
+	if (!READ_ONCE(cpu_gov->enable))
 		return;
 
 	spin_lock_irqsave(&cpu_gov->lock, flags);
-	cpu_gov->ipi_pending = false;
+	WRITE_ONCE(cpu_gov->ipi_pending, false);
 	spin_unlock_irqrestore(&cpu_gov->lock, flags);
 }
 
@@ -691,7 +691,7 @@ static void lpm_idle_enter(void *unused, int *state, struct cpuidle_device *dev)
 	if (*state == 0)
 		return;
 
-	if (!cpu_gov->enable)
+	if (!READ_ONCE(cpu_gov->enable))
 		return;
 
 	/* Restrict to WFI state if there is an IPI pending on current CPU */
@@ -714,7 +714,7 @@ static void lpm_idle_exit(void *unused, int state, struct cpuidle_device *dev)
 {
 	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, dev->cpu);
 
-	if (cpu_gov->enable) {
+	if (READ_ONCE(cpu_gov->enable)) {
 		histtimer_cancel();
 		biastimer_cancel();
 	}
@@ -727,10 +727,10 @@ static int suspend_lpm_notify(struct notifier_block *nb,
 
 	switch (mode) {
 	case PM_SUSPEND_PREPARE:
-		suspend_in_progress = true;
+		WRITE_ONCE(suspend_in_progress, true);
 		break;
 	case PM_POST_SUSPEND:
-		suspend_in_progress = false;
+		WRITE_ONCE(suspend_in_progress, false);
 		break;
 	default:
 		break;
@@ -755,7 +755,6 @@ static int lpm_enable_device(struct cpuidle_driver *drv,
 	struct hrtimer *cpu_biastimer = &cpu_gov->biastimer;
 	int ret;
 
-	spin_lock_init(&cpu_gov->lock);
 	hrtimer_setup(cpu_histtimer, histtimer_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	hrtimer_setup(cpu_biastimer, biastimer_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	if (!traces_registered) {
@@ -794,10 +793,10 @@ static int lpm_enable_device(struct cpuidle_driver *drv,
 	}
 
 	cpu_gov->cpu = dev->cpu;
-	cpu_gov->enable = true;
 	cpu_gov->drv = drv;
 	cpu_gov->dev = dev;
 	cpu_gov->last_idx = -1;
+	WRITE_ONCE(cpu_gov->enable, true);
 
 	return 0;
 }
@@ -811,14 +810,21 @@ static void lpm_disable_device(struct cpuidle_driver *drv,
 			       struct cpuidle_device *dev)
 {
 	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, dev->cpu);
+	unsigned long flags;
 	int cpu;
 
-	cpu_gov->enable = false;
+	spin_lock_irqsave(&cpu_gov->lock, flags);
+	WRITE_ONCE(cpu_gov->enable, false);
+	WRITE_ONCE(cpu_gov->ipi_pending, false);
+	spin_unlock_irqrestore(&cpu_gov->lock, flags);
+	hrtimer_cancel(&cpu_gov->histtimer);
+	hrtimer_cancel(&cpu_gov->biastimer);
+	cpu_gov->bias = 0;
 	cpu_gov->last_idx = -1;
 	for_each_possible_cpu(cpu) {
 		struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
 
-		if (cpu_gov->enable)
+		if (READ_ONCE(cpu_gov->enable))
 			return;
 	}
 
@@ -842,7 +848,7 @@ static void qcom_lpm_suspend_trace(void *unused, const char *action,
 	int cpu;
 
 	if (start && !strcmp("dpm_suspend_late", action)) {
-		suspend_in_progress = true;
+		WRITE_ONCE(suspend_in_progress, true);
 
 		for_each_online_cpu(cpu)
 			wake_up_if_idle(cpu);
@@ -850,7 +856,7 @@ static void qcom_lpm_suspend_trace(void *unused, const char *action,
 	}
 
 	if (!start && !strcmp("dpm_resume_early", action)) {
-		suspend_in_progress = false;
+		WRITE_ONCE(suspend_in_progress, false);
 
 		for_each_online_cpu(cpu)
 			wake_up_if_idle(cpu);
@@ -872,7 +878,11 @@ static struct notifier_block suspend_lpm_nb = {
 
 static int __init qcom_lpm_governor_init(void)
 {
-	int ret;
+	int ret, cpu;
+
+	/* The IPI trace is shared by CPUs that can switch governors separately. */
+	for_each_possible_cpu(cpu)
+		spin_lock_init(&per_cpu(lpm_cpu_data, cpu).lock);
 
 	ret = create_global_sysfs_nodes();
 	if (ret)
