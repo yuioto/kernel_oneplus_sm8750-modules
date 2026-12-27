@@ -4,11 +4,15 @@ set -euo pipefail
 umask 022
 here="$(dirname "$(readlink -f "$0")")"
 console=()
+stream=()
 if [[ ${1:-} == --console ]]; then
     console=(--console)
     shift
+elif [[ ${1:-} == --stream ]]; then
+    stream=(--stream)
+    shift
 fi
-[[ $# == 1 ]] || { echo "usage: $0 [--console] NEW_OUTPUT_DIRECTORY" >&2; exit 2; }
+[[ $# == 1 ]] || { echo "usage: $0 [--console|--stream] NEW_OUTPUT_DIRECTORY" >&2; exit 2; }
 export USE_CCACHE=0 LC_ALL=C PYTHONDONTWRITEBYTECODE=1
 export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-yuioto}" KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-yukire}"
 JOBS="${JOBS:-4}"
@@ -50,7 +54,7 @@ if (( ${#console[@]} )); then
     make "${args[@]}" M="$out/console" modules
     llvm-strip --strip-debug "$out/console/hummer_console.ko"
 fi
-python3 "$here/smoke_stage.py" "$DIST" "$out" "${console[@]}"
+python3 "$here/smoke_stage.py" "$DIST" "$out" "${console[@]}" "${stream[@]}"
 test -x "$root/init"
 make "${args[@]}" Image
 cmp "$DIST/kernel.release" "$tree/include/config/kernel.release"
@@ -65,6 +69,10 @@ sha256sum -c "$out/before"
 cd "$out"
 cp "$here"/{smoke_init.c,smoke.list} .
 sha256sum boot-ram.img Image config root/init initramfs.cpio.gz smoke_modules.h smoke_init.c smoke.list > SHA256SUMS
+if (( ${#stream[@]} )); then
+    cp "$here"/{transfer.h,ram_crypto.h} .
+    sha256sum transfer.h ram_crypto.h verify.pem >> SHA256SUMS
+fi
 if (( ${#console[@]} )); then
     sha256sum console/{Kbuild,hummer_console.c,hummer_console.ko} >> SHA256SUMS
 fi

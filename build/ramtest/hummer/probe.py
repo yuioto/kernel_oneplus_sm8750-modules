@@ -9,12 +9,13 @@ import re
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
-from ramtest.hummer import check_archive, smoke_check, smoke_stage
+from ramtest.hummer import check_archive, ram_sign, smoke_check, smoke_stage, transfer
 from verify_dist import require
 
 ABL_B = "7309be791157270f68fd203211e8e3dc5bf6cb63c62e8a25d91518763c919d86"
@@ -33,16 +34,22 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def check_files(out, dist, work):
+def check_files(out, dist, work, packet=None):
     console = (out / "console").exists()
     files = FILES + (("console/Kbuild", "console/hummer_console.c", "console/hummer_console.ko")
                      if console else ())
-    key, release, modules, header = smoke_stage.recipe(dist, out, console)
+    if packet:
+        files += ("transfer.h", "ram_crypto.h", "verify.pem")
+        require(os.environ.get("HUMMER_VERIFY_KEY") and
+                ram_sign.public_key(Path(os.environ["HUMMER_VERIFY_KEY"]).read_bytes()).public_numbers()
+                == ram_sign.public_key((out / "verify.pem").read_bytes()).public_numbers(),
+                "unrecognized diagnostic public key")
+    key, release, modules, header, cat = smoke_stage.recipe(dist, out, console, bool(packet))
     for item in files:
         require((out / item).is_file() and not (out / item).is_symlink(), f"bad file {item}")
     sums = "".join(f"{sha((out / n).read_bytes())}  {n}\n" for n in files)
     require(sums == (out / "SHA256SUMS").read_text(), "rebuild this incomplete or modified image")
-    for item in ("smoke_init.c", "smoke.list"):
+    for item in ("smoke_init.c", "smoke.list") + (("transfer.h", "ram_crypto.h") if packet else ()):
         require((out / item).read_bytes() == (HERE / item).read_bytes(), f"outdated {item}")
     require((out / "smoke_modules.h").read_text() == header, "different module release")
     config = set((out / "config").read_text().splitlines())
@@ -53,6 +60,11 @@ def check_files(out, dist, work):
                  "CONFIG_WERROR=y"):
         require(item in config, f"missing {item}")
     root = out / "root"
+    if packet:
+        for item in ("CONFIG_MODVERSIONS=y", "CONFIG_BASIC_MODVERSIONS=y",
+                     "# CONFIG_MODULE_FORCE_LOAD is not set", 'CONFIG_EXTRA_FIRMWARE=""',
+                     "# CONFIG_FW_LOADER_USER_HELPER_FALLBACK is not set"):
+            require(item in config, f"missing {item}")
     expected = {"dev", "sys", "proc", "modules", "init"} | {"modules/" + name for name in modules}
     require(expected == {str(p.relative_to(root)) for p in root.rglob("*")}, "unexpected RAM files")
     require(not root.is_symlink() and not any(p.is_symlink() for p in root.rglob("*")), "symlink")
@@ -60,7 +72,8 @@ def check_files(out, dist, work):
         require((root / "modules" / name).read_bytes() ==
                 smoke_stage.module_source(dist, out, name).read_bytes(), f"module mismatch {name}")
     # Reject stale or substituted userspace even if the staged checksums were refreshed.
-    smoke_stage.android_cc.build(HERE / "smoke_init.c", work / "init", cflags=("-I", str(out)))
+    flags = transfer.flags(out) if packet else ("-I", str(out))
+    smoke_stage.android_cc.build(HERE / "smoke_init.c", work / "init", cflags=flags)
     require((work / "init").read_bytes() == (root / "init").read_bytes(), "different init or NDK")
     with gzip.open(out / "initramfs.cpio.gz") as stream:
         check_archive.audit(stream, root)
@@ -82,7 +95,13 @@ def check_files(out, dist, work):
     image.write_bytes(data)
     image.chmod(0o400)
     print(f"Validated {release} ID {key} modules={len(modules)} SHA256={sha(data)}", flush=True)
-    return image, key, release, len(modules), console
+    selected = None
+    if packet:
+        require(packet.is_file() and packet.stat().st_size <= ram_sign.TOTAL + 128 * 1024,
+                "invalid signed batch")
+        selected = ram_sign.decode(cat, packet.read_bytes())
+        print(f"Signed USB batch verified: {len(selected.entries)} modules", flush=True)
+    return image, key, release, len(modules), console, selected
 
 
 def command(*args, timeout=8, errors="strict"):
@@ -204,10 +223,12 @@ def result(product, key, release, count):
             f"diagnostic reported an error: {product}")
 
 
-def observe(port, key):
+def observe(port, key, release, count, entries):
     start = time.monotonic()
     previous = None
     product = ""
+    attempted = False
+    failure = "no USB transfer" if entries else None
     while time.monotonic() - start < 95:
         ids = identity(port)
         if ids != previous:
@@ -218,8 +239,21 @@ def observe(port, key):
             if label and label != product:
                 product = label
                 print(product[:126], field(port, "configuration")[:126], flush=True)
+            if entries and product and not attempted:
+                attempted = True
+                try:
+                    result(product, key, release, count)
+                    fd = transfer.serial(port, key)
+                    try:
+                        transfer.exchange(transfer.Channel(fd, 38), key, entries)
+                    finally:
+                        os.close(fd)
+                    failure = None
+                except (OSError, ValueError, EOFError, RuntimeError, termios.error) as exc:
+                    failure = f"{type(exc).__name__}: {exc}"
+                    print("Transfer stopped. Waiting for normal restart.", failure, flush=True)
         if ids == ANDROID:
-            return product
+            return product, failure
         time.sleep(.12)
     raise ValueError("no return to ColorOS observed; check the phone before taking further action")
 
@@ -250,7 +284,7 @@ def read_console(serial, key):
     return True
 
 
-def run(image, key, release, count, console=False):
+def run(image, key, release, count, console=False, entries=()):
     port, serial = locate()
     original = android(port, serial, console=console)
     require(locate() == (port, serial), "device changed before reboot")
@@ -275,7 +309,7 @@ def run(image, key, release, count, console=False):
             identify_fastboot(port, serial)
             command("fastboot", "-s", serial, "reboot")
         raise
-    product = observe(port, key)
+    product, failure = observe(port, key, release, count, entries)
     captured = False
     tried = False
 
@@ -296,6 +330,7 @@ def run(image, key, release, count, console=False):
         print("No matching kernel console survived this restart.")
     print("User 0 CE available:", shell("getprop sys.user.0.ce_available", serial) == "true")
     result(product, key, release, count)
+    require(failure is None, failure)
     print("PKR110 RAM kernel and USB enumeration confirmed")
 
 
@@ -303,15 +338,17 @@ def main():
     os.umask(0o022)
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--dist", type=Path, required=True, help="the same verified release used by build.sh")
+    parser.add_argument("--packet", type=Path, help="signed post-USB module batch")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--preflight", action="store_true", help="check the connected phone without rebooting")
     action.add_argument("--boot", action="store_true", help="reboot the connected PKR110 once for the kernel check")
     parser.add_argument("directory", type=Path, help="output of the isolated RAM build")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        arguments = check_files(args.directory.resolve(strict=True), args.dist.resolve(strict=True), Path(tmp))
+        arguments = check_files(args.directory.resolve(strict=True), args.dist.resolve(strict=True),
+                                Path(tmp), args.packet)
         if args.preflight:
-            android(*locate(), console=arguments[-1])
+            android(*locate(), console=arguments[4])
         elif args.boot:
             run(*arguments)
 

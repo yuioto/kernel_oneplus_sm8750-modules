@@ -28,7 +28,7 @@ The object tree is a private copy. The 4 KiB ACK and its exported symbol
 versions must match the release. PID 1 and a closed module set go into the
 kernel's forced initramfs. QEMU checks an external marker, both with the
 ordinary kernel and with the test kernel, then repeats with no external
-archive. The boot image contains no Android ramdisk, uploader, interactive
+archive. The boot image contains no Android ramdisk, interactive
 shell, firmware, UFS host driver or path to Android init.
 
 The offline check validates the sources, modules, VM evidence, kernel
@@ -47,6 +47,113 @@ looks for address 0x0e under a8c000.i2c regardless of adapter number.
 It distinguishes missing WCD nodes from unbound and bound clients.
 The module summary is repeated after the last device report so the
 host can still identify the build in the final 90 diagnostic lines.
+
+## Signed USB module tests
+
+Use this mode when iterating on a supported module. Keep the original
+release in DIST, with its matching kernel output and full OOT symbol
+tables. The host needs Python cryptography, Mbed TLS 3.6 sources, the
+same Android NDK as the initial build and access to Linux CDC ACM.
+The device receives 74 bootstrap modules in the archive, an RSA public
+key and a table of approved hardware, dependency and GKI constraints.
+
+### First build
+
+Create a dedicated local diagnostic key outside source control. Keep
+the key directory private. Never use an Android, device or GKI signing
+key here. Only the public key is needed for image construction, receipt
+and verification.
+
+```sh
+umask 022
+export MBEDTLS_ROOT="$PWD/../yaap/external/mbedtls"
+keys="$PWD/out/ram-signing"
+export HUMMER_VERIFY_KEY="$keys/hummer.pub"
+probe="$PWD/out/ram-hummer-signed"
+python3 -B "$tools/ram_sign.py" keygen "$keys"
+"$tools/build.sh" --stream "$probe"
+```
+
+Use existing keys on subsequent builds. Key creation refuses an existing
+directory. Rebuild the diagnostic if changing its key, baseline kernel,
+release manifest, hardware scope, boot modules, receiver or ABI.
+
+### Module iteration
+
+Run the commands from the same ACK workspace with the variables above.
+The scratch directory is specific to a module and baseline. Kbuild can
+reuse its objects between edits. The builder uses flock to prevent two
+writers and only publishes a new .ko after a successful build and strip.
+Use a new packet filename for each test. Stop on any command failure.
+
+```sh
+set -e
+umask 022
+scratch="$PWD/out/ram-work/btpower"
+bash build/build_modules.sh --ram-ko btpower.ko "$scratch"
+packet="$scratch/revision-1.ram"
+python3 -B "$tools/ram_sign.py" sign --dist "$DIST" --image "$probe" \
+    --key "$keys/hummer.pem" --only btpower --replace "$scratch/btpower.ko" \
+    --output "$packet"
+python3 -B "$tools/probe.py" --dist "$DIST" --packet "$packet" "$probe"
+```
+
+This last command verifies the image and packet offline. For a connected
+check, keep `--packet "$packet"` and add `--preflight` or, when ready for a
+single reboot, `--boot`. A source edit only requires the module iteration
+steps. It does not call the Android build or modify the original dist.
+
+To review the entire approved set, run the following offline command.
+It requires only the public key in the diagnostic directory. Use the
+`file` column for `--ram-ko` and the `name` column for `--only`.
+Rows marked `pinned` must come from the unmodified release.
+
+```sh
+umask 022
+python3 -B "$tools/ram_sign.py" list --dist "$DIST" --image "$probe"
+```
+
+Use `--only NAME [NAME ...]` for a custom selection. The tool automatically
+includes dependencies in the release order. Alternatively, use `--group`
+with `providers`, `wireless`, `software` or `all`. The latter selects the
+entire approved USB set. Group choices can share dependencies. Multiple
+`--replace` options are allowed. Omitting them tests the unchanged release.
+Review each source change before signing it. A signature confirms the
+signer approved the code. It cannot constrain a driver's actions once
+running in the kernel.
+
+The Hummer wireless group includes gpio-shared-proxy ahead of btpower
+and cnss2. Both reference TLMM 16/18 and PM8550VE GPIO 3. The proxy
+does not appear in their ELF dependencies. Omitting it left Bluetooth
+power deferred on this phone even though every module reported live.
+
+The host checks all symbol CRCs against the complete release and rejects
+changes to module identity, hardware aliases, dependencies, exports or
+protected GKI objects. Per-module detached RSA-PSS/SHA-256 signatures
+cover the original .ko bytes, preserving any Linux module signature. A
+separate signature binds the manifest, order, sizes and digests to this
+image context. The signatures allow replay on that same diagnostic.
+
+The USB receiver accepts numeric catalog indexes only. It checks the
+manifest and device prerequisites, limits modules to 24 MiB each and the
+batch to 48 MiB, verifies signatures and ARM64 ELF identity, vermagic and
+module_layout CRC, and seals each memfd. All files must pass before the
+explicit load request. Normal finit_module checks remain enabled. A fault
+during loading can leave a partially completed batch until restart. There
+is no shell, firmware handoff, filesystem-ready notification or storage
+mount. The ordinary automatic restart remains active even on disconnect.
+
+The USB port, serial, boot result and ACM device numbers must agree.
+Keep modem managers and serial terminals off this port. The host checks
+each module's result and live state separately from device binding. On
+Peach the receiver checks for the cold boot calibration property and
+rejects a WLAN node with nvmem-cells. Tests cover selected UART, Bluetooth
+power, PCIe, CNSS, WLAN control, project and IPCLite entries. They do not
+establish Bluetooth audio, firmware startup or radio connectivity.
+
+USB streaming and restart logging are mutually exclusive. Keep hardware
+storage, security processors, NFC, key services, firmware updates and any
+second Android userspace outside this diagnostic.
 
 ## Optional restart log
 

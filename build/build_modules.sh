@@ -8,7 +8,12 @@ umask 022
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/common.sh"
 
 mapfile -t OOT_STAGES < "$BUILD_DIR/modules.stages"
-mkdir -p "$CCACHE_DIR" "$MOUT/oplus-charger/generated"
+ram_stage=
+if (( $# )); then
+  source "$BUILD_DIR/ramtest/hummer/rebuild.sh"
+else
+  mkdir -p "$CCACHE_DIR" "$MOUT/oplus-charger/generated"
+fi
 
 run_kbuild() {
   local idx="$1"
@@ -16,10 +21,17 @@ run_kbuild() {
   local src="$3"
   local out="$4"
   local extra_syms="$5"
+  local target=modules
   shift 5
   if [[ "$out" != "$MOUT/${OOT_STAGES[idx-1]}" ]]; then
     echo "ERROR: stage $idx does not match modules.stages: $out" >&2
     return 1
+  fi
+  if [[ -n "$ram_stage" ]]; then
+    [[ "$out" == "$MOUT/$ram_stage" ]] || return 0
+    out="$ram_out/objects"
+    target="$ram_target"
+    extra_syms="${extra_syms:+$extra_syms }$ram_out/siblings.symvers"
   fi
   mkdir -p "$out"
   echo "==> [$idx/${#OOT_STAGES[@]}] Building $label"
@@ -33,7 +45,17 @@ run_kbuild() {
   if [[ -n "$extra_syms" ]]; then
     args+=(KBUILD_EXTRA_SYMBOLS="$extra_syms")
   fi
-  make "${args[@]}" "$@" modules
+  make "${args[@]}" "$@" "$target"
+  if [[ -n "$ram_stage" ]]; then
+    local stripped
+    stripped="$(mktemp "$out/.stripped.XXXXXXXX")"
+    "$LLVM_STRIP" --strip-debug "$out/$target" -o "$stripped"
+    test -s "$stripped"
+    chmod 0644 "$stripped"
+    mv -T "$stripped" "$ram_out/${target##*/}"
+    sha256sum "$ram_out/${target##*/}"
+    exit 0
+  fi
 }
 
 run_kbuild 1 "qcom-gki-compat" \
@@ -106,9 +128,11 @@ run_kbuild 14 "display-drivers (msm_drm)" \
   KCFLAGS="$KCFLAGS_OOT" CONFIG_ARCH_SUN=y
 
 CHG="$MODS/oplus/kernel/charger/v2"
-python3 "$CHG/scripts/ic_cfg_parse.py" -hd "$MOUT/oplus-charger/generated/oplus_chg_ic_cfg.h" "$CHG/config/oplus_chg_ic.json"
-python3 "$CHG/scripts/ic_cfg_parse.py" -s  "$MOUT/oplus-charger/generated/oplus_chg_ic_cfg_str.h" "$CHG/config/oplus_chg_ic.json"
-python3 "$CHG/scripts/ic_cfg_parse.py" -df "$MOUT/oplus-charger/generated/oplus_chg_ic_auto_debug.h" "$CHG/config/oplus_chg_ic.json"
+if [[ -z "$ram_stage" ]]; then
+  python3 "$CHG/scripts/ic_cfg_parse.py" -hd "$MOUT/oplus-charger/generated/oplus_chg_ic_cfg.h" "$CHG/config/oplus_chg_ic.json"
+  python3 "$CHG/scripts/ic_cfg_parse.py" -s  "$MOUT/oplus-charger/generated/oplus_chg_ic_cfg_str.h" "$CHG/config/oplus_chg_ic.json"
+  python3 "$CHG/scripts/ic_cfg_parse.py" -df "$MOUT/oplus-charger/generated/oplus_chg_ic_auto_debug.h" "$CHG/config/oplus_chg_ic.json"
+fi
 run_kbuild 15 "oplus-charger (hummer-24811)" \
   "$CHG" "$MOUT/oplus-charger" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/oplus/Module.symvers" \
@@ -215,6 +239,7 @@ run_kbuild 32 "oplus-camera (camera_extension)" \
   "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/oplus/Module.symvers $MOUT/camera-kernel/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT"
 
+[[ -z "$ram_stage" ]] || { echo "unknown module stage: $ram_stage" >&2; exit 2; }
 count=0
 for stage in "${OOT_STAGES[@]}"; do
   [[ -s "$MOUT/$stage/modules.order" ]] || { echo "Missing $stage/modules.order" >&2; exit 1; }

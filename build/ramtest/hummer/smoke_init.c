@@ -18,6 +18,10 @@
 #include <time.h>
 #include <unistd.h>
 #include "smoke_modules.h"
+#ifdef SMOKE_STREAM
+#include <mbedtls/rsa.h>
+#include <mbedtls/sha256.h>
+#endif
 
 #define G "/sys/kernel/config/usb_gadget/pkr110"
 #define C G "/configs/c.1"
@@ -26,7 +30,11 @@
 #define UDC "a600000.dwc3"
 #define UDC_ALT "a600000.usb"
 #define DEVICES "/sys/bus/platform/devices/"
+#ifdef SMOKE_STREAM
+#define DEADLINE 60
+#else
 #define DEADLINE 35
+#endif
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
 static int read_text(const char *path, char *out, size_t size)
@@ -359,6 +367,10 @@ static const char *wait_controller(void)
 	}
 }
 
+#ifdef SMOKE_STREAM
+#include "transfer.h"
+#endif
+
 static void log_modules(unsigned int ok, int first, int error)
 {
 	dprintf(kmsg, "<5>HUMMER-SMOKE " SMOKE_ID " modules=%u/%zu first=%d.%d\n",
@@ -429,19 +441,35 @@ static int probe(void)
 		log_line("VM label verified; no external initramfs or block storage");
 		return 0;
 	}
+#ifdef SMOKE_STREAM
+	int serial = usb_open();
+	if (serial < 0) {
+		log_line("no USB serial");
+		return 11;
+	}
+#endif
 	for (int i = 0; i < 40; i++) {
 		if (i == 10 || i == 25)
 			select_usb_device();
 		if (!set_attr(G "/UDC", udc)) {
-			char path[128], bound[48];
+			char bound[48];
 
 			if (read_text(G "/UDC", bound, sizeof(bound)) || strcmp(udc, bound)) {
 				set_attr(G "/UDC", "\n");
 				return 10;
 			}
-			snprintf(path, sizeof(path), "/sys/class/udc/%s/state", udc);
 			log_line("UDC bound");
 			select_usb_device();
+#ifdef SMOKE_STREAM
+			bool success = ok == COUNT(modules) && !first && receive_batch(serial);
+			log_line(success ? "USB batch complete" : "USB batch aborted");
+			usleep(300000);
+			close(serial);
+			set_attr(G "/UDC", "\n");
+			return success ? 0 : 12;
+#else
+			char path[128];
+			snprintf(path, sizeof(path), "/sys/class/udc/%s/state", udc);
 			for (int tick = 0; tick < 12; tick++) {
 				sleep(1);
 				char state[48];
@@ -456,6 +484,7 @@ static int probe(void)
 			}
 			set_attr(G "/UDC", "\n");
 			return 0;
+#endif
 		}
 		if (i == 0)
 			dprintf(kmsg, "<5>HUMMER-SMOKE UDC errno=%d\n", errno);

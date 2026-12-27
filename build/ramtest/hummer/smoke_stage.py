@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 import verify_dist
 from ramtest import android_cc, make_stage0
-from ramtest.hummer import smoke_check
+from ramtest.hummer import ram_sign, smoke_check, transfer
 
 
 def module_source(dist, out, name):
@@ -21,9 +21,10 @@ def module_source(dist, out, name):
     return dist / "vendor_boot/lib/modules" / name
 
 
-def recipe(dist, out, console=False):
+def recipe(dist, out, console=False, stream=False):
     verify_dist.verify(dist)
-    graph = verify_dist.dependencies(verify_dist.read_modules(sorted(dist.glob("*/lib/modules/*.ko"))))
+    modules = verify_dist.read_modules(sorted(dist.glob("*/lib/modules/*.ko")))
+    graph = verify_dist.dependencies(modules)
     load = verify_dist.lines(dist / "vendor_boot/lib/modules/modules.load")
     allow = verify_dist.lines(HERE / "smoke.list")
     ordered = make_stage0.stage0(load, graph, allow)
@@ -38,6 +39,16 @@ def recipe(dist, out, console=False):
     digest.update(smoke_check.EXPECTED.encode("ascii") + b"\0")
     digest.update((HERE / "smoke.list").read_bytes())
     digest.update((HERE / "smoke_init.c").read_bytes())
+    cat = None
+    if stream:
+        verify_dist.require(not console, "USB stream and console are separate diagnostics")
+        pub = out / "verify.pem"
+        cat = ram_sign.catalog(dist, ordered, modules, release, ram_sign.public_key(pub.read_bytes()))
+        digest.update((HERE / "transfer.h").read_bytes())
+        digest.update((HERE / "ram_crypto.h").read_bytes())
+        table = ram_sign.header(cat)
+        digest.update(table.encode("ascii"))
+        cat.context = digest.digest()
     if console:
         for file in ("Kbuild", "hummer_console.c"):
             original = (HERE / "console" / file).read_bytes()
@@ -58,11 +69,20 @@ def recipe(dist, out, console=False):
         paths.append(f'    "/modules/{f}",')
     header = (f'#define SMOKE_RELEASE "{release}"\n#define SMOKE_ID "{key}"\n'
               'static const char *const modules[] = {\n' + "\n".join(paths) + "\n};\n")
-    return key, release, ordered, header
+    if stream:
+        header += "#define SMOKE_STREAM 1\n" + table
+        header += "static const unsigned char context[] = " + ram_sign.c_bytes(cat.context) + ";\n"
+    return key, release, ordered, header, cat
 
 
-def prepare(dist, out, console=False):
-    key, release, ordered, header = recipe(dist, out, console)
+def prepare(dist, out, console=False, stream=False):
+    if stream:
+        from cryptography.hazmat.primitives import serialization as ser
+        verify_dist.require(os.environ.get("HUMMER_VERIFY_KEY"), "set HUMMER_VERIFY_KEY")
+        pub = ram_sign.public_key(Path(os.environ["HUMMER_VERIFY_KEY"]).read_bytes())
+        (out / "verify.pem").write_bytes(pub.public_bytes(ser.Encoding.PEM,
+                                                         ser.PublicFormat.SubjectPublicKeyInfo))
+    key, release, ordered, header, cat = recipe(dist, out, console, stream)
     root = out / "root"
     root.mkdir()
     for subdir in ("dev", "sys", "proc", "modules"):
@@ -70,12 +90,16 @@ def prepare(dist, out, console=False):
     for f in ordered:
         shutil.copyfile(module_source(dist, out, f), root / "modules" / f)
     (out / "smoke_modules.h").write_text(header)
-    android_cc.build(HERE / "smoke_init.c", root / "init", cflags=("-I", str(out)))
+    flags = transfer.flags(out) if stream else ("-I", str(out))
+    android_cc.build(HERE / "smoke_init.c", root / "init", cflags=flags)
     print(f"ID {key} ACK {release} modules {len(ordered)}")
+    if cat:
+        print(f"USB signed batch after boot only: {len(cat.order)} permitted names")
 
 
 if __name__ == "__main__":
     os.umask(0o022)
-    if sys.argv[3:] not in ([], ["--console"]):
-        sys.exit("usage: smoke_stage.py DIST OUTPUT [--console]")
-    prepare(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), bool(sys.argv[3:]))
+    if sys.argv[3:] not in ([], ["--console"], ["--stream"]):
+        sys.exit("usage: smoke_stage.py DIST OUTPUT [--console|--stream]")
+    prepare(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(),
+            sys.argv[3:] == ["--console"], sys.argv[3:] == ["--stream"])
