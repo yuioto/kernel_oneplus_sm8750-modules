@@ -9,7 +9,7 @@
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/fs.h>
-#include <linux/hrtimer.h>
+#include <linux/cleanup.h>
 #include <linux/init.h>
 #include <linux/input.h>
 #include <linux/interrupt.h>
@@ -873,6 +873,14 @@ struct custom_fifo_data {
 	u8	*data;
 };
 
+struct haptics_periodic_upload {
+	struct custom_fifo_data	fifo;
+	u8			*samples;
+	int			period;
+	s16			data[CUSTOM_DATA_LEN];
+	struct haptics_effect	*effect;
+};
+
 struct fifo_hw_info {
 	u32	max_fifo_samples;
 	u32	fifo_empty_threshold;
@@ -946,13 +954,20 @@ struct haptics_chip {
 	const struct fifo_hw_info	*fifo_info;
 	struct dentry			*debugfs_dir;
 	struct delayed_work		stop_work;
+	struct work_struct		playback_work;
+	int				effect_id;
+	u32				duration_ms;
+	bool				play_requested;
+	bool				ff_updating;
+	bool				update_pending;
+	bool				ff_blocked;
 	struct regulator_dev		*swr_slave_rdev;
 	struct nvmem_cell		*cl_brake_nvmem;
 	struct nvmem_device		*hap_cfg_nvmem;
 	struct device_node		*pbs_node;
 	struct class			hap_class;
 	struct regulator		*hpwr_vreg;
-	struct hrtimer			hbst_off_timer;
+	struct delayed_work		hbst_off_work;
 	struct notifier_block		hboost_nb;
 	struct notifier_block		lpass_ssr_nb;
 	struct mutex			status_lock;
@@ -1007,6 +1022,7 @@ struct haptics_chip {
 
 #ifdef OPLUS_FEATURE_RICHTAP_SUPPORT
 	struct mutex			irq_lock;
+	struct miscdevice		richtap_misc;
 	bool				cancel_work;
 	uint8_t				*rtp_ptr;
 	struct mmap_buf_format		*start_buf;
@@ -1024,6 +1040,7 @@ struct haptics_chip {
 	bool				swr_play;
 	ktime_t				pattern_start_time;
 	void				*lpass_ssr_handle;
+	bool				lpass_ssr_active;
 };
 
 struct haptics_reg_info {
@@ -1060,7 +1077,6 @@ static const struct fifo_hw_info hap530_fifo = {
 };
 
 #ifdef OPLUS_FEATURE_RICHTAP_SUPPORT
-struct haptics_chip *g_richtap_ptr;
 static void richtap_clean_buf(struct haptics_chip *chip, int status);
 #endif
 
@@ -1076,14 +1092,11 @@ static const u8 adc_clk_to_decim_ctl[] = {
 	[ADC_CLK_RATE_600KHZ] = VISENSE_DECIMATION_4,
 };
 
-static struct haptics_chip *phapchip;
+static bool haptics_visense_supported;
 
 bool qcom_haptics_vi_sense_is_enabled(void)
 {
-	if (!phapchip)
-		return false;
-
-	return phapchip->visense_enabled;
+	return READ_ONCE(haptics_visense_supported);
 }
 EXPORT_SYMBOL_GPL(qcom_haptics_vi_sense_is_enabled);
 
@@ -1923,6 +1936,8 @@ static int haptics_set_vmax_mv(struct haptics_chip *chip, u32 vmax_mv)
 	int rc = 0;
 	u32 nominal_ohm, vmax_hdrm_mv;
 	u8 cl_vdrv_ctl;
+	bool restore_drive = false;
+	int restore_rc;
 #ifdef OPLUS_FEATURE_CHG_BASIC
 	u32 batt_soc = 0;
 	int batt_temp;
@@ -1988,43 +2003,36 @@ static int haptics_set_vmax_mv(struct haptics_chip *chip, u32 vmax_mv)
 
 		rc = haptics_read(chip, chip->ptn_addr_base,
 				HAP_PTN_CL_VDRIVE_CTL_REG, &cl_vdrv_ctl, 1);
-		if (rc < 0) {
-			dev_err(chip->dev, "Read CL_VDRIVE_CTL failed, rc=%d\n", rc);
-			goto unlock;
-		}
+		if (rc < 0)
+			goto restore;
 
+		restore_drive = true;
 		rc = haptics_masked_write(chip, chip->ptn_addr_base,
-				HAP_PTN_CL_VDRIVE_CTL_REG,
-				EN_CL_VDRIVE_BIT, 0);
-		if (rc < 0) {
-			dev_err(chip->dev, "disable CL_VDRIVE_CTL failed, rc=%d\n", rc);
-			goto unlock;
-		}
+				HAP_PTN_CL_VDRIVE_CTL_REG, EN_CL_VDRIVE_BIT, 0);
+		if (rc < 0)
+			goto restore;
 
 		rc = haptics_clear_fault(chip);
 		if (rc < 0)
-			goto unlock;
+			goto restore;
 	}
 
 	rc = __haptics_set_vmax_mv(chip, vmax_mv);
-	if (rc < 0)
+	if (chip->hw_type != HAP530_HV)
 		goto unlock;
 
-	if (chip->hw_type == HAP530_HV) {
-		rc = haptics_masked_write(chip, chip->cfg_addr_base,
-				HAP_CFG_ZX_SYNC_CFG,
-				EN_PDN_ZX_TO_FAULT_BIT, 0);
-		if (rc < 0) {
-			dev_err(chip->dev, "disable PDM_ZX_TO_FAULT failed, rc=%d\n", rc);
-			goto unlock;
-		}
+restore:
+	restore_rc = haptics_masked_write(chip, chip->cfg_addr_base,
+			HAP_CFG_ZX_SYNC_CFG, EN_PDN_ZX_TO_FAULT_BIT, 0);
+	if (!rc)
+		rc = restore_rc;
 
-		rc = haptics_write(chip, chip->ptn_addr_base,
+	if (restore_drive) {
+		restore_rc = haptics_write(chip, chip->ptn_addr_base,
 				HAP_PTN_CL_VDRIVE_CTL_REG, &cl_vdrv_ctl, 1);
-		if (rc < 0)
-			dev_err(chip->dev, "restore CL_VDRIVE_CTL failed, rc=%d\n", rc);
+		if (!rc)
+			rc = restore_rc;
 	}
-
 unlock:
 	mutex_unlock(&chip->vmax_lock);
 	return rc;
@@ -2218,12 +2226,8 @@ static int haptics_wait_hboost_ready(struct haptics_chip *chip)
 	if (!(chip->wa_flags & SW_CTRL_HBST))
 		return 0;
 
-	if ((hrtimer_get_remaining(&chip->hbst_off_timer) > 0) ||
-			hrtimer_active(&chip->hbst_off_timer)) {
-		hrtimer_cancel(&chip->hbst_off_timer);
-		dev_dbg(chip->dev, "hboost is still on, ignore\n");
+	if (delayed_work_pending(&chip->hbst_off_work))
 		return 0;
-	}
 
 	/*
 	 * Wait ~20ms until hBoost is ready, otherwise
@@ -2517,6 +2521,8 @@ static int haptics_enable_play(struct haptics_chip *chip, bool en)
 #endif
 
 	if (en) {
+		if (chip->wa_flags & SW_CTRL_HBST)
+			cancel_delayed_work_sync(&chip->hbst_off_work);
 		rc = haptics_clear_fault(chip);
 		if (rc < 0)
 			goto restore;
@@ -2558,9 +2564,8 @@ static int haptics_enable_play(struct haptics_chip *chip, bool en)
 				goto restore;
 			}
 		} else {
-			hrtimer_start(&chip->hbst_off_timer,
-					ktime_set(BOOST_VREG_OFF_DELAY_SECONDS, 0),
-					HRTIMER_MODE_REL);
+			mod_delayed_work(system_percpu_wq, &chip->hbst_off_work,
+					 BOOST_VREG_OFF_DELAY_SECONDS * HZ);
 		}
 	}
 
@@ -2574,6 +2579,9 @@ static int haptics_enable_play(struct haptics_chip *chip, bool en)
 
 	trace_qcom_haptics_play(en);
 restore:
+	if (en && rc && (chip->wa_flags & SW_CTRL_HBST))
+		mod_delayed_work(system_percpu_wq, &chip->hbst_off_work,
+				 BOOST_VREG_OFF_DELAY_SECONDS * HZ);
 	/* Restore SWR play mode after SPMI play mode is done or any faults */
 	if ((!en || rc) && (chip->wa_flags & IGNORE_SWR_IN_SPMI_PLAY))
 		haptics_ignore_swr_play(chip, false);
@@ -2998,6 +3006,17 @@ static void haptics_fifo_empty_irq_config(struct haptics_chip *chip,
 #endif
 }
 
+static int haptics_restore_fifo_config(struct haptics_chip *chip)
+{
+	u8 val = CAL_RC_CLK_AUTO_VAL << CAL_RC_CLK_SHIFT;
+	int rc, ret;
+
+	rc = haptics_set_fifo_playrate(chip, T_LRA);
+	ret = haptics_masked_write(chip, chip->cfg_addr_base,
+			HAP_CFG_CAL_EN_REG, CAL_RC_CLK_MASK, val);
+	return rc ?: ret;
+}
+
 static int haptics_set_fifo(struct haptics_chip *chip, struct fifo_cfg *fifo)
 {
 	struct fifo_play_status *status = &chip->play.fifo_status;
@@ -3018,7 +3037,7 @@ static int haptics_set_fifo(struct haptics_chip *chip, struct fifo_cfg *fifo)
 		/* Set manual RC CLK CAL when playing FIFO */
 		rc = haptics_set_manual_rc_clk_cal(chip);
 		if (rc < 0)
-			return rc;
+			goto restore;
 	}
 
 	atomic_set(&status->written_done, 0);
@@ -3032,8 +3051,10 @@ static int haptics_set_fifo(struct haptics_chip *chip, struct fifo_cfg *fifo)
 	 */
 	num = min_t(u32, fifo->num_s, get_max_fifo_samples(chip));
 	available = haptics_get_available_fifo_memory(chip);
-	if (available < 0)
-		return available;
+	if (available < 0) {
+		rc = available;
+		goto restore;
+	}
 
 	num = min_t(u32, available, num);
 	num = min_t(u32, num, FIFO_PRGM_INIT_SIZE);
@@ -3044,10 +3065,9 @@ static int haptics_set_fifo(struct haptics_chip *chip, struct fifo_cfg *fifo)
 	rc = haptics_update_fifo_samples(chip, fifo->samples, num, false);
 	if (rc < 0) {
 		dev_err(chip->dev, "write FIFO samples failed, rc=%d\n", rc);
-		return rc;
+		goto restore;
 	}
 
-	atomic_set(&status->is_busy, 1);
 	status->samples_written = num;
 	trace_qcom_haptics_fifo_prgm_status(fifo->num_s, status->samples_written, num);
 	if (num == fifo->num_s) {
@@ -3065,11 +3085,16 @@ static int haptics_set_fifo(struct haptics_chip *chip, struct fifo_cfg *fifo)
 	 */
 	rc = haptics_set_fifo_empty_threshold(chip, fifo_thresh);
 	if (rc < 0)
-		return rc;
+		goto restore;
 
+	atomic_set(&status->is_busy, 1);
 	haptics_fifo_empty_irq_config(chip, true);
 
 	return 0;
+
+restore:
+	haptics_restore_fifo_config(chip);
+	return rc;
 }
 
 static int haptics_autores_config(struct haptics_chip *chip, bool autores_en)
@@ -3488,67 +3513,27 @@ static int haptics_convert_sample_period(struct haptics_chip *chip,
 noinline
 #endif
 static int haptics_load_custom_effect(struct haptics_chip *chip,
-			s16 __user *data, u32 length, s16 magnitude)
+			struct haptics_periodic_upload *upload, s16 magnitude)
 {
 	struct haptics_play_info *play = &chip->play;
-	struct custom_fifo_data custom_data = {};
-	struct fifo_cfg *fifo;
+	const struct custom_fifo_data *custom_data = &upload->fifo;
+	struct fifo_cfg *fifo = chip->custom_effect->fifo;
 	int rc;
-
-	if (!chip->custom_effect || !chip->custom_effect->fifo)
-		return -ENOMEM;
-
-	fifo = chip->custom_effect->fifo;
-	if (copy_from_user(&custom_data, data, sizeof(custom_data)))
-		return -EFAULT;
 
 #ifndef OPLUS_FEATURE_CHG_BASIC
 	dev_dbg(chip->dev, "custom data length %d with play-rate %d Hz\n",
-			custom_data.length, custom_data.play_rate_hz);
+			custom_data->length, custom_data->play_rate_hz);
 #else
 	dev_err(chip->dev, "custom data %d length %d with play-rate %d Hz,magnitude=0x%x\n",
-			custom_data.idx, custom_data.length, custom_data.play_rate_hz, magnitude);
+			custom_data->idx, custom_data->length, custom_data->play_rate_hz, magnitude);
 #endif
-	rc = haptics_convert_sample_period(chip, custom_data.play_rate_hz);
-	if (rc < 0) {
-		dev_err(chip->dev, "Can't support play rate: %d Hz\n",
-				custom_data.play_rate_hz);
-		return rc;
-	}
 
 	mutex_lock(&chip->play.lock);
-	fifo->period_per_s = rc;
-	/*
-	 * Before allocating samples buffer, free the old sample
-	 * buffer first if it's not been freed.
-	 */
+	fifo->period_per_s = upload->period;
 	kvfree(fifo->samples);
-	fifo->samples = kcalloc(custom_data.length, sizeof(u8), GFP_KERNEL);
-	if (!fifo->samples) {
-#ifdef OPLUS_FEATURE_CHG_BASIC
-		dev_err(chip->dev, "failed to kcalloc memory, try vmalloc\n");
-#endif
-		fifo->samples = vmalloc(custom_data.length);
-		if (!fifo->samples) {
-			rc = -ENOMEM;
-#ifdef CONFIG_HAPTIC_FEEDBACK_MODULE
-			(void)oplus_haptic_track_mem_alloc_err(HAPTIC_MEM_ALLOC_TRACK, custom_data.length, __func__);
-#endif
-			goto unlock;
-		}
-	}
-
-	if (copy_from_user(fifo->samples,
-				(u8 __user *)custom_data.data,
-				custom_data.length)) {
-		rc = -EFAULT;
-		goto cleanup;
-	}
-
-#ifndef OPLUS_FEATURE_CHG_BASIC
-	dev_dbg(chip->dev, "Copy custom FIFO samples successfully\n");
-#endif
-	fifo->num_s = custom_data.length;
+	fifo->samples = upload->samples;
+	upload->samples = NULL;
+	fifo->num_s = custom_data->length;
 	fifo->play_length_us = get_fifo_play_length_us(fifo,
 			chip->custom_effect->t_lra_us);
 
@@ -3586,7 +3571,6 @@ static int haptics_load_custom_effect(struct haptics_chip *chip,
 cleanup:
 	kvfree(fifo->samples);
 	fifo->samples = NULL;
-unlock:
 	mutex_unlock(&chip->play.lock);
 	return rc;
 }
@@ -3614,34 +3598,60 @@ static inline u32 get_play_length_us(struct haptics_play_info *play)
 
 #define PRIMITIVE_EFFECT_ID_BIT		BIT(15)
 #define PRIMITIVE_EFFECT_ID_MASK	GENMASK(14, 0)
-static int haptics_load_periodic_effect(struct haptics_chip *chip,
-			s16 __user *data, u32 length, s16 magnitude)
+static int haptics_prepare_periodic(struct haptics_chip *chip,
+			const struct ff_effect *effect, struct haptics_periodic_upload *upload)
 {
-	struct haptics_play_info *play = &chip->play;
-	s16 custom_data[CUSTOM_DATA_LEN] = { 0 };
-	struct haptics_effect *effects = NULL;
-	s16 custom_id = 0;
-	int effects_count = 0;
-	int rc, i;
+	s16 __user *data = effect->u.periodic.custom_data;
+	u32 length = effect->u.periodic.custom_len;
+	struct haptics_effect *effects;
+	s16 custom_id;
+	int effects_count, i;
 	bool primitive;
 
-	if (copy_from_user(custom_data, data, sizeof(custom_data)))
+	if (effect->u.periodic.waveform != FF_CUSTOM)
+		return -EINVAL;
+
+	if (length == sizeof(upload->fifo)) {
+		if (!chip->custom_effect || !chip->custom_effect->fifo)
+			return -ENOMEM;
+		if (copy_from_user(&upload->fifo, data, length))
+			return -EFAULT;
+		upload->period = haptics_convert_sample_period(chip, upload->fifo.play_rate_hz);
+		if (upload->period < 0)
+			return upload->period;
+		if (!upload->fifo.length)
+			return -EINVAL;
+		upload->samples = vmemdup_user((u8 __user *)upload->fifo.data, upload->fifo.length);
+		if (IS_ERR(upload->samples)) {
+#ifdef CONFIG_HAPTIC_FEEDBACK_MODULE
+			if (PTR_ERR(upload->samples) == -ENOMEM)
+				oplus_haptic_track_mem_alloc_err(HAPTIC_MEM_ALLOC_TRACK,
+								 upload->fifo.length, __func__);
+#endif
+			return PTR_ERR(upload->samples);
+		}
+		return 0;
+	}
+
+	if (length != sizeof(upload->data))
+		return -EINVAL;
+	if (copy_from_user(upload->data, data, length))
 		return -EFAULT;
 
-	primitive = !!(custom_data[CUSTOM_DATA_EFFECT_IDX] & PRIMITIVE_EFFECT_ID_BIT);
+	primitive = !!(upload->data[CUSTOM_DATA_EFFECT_IDX] & PRIMITIVE_EFFECT_ID_BIT);
 
 	if (primitive) {
 		if (chip->primitives_count == 0)
 			return -EINVAL;
 
-		custom_id = custom_data[CUSTOM_DATA_EFFECT_IDX] & PRIMITIVE_EFFECT_ID_MASK;
+		custom_id = upload->data[CUSTOM_DATA_EFFECT_IDX] & PRIMITIVE_EFFECT_ID_MASK;
 		effects = chip->primitives;
 		effects_count = chip->primitives_count;
 	} else {
 		if (chip->effects_count == 0)
 			return -EINVAL;
 
-		custom_id = custom_data[CUSTOM_DATA_EFFECT_IDX];
+		custom_id = upload->data[CUSTOM_DATA_EFFECT_IDX];
 		effects = chip->effects;
 		effects_count = chip->effects_count;
 	}
@@ -3652,9 +3662,20 @@ static int haptics_load_periodic_effect(struct haptics_chip *chip,
 
 	if (i == effects_count) {
 		dev_err(chip->dev, "effect%d is not supported!\n",
-				custom_data[CUSTOM_DATA_EFFECT_IDX]);
+				upload->data[CUSTOM_DATA_EFFECT_IDX]);
 		return -EINVAL;
 	}
+
+	upload->effect = &effects[i];
+	return 0;
+}
+
+static int haptics_load_periodic_effect(struct haptics_chip *chip, s16 __user *data,
+			struct haptics_periodic_upload *upload, s16 magnitude)
+{
+	struct haptics_play_info *play = &chip->play;
+	struct haptics_effect *effect = upload->effect;
+	int rc;
 
 	mutex_lock(&chip->play.lock);
 	if (chip->play.in_calibration) {
@@ -3663,25 +3684,25 @@ static int haptics_load_periodic_effect(struct haptics_chip *chip,
 		goto unlock;
 	}
 
-	play->vmax_mv = (magnitude * effects[i].vmax_mv) / 0x7fff;
-	dev_dbg(chip->dev, "upload %s effect %d, vmax=%d\n", primitive ? "primitive" : "predefined",
-			effects[i].id, play->vmax_mv);
+	play->vmax_mv = (magnitude * effect->vmax_mv) / 0x7fff;
+	dev_dbg(chip->dev, "upload effect %d, vmax=%d\n",
+			upload->data[CUSTOM_DATA_EFFECT_IDX], play->vmax_mv);
 
-	rc = haptics_load_predefined_effect(chip, &effects[i]);
+	rc = haptics_load_predefined_effect(chip, effect);
 	if (rc < 0) {
 		dev_err(chip->dev, "Play predefined effect%d failed, rc=%d\n",
-				effects[i].id, rc);
+				effect->id, rc);
 		goto unlock;
 	}
 	mutex_unlock(&chip->play.lock);
 
 	play->length_us = get_play_length_us(play);
-	custom_data[CUSTOM_DATA_TIMEOUT_SEC_IDX] =
+	upload->data[CUSTOM_DATA_TIMEOUT_SEC_IDX] =
 		play->length_us / USEC_PER_SEC;
-	custom_data[CUSTOM_DATA_TIMEOUT_MSEC_IDX] =
+	upload->data[CUSTOM_DATA_TIMEOUT_MSEC_IDX] =
 		(play->length_us % USEC_PER_SEC) / USEC_PER_MSEC;
 
-	if (copy_to_user(data, custom_data, length))
+	if (copy_to_user(data, upload->data, sizeof(upload->data)))
 		return -EFAULT;
 
 	return 0;
@@ -3712,60 +3733,68 @@ static u8 get_direct_play_max_amplitude(struct haptics_chip *chip)
 
 static int haptics_stop_fifo_play(struct haptics_chip *chip)
 {
-	int rc;
-	u8 val;
+	int rc, ret;
 
-	if (atomic_read(&chip->play.fifo_status.is_busy) == 0) {
-#ifndef OPLUS_FEATURE_CHG_BASIC
-		dev_dbg(chip->dev, "FIFO playing is not in progress\n");
-#endif
+	if (!atomic_read(&chip->play.fifo_status.is_busy))
 		return 0;
-	}
-
-	rc = haptics_enable_play(chip, false);
-	if (rc < 0)
-		return rc;
-
-	/* restore FIFO play rate back to T_LRA */
-	rc = haptics_set_fifo_playrate(chip, T_LRA);
-	if (rc < 0)
-		return rc;
 
 	haptics_fifo_empty_irq_config(chip, false);
+	rc = haptics_enable_play(chip, false);
+	ret = haptics_restore_fifo_config(chip);
 	kvfree(chip->custom_effect->fifo->samples);
 	chip->custom_effect->fifo->samples = NULL;
-
 	atomic_set(&chip->play.fifo_status.is_busy, 0);
-
-	/*
-	 * All other playing modes would use AUTO mode RC
-	 * calibration except FIFO streaming mode, so restore
-	 * back to AUTO RC calibration after FIFO playing.
-	 */
-	val = CAL_RC_CLK_AUTO_VAL << CAL_RC_CLK_SHIFT;
-	rc = haptics_masked_write(chip, chip->cfg_addr_base,
-			HAP_CFG_CAL_EN_REG, CAL_RC_CLK_MASK, val);
-	if (rc < 0)
-		return rc;
-
-#ifndef OPLUS_FEATURE_CHG_BASIC
-	dev_dbg(chip->dev, "stopped FIFO playing successfully\n");
-#endif
-	return 0;
+	return rc ?: ret;
 }
 
 static void haptics_stop_constant_effect_play(struct work_struct *work)
 {
 	struct haptics_chip *chip = container_of(work, struct haptics_chip, stop_work.work);
-	int rc = 0;
 
-	rc = haptics_enable_play(chip, false);
-	if (rc < 0)
-		dev_err(chip->dev, "stop constant effect play failed\n");
+	mutex_lock(&chip->play.lock);
+	if (chip->play.pattern_src == DIRECT_PLAY) {
+		if (haptics_enable_play(chip, false) < 0)
+			dev_err(chip->dev, "stop constant effect play failed\n");
+		haptics_enable_hpwr_vreg(chip, false);
+	}
+	mutex_unlock(&chip->play.lock);
+}
 
-	rc = haptics_enable_hpwr_vreg(chip, false);
-	if (rc < 0)
-		dev_err(chip->dev, "disable hpwr_vreg failed\n");
+static bool haptics_cancel_work(struct haptics_chip *chip)
+{
+	bool pending;
+
+	/* A running start can arm stop_work before cancel_work_sync returns. */
+	pending = cancel_work_sync(&chip->playback_work);
+	pending |= cancel_delayed_work_sync(&chip->stop_work);
+	cancel_work_sync(&chip->set_gain_work);
+	return pending;
+}
+
+static void haptics_block_ff(struct haptics_chip *chip, bool blocked)
+{
+	unsigned long flags;
+
+	lockdep_assert_held(&chip->input_dev->ff->mutex);
+	spin_lock_irqsave(&chip->input_dev->event_lock, flags);
+	WRITE_ONCE(chip->ff_blocked, blocked);
+	spin_unlock_irqrestore(&chip->input_dev->event_lock, flags);
+	if (blocked)
+		haptics_cancel_work(chip);
+}
+
+static void haptics_set_effect_id(struct haptics_chip *chip, int id, bool restart)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->input_dev->event_lock, flags);
+	chip->effect_id = id;
+	chip->ff_updating = false;
+	if (id >= 0 && (restart || chip->update_pending) &&
+	    chip->play_requested && !chip->ff_blocked)
+		schedule_work(&chip->playback_work);
+	chip->update_pending = false;
+	spin_unlock_irqrestore(&chip->input_dev->event_lock, flags);
 }
 
 static inline bool is_haptics_runtime_pm_enabled(struct haptics_chip *chip)
@@ -3827,18 +3856,40 @@ static void haptics_runtime_autosuspend(struct haptics_chip *chip)
 	pm_runtime_autosuspend(chip->dev);
 }
 
+static int haptics_release_effect(struct input_dev *dev, int effect_id, bool *restart);
+
 static int haptics_upload_effect(struct input_dev *dev,
 		struct ff_effect *effect, struct ff_effect *old)
 {
 	struct haptics_chip *chip = input_get_drvdata(dev);
-	u32 length_ms, tmp;
+	struct haptics_periodic_upload upload = {};
+	u32 tmp;
 	s16 level;
 	u8 amplitude;
-	int rc = 0;
+	bool restart = false;
+	int rc;
+
+	if (READ_ONCE(chip->ff_blocked))
+		return -EBUSY;
+	/* Resolve the request before replacing the only programmed effect. */
+	if (effect->type == FF_PERIODIC) {
+		rc = haptics_prepare_periodic(chip, effect, &upload);
+		if (rc)
+			return rc;
+	}
 
 	rc = haptics_runtime_resume_get(chip);
 	if (rc < 0)
-		return rc;
+		goto free_samples;
+
+	/* One programmed effect owns the runtime PM vote until erase or replacement. */
+	if (chip->effect_id >= 0) {
+		bool update = old && chip->effect_id == effect->id;
+
+		rc = haptics_release_effect(dev, chip->effect_id, update ? &restart : NULL);
+		if (rc < 0)
+			goto auto_suspend;
+	}
 
 	/*
 	 * When switching between SWR and SPMI play, the haptics module doesn't
@@ -3870,15 +3921,14 @@ static int haptics_upload_effect(struct input_dev *dev,
 			mutex_unlock(&chip->play.lock);
 		}
 #endif
-		length_ms = effect->replay.length;
+		chip->duration_ms = effect->replay.length;
 		level = effect->u.constant.level;
 		tmp = get_direct_play_max_amplitude(chip);
 		tmp *= level;
 		amplitude = tmp / 0x7fff;
 		dev_dbg(chip->dev, "upload constant effect, length = %dms, amplitude = %#x\n",
-				length_ms, amplitude);
-		schedule_delayed_work(&chip->stop_work, msecs_to_jiffies(length_ms));
-		haptics_load_constant_effect(chip, amplitude);
+				chip->duration_ms, amplitude);
+		rc = haptics_load_constant_effect(chip, amplitude);
 		if (rc < 0) {
 			dev_err(chip->dev, "set direct play failed, rc=%d\n",
 					rc);
@@ -3887,36 +3937,15 @@ static int haptics_upload_effect(struct input_dev *dev,
 
 		break;
 	case FF_PERIODIC:
-		if (effect->u.periodic.waveform != FF_CUSTOM) {
-			dev_err(chip->dev, "Only support custom waveforms\n");
-			rc = -EINVAL;
+		if (upload.effect)
+			rc = haptics_load_periodic_effect(chip, effect->u.periodic.custom_data,
+							  &upload, effect->u.periodic.magnitude);
+		else
+			rc = haptics_load_custom_effect(chip, &upload, effect->u.periodic.magnitude);
+		if (rc < 0) {
+			dev_err(chip->dev, "Upload periodic effect failed rc=%d\n", rc);
 			goto restore;
 		}
-
-		if (effect->u.periodic.custom_len ==
-				sizeof(struct custom_fifo_data)) {
-			rc = haptics_load_custom_effect(chip,
-					effect->u.periodic.custom_data,
-					effect->u.periodic.custom_len,
-					effect->u.periodic.magnitude);
-			if (rc < 0) {
-				dev_err(chip->dev, "Upload custom FIFO data failed rc=%d\n",
-						rc);
-				goto restore;
-			}
-		} else if (effect->u.periodic.custom_len ==
-				sizeof(s16) * CUSTOM_DATA_LEN) {
-			rc = haptics_load_periodic_effect(chip,
-					effect->u.periodic.custom_data,
-					effect->u.periodic.custom_len,
-					effect->u.periodic.magnitude);
-			if (rc < 0) {
-				dev_err(chip->dev, "Upload periodic effect failed rc=%d\n",
-						rc);
-				goto restore;
-			}
-		}
-
 		break;
 	default:
 		dev_err(chip->dev, "%d effect is not supported\n",
@@ -3932,51 +3961,106 @@ static int haptics_upload_effect(struct input_dev *dev,
 	}
 
 	rc = haptics_wait_hboost_ready(chip);
-	if (rc < 0 && chip->play.pattern_src == FIFO) {
-		/*
-		 * Call haptics_stop_fifo_play(chip) explicitly if hBoost is
-		 * not ready for the FIFO play. This drops current FIFO play
-		 * but it restores the SW back to initial status so that the
-		 * following FIFO play requests can still be served.
-		 */
-		dev_dbg(chip->dev, "stop FIFO play explicitly to restore SW status\n");
-		mutex_lock(&chip->play.lock);
-		haptics_stop_fifo_play(chip);
-		mutex_unlock(&chip->play.lock);
+	if (rc < 0)
 		goto restore;
-	}
 
+	chip->pattern_start_time = 0;
+	haptics_set_effect_id(chip, effect->id, restart);
 	return 0;
 
 restore:
+	mutex_lock(&chip->play.lock);
+	haptics_stop_fifo_play(chip);
+	chip->play.pattern_src = SRC_INVALID;
+	mutex_unlock(&chip->play.lock);
+	haptics_enable_hpwr_vreg(chip, false);
 	if (chip->wa_flags & IGNORE_SWR_IN_SPMI_PLAY)
 		haptics_ignore_swr_play(chip, false);
 auto_suspend:
+	haptics_set_effect_id(chip, -1, false);
 	haptics_runtime_autosuspend_put(chip);
+free_samples:
+	kvfree(upload.samples);
 	return rc;
+}
+
+static void haptics_playback_work(struct work_struct *work)
+{
+	struct haptics_chip *chip = container_of(work, struct haptics_chip, playback_work);
+	struct haptics_play_info *play = &chip->play;
+	unsigned long flags;
+	bool skip;
+	int rc = 0;
+
+	cancel_delayed_work_sync(&chip->stop_work);
+	mutex_lock(&play->lock);
+	/* cancel_work_sync waits for a dequeued start instead of cancelling it. */
+	spin_lock_irqsave(&chip->input_dev->event_lock, flags);
+	if (chip->ff_updating)
+		chip->update_pending = true;
+	skip = chip->ff_updating || chip->ff_blocked || chip->effect_id < 0;
+	spin_unlock_irqrestore(&chip->input_dev->event_lock, flags);
+	if (skip || play->pattern_src == SRC_INVALID)
+		goto unlock;
+
+	if (!READ_ONCE(chip->play_requested))
+		goto stop;
+
+	if (play->pattern_src == FIFO && !atomic_read(&play->fifo_status.is_busy))
+		goto unlock;
+
+	if (chip->wa_flags & IGNORE_SWR_IN_SPMI_PLAY) {
+		rc = haptics_ignore_swr_play(chip, true);
+		if (rc < 0)
+			goto stop;
+	}
+	rc = haptics_enable_hpwr_vreg(chip, true);
+	if (rc < 0)
+		goto stop;
+
+	rc = haptics_enable_play(chip, true);
+	if (rc < 0)
+		goto stop;
+
+	chip->pattern_start_time = ktime_get_boottime();
+	if (play->pattern_src == DIRECT_PLAY)
+		schedule_delayed_work(&chip->stop_work, msecs_to_jiffies(chip->duration_ms));
+	goto unlock;
+
+stop:
+	if (rc < 0)
+		dev_err(chip->dev, "start playback failed, rc=%d\n", rc);
+	if (play->pattern_src == FIFO)
+		haptics_stop_fifo_play(chip);
+	else
+		haptics_enable_play(chip, false);
+	haptics_enable_hpwr_vreg(chip, false);
+unlock:
+	mutex_unlock(&play->lock);
 }
 
 static int haptics_playback(struct input_dev *dev, int effect_id, int val)
 {
 	struct haptics_chip *chip = input_get_drvdata(dev);
 
-	dev_dbg(chip->dev, "playback val = %d\n", val);
-	if (!!val) {
-		if (chip->config.measure_lra_impedance && chip->visense_enabled)
-			chip->pattern_start_time = ktime_get_boottime();
+	/* Input core holds event_lock with IRQs disabled. */
+	if (chip->ff_blocked || effect_id != chip->effect_id)
+		return 0;
 
-		return haptics_enable_play(chip, true);
-	}
-
+	WRITE_ONCE(chip->play_requested, !!val);
+	if (chip->ff_updating)
+		chip->update_pending = true;
+	else
+		schedule_work(&chip->playback_work);
 	return 0;
 }
 
 #define AVG_RSENSE_MEAS_PER_CYCLE		4
-static int haptics_measure_visense_lra_impedance(struct haptics_chip *chip, int pattern_run_time)
+static int haptics_measure_visense_lra_impedance(struct haptics_chip *chip, ktime_t pattern_run_time)
 {
 	u32 avg_rsense_meas, icomp_thresh_na, r_typical_ohm, vmax_mv;
 	u32 i_peak_ma, rsense_mohm, v_peak_mv;
-	u32 play_rsense_meas;
+	u64 play_rsense_meas;
 	u8 val[2];
 	int rc;
 
@@ -3997,9 +4081,12 @@ static int haptics_measure_visense_lra_impedance(struct haptics_chip *chip, int 
 	rc = haptics_read(chip, chip->cfg_addr_base, HAP_CFG_ICOMP_AVG_CTL2_REG, val, 1);
 	if (rc < 0)
 		return rc;
-	avg_rsense_meas = 1 << val[0];
+	if (val[0] >= 32 || !chip->config.t_lra_us)
+		return -EINVAL;
+	avg_rsense_meas = 1U << val[0];
 
-	play_rsense_meas = (pattern_run_time * AVG_RSENSE_MEAS_PER_CYCLE) / chip->config.t_lra_us;
+	play_rsense_meas = div_u64((u64)pattern_run_time * AVG_RSENSE_MEAS_PER_CYCLE,
+				    chip->config.t_lra_us);
 
 	/*
 	 * If vmax is higher than ICOMP_THRESH * R_typical and play length is
@@ -4031,6 +4118,8 @@ static int haptics_measure_visense_lra_impedance(struct haptics_chip *chip, int 
 			return rc;
 		i_peak_ma = ((val[1] & HAP_CFG_ISENSE_PEAK_MSB_MASK) << 8) | val[0];
 		i_peak_ma = (i_peak_ma * 1000) / 4096;
+		if (!i_peak_ma)
+			return -ENODATA;
 
 		dev_dbg(chip->dev, "measured voltage peak: %#x mv, current peak = %#x ma\n",
 			v_peak_mv, i_peak_ma);
@@ -4044,21 +4133,38 @@ static int haptics_measure_visense_lra_impedance(struct haptics_chip *chip, int 
 }
 
 #define FREQUENCY_DETECT_STABLE_US		150000
-static int haptics_erase(struct input_dev *dev, int effect_id)
+static int haptics_release_effect(struct input_dev *dev, int effect_id, bool *restart)
 {
 	struct haptics_chip *chip = input_get_drvdata(dev);
 	struct hv_clamp_cfg clamp_cfg = {0, 0, 0, false};
 	struct haptics_play_info *play = &chip->play;
 	ktime_t pattern_run_time;
-	int rc;
+	int rc, ret;
 
 	dev_dbg(chip->dev, "erase effect, really stop play\n");
-	cancel_work_sync(&chip->set_gain_work);
+	if (chip->effect_id != effect_id)
+		return 0;
+
+	if (restart) {
+		unsigned long flags;
+
+		/* FF core still accepts events for the old ID during an update. */
+		spin_lock_irqsave(&dev->event_lock, flags);
+		chip->ff_updating = true;
+		spin_unlock_irqrestore(&dev->event_lock, flags);
+		*restart = haptics_cancel_work(chip);
+	} else {
+		haptics_set_effect_id(chip, -1, false);
+		haptics_cancel_work(chip);
+	}
 	mutex_lock(&play->lock);
-	cancel_delayed_work_sync(&chip->stop_work);
-	pattern_run_time = ktime_us_delta(ktime_get_boottime(), chip->pattern_start_time);
+	pattern_run_time = chip->pattern_start_time ?
+		ktime_us_delta(ktime_get_boottime(), chip->pattern_start_time) : 0;
 	if ((play->pattern_src == FIFO) &&
 			atomic_read(&play->fifo_status.is_busy)) {
+		/* FIFO is busy from upload until the IRQ drains it, even before start. */
+		if (restart && chip->pattern_start_time)
+			*restart = true;
 		if (atomic_read(&play->fifo_status.written_done) == 0) {
 			dev_dbg(chip->dev, "cancelling FIFO playing\n");
 			atomic_set(&play->fifo_status.cancelled, 1);
@@ -4071,6 +4177,9 @@ static int haptics_erase(struct input_dev *dev, int effect_id)
 			goto restore;
 		}
 	} else {
+		if (restart && play->pattern_src == PATTERN_MEM && chip->pattern_start_time &&
+		    pattern_run_time < play->length_us)
+			*restart = true;
 		if ((play->pattern_src == DIRECT_PLAY) &&
 		    (pattern_run_time >= FREQUENCY_DETECT_STABLE_US) &&
 		    chip->config.freq_det_in_play) {
@@ -4087,40 +4196,37 @@ static int haptics_erase(struct input_dev *dev, int effect_id)
 		}
 	}
 
-	rc = haptics_enable_hpwr_vreg(chip, false);
-	if (rc < 0)
-		dev_err(chip->dev, "disable hpwr_vreg failed, rc=%d\n", rc);
-
-	if (chip->config.measure_lra_impedance && chip->visense_enabled) {
-		rc = haptics_measure_visense_lra_impedance(chip, pattern_run_time);
-		if (rc < 0)
-			dev_err(chip->dev, "visense lra impedance measurement failed, rc=%d\n", rc);
-	}
-
 restore:
-	play->pattern_src = SRC_INVALID;
-	mutex_unlock(&play->lock);
-	/* Restore Vmax headroom to 1.5V after SPMI play is done */
-	if (chip->wa_flags & RESTORE_VMAX_HDRM_1P5V) {
-		rc = haptics_set_vmax_headroom_mv(chip, VMAX_HDRM_MV_DEFAULT);
-		if (rc)
-			return rc;
+	ret = haptics_enable_hpwr_vreg(chip, false);
+	if (!rc)
+		rc = ret;
+	if (!rc && pattern_run_time > 0 && chip->config.measure_lra_impedance &&
+	    chip->visense_enabled) {
+		ret = haptics_measure_visense_lra_impedance(chip, pattern_run_time);
+		if (ret < 0 && ret != -ENODATA)
+			dev_err(chip->dev, "visense lra impedance measurement failed, rc=%d\n", ret);
 	}
 
-	/* Restore vmax clamp to default off */
+	play->pattern_src = SRC_INVALID;
+	if (chip->wa_flags & RESTORE_VMAX_HDRM_1P5V) {
+		ret = haptics_set_vmax_headroom_mv(chip, VMAX_HDRM_MV_DEFAULT);
+		if (!rc)
+			rc = ret;
+	}
 	haptics_set_vmax_clamp(chip, &clamp_cfg);
-
-	/* Set brake settings for SWR mode play to use it later */
-	rc = haptics_set_brake(chip, &chip->config.swr_brake);
-	if (rc < 0)
-		dev_err(chip->dev, "set brake for SWR mode failed\n");
-
-	/* Restore SWR play mode after SPMI play is done or any faults */
+	ret = haptics_set_brake(chip, &chip->config.swr_brake);
+	if (!rc)
+		rc = ret;
 	if (chip->wa_flags & IGNORE_SWR_IN_SPMI_PLAY)
 		haptics_ignore_swr_play(chip, false);
-
+	mutex_unlock(&play->lock);
 	haptics_runtime_autosuspend_put(chip);
 	return rc;
+}
+
+static int haptics_erase(struct input_dev *dev, int effect_id)
+{
+	return haptics_release_effect(dev, effect_id, NULL);
 }
 
 static void haptics_set_gain_work(struct work_struct *work)
@@ -4132,6 +4238,8 @@ static void haptics_set_gain_work(struct work_struct *work)
 	u32 vmax_mv, amplitude;
 	u16 gain;
 
+	if (haptics_runtime_resume_get(chip) < 0)
+		return;
 	mutex_lock(&play->lock);
 	gain = atomic_read(&play->gain);
 	/*
@@ -4147,8 +4255,7 @@ static void haptics_set_gain_work(struct work_struct *work)
 
 		dev_dbg(chip->dev, "Set amplitude: %#x\n", amplitude);
 		haptics_set_direct_play(chip, (u8)amplitude);
-		mutex_unlock(&play->lock);
-		return;
+		goto unlock;
 	}
 
 	/* scale Vmax when playing in other modes */
@@ -4161,7 +4268,9 @@ static void haptics_set_gain_work(struct work_struct *work)
 
 	play->vmax_mv = ((u32)(gain * vmax_mv)) / 0x7fff;
 	haptics_set_vmax_mv(chip, play->vmax_mv);
+unlock:
 	mutex_unlock(&play->lock);
+	haptics_runtime_autosuspend_put(chip);
 }
 
 static void haptics_set_gain(struct input_dev *dev, u16 gain)
@@ -4169,7 +4278,7 @@ static void haptics_set_gain(struct input_dev *dev, u16 gain)
 	struct haptics_chip *chip = input_get_drvdata(dev);
 	struct haptics_play_info *play = &chip->play;
 
-	if (gain == 0)
+	if (chip->ff_blocked || gain == 0)
 		return;
 
 	if (gain > 0x7fff)
@@ -4888,6 +4997,8 @@ static irqreturn_t fifo_empty_irq_handler(int irq, void *data)
 
 	mutex_lock(&chip->play.lock);
 	status = &chip->play.fifo_status;
+	if (!atomic_read(&status->is_busy))
+		goto unlock;
 	if (atomic_read(&status->written_done) == 1) {
 		/*
 		 * Check the FIFO real time fill status before stopping
@@ -7025,7 +7136,7 @@ static int haptics_start_lra_calibrate(struct haptics_chip *chip)
 			atomic_read(&chip->play.fifo_status.is_busy)) {
 		dev_err(chip->dev, "In FIFO playing, ignore calibration\n");
 		rc = -EBUSY;
-		goto unlock;
+		goto put;
 	}
 
 	/* Stop other mode playing if there is any */
@@ -7084,6 +7195,7 @@ unlock:
 	haptics_clear_fault(chip);
 	chip->play.in_calibration = false;
 	chip->play.pattern_src = SRC_INVALID;
+put:
 	mutex_unlock(&chip->play.lock);
 	haptics_runtime_autosuspend_put(chip);
 	return rc;
@@ -7433,7 +7545,7 @@ static int richtap_file_open(struct inode *inode, struct file *file)
 	if (!try_module_get(THIS_MODULE))
 		return -ENODEV;
 
-	file->private_data = (void *)g_richtap_ptr;
+	file->private_data = container_of(file->private_data, struct haptics_chip, richtap_misc);
 
 	return 0;
 }
@@ -7605,7 +7717,7 @@ static int richtap_file_mmap(struct file *filp, struct vm_area_struct *vma)
 
 	//only accept PROT_READ, PROT_WRITE and MAP_SHARED from the API of mmap
 	vm_flags_t vm_flags = calc_vm_prot_bits(PROT_READ|PROT_WRITE, 0) |
-		__calc_vm_flag_bits(filp, MAP_SHARED);
+		calc_vm_flag_bits(filp, MAP_SHARED);
 	vm_flags |= current->mm->def_flags | VM_MAYREAD |
 		VM_MAYWRITE | VM_MAYEXEC | VM_SHARED | VM_MAYSHARE;
 	if (vma && (pgprot_val(vma->vm_page_prot) != pgprot_val(vm_get_page_prot(vm_flags))))
@@ -7636,11 +7748,41 @@ static const struct file_operations fops = {
 	.release = richtap_file_release,
 };
 
-static struct miscdevice richtap_misc = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name = RICHTAP_NAME,
-	.fops = &fops,
-};
+static void richtap_free_buffers(struct haptics_chip *chip)
+{
+	ClearPageReserved(virt_to_page(chip->start_buf));
+	free_pages((unsigned long)chip->start_buf, RICHTAP_MMAP_PAGE_ORDER);
+	kfree(chip->rtp_ptr);
+}
+
+static int richtap_register(struct haptics_chip *chip)
+{
+	int i, ret;
+
+	chip->rtp_ptr = kmalloc(RICHTAP_MMAP_BUF_SIZE * RICHTAP_MMAP_BUF_SUM, GFP_KERNEL);
+	if (!chip->rtp_ptr)
+		return -ENOMEM;
+	chip->start_buf = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, RICHTAP_MMAP_PAGE_ORDER);
+	if (!chip->start_buf) {
+		kfree(chip->rtp_ptr);
+		return -ENOMEM;
+	}
+	SetPageReserved(virt_to_page(chip->start_buf));
+	for (i = 0; i < RICHTAP_MMAP_BUF_SUM; i++)
+		chip->start_buf[i].kernel_next = &chip->start_buf[(i + 1) % RICHTAP_MMAP_BUF_SUM];
+
+	INIT_WORK(&chip->richtap_stream_work, richtap_work_proc);
+	INIT_WORK(&chip->richtap_erase_work, richtap_erase_work_proc);
+	atomic_set(&chip->richtap_mode, false);
+	atomic_set(&chip->direct_richtap_status, false);
+	chip->richtap_misc.minor = MISC_DYNAMIC_MINOR;
+	chip->richtap_misc.name = RICHTAP_NAME;
+	chip->richtap_misc.fops = &fops;
+	ret = misc_register(&chip->richtap_misc);
+	if (ret)
+		richtap_free_buffers(chip);
+	return ret;
+}
 #endif /* OPLUS_FEATURE_RICHTAP_SUPPORT */
 
 static ssize_t lra_calibration_store(const struct class *c,
@@ -8468,10 +8610,10 @@ static bool is_swr_supported(struct haptics_chip *chip)
 	return true;
 }
 
-static enum hrtimer_restart haptics_disable_hbst_timer(struct hrtimer *timer)
+static void haptics_disable_hbst_work(struct work_struct *work)
 {
-	struct haptics_chip *chip = container_of(timer,
-			struct haptics_chip, hbst_off_timer);
+	struct haptics_chip *chip = container_of(to_delayed_work(work),
+			struct haptics_chip, hbst_off_work);
 	int rc;
 
 	rc = haptics_boost_vreg_enable(chip, false);
@@ -8479,8 +8621,6 @@ static enum hrtimer_restart haptics_disable_hbst_timer(struct hrtimer *timer)
 		dev_err(chip->dev, "disable boost vreg failed, rc=%d\n", rc);
 	else
 		dev_dbg(chip->dev, "boost vreg is disabled\n");
-
-	return HRTIMER_NORESTART;
 }
 
 #ifdef OPLUS_FEATURE_CHG_BASIC
@@ -8660,47 +8800,74 @@ static int haptics_lpass_ssr_notifier(struct notifier_block *nb, unsigned long e
 	if (!(chip->wa_flags & VISENSE_RECOVERY_EN))
 		return NOTIFY_DONE;
 
-	if (!is_swr_play_enabled(chip)) {
-		dev_dbg(chip->dev, "ignore VISENSE recovery if not in SWR play\n");
+	switch (event) {
+	case QCOM_SSR_BEFORE_SHUTDOWN:
+		if (chip->lpass_ssr_active || !is_swr_play_enabled(chip))
+			return NOTIFY_DONE;
+
+		rc = haptics_runtime_resume_get(chip);
+		if (rc < 0)
+			goto out;
+
+		val = 0;
+		rc = haptics_write(chip, chip->cfg_addr_base, HAP_CFG_SWR_ACCESS_REG, &val, 1);
+		if (rc < 0)
+			goto put;
+
+		rc = haptics_visense_handshake_enable(chip, false);
+		if (rc < 0) {
+			val = SWR_PAT_INPUT_EN_BIT | SWR_PAT_RES_N_BIT | SWR_PAT_CFG_EN_BIT;
+			haptics_write(chip, chip->cfg_addr_base, HAP_CFG_SWR_ACCESS_REG, &val, 1);
+			goto put;
+		}
+		chip->lpass_ssr_active = true;
+		return NOTIFY_DONE;
+
+	case QCOM_SSR_BEFORE_POWERUP:
+		/* SWR playback can already be idle after shutting down LPASS. */
+		if (!chip->lpass_ssr_active)
+			return NOTIFY_DONE;
+
+		chip->lpass_ssr_active = false;
+		val = SWR_PAT_INPUT_EN_BIT | SWR_PAT_RES_N_BIT | SWR_PAT_CFG_EN_BIT;
+		rc = haptics_write(chip, chip->cfg_addr_base, HAP_CFG_SWR_ACCESS_REG, &val, 1);
+		break;
+	default:
 		return NOTIFY_DONE;
 	}
 
-	switch (event) {
-	case QCOM_SSR_BEFORE_SHUTDOWN:
-		/*
-		 * Enable HAPTICS_EN to keep haptics module clock on during ADSP
-		 * SSR. It's needed for keeping haptics SPMI and SWR data port in
-		 * correct state, and it could be disabled after ADSP SSR.
-		 */
-		rc = haptics_runtime_resume_get(chip);
-		if (rc < 0)
-			return rc;
+put:
+	haptics_runtime_autosuspend_put(chip);
+out:
+	if (rc < 0)
+		dev_err(chip->dev, "LPASS recovery event %lu failed, rc=%d\n", event, rc);
+	return NOTIFY_DONE;
+}
 
-		val = 0;
-		rc = haptics_write(chip, chip->cfg_addr_base, HAP_CFG_SWR_ACCESS_REG,  &val, 1);
-		if (rc < 0)
-			return rc;
+static void haptics_unregister_input(struct haptics_chip *chip)
+{
+	struct input_dev *input = chip->input_dev;
 
-		rc = haptics_visense_handshake_enable(chip, false);
-		if (rc < 0)
-			return rc;
+	mutex_lock(&input->ff->mutex);
+	haptics_block_ff(chip, true);
+	if (chip->effect_id >= 0)
+		haptics_erase(input, chip->effect_id);
+	mutex_unlock(&input->ff->mutex);
+	input_unregister_device(input);
+	cancel_delayed_work_sync(&chip->hbst_off_work);
+	if (chip->wa_flags & SW_CTRL_HBST)
+		haptics_boost_vreg_enable(chip, false);
+}
 
-		dev_dbg(chip->dev, "QCOM_SSR_BEFORE_SHUTDOWN is handled\n");
-		break;
-	case QCOM_SSR_BEFORE_POWERUP:
-		val = SWR_PAT_INPUT_EN_BIT | SWR_PAT_RES_N_BIT | SWR_PAT_CFG_EN_BIT;
-		rc = haptics_write(chip, chip->cfg_addr_base, HAP_CFG_SWR_ACCESS_REG,  &val, 1);
-		if (rc < 0)
-			return rc;
-
-		haptics_runtime_autosuspend_put(chip);
-		dev_dbg(chip->dev, "QCOM_SSR_BEFORE_POWERUP is handled\n");
-		break;
-	default:
-		break;
+static void haptics_unregister_notifiers(struct haptics_chip *chip)
+{
+	if (chip->hw_type == HAP530_HV) {
+		qcom_unregister_ssr_notifier(chip->lpass_ssr_handle, &chip->lpass_ssr_nb);
+		if (chip->lpass_ssr_active)
+			haptics_runtime_autosuspend_put(chip);
 	}
 
-	return NOTIFY_DONE;
+	unregister_hboost_event_notifier(&chip->hboost_nb);
 }
 
 static int haptics_probe(struct platform_device *pdev)
@@ -8768,7 +8935,7 @@ static int haptics_probe(struct platform_device *pdev)
 
 	rc = devm_request_threaded_irq(chip->dev, chip->fifo_empty_irq,
 			NULL, fifo_empty_irq_handler,
-			IRQF_ONESHOT, "fifo-empty", chip);
+			IRQF_ONESHOT | IRQF_NO_AUTOEN, "fifo-empty", chip);
 	if (rc < 0) {
 		dev_err(chip->dev, "request fifo-empty IRQ failed, rc=%d\n",
 				rc);
@@ -8778,12 +8945,12 @@ static int haptics_probe(struct platform_device *pdev)
 	mutex_init(&chip->irq_lock);
 #endif
 	mutex_init(&chip->play.lock);
-	disable_irq_nosync(chip->fifo_empty_irq);
 	chip->fifo_empty_irq_en = false;
-	hrtimer_setup(&chip->hbst_off_timer, haptics_disable_hbst_timer,
-		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	INIT_DELAYED_WORK(&chip->hbst_off_work, haptics_disable_hbst_work);
 	INIT_DELAYED_WORK(&chip->stop_work, haptics_stop_constant_effect_play);
 	INIT_WORK(&chip->set_gain_work, haptics_set_gain_work);
+	INIT_WORK(&chip->playback_work, haptics_playback_work);
+	chip->effect_id = -1;
 
 	atomic_set(&chip->play.fifo_status.is_busy, 0);
 	atomic_set(&chip->play.fifo_status.written_done, 0);
@@ -8842,14 +9009,14 @@ static int haptics_probe(struct platform_device *pdev)
 	rc = class_register(&chip->hap_class);
 	if (rc < 0) {
 		dev_err(chip->dev, "register hap_class failed, rc=%d\n", rc);
-		goto destroy_ff;
+		goto unregister_input;
 	}
 
 	if (chip->hw_type >= HAP530_HV && chip->visense_enabled) {
 		rc = class_create_file(&chip->hap_class, &class_attr_i_gain_error);
 		if (rc) {
 			dev_err(chip->dev, "failed to add i_gain_error, rc=%d\n", rc);
-			goto destroy_ff;
+			goto unregister_class;
 		}
 
 		rc = class_create_file(&chip->hap_class, &class_attr_v_gain_error);
@@ -8869,10 +9036,10 @@ static int haptics_probe(struct platform_device *pdev)
 		if (IS_ERR(chip->lpass_ssr_handle)) {
 			rc = PTR_ERR(chip->lpass_ssr_handle);
 			dev_err(chip->dev, "register SSR notifier failed, rc=%d\n", rc);
+			unregister_hboost_event_notifier(&chip->hboost_nb);
 			if (chip->visense_enabled)
 				goto remove_v_gain_error;
-			else
-				goto destroy_ff;
+			goto unregister_class;
 		}
 	}
 
@@ -8881,38 +9048,12 @@ static int haptics_probe(struct platform_device *pdev)
 		dev_err(chip->dev, "Creating debugfs failed, rc=%d\n", rc);
 
 #ifdef OPLUS_FEATURE_RICHTAP_SUPPORT
-	chip->rtp_ptr = kmalloc(RICHTAP_MMAP_BUF_SIZE * RICHTAP_MMAP_BUF_SUM, GFP_KERNEL);
-	if (chip->rtp_ptr == NULL)
-		goto destroy_ff;
-
-	chip->start_buf = (struct mmap_buf_format *)__get_free_pages(GFP_KERNEL,
-		RICHTAP_MMAP_PAGE_ORDER);
-	if (chip->start_buf == NULL) {
-		dev_err(chip->dev, "Error __get_free_pages failed\n");
-		goto destroy_richtap;
+	rc = richtap_register(chip);
+	if (rc) {
+		haptics_remove_debugfs(chip);
+		haptics_unregister_notifiers(chip);
+		goto unregister_class;
 	}
-	SetPageReserved(virt_to_page(chip->start_buf));
-	{
-		struct mmap_buf_format *temp;
-		uint32_t i = 0;
-
-		temp = chip->start_buf;
-		for (i = 1; i < RICHTAP_MMAP_BUF_SUM; i++) {
-			temp->kernel_next = (chip->start_buf + i);
-			temp = temp->kernel_next;
-		}
-		temp->kernel_next = chip->start_buf;
-	}
-
-	INIT_WORK(&chip->richtap_stream_work, richtap_work_proc);
-	INIT_WORK(&chip->richtap_erase_work, richtap_erase_work_proc);
-
-	misc_register(&richtap_misc);
-
-	atomic_set(&chip->richtap_mode, false);
-	atomic_set(&chip->direct_richtap_status, false);
-	g_richtap_ptr = chip;
-	chip->cancel_work = false;
 #endif /* OPLUS_FEATURE_RICHTAP_SUPPORT */
 #ifdef OPLUS_FEATURE_CHG_BASIC
 	init_proc_haptic_test();
@@ -8922,17 +9063,18 @@ static int haptics_probe(struct platform_device *pdev)
 	}
 #endif
 	haptics_runtime_autosuspend(chip);
-	phapchip = chip;
+	WRITE_ONCE(haptics_visense_supported, chip->visense_enabled);
 	return 0;
 
-#ifdef OPLUS_FEATURE_RICHTAP_SUPPORT
-destroy_richtap:
-	kfree(chip->rtp_ptr);
-#endif
 remove_v_gain_error:
 	class_remove_file(&chip->hap_class, &class_attr_v_gain_error);
 remove_i_gain_error:
 	class_remove_file(&chip->hap_class, &class_attr_i_gain_error);
+unregister_class:
+	class_unregister(&chip->hap_class);
+unregister_input:
+	haptics_unregister_input(chip);
+	return rc;
 destroy_ff:
 	input_ff_destroy(chip->input_dev);
 	return rc;
@@ -8942,22 +9084,25 @@ static void haptics_remove(struct platform_device *pdev)
 {
 	struct haptics_chip *chip = dev_get_drvdata(&pdev->dev);
 
-	phapchip = NULL;
+	WRITE_ONCE(haptics_visense_supported, false);
 	if (chip->pbs_node)
 		of_node_put(chip->pbs_node);
 
-	if (chip->hw_type == HAP530_HV)
-		qcom_unregister_ssr_notifier(chip->lpass_ssr_handle, &chip->lpass_ssr_nb);
-
-	unregister_hboost_event_notifier(&chip->hboost_nb);
+	haptics_unregister_notifiers(chip);
 	class_unregister(&chip->hap_class);
 	haptics_remove_debugfs(chip);
 #ifdef OPLUS_FEATURE_RICHTAP_SUPPORT
-	kfree(chip->rtp_ptr);
-	free_pages((unsigned long)chip->start_buf, RICHTAP_MMAP_PAGE_ORDER);
+	misc_deregister(&chip->richtap_misc);
+	chip->cancel_work = true;
+	cancel_work_sync(&chip->richtap_stream_work);
+	atomic_set(&chip->richtap_mode, false);
+	synchronize_irq(chip->fifo_empty_irq);
+	cancel_work_sync(&chip->richtap_erase_work);
 #endif
-	input_unregister_device(chip->input_dev);
-	dev_set_drvdata(chip->dev, NULL);
+	haptics_unregister_input(chip);
+#ifdef OPLUS_FEATURE_RICHTAP_SUPPORT
+	richtap_free_buffers(chip);
+#endif
 }
 
 static void haptics_ds_suspend_config(struct device *dev)
@@ -8982,14 +9127,13 @@ static int haptics_ds_resume_config(struct device *dev)
 	if (chip->fifo_empty_irq > 0) {
 		rc = devm_request_threaded_irq(chip->dev, chip->fifo_empty_irq,
 					NULL, fifo_empty_irq_handler,
-					IRQF_ONESHOT, "fifo-empty", chip);
+					IRQF_ONESHOT | IRQF_NO_AUTOEN, "fifo-empty", chip);
 		if (rc < 0) {
 			dev_err(chip->dev, "request fifo-empty IRQ failed, rc=%d\n",
 					rc);
 			return rc;
 		}
 
-		disable_irq_nosync(chip->fifo_empty_irq);
 		chip->fifo_empty_irq_en = false;
 	}
 
@@ -9007,6 +9151,21 @@ static int haptics_suspend_config(struct device *dev)
 		return 0;
 #endif
 
+	if (!chip->input_dev || !chip->input_dev->ff)
+		return -ENODEV;
+	guard(mutex)(&chip->input_dev->ff->mutex);
+	haptics_block_ff(chip, true);
+	if (is_haptics_runtime_pm_enabled(chip) && pm_runtime_status_suspended(dev)) {
+		if (chip->wa_flags & SW_CTRL_HBST) {
+			cancel_delayed_work_sync(&chip->hbst_off_work);
+			return haptics_boost_vreg_enable(chip, false);
+		}
+		return 0;
+	}
+
+	rc = haptics_visense_enable(chip, false);
+	if (rc < 0)
+		return rc;
 	mutex_lock(&play->lock);
 	if ((play->pattern_src == FIFO) &&
 			atomic_read(&play->fifo_status.is_busy)) {
@@ -9030,12 +9189,9 @@ static int haptics_suspend_config(struct device *dev)
 	}
 	mutex_unlock(&play->lock);
 
-	/*
-	 * Cancel the hBoost turning off timer and disable
-	 * hBoost if it's still enabled
-	 */
+	/* Drain the delayed disable before powering down. */
 	if (chip->wa_flags & SW_CTRL_HBST) {
-		hrtimer_cancel(&chip->hbst_off_timer);
+		cancel_delayed_work_sync(&chip->hbst_off_work);
 		haptics_boost_vreg_enable(chip, false);
 	}
 
@@ -9069,7 +9225,25 @@ static int __maybe_unused haptics_runtime_resume(struct device *dev)
 	if (rc < 0)
 		return rc;
 
-	return haptics_visense_enable(chip, true);
+	rc = haptics_visense_enable(chip, true);
+	if (rc < 0)
+		haptics_module_enable(chip, false);
+	return rc;
+}
+
+static int haptics_resume_config(struct device *dev)
+{
+	struct haptics_chip *chip = dev_get_drvdata(dev);
+	int rc = 0;
+
+	if (!chip->input_dev || !chip->input_dev->ff)
+		return -ENODEV;
+	guard(mutex)(&chip->input_dev->ff->mutex);
+	if (!is_haptics_runtime_pm_enabled(chip) || !pm_runtime_status_suspended(dev))
+		rc = haptics_runtime_resume(dev);
+	if (!rc)
+		haptics_block_ff(chip, false);
+	return rc;
 }
 
 static int __maybe_unused haptics_suspend(struct device *dev)
@@ -9083,13 +9257,11 @@ static int __maybe_unused haptics_suspend(struct device *dev)
 	if (MAJOR_REV(chip->cfg_revision) == HAP_CFG_V1)
 		return 0;
 
-	rc = haptics_visense_enable(chip, false);
-	if (rc < 0)
-		return rc;
-
 	rc = haptics_suspend_config(dev);
-	if (rc < 0)
+	if (rc < 0) {
+		haptics_resume_config(dev);
 		return rc;
+	}
 
 #ifdef CONFIG_DEEPSLEEP
 	if (mem_sleep_current == PM_SUSPEND_MEM)
@@ -9111,10 +9283,11 @@ static int __maybe_unused haptics_suspend(struct device *dev)
 
 static int __maybe_unused haptics_resume(struct device *dev)
 {
-	struct haptics_chip *chip = dev_get_drvdata(dev);
+#ifdef CONFIG_DEEPSLEEP
 	int rc;
-
+#endif
 #ifdef OPLUS_FEATURE_CHG_BASIC
+	struct haptics_chip *chip = dev_get_drvdata(dev);
 	int i;
 	if (chip->disable_pm_ops)
 		return 0;
@@ -9139,14 +9312,7 @@ static int __maybe_unused haptics_resume(struct device *dev)
 	}
 #endif
 
-	if (is_haptics_runtime_pm_enabled(chip))
-		return 0;
-
-	rc = haptics_module_enable(chip, true);
-	if (rc < 0)
-		return rc;
-
-	return haptics_visense_enable(chip, true);
+	return haptics_resume_config(dev);
 }
 
 static int __maybe_unused haptics_freeze(struct device *dev)
@@ -9154,8 +9320,10 @@ static int __maybe_unused haptics_freeze(struct device *dev)
 	int rc = 0;
 
 	rc = haptics_suspend_config(dev);
-	if (rc < 0)
+	if (rc < 0) {
+		haptics_resume_config(dev);
 		return rc;
+	}
 
 	haptics_ds_suspend_config(dev);
 
@@ -9164,18 +9332,13 @@ static int __maybe_unused haptics_freeze(struct device *dev)
 
 static int __maybe_unused haptics_restore(struct device *dev)
 {
-	struct haptics_chip *chip = dev_get_drvdata(dev);
-	int rc = 0;
+	int rc;
 
 	rc = haptics_ds_resume_config(dev);
 	if (rc < 0)
 		return rc;
 
-	if (is_haptics_runtime_pm_enabled(chip))
-		return 0;
-
-	return haptics_module_enable(chip, true);
-
+	return haptics_resume_config(dev);
 }
 
 static void haptics_shutdown(struct platform_device *pdev)
@@ -9193,6 +9356,7 @@ static const struct dev_pm_ops __maybe_unused haptics_pm_ops = {
 	.suspend = pm_ptr(haptics_suspend),
 	.resume = pm_ptr(haptics_resume),
 	.freeze = pm_ptr(haptics_freeze),
+	.thaw = pm_ptr(haptics_restore),
 	.restore = pm_ptr(haptics_restore),
 };
 
