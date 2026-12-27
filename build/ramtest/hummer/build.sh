@@ -47,7 +47,10 @@ if grep -Ev '^ *[-+]?(INITRAMFS_|RD_GZIP)' "$out/config-diff"; then echo 'config
 for sym in CONFIG_INITRAMFS_FORCE=y CONFIG_INITRAMFS_COMPRESSION_GZIP=y CONFIG_WERROR=y CONFIG_ARM64_4K_PAGES=y CONFIG_STATIC_USERMODEHELPER_PATH=\"\" '# CONFIG_SCSI_UFS_QCOM is not set' '# CONFIG_MMC_SDHCI_MSM is not set' '# CONFIG_PSTORE_BLK is not set'; do
     grep -Fxq "$sym" "$tree/.config" || { echo "missing $sym";exit 1; }
 done
-args+=(CC="$CLANG" KBUILD_PROCMACROLDFLAGS="$KBUILD_PROCMACROLDFLAGS")
+args+=(CC="$CLANG")
+if [[ -n "${KBUILD_PROCMACROLDFLAGS:-}" ]]; then
+    args+=(KBUILD_PROCMACROLDFLAGS="$KBUILD_PROCMACROLDFLAGS")
+fi
 if (( ${#console[@]} )); then
     cp -r "$here/console" "$out/console"
     make "${args[@]}" modules_prepare
