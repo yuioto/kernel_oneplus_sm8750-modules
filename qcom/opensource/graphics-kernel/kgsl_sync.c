@@ -295,28 +295,46 @@ static bool kgsl_hw_fence_has_room(const void *queue, u64 len, const atomic_t *h
 	const struct msm_hw_fence_hfi_queue_table_header *table = queue;
 	const struct msm_hw_fence_hfi_queue_header *hdr;
 #endif
-	u32 offset, size, packet, read_idx, write_idx, free_dwords;
+	u32 offset, header_size, size, packet, read_idx, write_idx, free_dwords;
 	int reserved;
 
-	if (!table || len < sizeof(*table) + sizeof(*hdr))
+	if (!table || len < sizeof(*table))
 		return false;
 
 	offset = READ_ONCE(table->qhdr0_offset);
-	if (offset < sizeof(*table) || offset > len - sizeof(*hdr) ||
-	    !IS_ALIGNED(offset, sizeof(u32)) || READ_ONCE(table->qhdr_size) != sizeof(*hdr))
+	header_size = READ_ONCE(table->qhdr_size);
+	if (offset < sizeof(*table) || !IS_ALIGNED(offset, sizeof(u32)) ||
+	    offset > len || header_size > len - offset)
 		return false;
 
-	hdr = (const void *)table + offset;
-	size = READ_ONCE(hdr->queue_size);
-	packet = READ_ONCE(hdr->pkt_size);
+	if (header_size == sizeof(*hdr)) {
+		hdr = (const void *)table + offset;
+		size = READ_ONCE(hdr->queue_size);
+		packet = READ_ONCE(hdr->pkt_size);
+		read_idx = READ_ONCE(hdr->read_index);
+		write_idx = READ_ONCE(hdr->write_index);
+#if !defined(CONFIG_QCOM_KGSL_SYNX) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	} else if (header_size == sizeof(struct msm_hw_fence_hfi_queue_header_v2)) {
+		const struct msm_hw_fence_hfi_queue_header_v2 *v2;
+
+		if (offset < sizeof(struct msm_hw_fence_hfi_queue_table_header_v2))
+			return false;
+		v2 = (const void *)table + offset;
+		size = READ_ONCE(v2->queue_size);
+		packet = READ_ONCE(v2->pkt_size);
+		read_idx = READ_ONCE(v2->read_index);
+		write_idx = READ_ONCE(v2->write_index);
+#endif
+	} else {
+		return false;
+	}
+
 	if (!packet || !IS_ALIGNED(size | packet, sizeof(u32)) ||
-	    size > len - offset - sizeof(*hdr))
+	    size > len - offset - header_size)
 		return false;
 
 	size /= sizeof(u32);
 	packet /= sizeof(u32);
-	read_idx = READ_ONCE(hdr->read_index);
-	write_idx = READ_ONCE(hdr->write_index);
 	reserved = atomic_read(hw_fence_count);
 	if (read_idx >= size || write_idx >= size || reserved < 0)
 		return false;
