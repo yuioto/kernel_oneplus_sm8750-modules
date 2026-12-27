@@ -300,9 +300,8 @@ int __printf(2, 3) qmp_send(struct qmp *qmp, const char *fmt, ...)
 	if (len < 0 || len >= sizeof(buf))
 		return -EMSGSIZE;
 
-	ret = mutex_lock_interruptible(&qmp->tx_lock);
-	if (ret)
-		return ret;
+	/* Clock unprepare cannot retry a release interrupted by a signal. */
+	mutex_lock(&qmp->tx_lock);
 
 	if (qmp->ds_entry) {
 		ret = -ENXIO;
