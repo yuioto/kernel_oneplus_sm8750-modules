@@ -570,7 +570,13 @@ int msm_vidc_enum_framesizes(struct msm_vidc_inst *inst, struct v4l2_frmsizeenum
 	if (fsize->pixel_format != meta_fmt) {
 		/* validate pixel format */
 		codec = v4l2_codec_to_driver(inst, fsize->pixel_format, __func__);
-		if (!codec) {
+		if (codec) {
+			struct msm_vidc_core *core = inst->core;
+			u32 cap = is_encode_session(inst) ? ENC_CODECS : DEC_CODECS;
+
+			if (!(codec & core->capabilities[cap].value))
+				return -EINVAL;
+		} else {
 			colorfmt = v4l2_colorformat_to_driver(inst, fsize->pixel_format,
 				__func__);
 			if (colorfmt == MSM_VIDC_FMT_NONE) {
