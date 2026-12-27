@@ -74,6 +74,11 @@ static void probe(int fault) {
     }
     syna_dev_remove(active);
     syna_dev_shutdown(active);
+    if (panel_release) {
+        panel_release(&test_panel);
+        panel_release = NULL;
+    }
+    assert(!panel_refs);
     assert(removed == (fault != 1));
     assert(!instances && !active->drv && !wake && !monitor && !core && !prepared);
     assert(!notifier && !cdev && !queues && !proc && !connected && !irqs && !count);
@@ -121,7 +126,8 @@ def proc_source():
     remove = TOUCH[begin:TOUCH.index("\n}", begin) + 2]
     return "\n".join([stubs, PROC_FS, "static const struct proc_ops " + ", ".join(ops) + ";",
                       node, callbacks, "#define CONFIG_REMOVE_OPLUS_FUNCTION",
-                      functions(TOUCH, "syna_register_panel_notifier", "syna_unregister_panel_notifier",
+                      functions(TOUCH, "syna_put_panel", "syna_register_panel_notifier",
+                                "syna_unregister_panel_notifier",
                                 "syna_dev_teardown", "syna_dev_probe"), remove,
                       functions(TOUCH, "syna_dev_shutdown"), PROC_TEST])
 
