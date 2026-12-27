@@ -46,6 +46,12 @@ struct oplus_voocphy_manager {
     unsigned int voocphy_current_change_timeout;
     struct delayed_work clear_boost_work, modify_cpufeq_work;
 };
+static struct oplus_voocphy_manager *g_voocphy_chip;
+#define READ_ONCE(x) (x)
+static int removed;
+#define cpuhp_remove_state_nocalls(id) do { assert((id) == 42); removed++; } while (0)
+#define schedule_work(w) ((w)->dummy = 1)
+#define disable_work_sync(w) ((w)->dummy = 0)
 static struct cpufreq_policy policies[10];
 static struct cpumask masks[10];
 static unsigned online, groups[10], locked, group_id[10];
@@ -180,13 +186,47 @@ int main(void) {
     configure(255, false);
     for (unsigned i = 0; i < 8; i++) group_id[i] = (i < 6 ? UINT_MAX : 9);
     assert(!voocphy_boost_policies(&q) && policies[0].value == 1 && policies[1].value == 2);
-    voocphy_drop_policies(&q);
+    voocphy_trim_policies(&q, 0);
     released();
-    printf("online masks and failures=%u\n", runs);
+    for (unsigned before = 1; before < 256; ++before) {
+        struct oplus_voocphy_qos live = { .lock.native = PTHREAD_MUTEX_INITIALIZER,
+                                         .freq = {10, 20}, .hp_state = 42 };
+        struct oplus_voocphy_manager m = { .qos = &live };
+        g_voocphy_chip = &m;
+        configure(before, false);
+        voocphy_cpu_online(0);
+        assert(!live.online_work.dummy);
+        voocphy_cpufreq_init(&m);
+        unsigned long expiry = live.expires;
+        unsigned initial = live.count;
+        online = 255;
+        voocphy_cpu_online(7);
+        assert(live.online_work.dummy);
+        fail_add = (before & 63) ? 1 : 0;
+        voocphy_online_work(&live.online_work);
+        assert(live.count == initial && live.expires == expiry);
+        fail_add = -1;
+        voocphy_online_work(&live.online_work);
+        voocphy_online_work(&live.online_work);
+        assert(live.count == 2 && live.expires == expiry);
+        assert(policies[0].value == 10 && policies[1].value == 20);
+        assert(m.clear_boost_work.deadline == expiry);
+        jiffies = expiry;
+        oplus_voocphy_clear_boost_work(&m.clear_boost_work.work);
+        voocphy_online_work(&live.online_work);
+        assert(!live.count);
+        voocphy_stop_boost(&m);
+        assert(!live.online_work.dummy && removed == (int)before);
+        g_voocphy_chip = NULL;
+        released();
+        assert(!pthread_mutex_destroy(&live.lock.native));
+    }
+    printf("online masks and failures=%u hotplug=%d\n", runs, removed);
 }
 """
 
 
 class BoostTest(unittest.TestCase):
     def test_boost(self):
-        self.assertEqual(check(boost_source(), "-pthread"), "online masks and failures=1280")
+        self.assertEqual(check(boost_source(), "-pthread", "-Wno-unused-parameter"),
+                         "online masks and failures=1280 hotplug=255")

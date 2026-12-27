@@ -24,6 +24,7 @@
 #include <linux/proc_fs.h>
 #include <linux/pm_qos.h>
 #include <linux/cpufreq.h>
+#include <linux/cpuhotplug.h>
 
 #include <trace/events/sched.h>
 #include <linux/ktime.h>
@@ -237,15 +238,17 @@ struct oplus_voocphy_qos {
 	struct mutex lock;
 	struct cpufreq_policy *policy[MAX_SUPPORT_CLUSTER];
 	struct freq_qos_request request[MAX_SUPPORT_CLUSTER];
+	struct work_struct online_work;
+	int hp_state;
 	int freq[MAX_SUPPORT_CLUSTER];
 	unsigned int count;
 	unsigned long expires;
 	bool stopping;
 };
 
-static void voocphy_drop_policies(struct oplus_voocphy_qos *qos)
+static void voocphy_trim_policies(struct oplus_voocphy_qos *qos, unsigned int keep)
 {
-	while (qos->count) {
+	while (qos->count > keep) {
 		unsigned int i = --qos->count;
 
 		freq_qos_remove_request(&qos->request[i]);
@@ -258,11 +261,13 @@ static int voocphy_boost_policies(struct oplus_voocphy_qos *qos)
 {
 	struct cpumask covered;
 	struct cpufreq_policy *policy;
-	unsigned int cpu, index;
+	unsigned int cpu, index, initial = qos->count;
 	int cluster, ret = 0;
 
 	cpumask_clear(&covered);
 	cpus_read_lock();
+	for (index = 0; index < initial; ++index)
+		cpumask_or(&covered, &covered, qos->policy[index]->related_cpus);
 	for_each_online_cpu(cpu) {
 		if (cpumask_test_cpu(cpu, &covered))
 			continue;
@@ -299,11 +304,31 @@ static int voocphy_boost_policies(struct oplus_voocphy_qos *qos)
 	cpus_read_unlock();
 
 	if (ret < 0) {
-		voocphy_drop_policies(qos);
+		voocphy_trim_policies(qos, initial);
 		return ret;
 	}
 
 	return qos->count ? 0 : -ENODEV;
+}
+
+static void voocphy_online_work(struct work_struct *work)
+{
+	struct oplus_voocphy_qos *qos = container_of(work, struct oplus_voocphy_qos, online_work);
+
+	mutex_lock(&qos->lock);
+	if (!qos->stopping && qos->count && !time_after_eq(jiffies, qos->expires))
+		voocphy_boost_policies(qos);
+	mutex_unlock(&qos->lock);
+}
+
+static int voocphy_cpu_online(unsigned int cpu)
+{
+	struct oplus_voocphy_manager *chip = READ_ONCE(g_voocphy_chip);
+
+	/* Reconcile missing policies outside the hotplug lock without extending the vote. */
+	if (chip && atomic_read(&chip->voocphy_freq_state))
+		schedule_work(&chip->qos->online_work);
+	return 0;
 }
 
 static void voocphy_apply_boost(struct oplus_voocphy_manager *chip, unsigned int duration_ms)
@@ -318,13 +343,13 @@ static void voocphy_apply_boost(struct oplus_voocphy_manager *chip, unsigned int
 
 	if (!atomic_read(&chip->voocphy_freq_state)) {
 		cancel_delayed_work(&chip->clear_boost_work);
-		voocphy_drop_policies(qos);
+		voocphy_trim_policies(qos, 0);
 		goto out;
 	}
 
-	if (!qos->count) {
+	if (!qos->count || qos->hp_state <= 0) {
 		ret = voocphy_boost_policies(qos);
-		if (ret < 0)
+		if (ret < 0 && !qos->count)
 			goto out;
 	}
 
@@ -344,7 +369,7 @@ static void oplus_voocphy_clear_boost_work(struct work_struct *work)
 	/* An earlier timeout can run concurrently with an extension. */
 	mutex_lock(&qos->lock);
 	if (qos->count && time_after_eq(jiffies, qos->expires))
-		voocphy_drop_policies(qos);
+		voocphy_trim_policies(qos, 0);
 	mutex_unlock(&qos->lock);
 }
 
@@ -353,11 +378,16 @@ static void voocphy_stop_boost(void *data)
 	struct oplus_voocphy_manager *chip = data;
 	struct oplus_voocphy_qos *qos = chip->qos;
 
+	mutex_lock(&qos->lock);
+	qos->stopping = true;
+	mutex_unlock(&qos->lock);
+	if (qos->hp_state > 0)
+		cpuhp_remove_state_nocalls(qos->hp_state);
+	disable_work_sync(&qos->online_work);
 	disable_delayed_work_sync(&chip->modify_cpufeq_work);
 	disable_delayed_work_sync(&chip->clear_boost_work);
 	mutex_lock(&qos->lock);
-	qos->stopping = true;
-	voocphy_drop_policies(qos);
+	voocphy_trim_policies(qos, 0);
 	if (cpu_latency_qos_request_active(&qos->latency))
 		cpu_latency_qos_remove_request(&qos->latency);
 	mutex_unlock(&qos->lock);
@@ -536,7 +566,7 @@ static void voocphy_cpufreq_release(struct oplus_voocphy_manager *chip)
 	mutex_lock(&chip->qos->lock);
 	atomic_set(&chip->voocphy_freq_state, 0);
 	cancel_delayed_work(&chip->clear_boost_work);
-	voocphy_drop_policies(chip->qos);
+	voocphy_trim_policies(chip->qos, 0);
 	mutex_unlock(&chip->qos->lock);
 }
 
@@ -7621,6 +7651,13 @@ static int oplus_voocphy_init(struct oplus_voocphy_manager *chip)
 	if (devm_add_action_or_reset(chip->dev, voocphy_clear_owner, chip))
 		return -ENOMEM;
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
+	INIT_WORK(&chip->qos->online_work, voocphy_online_work);
+	chip->qos->hp_state = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN, "oplus/voocphy:online",
+							voocphy_cpu_online, NULL);
+	if (chip->qos->hp_state < 0)
+		voocphy_err("CPU online notifier unavailable: %d\n", chip->qos->hp_state);
+#endif
 	oplus_voocphy_clear_dbg_info(chip);
 	oplus_voocphy_clear_cnt_info(chip);
 	init_proc_voocphy_debug(chip);
