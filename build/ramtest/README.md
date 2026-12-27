@@ -56,7 +56,9 @@ separate linker configuration uses the AOSP vendor search order and the
 system image's LLNDK list. The guest checks the audio service dependencies,
 matches the XML bytes against the mounted vendor image, then loads every
 listed library with immediate relocation. It checks the provider of each
-registration function and loads the ODM recording plug-in. Library
+registration function and loads the ODM recording plug-in. Five vendor
+plug-ins also have to resolve the four MelProcessor methods used by
+SoundDose from the matching vendor audio utility library. Library
 constructors run as UID 65534 inside the guest. The test never calls the
 registration functions. The service manager and physical audio devices
 are absent. This is a targeted linker check, separate from a complete

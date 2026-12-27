@@ -34,6 +34,40 @@ static const char *filename(const char *path)
 	return slash ? slash + 1 : path;
 }
 
+static int check_sounddose(void *handle, const char *lib)
+{
+	static const char *const consumers[] = {
+		"libaudiocorehal.qti.so", "libaudiocorehal.default.so",
+		"android.hardware.bluetooth.audio_sw.so", "libaudiobinauralrecord.so",
+		"libvirtualaudio.so",
+	};
+	static const char *const symbols[] = {
+		"_ZN7android11audio_utils12MelProcessorC1Ejj14audio_format_tRKNS_2spINS1_11MelCallbackEEEifm",
+		"_ZN7android11audio_utils12MelProcessor7processEPKvm",
+		"_ZN7android11audio_utils12MelProcessor17updateAudioFormatEjj14audio_format_t",
+		"_ZN7android11audio_utils12MelProcessor22setOutputRs2UpperBoundEf",
+	};
+
+	for (size_t i = 0; i < sizeof(consumers) / sizeof(consumers[0]); i++) {
+		if (strcmp(filename(lib), consumers[i]))
+			continue;
+		for (size_t j = 0; j < sizeof(symbols) / sizeof(symbols[0]); j++) {
+			void *entry = dlsym(handle, symbols[j]);
+			Dl_info info;
+
+			if (!entry || !dladdr(entry, &info) || !info.dli_fname ||
+			    strcmp(filename(info.dli_fname), "libaudioutils_hummer.so")) {
+				fprintf(stderr, "unexpected MelProcessor provider for %s (%zu)\n",
+					lib, j);
+				return 1;
+			}
+		}
+		printf("PKR110_VM SoundDose=%s provider=libaudioutils_hummer.so\n", lib);
+		break;
+	}
+	return 0;
+}
+
 static int resolve(const struct plugin *plugin)
 {
 	const char *lib = plugin->library, *method = plugin->method;
@@ -58,7 +92,7 @@ static int resolve(const struct plugin *plugin)
 		return 1;
 	}
 	printf("PKR110_VM audio=%s entry=%s\n", lib, method);
-	return 0;
+	return check_sounddose(handle, lib);
 }
 
 int main(void)
