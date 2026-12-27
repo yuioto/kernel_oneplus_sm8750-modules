@@ -27,11 +27,12 @@
 #include "haptic_feedback.h"
 #include <kernel_fb.h>
 
+static DEFINE_SPINLOCK(haptic_track_lock);
 static struct oplus_haptic_track *g_haptic_track_chip;
 
 static bool oplus_haptic_event_record_time_need_update(void)
 {
-	struct oplus_haptic_track *chip = g_haptic_track_chip;
+	struct oplus_haptic_track *chip = READ_ONCE(g_haptic_track_chip);
 	struct timespec now = {0};
 	struct timespec last_record;
 	long time_step;
@@ -52,7 +53,7 @@ static bool oplus_haptic_event_record_time_need_update(void)
 }
 
 static void oplus_haptic_event_queue_update(void) {
-	struct oplus_haptic_track *chip = g_haptic_track_chip;
+	struct oplus_haptic_track *chip = READ_ONCE(g_haptic_track_chip);
 	struct haptic_dev_track_event *dev_event;
 	struct haptic_mem_alloc_track_event *mem_event;
 	bool update_flag = false;
@@ -97,7 +98,7 @@ static int oplus_haptic_event_payload_pack(struct haptic_fb_detail *fb_info)
 	int i = 0;
 	char *fb_event_field = NULL;
 	char *fb_event_desc = NULL;
-	struct oplus_haptic_track *chip = g_haptic_track_chip;
+	struct oplus_haptic_track *chip = READ_ONCE(g_haptic_track_chip);
 	char *log_tag = HAPTIC_EVENT_TAG;
 	char *event_id = HAPTIC_EVENT_ID;
 	int len;
@@ -138,7 +139,7 @@ static int oplus_haptic_event_payload_pack(struct haptic_fb_detail *fb_info)
 static int oplus_haptic_track_upload_trigger_data(struct haptic_fb_detail *fb_detail)
 {
 	int rc = 0;
-	struct oplus_haptic_track *chip = g_haptic_track_chip;
+	struct oplus_haptic_track *chip = READ_ONCE(g_haptic_track_chip);
 
 	if (!chip)
 		return TRACK_CMD_ERROR_CHIP_NULL;
@@ -160,10 +161,10 @@ static int oplus_haptic_track_upload_trigger_data(struct haptic_fb_detail *fb_de
 		mutex_unlock(&chip->trigger_ack_lock);
 		return rc;
 	}
-	chip->trigger_data_ok = true;
+	reinit_completion(&chip->trigger_ack);
+	WRITE_ONCE(chip->trigger_data_ok, true);
 	mutex_unlock(&chip->trigger_data_lock);
 
-	reinit_completion(&chip->trigger_ack);
 	wake_up(&chip->upload_wq);
 
 	rc = wait_for_completion_timeout(
@@ -171,8 +172,10 @@ static int oplus_haptic_track_upload_trigger_data(struct haptic_fb_detail *fb_de
 		msecs_to_jiffies(OPLUS_HAPTIC_TRACK_WAIT_TIME_MS));
 
 	if (!rc) {
-		if (delayed_work_pending(&chip->upload_info_dwork))
-			cancel_delayed_work_sync(&chip->upload_info_dwork);
+		mutex_lock(&chip->trigger_data_lock);
+		WRITE_ONCE(chip->trigger_data_ok, false);
+		mutex_unlock(&chip->trigger_data_lock);
+		cancel_delayed_work_sync(&chip->upload_info_dwork);
 		pr_err("Error, timed_out_upload_trigger_data \r\n");
 		mutex_unlock(&chip->payload_lock);
 		mutex_unlock(&chip->trigger_ack_lock);
@@ -188,10 +191,12 @@ static int oplus_haptic_track_upload_trigger_data(struct haptic_fb_detail *fb_de
 
 int oplus_haptic_track_dev_err(uint32_t track_type, uint32_t reg_addr, uint32_t err_code)
 {
-	struct oplus_haptic_track *chip = g_haptic_track_chip;
+	struct oplus_haptic_track *chip;
 	struct haptic_dev_track_event *track_event;
 	uint32_t que_rear;
 
+	guard(spinlock_irqsave)(&haptic_track_lock);
+	chip = g_haptic_track_chip;
 	if (!chip)
 		return TRACK_CMD_ERROR_CHIP_NULL;
 
@@ -215,31 +220,30 @@ EXPORT_SYMBOL(oplus_haptic_track_dev_err);
 
 static void oplus_haptic_track_uvlo_mode_load_trigger_work(struct work_struct *work)
 {
-	struct oplus_haptic_track *chip = g_haptic_track_chip;
-	struct delayed_work *dwork = to_delayed_work(work);
-	struct haptic_uvlo_mode_track_event *uvlo_event =
-		container_of(dwork, struct haptic_uvlo_mode_track_event,
-		track_uvlo_mode_load_trigger_work);
-	struct haptic_fb_detail *fb_detail;
+	struct haptic_uvlo_mode_track_event *track =
+		container_of(to_delayed_work(work), struct haptic_uvlo_mode_track_event,
+			     track_uvlo_mode_load_trigger_work);
+	struct haptic_fb_detail *detail = &track->uvlo_mode_detail;
+	struct haptic_uvlo_mode_event_info event;
 
-	if ((!chip) || (!uvlo_event)) {
-		haptic_fb_err("%s:g_haptic_track_chip is null  \n", __func__);
-		return;
+	scoped_guard(spinlock_irqsave, &haptic_track_lock) {
+		if (!g_haptic_track_chip)
+			return;
+		event = track->uvlo_mode_event;
 	}
-	fb_detail = &uvlo_event->uvlo_mode_detail;
-	fb_detail->track_type = uvlo_event->uvlo_mode_event.track_type;
-	memset(fb_detail->detailData, 0, MAX_DETAIL_INFO_LEN);
-	snprintf(fb_detail->detailData, MAX_DETAIL_INFO_LEN,
-		"reg:%d fail_info:%s", uvlo_event->uvlo_mode_event.reg_value,
-		uvlo_event->uvlo_mode_event.fail_info);
-	oplus_haptic_track_upload_trigger_data(fb_detail);
+	detail->track_type = event.track_type;
+	scnprintf(detail->detailData, sizeof(detail->detailData),
+		  "reg:%d fail_info:%s", event.reg_value, event.fail_info);
+	oplus_haptic_track_upload_trigger_data(detail);
 }
 
 int oplus_haptic_track_uvlo(uint32_t track_type, uint32_t reg_value, char *fail_info)
 {
-	struct oplus_haptic_track *chip = g_haptic_track_chip;
+	struct oplus_haptic_track *chip;
 	struct haptic_uvlo_mode_track_event *track_event;
 
+	guard(spinlock_irqsave)(&haptic_track_lock);
+	chip = g_haptic_track_chip;
 	if (!chip)
 		return TRACK_CMD_ERROR_CHIP_NULL;
 
@@ -260,9 +264,11 @@ EXPORT_SYMBOL(oplus_haptic_track_uvlo);
 
 int oplus_haptic_track_fre_cail(uint32_t track_type, uint32_t cali_data, uint32_t result_flag, char *fail_info)
 {
-	struct oplus_haptic_track *chip = g_haptic_track_chip;
+	struct oplus_haptic_track *chip;
 	struct haptic_fre_cail_track_event *track_event;
 
+	guard(spinlock_irqsave)(&haptic_track_lock);
+	chip = g_haptic_track_chip;
 	if (!chip)
 		return TRACK_CMD_ERROR_CHIP_NULL;
 
@@ -283,10 +289,12 @@ EXPORT_SYMBOL(oplus_haptic_track_fre_cail);
 
 int oplus_haptic_track_mem_alloc_err(uint32_t track_type, uint32_t alloc_len, const char *fun_name)
 {
-	struct oplus_haptic_track *chip = g_haptic_track_chip;
+	struct oplus_haptic_track *chip;
 	struct haptic_mem_alloc_track_event *track_event;
 	uint32_t que_rear;
 
+	guard(spinlock_irqsave)(&haptic_track_lock);
+	chip = g_haptic_track_chip;
 	if (!chip)
 		return TRACK_CMD_ERROR_CHIP_NULL;
 
@@ -311,86 +319,63 @@ EXPORT_SYMBOL(oplus_haptic_track_mem_alloc_err);
 
 static void oplus_haptic_track_dev_err_load_trigger_work(struct work_struct *work)
 {
-	uint32_t que_front;
-	struct oplus_haptic_track *chip = g_haptic_track_chip;
-	struct delayed_work *dwork = to_delayed_work(work);
-	struct haptic_dev_track_event *dev_event =
-		container_of(dwork, struct haptic_dev_track_event,
-		track_dev_err_load_trigger_work);
-	struct haptic_fb_detail *fb_detail;
+	struct haptic_dev_track_event *track =
+		container_of(to_delayed_work(work), struct haptic_dev_track_event,
+			     track_dev_err_load_trigger_work);
+	struct haptic_fb_detail *detail = &track->dev_detail_data;
+	struct haptic_dev_event_info event;
 
-	if ((!chip) || (!dev_event)) {
-		haptic_fb_err("%s:g_haptic_track_chip is null  \n", __func__);
-		return;
+	for (;;) {
+		scoped_guard(spinlock_irqsave, &haptic_track_lock) {
+			if (!g_haptic_track_chip || track->que_front >= track->que_rear)
+				return;
+			event = track->dev_event_que[track->que_front++];
+		}
+		detail->track_type = event.track_type;
+		scnprintf(detail->detailData, sizeof(detail->detailData),
+			  "reg_addr:0x%x,err_code:%u", event.reg_addr, event.err_code);
+		oplus_haptic_track_upload_trigger_data(detail);
 	}
-
-	que_front = dev_event->que_front;
-	if (que_front >= dev_event->que_rear)
-		return;
-
-	fb_detail = &dev_event->dev_detail_data;
-	fb_detail->track_type = dev_event->dev_event_que[que_front].track_type;
-	memset(fb_detail->detailData, 0, MAX_DETAIL_INFO_LEN);
-	snprintf(fb_detail->detailData, MAX_DETAIL_INFO_LEN,
-		"reg_addr:0x%x,err_code:%u", dev_event->dev_event_que[que_front].reg_addr,
-		dev_event->dev_event_que[que_front].err_code);
-
-	dev_event->que_front++;
-	oplus_haptic_track_upload_trigger_data(fb_detail);
 }
 
 static void oplus_haptic_track_fre_cail_load_trigger_work(struct work_struct *work)
 {
-	struct oplus_haptic_track *chip = g_haptic_track_chip;
-	struct delayed_work *dwork = to_delayed_work(work);
-	struct haptic_fre_cail_track_event *cail_event =
-		container_of(dwork, struct haptic_fre_cail_track_event,
-		track_fre_cail_load_trigger_work);
-	struct haptic_fb_detail *fb_detail;
+	struct haptic_fre_cail_track_event *track =
+		container_of(to_delayed_work(work), struct haptic_fre_cail_track_event,
+			     track_fre_cail_load_trigger_work);
+	struct haptic_fb_detail *detail = &track->fre_cali_detail;
+	struct haptic_fre_cail_event_info event;
 
-	if ((!chip) || (!cail_event)) {
-		haptic_fb_err("%s:g_haptic_track_chip is null  \n", __func__);
-		return;
+	scoped_guard(spinlock_irqsave, &haptic_track_lock) {
+		if (!g_haptic_track_chip)
+			return;
+		event = track->fre_event;
 	}
-
-	fb_detail = &cail_event->fre_cali_detail;
-	fb_detail->track_type = cail_event->fre_event.track_type;
-	memset(fb_detail->detailData, 0, MAX_DETAIL_INFO_LEN);
-	snprintf(fb_detail->detailData, MAX_DETAIL_INFO_LEN,
-		"cali_data:%u,cali_ret:0x%x,fail_info:%s", cail_event->fre_event.cali_data,
-		cail_event->fre_event.result_flag, cail_event->fre_event.fail_info);
-
-	oplus_haptic_track_upload_trigger_data(fb_detail);
+	detail->track_type = event.track_type;
+	scnprintf(detail->detailData, sizeof(detail->detailData),
+		  "cali_data:%u,cali_ret:0x%x,fail_info:%s", event.cali_data, event.result_flag, event.fail_info);
+	oplus_haptic_track_upload_trigger_data(detail);
 }
 
 static void oplus_haptic_track_mem_alloc_load_trigger_work(struct work_struct *work)
 {
-	uint32_t que_front;
-	struct oplus_haptic_track *chip = g_haptic_track_chip;
-	struct delayed_work *dwork = to_delayed_work(work);
-	struct haptic_mem_alloc_track_event *mem_event =
-		container_of(dwork, struct haptic_mem_alloc_track_event,
-		track_mem_alloc_err_load_trigger_work);
-	struct haptic_fb_detail *fb_detail;
+	struct haptic_mem_alloc_track_event *track =
+		container_of(to_delayed_work(work), struct haptic_mem_alloc_track_event,
+			     track_mem_alloc_err_load_trigger_work);
+	struct haptic_fb_detail *detail = &track->mem_detail;
+	struct haptic_mem_alloc_event_info event;
 
-	if ((!chip) || (!mem_event)) {
-		haptic_fb_err("%s:g_haptic_track_chip is null  \n", __func__);
-		return;
+	for (;;) {
+		scoped_guard(spinlock_irqsave, &haptic_track_lock) {
+			if (!g_haptic_track_chip || track->que_front >= track->que_rear)
+				return;
+			event = track->mem_event_que[track->que_front++];
+		}
+		detail->track_type = event.track_type;
+		scnprintf(detail->detailData, sizeof(detail->detailData),
+			  "alloc_len:0x%x,fun_name:%s", event.alloc_len, event.fun_name);
+		oplus_haptic_track_upload_trigger_data(detail);
 	}
-
-	que_front = mem_event->que_front;
-	if (que_front >= mem_event->que_rear)
-		return;
-
-	fb_detail = &mem_event->mem_detail;
-	fb_detail->track_type = mem_event->mem_event_que[que_front].track_type;
-	memset(fb_detail->detailData, 0, MAX_DETAIL_INFO_LEN);
-	snprintf(fb_detail->detailData, MAX_DETAIL_INFO_LEN,
-			"alloc_len:0x%x,fun_name:%s", mem_event->mem_event_que[que_front].alloc_len,
-			mem_event->mem_event_que[que_front].fun_name);
-
-	(mem_event->que_front)++;
-	oplus_haptic_track_upload_trigger_data(fb_detail);
 }
 
 static void oplus_haptic_track_upload_info_dwork(struct work_struct *work)
@@ -406,15 +391,14 @@ static void oplus_haptic_track_upload_info_dwork(struct work_struct *work)
 #if defined(CONFIG_OPLUS_FEATURE_FEEDBACK) || defined(CONFIG_OPLUS_FEATURE_FEEDBACK_MODULE)
 	ret = fb_kevent_send_to_user(chip->dcs_info);
 #endif
+	haptic_fb_info("retry_cnt: %d, ret = %d\n", chip->fb_retry_cnt, ret);
 	if (!ret) {
 		complete(&chip->trigger_ack);
 	} else if (chip->fb_retry_cnt > 0) {
+		chip->fb_retry_cnt--;
 		queue_delayed_work(chip->trigger_upload_wq, &chip->upload_info_dwork,
 				   msecs_to_jiffies(OPLUS_HAPTIC_UPDATE_INFO_DELAY_MS));
 	}
-
-	haptic_fb_info("retry_cnt: %d, ret = %d\n", chip->fb_retry_cnt, ret);
-	chip->fb_retry_cnt--;
 }
 
 static int oplus_haptic_track_thread(void *data)
@@ -427,16 +411,19 @@ static int oplus_haptic_track_thread(void *data)
 
 	haptic_fb_info("start\n");
 	while (!kthread_should_stop()) {
-		mutex_lock(&chip->upload_lock);
 		rc = wait_event_interruptible(chip->upload_wq,
-					      chip->trigger_data_ok);
-		mutex_unlock(&chip->upload_lock);
+				kthread_should_stop() || READ_ONCE(chip->trigger_data_ok));
+		if (kthread_should_stop())
+			break;
 		if (rc)
-			return rc;
-		if (!chip->trigger_data_ok)
-			haptic_fb_err("oplus haptic track false wakeup, rc=%d\n", rc);
+			continue;
+
 		mutex_lock(&chip->trigger_data_lock);
-		chip->trigger_data_ok = false;
+		if (!chip->trigger_data_ok) {
+			mutex_unlock(&chip->trigger_data_lock);
+			continue;
+		}
+		WRITE_ONCE(chip->trigger_data_ok, false);
 		chip->fb_retry_cnt = OPLUS_HAPTIC_FB_RETRY_TIME;
 
 		queue_delayed_work(chip->trigger_upload_wq,
@@ -604,13 +591,15 @@ static ssize_t dev_uvlo_mode_track_store(struct device *dev, struct device_attri
 }
 static ssize_t dev_uvlo_updata_counts_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	struct oplus_haptic_track *chip = g_haptic_track_chip;
+	struct oplus_haptic_track *chip;
 	struct haptic_uvlo_mode_track_event *track_event;
 
+	guard(spinlock_irqsave)(&haptic_track_lock);
+	chip = g_haptic_track_chip;
 	if (!chip)
-		return TRACK_CMD_ERROR_CHIP_NULL;
+		return -ENODEV;
 	track_event = &chip->uvlo_mode_track_event;
-	return snprintf(buf, PAGE_SIZE, "%u\n", track_event->uvlo_mode_event.uvlo_report_counts);
+	return sysfs_emit(buf, "%u\n", track_event->uvlo_mode_event.uvlo_report_counts);
 }
 
 static DEVICE_ATTR(event_track, 0664, dev_event_track_show,
@@ -661,13 +650,13 @@ static int oplus_haptic_feedback_probe(struct platform_device *pdev)
 #else
 	cls = class_create(THIS_MODULE, "haptic_fb_class");
 #endif
-	if (cls == NULL) {
-		ret = -1;
+	if (IS_ERR(cls)) {
+		ret = PTR_ERR(cls);
 		goto class_creat_err;
 	}
 	mydev = device_create(cls, 0, MKDEV(major, 0), NULL, "haptic_fb_device");
-	if (mydev == NULL) {
-		ret = -1;
+	if (IS_ERR(mydev)) {
+		ret = PTR_ERR(mydev);
 		goto device_creat_err;
 	}
 	ret = sysfs_create_group(&(mydev->kobj), &haptic_fb_attributes_group);
@@ -695,24 +684,27 @@ static int oplus_haptic_feedback_probe(struct platform_device *pdev)
 
 	oplus_haptic_track_init(hapric_track);
 
-	/* creat feedback monitor thread */
-	hapric_track->track_upload_kthread = kthread_run(oplus_haptic_track_thread, (void *)hapric_track,
-							"track_upload_kthread");
-	if (IS_ERR(hapric_track->track_upload_kthread)) {
-		pr_err("failed to create oplus_haptic_track_thread\n");
-		ret = -EINVAL;
-		goto track_kthread_init_err;
-	}
-
 	INIT_DELAYED_WORK(&hapric_track->upload_info_dwork,
 			  oplus_haptic_track_upload_info_dwork);
-
 	hapric_track->trigger_upload_wq = create_workqueue("haptic_chg_trigger_upload_wq");
-	g_haptic_track_chip = hapric_track;
-	pr_info("probe done\n");
+	if (!hapric_track->trigger_upload_wq) {
+		ret = -ENOMEM;
+		goto track_init_err;
+	}
 
+	hapric_track->track_upload_kthread = kthread_run(oplus_haptic_track_thread, hapric_track,
+							"track_upload_kthread");
+	if (IS_ERR(hapric_track->track_upload_kthread)) {
+		ret = PTR_ERR(hapric_track->track_upload_kthread);
+		destroy_workqueue(hapric_track->trigger_upload_wq);
+		goto track_init_err;
+	}
+
+	scoped_guard(spinlock_irqsave, &haptic_track_lock)
+		WRITE_ONCE(g_haptic_track_chip, hapric_track);
 	return 0;
-track_kthread_init_err:
+
+track_init_err:
 	mutex_destroy(&hapric_track->upload_lock);
 	mutex_destroy(&hapric_track->trigger_data_lock);
 	mutex_destroy(&hapric_track->trigger_ack_lock);
@@ -739,18 +731,20 @@ static int oplus_haptic_feedback_remove(struct platform_device *pdev)
 {
 	struct oplus_haptic_track *hapric_track = platform_get_drvdata(pdev);
 
+	scoped_guard(spinlock_irqsave, &haptic_track_lock)
+		WRITE_ONCE(g_haptic_track_chip, NULL);
+	device_destroy(cls, MKDEV(major, 0));
 	cancel_delayed_work_sync(&hapric_track->dev_track_event.track_dev_err_load_trigger_work);
 	cancel_delayed_work_sync(&hapric_track->fre_cail_track_event.track_fre_cail_load_trigger_work);
 	cancel_delayed_work_sync(&hapric_track->mem_alloc_track_event.track_mem_alloc_err_load_trigger_work);
 	cancel_delayed_work_sync(&hapric_track->uvlo_mode_track_event.track_uvlo_mode_load_trigger_work);
+	kthread_stop(hapric_track->track_upload_kthread);
+	cancel_delayed_work_sync(&hapric_track->upload_info_dwork);
+	destroy_workqueue(hapric_track->trigger_upload_wq);
 	mutex_destroy(&hapric_track->upload_lock);
 	mutex_destroy(&hapric_track->trigger_data_lock);
 	mutex_destroy(&hapric_track->trigger_ack_lock);
 	mutex_destroy(&hapric_track->payload_lock);
-	devm_kfree(&pdev->dev, hapric_track->dcs_info);
-	devm_kfree(&pdev->dev, hapric_track);
-
-	device_destroy(cls, MKDEV(major, 0));
 	class_destroy(cls);
 	unregister_chrdev(major, "haptic_fb");
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0))
