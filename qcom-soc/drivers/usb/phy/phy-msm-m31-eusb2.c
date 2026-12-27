@@ -584,20 +584,6 @@ static void msm_m31_eusb2_phy_write_configs(struct m31_eusb2_phy *phy,
 	}
 }
 
-static int msm_m31_eusb2_phy_keepalive(struct m31_eusb2_phy *phy)
-{
-	int ret;
-
-	ret = msm_m31_eusb2_phy_power(phy, true);
-	if (ret)
-		return ret;
-	ret = msm_m31_eusb2_phy_clocks(phy, true);
-	if (ret)
-		return ret;
-
-	return msm_m31_eusb2_repeater_reset_and_init(phy);
-}
-
 static void msm_m31_eusb2_repeater_powerdown(struct m31_eusb2_phy *phy)
 {
 	if (!phy->repeater_powered)
@@ -607,6 +593,34 @@ static void msm_m31_eusb2_repeater_powerdown(struct m31_eusb2_phy *phy)
 	usb_repeater_reset(phy->ur, false);
 	usb_repeater_powerdown(phy->ur);
 	phy->repeater_powered = false;
+}
+
+static int msm_m31_eusb2_phy_keepalive(struct m31_eusb2_phy *phy)
+{
+	bool had_repeater = phy->repeater_powered;
+	bool had_clocks = phy->clocks_enabled;
+	bool had_power = phy->power_enabled;
+	int ret;
+
+	ret = msm_m31_eusb2_phy_power(phy, true);
+	if (ret)
+		return ret;
+	ret = msm_m31_eusb2_phy_clocks(phy, true);
+	if (ret)
+		goto err_power;
+
+	ret = msm_m31_eusb2_repeater_reset_and_init(phy);
+	if (!ret)
+		return 0;
+
+	if (!had_clocks)
+		msm_m31_eusb2_phy_clocks(phy, false);
+err_power:
+	if (!had_power)
+		msm_m31_eusb2_phy_power(phy, false);
+	if (!had_repeater)
+		msm_m31_eusb2_repeater_powerdown(phy);
+	return ret;
 }
 
 static int msm_m31_eusb2_phy_init(struct usb_phy *uphy)

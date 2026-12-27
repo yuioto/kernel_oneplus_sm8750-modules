@@ -312,6 +312,29 @@ static void errors(void)
         assert(!u->init(u));
         unbind();
     }
+    for (int i = 1; i <= 19; ++i) {
+        setup();
+        struct usb_phy *u = bind_phy();
+        keepalive = 1;
+        if (i <= 15) fail_op = i;
+        if (i == 16) reset_error = -EREMOTEIO;
+        if (i == 17) ready_on = 0;
+        if (i > 17) fail_clk = i - 17;
+        assert(u->init(u) < 0);
+        assert(!phy.power_enabled && !phy.clocks_enabled && !phy.repeater_powered);
+        assert(!src.refs && !ref.refs && enables == disables);
+        clear_io();
+        fail_clk = 0;
+        assert(!u->init(u));
+        int old_src = src.refs, old_ref = ref.refs;
+        reset_error = -EIO;
+        assert(u->init(u) == -EIO);
+        assert(phy.power_enabled && phy.clocks_enabled && phy.repeater_powered);
+        assert(src.refs == old_src && ref.refs == old_ref && enables - disables == 5);
+        clear_io();
+        assert(!u->init(u));
+        unbind();
+    }
     for (int i = 0; i <= 19; ++i) {
         setup();
         add_error = -EAGAIN;
@@ -419,7 +442,7 @@ def lifecycle(source, modules):
                         TYPES + declaration(phy, "struct eusb_phy_cfg") + real_phy)
     code = code.replace('assert(lo == 10 && hi == 20);',
                         'if (lo == 1500 && hi == 2000) return;\n    assert(lo == 10 && hi == 20);')
-    callbacks = ['phy_clocks', 'phy_keepalive', 'repeater_powerdown', 'phy_powerdown', 'phy_init',
+    callbacks = ['phy_clocks', 'repeater_powerdown', 'phy_keepalive', 'phy_powerdown', 'phy_init',
                  'phy_set_suspend', 'phy_notify_connect', 'phy_notify_disconnect',
                  'phy_vbus_draw_work', 'phy_set_power', 'phy_create_debugfs',
                  'phy_probe', 'phy_remove']
