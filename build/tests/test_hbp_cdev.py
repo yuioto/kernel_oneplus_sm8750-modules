@@ -96,6 +96,7 @@ static pthread_mutex_t wait_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t opener;
 static bool race_publish;
 static void on_publish(struct cdev *);
+static void check_publish_lock(void);
 static void syna_cdev_devnode(void) { }
 static void down_read(pthread_rwlock_t *sem) {
     atomic_fetch_add(&reads, 1);
@@ -141,6 +142,7 @@ static void kobject_put(struct kobject *k) {
     }
 }
 static int cdev_add(struct cdev *node, dev_t dev, int n) {
+    check_publish_lock();
     assert(!nodes && groups == 1 && tests == 1);
     assert(node->ops == &device_fops && node->owner == THIS_MODULE);
     assert(target->wait_frame == 0xcafe && target->pdev && buffers && locks == 2);
@@ -159,6 +161,7 @@ static void cdev_del(struct cdev *node) {
 }
 static struct device *device_create(struct class *cls, void *parent, dev_t nr, void *data,
                                     const char *fmt, int minor) {
+    check_publish_lock();
     assert(nodes && !devices && cls->devnode == syna_cdev_devnode);
     assert(!minor && nr == 256 && !strcmp(fmt,"tcm_hbp%d"));
     if (fail_at == 8) return ERR_PTR(-ERANGE);
@@ -302,6 +305,11 @@ static int syna_cdev_ioctl_dispatch(struct syna_tcm *t, unsigned cmd, const unsi
 """
 
 TESTS = r"""
+static void check_publish_lock(void) {
+    assert(!pthread_rwlock_trywrlock(&syna_cdev_users));
+    assert(!pthread_rwlock_unlock(&syna_cdev_users));
+}
+static atomic_int starting;
 static struct inode pending_inode;
 static struct file pending_file;
 static int pending_rc;
@@ -309,15 +317,16 @@ static uint32_t payload;
 static struct syna_ioctl_data native = {4,4,(unsigned char *)&payload};
 static struct syna_tcm_ioctl_data_compat compat;
 static void *early_open(void *arg) {
+    atomic_fetch_add(&starting, 1);
     pending_rc = syna_cdev_open(&pending_inode,&pending_file);
     return NULL;
 }
 static void on_publish(struct cdev *c) {
-    int start = reads;
+    int start = starting;
     pending_inode.i_cdev = c; ++c->kobj.refs;
     pending_file.private_data = NULL;
     assert(!pthread_create(&opener,NULL,early_open,NULL));
-    await(&reads,start+1);
+    await(&starting,start+1);
 }
 static void prepare(struct syna_tcm *t) {
     *t = (struct syna_tcm){ .is_connected=true, .pdev=&platform,

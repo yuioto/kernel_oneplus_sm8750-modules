@@ -2914,6 +2914,14 @@ static int syna_cdev_open(struct inode *inp, struct file *filp)
 {
 	struct syna_tcm *tcm;
 
+	/* A uevent may trigger open before device_create() returns. */
+	mutex_lock(&syna_cdev_admin);
+	if (inp->i_cdev != syna_cdev_node) {
+		mutex_unlock(&syna_cdev_admin);
+		return -ENODEV;
+	}
+	mutex_unlock(&syna_cdev_admin);
+
 	tcm = syna_cdev_begin(inp->i_cdev, NULL, false);
 	if (!tcm)
 		return -ENODEV;
@@ -3166,22 +3174,18 @@ int syna_cdev_create_sysfs(struct syna_tcm *tcm, struct platform_device *pdev)
 	if (retval)
 		goto put_node;
 
-	/* Defer opens racing the device uevent until publication completes. */
-	down_write(&syna_cdev_users);
 	retval = cdev_add(node, tcm->char_dev_num, 1);
-	if (retval) {
-		up_write(&syna_cdev_users);
+	if (retval)
 		goto remove_dir;
-	}
 	device = device_create(device_class, NULL, tcm->char_dev_num, NULL,
 			       CHAR_DEVICE_NAME "%d", MINOR(tcm->char_dev_num));
 	if (IS_ERR(device)) {
 		retval = PTR_ERR(device);
-		up_write(&syna_cdev_users);
 		cdev_del(node);
 		syna_sysfs_remove_dir(tcm);
 		goto destroy_class;
 	}
+	down_write(&syna_cdev_users);
 	tcm->device_class = device_class;
 	tcm->device = device;
 	syna_cdev_node = node;
