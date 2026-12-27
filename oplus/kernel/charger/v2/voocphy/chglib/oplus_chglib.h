@@ -34,7 +34,9 @@ enum {
 	FASTCHG_CHARGER_TYPE_VOOC,
 };
 
+struct oplus_voocphy_manager;
 struct hw_vphy_info {
+	void (*stop)(struct oplus_voocphy_manager *chip);
 	/*other info*/
 	void (*vphy_set_vooc_current)(struct device *dev, int cool_down, int curr_ma);
 	void (*vphy_set_cool_down)(struct device *dev, int cool_down);
@@ -70,6 +72,7 @@ struct hw_vphy_info {
 };
 
 struct vphy_chip {
+	bool stopping;
 	struct device *dev;
 	struct oplus_mms *wired_topic;
 	struct mms_subscribe *wired_subs;

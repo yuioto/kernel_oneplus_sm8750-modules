@@ -156,6 +156,31 @@ int main(void) {
 
 LIFETIME = PRELUDE + r"""
 #include <stdlib.h>
+#include <pthread.h>
+#include <semaphore.h>
+#define OPLUS_VPHY_IC_VPHY 7
+#define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
+#define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELEASE)
+#define smp_load_acquire(p) READ_ONCE(*(p))
+#define smp_store_release(p, v) WRITE_ONCE(*(p), (v))
+#define cmpxchg(p, a, b) ((void)__sync_val_compare_and_swap(p, a, b))
+#define xchg(p, v) __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST)
+#define oplus_chg_ic_list_lock() assert(!list_locked++)
+#define oplus_chg_ic_list_unlock() assert(list_locked-- == 1)
+#define list_del_init(p) do { assert(list_locked && (*(p))-- == 1); } while (0)
+static int list_locked, overlap;
+static sem_t entered, draining, resume;
+static pthread_rwlock_t vphy_users = PTHREAD_RWLOCK_INITIALIZER;
+static void leave(pthread_rwlock_t **p) { assert(!pthread_rwlock_unlock(*p)); }
+#define guard(t) read_side
+#define read_side(p) pthread_rwlock_t *guarded __attribute__((cleanup(leave))) = (p); \
+    assert(!pthread_rwlock_rdlock(guarded))
+static void synchronize_srcu(pthread_rwlock_t *p) {
+    assert(!list_locked);
+    if (overlap) assert(!sem_post(&draining));
+    assert(!pthread_rwlock_wrlock(p));
+    assert(!pthread_rwlock_unlock(p));
+}
 #define CONFIG_OPLUS_DYNAMIC_CONFIG_CHARGER 0
 #define ERR_PTR(v) ((void *)(intptr_t)(v))
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
@@ -165,24 +190,32 @@ LIFETIME = PRELUDE + r"""
 #define OPLUS_CHG_IC_FW_ID_MAX 64
 struct device_node { const char *name; };
 struct device { struct device_node *of_node; };
-struct hw_vphy_info { int unused; };
+struct oplus_voocphy_manager;
+struct hw_vphy_info {
+    void (*stop)(struct oplus_voocphy_manager *);
+    void (*vphy_switch_chg_mode)(struct device *, int);
+};
+struct oplus_mms { int id; };
+static struct oplus_mms topic;
 enum oplus_chg_ic_type { IC_TYPE };
 struct oplus_chg_ic_cfg {
     const char *name;
+    void *priv_data;
     int index, type, get_func, *virq_data, virq_num;
     char manu_name[64], fw_id[64];
     struct device_node *of_node;
 };
-struct ic { bool online; };
+struct oplus_chg_ic_dev { bool online; void *priv_data; int list; };
 struct vphy_chip {
     struct device *dev;
     struct hw_vphy_info *vinf;
-    struct ic *ic_dev;
+    struct oplus_chg_ic_dev *ic_dev;
+    bool stopping;
     int switching_curr_limit, switching_hw_status;
     int set_spec_current_work, send_adapter_id_work, send_absent_notify_work;
     int check_charger_out_work, err_report_work, i2c_err_report_work;
     int wired_subs, vooc_subs, common_subs, parallel_subs, batt_bal_subs;
-    int gauge_topic, main_gauge_topic, sub_gauge_topic, batt_bal_topic;
+    struct oplus_mms *gauge_topic, *main_gauge_topic, *sub_gauge_topic, *batt_bal_topic;
 };
 struct oplus_voocphy_manager {
     struct device *dev;
@@ -197,7 +230,9 @@ static struct oplus_voocphy_manager *g_voocphy_chip;
 static struct vphy_chip library;
 static struct hw_vphy_info ap_vinf;
 static int vphy_get_func, vphy_virq_table[1];
-static struct ic ic;
+static struct oplus_chg_ic_dev ic;
+static int vphy_init(struct oplus_chg_ic_dev *ic_dev);
+static int vphy_set_switch_mode(struct oplus_chg_ic_dev *ic_dev, int mode);
 static int step, fail, works, initialized, timers, boost, drops, subs, waits[2];
 static struct { void (*fn)(void *); void *p; } actions[3];
 static int count;
@@ -209,7 +244,10 @@ static int count;
 #define disable_work_sync(p) do { assert((*(p))-- == 1); works--; } while (0)
 #define disable_delayed_work_sync(p) do { assert(!(*(p))++); timers--; } while (0)
 #define hrtimer_cancel(p) do { assert(!(*(p))++); timers--; } while (0)
-#define voocphy_stop_boost(p) assert(boost-- == 1)
+#define voocphy_stop_boost(p) do { \
+    assert(!ic.list && !ic.online && boost-- == 1 && works == 1); \
+    if (library.ic_dev) assert(library.stopping && library.gauge_topic && !drops); \
+} while (0)
 #define oplus_mms_put(p) do { assert(p); drops++; } while (0)
 #define oplus_mms_unsubscribe(p) do { if (p) subs--; } while (0)
 #define oplus_mms_cancel_waits(p) (waits[(void *)(p) == (void *)&library] = 0)
@@ -221,12 +259,16 @@ static int devm_add_action_or_reset(struct device *d, void (*fn)(void *), void *
     actions[count++].p = p;
     return 0;
 }
-static struct ic *devm_oplus_chg_ic_register(struct device *d, struct oplus_chg_ic_cfg *cfg) {
+static struct oplus_chg_ic_dev *devm_oplus_chg_ic_register(struct device *d, struct oplus_chg_ic_cfg *cfg) {
     assert(d && cfg->of_node && g_voocphy_chip->vchip == &library && initialized == 6);
     if (++step == fail) return NULL;
     works += initialized;
-    ic.online = true;
-    library.gauge_topic = library.main_gauge_topic = library.sub_gauge_topic = library.batt_bal_topic = 1;
+    assert(!library.ic_dev && cfg->priv_data == &library);
+    ic.priv_data = cfg->priv_data;
+    ic.list = 1;
+    assert(vphy_init(&ic) == OPLUS_VPHY_IC_VPHY);
+    assert(library.ic_dev == &ic && ic.online);
+    library.gauge_topic = library.main_gauge_topic = library.sub_gauge_topic = library.batt_bal_topic = &topic;
     return &ic;
 }
 static int wait_topic(const char *name, void *p) {
@@ -259,11 +301,41 @@ static int oplus_voocphy_init(struct oplus_voocphy_manager *m) {
 """
 
 LIFETIME_CHECK = r"""
+static void slow_mode(struct device *dev, int mode) {
+    assert(dev == library.dev && mode == 1 && !sem_post(&entered));
+    assert(!sem_wait(&resume));
+    assert(library.gauge_topic && !drops && boost && timers && !ic.list);
+}
+static void *reader(void *p) {
+    assert(!vphy_set_switch_mode(p, 1));
+    return NULL;
+}
+static void *stop(void *p) {
+    oplus_chglib_release(p);
+    return NULL;
+}
+static void concurrent_release(void) {
+    pthread_t user, closer;
+    overlap = 1;
+    assert(!sem_init(&entered, 0, 0) && !sem_init(&draining, 0, 0) && !sem_init(&resume, 0, 0));
+    assert(!pthread_create(&user, NULL, reader, &ic));
+    assert(!sem_wait(&entered));
+    assert(!pthread_create(&closer, NULL, stop, &library));
+    assert(!sem_wait(&draining));
+    assert(library.stopping && !ic.list && works == 7 && boost);
+    assert(!sem_post(&resume));
+    assert(!pthread_join(user, NULL) && !pthread_join(closer, NULL));
+    assert(!sem_destroy(&entered) && !sem_destroy(&draining) && !sem_destroy(&resume));
+    overlap = 0;
+}
+
 int main(void) {
+    ap_vinf.stop = voocphy_stop;
+    ap_vinf.vphy_switch_chg_mode = slow_mode;
     struct device_node node = {"sc8517"};
     struct device dev = {&node};
     const int errors[] = {0, -EBUSY, -ENOMEM, -ENODATA, -ENODATA, -ENODEV, -ENOMEM,
-                          -EAGAIN,-EAGAIN,-EAGAIN,-EAGAIN,-EAGAIN,-ENOMEM,-EAGAIN,-EAGAIN};
+                          -EAGAIN,-EAGAIN,-EAGAIN,-EAGAIN,-EAGAIN,-EAGAIN,-EAGAIN};
     for (fail = 0; fail < (int)ARRAY_SIZE(errors); fail++) {
         struct qos qos = {0};
         struct oplus_voocphy_manager m = { .dev = &dev, .qos = &qos };
@@ -272,20 +344,22 @@ int main(void) {
         assert(oplus_register_voocphy(&m) == errors[fail]);
         while (count) {
             count--;
-            if (actions[count].p == &library) {
-                assert(!boost && !timers);
-                assert(library.set_spec_current_work && library.send_adapter_id_work &&
-                       library.send_absent_notify_work && library.check_charger_out_work &&
-                       library.err_report_work && library.i2c_err_report_work);
-            }
-            actions[count].fn(actions[count].p);
+            assert(actions[count].p == &library && ic.list && boost && timers);
+            if (!fail) concurrent_release();
+            else actions[count].fn(actions[count].p);
         }
+        if (library.ic_dev) {
+            assert(vphy_init(&ic) == -ENODEV);
+            assert(!vphy_set_switch_mode(&ic, 1));
+        }
+        assert(!m.vchip && !library.gauge_topic && !library.main_gauge_topic);
+        assert(!library.sub_gauge_topic && !library.batt_bal_topic && !ic.list);
         if (g_voocphy_chip) voocphy_clear_owner(&m);
         assert(!g_voocphy_chip && !ic.online && !timers && !boost && !subs && !waits[0] && !waits[1]);
         assert(!works);
         assert(drops == (fail == 1 ? 0 : fail && fail <= 5 ? 2 : 6));
     }
-    puts("VOOC manager and chglib: 14 probe failures and normal teardown passed");
+    puts("VOOC manager and chglib: 13 probe failures, synchronous init and concurrent teardown passed");
     return 0;
 }
 """
@@ -298,5 +372,8 @@ class ChargeLifetimeTests(unittest.TestCase):
               functions(UFCS, "ufcs_release_curves", "ufcs_parse_curves") + GROUP_CHECK)
 
     def test_phy(self):
-        check(LIFETIME + functions(LIB, "oplus_chglib_release", "oplus_chglib_register_vphy") +
-              functions(AP, "voocphy_clear_owner", "voocphy_stop", "oplus_register_voocphy") + LIFETIME_CHECK)
+        check(LIFETIME + functions(LIB, "vphy_online", "vphy_init", "vphy_set_switch_mode",
+                                   "chglib_put_topic", "oplus_chglib_release",
+                                   "oplus_chglib_register_vphy") +
+              functions(AP, "voocphy_clear_owner", "voocphy_stop", "oplus_register_voocphy") +
+              LIFETIME_CHECK, "-pthread")

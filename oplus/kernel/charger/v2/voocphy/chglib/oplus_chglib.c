@@ -7,6 +7,7 @@
 #include <linux/debugfs.h>
 #include <linux/sched.h>
 #include <linux/sched/clock.h>
+#include <linux/srcu.h>
 #include <oplus_chg_module.h>
 #include <oplus_chg.h>
 #include <oplus_chg_ic.h>
@@ -21,6 +22,8 @@
 
 #include "../../monitor/oplus_chg_track.h"
 
+
+DEFINE_STATIC_SRCU(vphy_users);
 
 static struct oplus_chg_ic_virq vphy_virq_table[] = {
 	{ .virq_id = OPLUS_IC_VIRQ_ERR },
@@ -788,6 +791,10 @@ static void oplus_chglib_wired_subs_callback(struct mms_subscribe *subs,
 	struct vphy_chip *chip = subs->priv_data;
 	union mms_msg_data data = { 0 };
 
+	guard(srcu)(&vphy_users);
+	if (READ_ONCE(chip->stopping))
+		return;
+
 	switch (type) {
 	case MSG_TYPE_ITEM:
 		switch (id) {
@@ -901,6 +908,10 @@ static void oplus_chglib_vooc_subs_callback(struct mms_subscribe *subs,
 	struct vphy_chip *chip = subs->priv_data;
 	union mms_msg_data data = { 0 };
 
+	guard(srcu)(&vphy_users);
+	if (READ_ONCE(chip->stopping))
+		return;
+
 	switch (type) {
 	case MSG_TYPE_ITEM:
 		switch (id) {
@@ -965,6 +976,10 @@ static void oplus_chglib_common_subs_callback(struct mms_subscribe *subs,
 	struct vphy_chip *chip = subs->priv_data;
 	union mms_msg_data data = { 0 };
 
+	guard(srcu)(&vphy_users);
+	if (READ_ONCE(chip->stopping))
+		return;
+
 	switch (type) {
 	case MSG_TYPE_ITEM:
 		switch (id) {
@@ -1023,6 +1038,10 @@ static void oplus_chglib_parallel_subs_callback(struct mms_subscribe *subs,
 	struct vphy_chip *chip = subs->priv_data;
 	union mms_msg_data data = { 0 };
 
+	guard(srcu)(&vphy_users);
+	if (READ_ONCE(chip->stopping))
+		return;
+
 	switch (type) {
 	case MSG_TYPE_ITEM:
 		switch (id) {
@@ -1046,16 +1065,24 @@ static void oplus_chglib_parallel_subs_callback(struct mms_subscribe *subs,
 	}
 }
 
+static bool vphy_online(struct oplus_chg_ic_dev *ic_dev)
+{
+	struct vphy_chip *chip = ic_dev->priv_data;
+
+	return !READ_ONCE(chip->stopping) && smp_load_acquire(&ic_dev->online);
+}
+
 static int vphy_set_usb_dischg_enable(struct oplus_chg_ic_dev *ic_dev, bool enable)
 {
 	struct vphy_chip *chip;
 	int rc = 0;
 
-	if (!ic_dev->online) {
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev)) {
 		chg_err("ic_dev is offline\n");
 		return -ENODEV;
 	}
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 	if ((chip == NULL) || (chip->vinf == NULL)) {
 		chg_err("vphy_chip/vinf is NULL\n");
 		return -ENODEV;
@@ -1104,6 +1131,10 @@ static void oplus_chglib_batt_bal_subs_callback(
 	struct vphy_chip *chip = subs->priv_data;
 	union mms_msg_data data = { 0 };
 
+	guard(srcu)(&vphy_users);
+	if (READ_ONCE(chip->stopping))
+		return;
+
 	switch (type) {
 	case MSG_TYPE_ITEM:
 		switch (id) {
@@ -1146,14 +1177,22 @@ static void oplus_chglib_subscribe_batt_bal_topic(
 
 static int vphy_init(struct oplus_chg_ic_dev *ic_dev)
 {
-	ic_dev->online = true;
+	struct vphy_chip *chip = ic_dev->priv_data;
 
+	guard(srcu)(&vphy_users);
+	if (READ_ONCE(chip->stopping))
+		return -ENODEV;
+
+	/* Registration can call a waiting consumer before returning the IC. */
+	cmpxchg(&chip->ic_dev, NULL, ic_dev);
+	smp_store_release(&ic_dev->online, true);
 	return OPLUS_VPHY_IC_VPHY;
 }
 
 static int vphy_exit(struct oplus_chg_ic_dev *ic_dev)
 {
-	ic_dev->online = false;
+	guard(srcu)(&vphy_users);
+	WRITE_ONCE(ic_dev->online, false);
 
 	return 0;
 }
@@ -1163,9 +1202,10 @@ static int vphy_reply_data(struct oplus_chg_ic_dev *ic_dev,
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_set_vooc_current)
 		chip->vinf->vphy_set_vooc_current(chip->dev, data, curr_ma);
@@ -1177,9 +1217,10 @@ static int vphy_get_data(struct oplus_chg_ic_dev *ic_dev, int *data)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 	*data = chip->fastchg_notify_event;
 
 	return 0;
@@ -1189,9 +1230,10 @@ static int vphy_set_switch_mode(struct oplus_chg_ic_dev *ic_dev, int mode)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_switch_chg_mode)
 		chip->vinf->vphy_switch_chg_mode(chip->dev, mode);
@@ -1203,9 +1245,10 @@ static int vphy_set_pdqc_config(struct oplus_chg_ic_dev *ic_dev)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_set_pdqc_config)
 		chip->vinf->vphy_set_pdqc_config(chip->dev);
@@ -1217,10 +1260,11 @@ static int vphy_reset_sleep(struct oplus_chg_ic_dev *ic_dev)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
 
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 	if (chip && chip->vinf && chip->vinf->vphy_reset_sleep)
 		chip->vinf->vphy_reset_sleep(chip->dev);
 
@@ -1231,9 +1275,10 @@ static int vphy_get_cp_vbat(struct oplus_chg_ic_dev *ic_dev, int *cp_vbat)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_get_cp_vbat)
 		*cp_vbat = chip->vinf->vphy_get_cp_vbat(chip->dev);
@@ -1245,9 +1290,10 @@ static int vphy_set_bcc_curr(struct oplus_chg_ic_dev *ic_dev, int *bcc_curr)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_set_bcc_curr)
 		chip->vinf->vphy_set_bcc_curr(chip->dev, *bcc_curr);
@@ -1259,9 +1305,10 @@ static int vphy_get_bcc_max_curr(struct oplus_chg_ic_dev *ic_dev, int *data)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_get_bcc_max_curr)
 		*data = chip->vinf->vphy_get_bcc_max_curr(chip->dev);
@@ -1273,9 +1320,10 @@ static int vphy_get_bcc_min_curr(struct oplus_chg_ic_dev *ic_dev, int *data)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_get_bcc_min_curr)
 		*data = chip->vinf->vphy_get_bcc_min_curr(chip->dev);
@@ -1287,9 +1335,10 @@ static int vphy_get_bcc_exit_curr(struct oplus_chg_ic_dev *ic_dev, int *data)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_get_bcc_exit_curr)
 		*data = chip->vinf->vphy_get_bcc_exit_curr(chip->dev);
@@ -1301,9 +1350,10 @@ static int vphy_get_get_fastchg_ing(struct oplus_chg_ic_dev *ic_dev, int *data)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_get_get_fastchg_ing)
 		*data = chip->vinf->vphy_get_get_fastchg_ing(chip->dev);
@@ -1315,9 +1365,10 @@ static int vphy_get_bcc_temp_range(struct oplus_chg_ic_dev *ic_dev, int *data)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_get_bcc_temp_range)
 		*data = chip->vinf->vphy_get_bcc_temp_range(chip->dev);
@@ -1329,9 +1380,10 @@ static int vphy_set_chg_auto_mode(struct oplus_chg_ic_dev *ic_dev, bool enable)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_set_chg_auto_mode)
 		chip->vinf->vphy_set_chg_auto_mode(chip->dev, enable);
@@ -1343,9 +1395,10 @@ static int vphy_set_chg_vac2v2x_uvp(struct oplus_chg_ic_dev *ic_dev, bool disabl
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_set_chg_vac2v2x_uvp)
 		chip->vinf->vphy_set_chg_vac2v2x_uvp(chip->dev, disable);
@@ -1357,9 +1410,10 @@ static int vphy_get_curve_current(struct oplus_chg_ic_dev *ic_dev, int *curr)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_get_batt_curve_current)
 		*curr = chip->vinf->vphy_get_batt_curve_current(chip->dev);
@@ -1371,9 +1425,10 @@ static int vphy_set_ucp_time(struct oplus_chg_ic_dev *ic_dev, int ucp_value)
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_set_ucp_time)
 		chip->vinf->vphy_set_ucp_time(chip->dev, ucp_value);
@@ -1385,9 +1440,10 @@ static int vphy_set_ap_fastchg_allow(struct oplus_chg_ic_dev *ic_dev, int allow,
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 	if (chip && chip->vinf && chip->vinf->vphy_set_fastchg_ap_allow)
 		chip->vinf->vphy_set_fastchg_ap_allow(chip->dev, allow, dummy);
 
@@ -1398,9 +1454,10 @@ static int vphy_get_real_curve_current(struct oplus_chg_ic_dev *ic_dev, int *cur
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_get_real_batt_curve_current)
 		*curr = chip->vinf->vphy_get_real_batt_curve_current(chip->dev);
@@ -1412,9 +1469,10 @@ static int vphy_get_retry_flag(struct oplus_chg_ic_dev *ic_dev, bool *retry_flag
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_get_retry_flag)
 		*retry_flag = chip->vinf->vphy_get_retry_flag(chip->dev);
@@ -1427,9 +1485,10 @@ static int vphy_get_frame_head(struct oplus_chg_ic_dev *ic_dev, int *head)
 	struct vphy_chip *chip;
 	int rc = -ENOTSUPP;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return -ENODEV;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_get_frame_head)
 		rc = chip->vinf->vphy_get_frame_head(chip->dev, head);
@@ -1441,9 +1500,10 @@ static int vphy_get_fastchg_commu_ing(struct oplus_chg_ic_dev *ic_dev, bool *fas
 {
 	struct vphy_chip *chip;
 
-	if (!ic_dev->online)
+	guard(srcu)(&vphy_users);
+	if (!vphy_online(ic_dev))
 		return 0;
-	chip = oplus_chglib_get_vphy_chip(ic_dev->dev);
+	chip = ic_dev->priv_data;
 
 	if (chip && chip->vinf && chip->vinf->vphy_get_fastchg_commu_ing && fastchg_commu_ing)
 		*fastchg_commu_ing = chip->vinf->vphy_get_fastchg_commu_ing(chip->dev);
@@ -1454,9 +1514,13 @@ static int vphy_get_fastchg_commu_ing(struct oplus_chg_ic_dev *ic_dev, bool *fas
 static void *vphy_get_func(struct oplus_chg_ic_dev *ic_dev,
 			    enum oplus_chg_ic_func func_id)
 {
+	struct vphy_chip *chip = ic_dev->priv_data;
 	void *func = NULL;
 
-	if (!ic_dev->online && (func_id != OPLUS_IC_FUNC_INIT) &&
+	guard(srcu)(&vphy_users);
+	if (READ_ONCE(chip->stopping))
+		return NULL;
+	if (!READ_ONCE(ic_dev->online) && (func_id != OPLUS_IC_FUNC_INIT) &&
 	    (func_id != OPLUS_IC_FUNC_EXIT)) {
 		chg_err("%s is offline\n", ic_dev->name);
 		return NULL;
@@ -1587,31 +1651,46 @@ static void cp_track_debugfs_init(struct vphy_chip *chip)
 	debugfs_create_u32("debug_dual_chan_err", 0644, dir, &chip->debug_cp_err);
 }
 
+static void chglib_put_topic(struct oplus_mms **cached)
+{
+	struct oplus_mms *topic = xchg(cached, NULL);
+
+	if (topic)
+		oplus_mms_put(topic);
+}
+
 static void oplus_chglib_release(void *data)
 {
 	struct vphy_chip *chip = data;
+	struct oplus_voocphy_manager *manager = dev_get_drvdata(chip->dev);
 
-	chip->ic_dev->online = false;
+	/* Unpublish now. The earlier IC devres still owns the object and IRQs. */
+	oplus_chg_ic_list_lock();
+	WRITE_ONCE(chip->stopping, true);
+	list_del_init(&chip->ic_dev->list);
+	oplus_chg_ic_list_unlock();
+
 	oplus_mms_cancel_waits(chip);
+	synchronize_srcu(&vphy_users);
+	WRITE_ONCE(chip->ic_dev->online, false);
 	disable_work_sync(&chip->set_spec_current_work);
 	disable_work_sync(&chip->send_adapter_id_work);
 	disable_work_sync(&chip->send_absent_notify_work);
 	disable_work_sync(&chip->check_charger_out_work);
 	disable_work_sync(&chip->err_report_work);
 	disable_work_sync(&chip->i2c_err_report_work);
+
+	chip->vinf->stop(manager);
 	oplus_mms_unsubscribe(chip->wired_subs);
 	oplus_mms_unsubscribe(chip->vooc_subs);
 	oplus_mms_unsubscribe(chip->common_subs);
 	oplus_mms_unsubscribe(chip->parallel_subs);
 	oplus_mms_unsubscribe(chip->batt_bal_subs);
-	if (chip->gauge_topic)
-		oplus_mms_put(chip->gauge_topic);
-	if (chip->main_gauge_topic)
-		oplus_mms_put(chip->main_gauge_topic);
-	if (chip->sub_gauge_topic)
-		oplus_mms_put(chip->sub_gauge_topic);
-	if (chip->batt_bal_topic)
-		oplus_mms_put(chip->batt_bal_topic);
+	chglib_put_topic(&chip->gauge_topic);
+	chglib_put_topic(&chip->main_gauge_topic);
+	chglib_put_topic(&chip->sub_gauge_topic);
+	chglib_put_topic(&chip->batt_bal_topic);
+	manager->vchip = NULL;
 }
 
 struct vphy_chip *oplus_chglib_register_vphy(struct device *dev, struct hw_vphy_info *vinf)
@@ -1620,6 +1699,7 @@ struct vphy_chip *oplus_chglib_register_vphy(struct device *dev, struct hw_vphy_
 	struct vphy_chip *chip;
 	struct device_node *node = dev->of_node;
 	struct oplus_chg_ic_cfg ic_cfg = { 0 };
+	struct oplus_chg_ic_dev *ic_dev;
 	enum oplus_chg_ic_type ic_type;
 	int ic_index;
 	int rc;
@@ -1654,6 +1734,7 @@ struct vphy_chip *oplus_chglib_register_vphy(struct device *dev, struct hw_vphy_
 	snprintf(ic_cfg.fw_id, OPLUS_CHG_IC_FW_ID_MAX - 1, "0x00");
 	ic_cfg.type = ic_type;
 	ic_cfg.get_func = vphy_get_func;
+	ic_cfg.priv_data = chip;
 	ic_cfg.virq_data = vphy_virq_table;
 	ic_cfg.virq_num = ARRAY_SIZE(vphy_virq_table);
 	ic_cfg.of_node = node;
@@ -1666,35 +1747,38 @@ struct vphy_chip *oplus_chglib_register_vphy(struct device *dev, struct hw_vphy_
 	INIT_WORK(&chip->err_report_work, oplus_chglib_err_report_work);
 	INIT_WORK(&chip->i2c_err_report_work, oplus_chglib_i2c_err_report_work);
 	manager->vchip = chip;
-	chip->ic_dev = devm_oplus_chg_ic_register(chip->dev, &ic_cfg);
-	if (!chip->ic_dev) {
+	ic_dev = devm_oplus_chg_ic_register(chip->dev, &ic_cfg);
+	if (!ic_dev) {
 		rc = -ENODEV;
 		chg_err("register %s error\n", node->name);
 		goto error;
 	}
+	cmpxchg(&chip->ic_dev, NULL, ic_dev);
 
 	rc = devm_add_action_or_reset(dev, oplus_chglib_release, chip);
 	if (rc)
-		goto error;
+		return ERR_PTR(rc);
 	rc = oplus_mms_wait_topic("wired", oplus_chglib_subscribe_wired_topic, chip);
 	if (rc)
-		goto error;
+		return ERR_PTR(rc);
 	rc = oplus_mms_wait_topic("vooc", oplus_chglib_subscribe_vooc_topic, chip);
 	if (rc)
-		goto error;
+		return ERR_PTR(rc);
 	rc = oplus_mms_wait_topic("common", oplus_chglib_subscribe_common_topic, chip);
 	if (rc)
-		goto error;
+		return ERR_PTR(rc);
 	rc = oplus_mms_wait_topic("parallel", oplus_chglib_subscribe_parallel_topic, chip);
 	if (rc)
-		goto error;
+		return ERR_PTR(rc);
 	rc = oplus_mms_wait_topic("batt_bal", oplus_chglib_subscribe_batt_bal_topic, chip);
 	if (rc)
-		goto error;
+		return ERR_PTR(rc);
 	chg_info("register %s\n", node->name);
 	cp_track_debugfs_init(chip);
 
 	return chip;
 error:
+	vinf->stop(manager);
+	manager->vchip = NULL;
 	return ERR_PTR(rc);
 }

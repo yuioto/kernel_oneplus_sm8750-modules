@@ -13,6 +13,7 @@
 #include <linux/device.h>
 #include <linux/firmware.h>
 #include <linux/module.h>
+#include <linux/srcu.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
@@ -34,7 +35,8 @@
 #define VOOC_INIT_WAIT_TIME_MS 100
 #define VOOC_FAST_NOTIFY_ABSENT_DELAY_TIME_MS	170
 
-struct oplus_voocphy_manager *g_voocphy_chip;
+DEFINE_STATIC_SRCU(adsp_events);
+static struct oplus_voocphy_manager __rcu *g_voocphy_chip;
 static struct completion vooc_init_check_ack;
 
 __maybe_unused static bool is_batt_psy_available(struct oplus_voocphy_manager *chip)
@@ -119,6 +121,8 @@ static void oplus_adsp_voocphy_switch_chg_mode(struct device *dev, int mode)
 	struct oplus_voocphy_manager *chip = dev_get_drvdata(dev);
 	int rc = 0;
 
+	if (!chip || !chip->ops || !chip->ops->adsp_voocphy_enable)
+		return;
 	chg_err("oplus_adsp_voocphy_switch_chg_mode :%d\n", mode);
 
 	if (mode == 1) {
@@ -135,24 +139,23 @@ static void oplus_adsp_voocphy_switch_chg_mode(struct device *dev, int mode)
 		if (!rc)
 			chg_err("vooc wait for curve_num timeout\n");
 
-		g_voocphy_chip->ops->adsp_voocphy_enable(1);
+		chip->ops->adsp_voocphy_enable(1);
 	} else {
-		g_voocphy_chip->ops->adsp_voocphy_enable(0);
+		chip->ops->adsp_voocphy_enable(0);
 	}
 }
 
 static void oplus_adsp_voocphy_set_ap_fastchg_allow(struct device *dev, int allow, bool dummy)
 {
-	chg_err("allow :%d\n", allow);
-	if (allow == 1) {
-		g_voocphy_chip->ops->adsp_set_ap_fastchg_allow(1);
-	} else {
-		g_voocphy_chip->ops->adsp_set_ap_fastchg_allow(0);
-	}
+	struct oplus_voocphy_manager *chip = dev_get_drvdata(dev);
+
+	if (!chip || !chip->ops || !chip->ops->adsp_set_ap_fastchg_allow)
+		return;
+	chip->ops->adsp_set_ap_fastchg_allow(allow == 1);
 
 	if (dummy) {
-		g_voocphy_chip->fastchg_notify_status = FAST_NOTIFY_DUMMY_START;
-		cancel_delayed_work(&g_voocphy_chip->voocphy_send_ongoing_notify);
+		chip->fastchg_notify_status = FAST_NOTIFY_DUMMY_START;
+		cancel_delayed_work(&chip->voocphy_send_ongoing_notify);
 	}
 }
 
@@ -528,7 +531,10 @@ static void oplus_adsp_voocphy_handle_unknown_event(struct oplus_voocphy_manager
 
 void oplus_adsp_voocphy_fastchg_event_handle(int event)
 {
-	struct oplus_voocphy_manager *chip = g_voocphy_chip;
+	struct oplus_voocphy_manager *chip;
+
+	guard(srcu)(&adsp_events);
+	chip = srcu_dereference(g_voocphy_chip, &adsp_events);
 
 	if (!chip) {
 		chg_info("chip is null, return\n");
@@ -591,7 +597,10 @@ void oplus_adsp_voocphy_fastchg_event_handle(int event)
 
 void oplus_adsp_voocphy_reset_status(void)
 {
-	struct oplus_voocphy_manager *chip = g_voocphy_chip;
+	struct oplus_voocphy_manager *chip;
+
+	guard(srcu)(&adsp_events);
+	chip = srcu_dereference(g_voocphy_chip, &adsp_events);
 
 	if (!chip) {
 		chg_info("chip is null, return\n");
@@ -684,7 +693,7 @@ static int oplus_adsp_voocphy_get_batt_curve_current(struct device *dev)
 
 static void oplus_adsp_voocphy_set_vooc_current(struct device *dev, int data, int curr_ma)
 {
-	struct oplus_voocphy_manager *chip = g_voocphy_chip;
+	struct oplus_voocphy_manager *chip = dev_get_drvdata(dev);
 	int cool_down = 0;
 
 	if (!chip) {
@@ -707,7 +716,7 @@ static void oplus_adsp_voocphy_set_vooc_current(struct device *dev, int data, in
 int oplus_adsp_voocphy_get_bcc_max_curr(struct device *dev)
 {
 	int current_bcc_max;
-	struct oplus_voocphy_manager *chip = g_voocphy_chip;
+	struct oplus_voocphy_manager *chip = dev_get_drvdata(dev);
 
 	if (!chip) {
 		chg_info("chip is null, return\n");
@@ -721,7 +730,7 @@ int oplus_adsp_voocphy_get_bcc_max_curr(struct device *dev)
 int oplus_adsp_voocphy_get_bcc_min_curr(struct device *dev)
 {
 	int current_bcc_min;
-	struct oplus_voocphy_manager *chip = g_voocphy_chip;
+	struct oplus_voocphy_manager *chip = dev_get_drvdata(dev);
 
 	if (!chip) {
 		chg_info("chip is null, return\n");
@@ -735,7 +744,7 @@ int oplus_adsp_voocphy_get_bcc_min_curr(struct device *dev)
 int oplus_adsp_voocphy_get_bcc_exit_curr(struct device *dev)
 {
 	int current_bcc_exit;
-	struct oplus_voocphy_manager *chip = g_voocphy_chip;
+	struct oplus_voocphy_manager *chip = dev_get_drvdata(dev);
 
 	if (!chip) {
 		chg_info("chip is null, return\n");
@@ -745,7 +754,18 @@ int oplus_adsp_voocphy_get_bcc_exit_curr(struct device *dev)
 
 	return current_bcc_exit;
 }
+static void adsp_voocphy_stop(struct oplus_voocphy_manager *chip)
+{
+	if (rcu_access_pointer(g_voocphy_chip) == chip) {
+		RCU_INIT_POINTER(g_voocphy_chip, NULL);
+		synchronize_srcu(&adsp_events);
+	}
+	disable_delayed_work_sync(&chip->voocphy_check_charger_out_work);
+	disable_delayed_work_sync(&chip->voocphy_send_ongoing_notify);
+}
+
 struct hw_vphy_info adsp_voocphy_vinf = {
+	.stop = adsp_voocphy_stop,
 	.vphy_switch_chg_mode = oplus_adsp_voocphy_switch_chg_mode,
 	.vphy_get_fastchg_type  = oplus_adsp_voocphy_get_fastchg_type,
 	.vphy_get_fastchg_notify_status = oplus_adsp_voocphy_get_fastchg_notify_status,
@@ -759,21 +779,10 @@ struct hw_vphy_info adsp_voocphy_vinf = {
 	.vphy_get_bcc_exit_curr = oplus_adsp_voocphy_get_bcc_exit_curr,
 };
 
-static void adsp_voocphy_stop(void *data)
-{
-	struct oplus_voocphy_manager *chip = data;
-
-	disable_delayed_work_sync(&chip->voocphy_check_charger_out_work);
-	disable_delayed_work_sync(&chip->voocphy_send_ongoing_notify);
-	if (g_voocphy_chip == chip)
-		g_voocphy_chip = NULL;
-}
-
 static int adsp_voocphy_probe(struct platform_device *pdev)
 {
 	struct oplus_voocphy_manager *chip;
 	struct vphy_chip *vchip;
-	int rc;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(struct oplus_voocphy_manager),
 			    GFP_KERNEL);
@@ -790,16 +799,11 @@ static int adsp_voocphy_probe(struct platform_device *pdev)
 			  oplus_voocphy_check_charger_out_work_func);
 	INIT_DELAYED_WORK(&chip->voocphy_send_ongoing_notify,
 			  oplus_adsp_voocphy_send_ongoing_notify);
-	vchip = oplus_chglib_register_vphy(chip->dev, &adsp_voocphy_vinf);
-	if (IS_ERR(vchip)) {
-		adsp_voocphy_stop(chip);
-		return PTR_ERR(vchip);
-	}
-	rc = devm_add_action_or_reset(chip->dev, adsp_voocphy_stop, chip);
-	if (rc)
-		return rc;
 	oplus_adsp_voocphy_clear_status(chip->dev);
-	g_voocphy_chip = chip;
+	vchip = oplus_chglib_register_vphy(chip->dev, &adsp_voocphy_vinf);
+	if (IS_ERR(vchip))
+		return PTR_ERR(vchip);
+	rcu_assign_pointer(g_voocphy_chip, chip);
 
 	chg_info("[%s]: adsp voocphy probe success\n", __func__);
 

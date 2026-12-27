@@ -90,7 +90,6 @@ static void oplus_cfg_unregister(struct oplus_cfg *cfg) {
 }
 #define oplus_voocphy_init(m) 0
 #define oplus_chglib_register_vphy(dev,ops) (assert((ops) == &ap_vinf), &bridge)
-static void voocphy_stop(void *p) { (void)p; abort(); }
 static int devm_add_action_or_reset(struct device *dev, void (*fn)(void *), void *p) {
     assert(dev && p && fn);
     if (!live) return 0;

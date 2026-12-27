@@ -7539,10 +7539,8 @@ static void voocphy_clear_owner(void *data)
 		oplus_mms_put(chip->qos->batt_bal_topic);
 }
 
-static void voocphy_stop(void *data)
+static void voocphy_stop(struct oplus_voocphy_manager *chip)
 {
-	struct oplus_voocphy_manager *chip = data;
-
 	oplus_mms_cancel_waits(chip);
 	voocphy_stop_boost(chip);
 	hrtimer_cancel(&chip->monitor_btimer);
@@ -8170,6 +8168,7 @@ int oplus_voocphy_get_bcc_exit_curr(struct device *dev)
 }
 
 static struct hw_vphy_info ap_vinf = {
+	.stop = voocphy_stop,
 	.vphy_set_vooc_current	= oplus_apvphy_set_vooc_current,
 	.vphy_set_chg_auto_mode		= oplus_apvphy_set_chg_auto_mode,
 	.vphy_switch_chg_mode		= oplus_apvphy_switch_chg_mode,
@@ -8272,12 +8271,8 @@ int oplus_register_voocphy(struct oplus_voocphy_manager *chip)
 	vchip = oplus_chglib_register_vphy(chip->dev, &ap_vinf);
 	if (IS_ERR(vchip)) {
 		voocphy_info("fail to register vphy\n");
-		voocphy_stop(chip);
 		return PTR_ERR(vchip);
 	}
-	ret = devm_add_action_or_reset(chip->dev, voocphy_stop, chip);
-	if (ret)
-		return ret;
 
 #if IS_ENABLED(CONFIG_OPLUS_DYNAMIC_CONFIG_CHARGER)
 	if (!oplus_voocphy_reg_debug_config(chip)) {
