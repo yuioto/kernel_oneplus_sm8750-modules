@@ -164,7 +164,8 @@ def install_modules(dist, stage, sources, order, modules):
         own = set(order[part])
         files = [sources[name].name for name in order[part]]
         blocked = [name for name in SYSTEM_BLOCKLIST if part == "system_dlkm" and module_name(name) in own]
-        load = [f for f in files if f[:-3] not in blocked]
+        skip = {module_name(name) for name in blocked}
+        load = [f for f in files if module_name(Path(f).stem) not in skip]
         for filename in files:
             os.replace(stage / filename, target / filename)
         write_lines(target / "modules.load", load)

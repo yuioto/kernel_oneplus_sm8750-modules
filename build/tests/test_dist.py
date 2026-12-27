@@ -21,6 +21,20 @@ def mod(name, depends=(), soft=()):
 
 
 class DistTests(unittest.TestCase):
+    def test_blocklist_uses_module_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            order = {part: [] for part in pack.PARTS}
+            order["system_dlkm"] = ["can_bcm", "ptp_kvm", "ok"]
+            sources = dict(zip(order["system_dlkm"], map(Path, ["can_bcm.ko", "ptp-kvm.ko", "ok.ko"])))
+            for name in sources.values():
+                (root / name).touch()
+            (root / "modules.alias").touch()
+            pack.write_lines(root / "modules.dep", [f"{name}:" for name in sources.values()])
+            pack.install_modules(root / "dist", root, sources, order, {name: mod(name) for name in sources})
+            for sub in ("", "lib/modules"):
+                self.assertEqual(pack.lines(root / "dist/system_dlkm" / sub / "modules.load"), ["ok.ko"])
+
     def test_battery_bindings(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
