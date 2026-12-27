@@ -6,10 +6,12 @@
 #ifndef __HW_FENCE_INTEROP_H
 #define __HW_FENCE_INTEROP_H
 
+#include <linux/srcu.h>
 #include <synx_api.h>
 
 extern struct hw_fence_driver_data *hw_fence_drv_data;
 extern struct synx_hwfence_interops synx_interops;
+extern struct srcu_struct hw_fence_interop_srcu;
 
 /**
  * HW_FENCE_HANDLE_INDEX_MASK: Mask to extract table index from hw-fence handle

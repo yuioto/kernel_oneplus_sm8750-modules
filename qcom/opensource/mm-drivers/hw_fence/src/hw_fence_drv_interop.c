@@ -23,6 +23,8 @@
  */
 #define HW_FENCE_NATIVE_FENCE_CLIENT_ID (~(u32)2)
 
+DEFINE_SRCU(hw_fence_interop_srcu);
+
 struct synx_hwfence_interops synx_interops = {
 	.share_handle_status = NULL,
 	.get_fence = NULL,
@@ -129,15 +131,15 @@ static int _update_interop_fence(struct synx_import_indv_params *params, u64 han
 {
 	typeof(synx_interops.share_handle_status) share;
 	u32 signal_status = SYNX_STATE_INVALID;
-	int ret;
+	int idx, ret;
 
-	rcu_read_lock();
+	idx = srcu_read_lock(&hw_fence_interop_srcu);
 	share = READ_ONCE(synx_interops.share_handle_status);
 	if (IS_ERR_OR_NULL(params->new_h_synx) || !share)
 		ret = -EINVAL;
 	else
 		ret = share(params, handle, &signal_status);
-	rcu_read_unlock();
+	srcu_read_unlock(&hw_fence_interop_srcu, idx);
 	if (ret || signal_status == SYNX_STATE_INVALID) {
 		hw_fence_destroy_refcount(hw_fence_drv_data, handle, HW_FENCE_FCTL_REFCOUNT);
 		return ret ?: -EINVAL;
@@ -338,8 +340,8 @@ int synx_hwfence_init_interops(struct synx_hwfence_interops *synx_ops,
 	WRITE_ONCE(synx_interops.share_handle_status, synx_ops->share_handle_status);
 	WRITE_ONCE(synx_interops.get_fence, synx_ops->get_fence);
 	WRITE_ONCE(synx_interops.notify_recover, synx_ops->notify_recover);
-	if (!synx_ops->share_handle_status && !synx_ops->get_fence)
-		synchronize_rcu();
+	/* Synx callbacks may take sleeping locks. Drain the previous provider. */
+	synchronize_srcu(&hw_fence_interop_srcu);
 	hwfence_ops->share_handle_status = hw_fence_interop_share_handle_status;
 	hwfence_ops->get_fence = hw_fence_interop_get_fence;
 
