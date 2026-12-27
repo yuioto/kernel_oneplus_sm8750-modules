@@ -44,6 +44,9 @@ The 74-module list includes both providers. Use the default device-link
 policy and probe timeout. An unbound device can have a dormant supplier
 even when waiting_for_supplier is zero. The probe logs those links and
 looks for address 0x0e under a8c000.i2c regardless of adapter number.
+It distinguishes missing WCD nodes from unbound and bound clients.
+The module summary is repeated after the last device report so the
+host can still identify the build in the final 90 diagnostic lines.
 
 ## Optional restart log
 

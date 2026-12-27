@@ -92,11 +92,11 @@ int main(void) {
 #include <unistd.h>
 #define DEVICES "./"
 static int kmsg = 1;
-""" + functions(source, "read_text", "wcd_bound", "log_suppliers") + r"""
+""" + functions(source, "read_text", "wcd_state", "log_suppliers") + r"""
 int main(void) {
     char temp[]="/tmp/hummer-test-XXXXXX";
     assert(mkdtemp(temp) && !chdir(temp));
-    assert(!wcd_bound());
+    assert(!strcmp(wcd_state(), "WCD missing"));
     assert(!mkdir("a8c000.i2c",0700) && !chdir("a8c000.i2c"));
     const char *paths[]={"i2c-9","i2c-9/19-000e","i2c-9/19-000e/driver",
         "i2c-x","i2c-x/x-000e","i2c-x/x-000e/driver",
@@ -104,9 +104,14 @@ int main(void) {
         "i2c-14","i2c-14/14-000e","i2c-14/14-000e/driver"};
     for(unsigned i=0;i<ARRAY_SIZE(paths);i++) {
         assert(!mkdir(paths[i],0700) && !chdir(".."));
-        assert(wcd_bound()==(i==ARRAY_SIZE(paths)-1));
+        const char *expected = i==ARRAY_SIZE(paths)-1 ? "WCD bound" :
+            i==ARRAY_SIZE(paths)-2 ? "WCD unbound" : "WCD missing";
+        assert(!strcmp(wcd_state(), expected));
         assert(!chdir("a8c000.i2c"));
     }
+    assert(!mkdir("i2c-9/9-000e",0700) && !chdir(".."));
+    assert(!strcmp(wcd_state(), "WCD bound"));
+    assert(!chdir("a8c000.i2c") && !rmdir("i2c-9/9-000e"));
     for(int i=6;i<=7;i++) {
         assert(!chdir(paths[i]));
         FILE *f=fopen("status","w");

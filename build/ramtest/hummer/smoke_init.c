@@ -177,14 +177,14 @@ static const char *const usb_devices[] = {
 	"a8c000.i2c", "a600000.ssusb", UDC, UDC_ALT,
 };
 
-static bool wcd_bound(void)
+static const char *wcd_state(void)
 {
 	DIR *dir = opendir(DEVICES "a8c000.i2c");
 	struct dirent *e;
-	bool found = false;
+	const char *state = "WCD missing";
 
 	if (!dir)
-		return false;
+		return state;
 	while ((e = readdir(dir))) {
 		char path[64];
 		const char *bus;
@@ -194,14 +194,18 @@ static bool wcd_bound(void)
 		bus = e->d_name + 4;
 		if (!*bus || strlen(bus) > 10 || bus[strspn(bus, "0123456789")])
 			continue;
+		snprintf(path, sizeof(path), "i2c-%.10s/%.10s-000e", bus, bus);
+		if (faccessat(dirfd(dir), path, F_OK, 0))
+			continue;
+		state = "WCD unbound";
 		snprintf(path, sizeof(path), "i2c-%.10s/%.10s-000e/driver", bus, bus);
 		if (!faccessat(dirfd(dir), path, F_OK, 0)) {
-			found = true;
+			state = "WCD bound";
 			break;
 		}
 	}
 	closedir(dir);
-	return found;
+	return state;
 }
 
 static void log_suppliers(const char *name)
@@ -251,7 +255,7 @@ static void log_usb_devices(const char *stage)
 		dprintf(kmsg, "<5>HUMMER-SMOKE %s unbound waiting=%.1s\n", name, line);
 		log_suppliers(name);
 	}
-	log_line(wcd_bound() ? "WCD bound" : "WCD not bound");
+	log_line(wcd_state());
 
 	if (mount("debugfs", "/sys/kernel/debug", "debugfs",
 		  MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL))
@@ -355,6 +359,12 @@ static const char *wait_controller(void)
 	}
 }
 
+static void log_modules(unsigned int ok, int first, int error)
+{
+	dprintf(kmsg, "<5>HUMMER-SMOKE " SMOKE_ID " modules=%u/%zu first=%d.%d\n",
+		ok, COUNT(modules), first, error);
+}
+
 static int probe(void)
 {
 	struct utsname kernel;
@@ -379,11 +389,12 @@ static int probe(void)
 	if (!vm) {
 		log_line("start " SMOKE_ID);
 		ok = load_modules(&first, &error);
-		dprintf(kmsg, "<5>HUMMER-SMOKE " SMOKE_ID " modules=%u/%zu first=%d.%d\n",
-			ok, COUNT(modules), first, error);
+		log_modules(ok, first, error);
 		log_usb_devices("loaded");
 		udc = wait_controller();
 		log_usb_devices(udc ? "ready" : "timeout");
+		/* Keep the build marker in the host's bounded console tail. */
+		log_modules(ok, first, error);
 		if (!udc)
 			return 8;
 		log_line(udc);
