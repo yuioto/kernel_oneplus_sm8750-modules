@@ -32,6 +32,7 @@ struct device { struct device_node *of_node; };
 struct drm_panel { struct device *dev; int refs; void *container; };
 struct dsi_panel {
     struct device *parent;
+    struct device_node *panel_of_node;
     int panel_lock, esd_config;
     struct { void *avr_step_fps_list; } avr_caps;
     struct { struct device dev; } mipi_device;
@@ -40,7 +41,20 @@ struct dsi_panel {
 static struct drm_panel *published;
 static struct dsi_panel *owner;
 static void (*release_action)(void *);
-static int live, cleaned, fault;
+static int live, cleaned, fault, closed;
+static struct device_node *group;
+static struct device *parent_dev;
+#define GFP_KERNEL 0
+static void *devres_open_group(struct device *dev, struct device_node *id, int flags) {
+    assert(dev && id && !group && !closed && !flags);
+    if (fault == 3) return NULL;
+    parent_dev = dev;
+    return group = id;
+}
+static void devres_close_group(struct device *dev, struct device_node *id) {
+    assert(dev == parent_dev && id == group && !closed && release_action);
+    closed = 1;
+}
 static struct dsi_panel *alloc_panel(struct device *dev) {
     if (fault == 1) return ERR_PTR(-ENOMEM);
     assert(!owner && !live);
@@ -82,10 +96,17 @@ static void devm_release_action(struct device *dev, void (*fn)(void *), void *p)
     release_action = NULL;
     fn(p);
 }
-static void detach_parent(void) {
-    if (release_action) devm_release_action(owner->parent, release_action, owner);
-    drm_panel_put(&owner->drm_panel);
+static void devres_release_group(struct device *dev, struct device_node *id) {
+    assert(dev && dev == parent_dev && id && id == group);
+    if (release_action) {
+        assert(closed);
+        devm_release_action(owner->parent, release_action, owner);
+    }
+    if (owner) drm_panel_put(&owner->drm_panel);
+    group = NULL;
+    parent_dev = NULL;
     owner = NULL;
+    closed = 0;
 }
 """
 
@@ -107,8 +128,8 @@ static void exercise(void) {
             int actor = order[i];
             if (actor == 5) {
                 if (!automatic) dsi_panel_put(p);
-                detach_parent();
-                assert(!published && !release_action && cleaned == 1);
+                else devres_release_group(&dev, &node);
+                assert(!group && !owner && !published && !release_action && cleaned == 1);
             } else {
                 assert(clients[actor]->dev->of_node == &node);
                 drm_panel_put(clients[actor]);
@@ -128,12 +149,21 @@ static void permute(int at, int used) {
 int main(void) {
     struct device dev = {};
     struct device_node node = {};
-    for (fault = 1; fault <= 2; ++fault) {
+    assert(PTR_ERR(publish(&dev, NULL)) == -EINVAL);
+    for (fault = 1; fault <= 4; ++fault) {
+        cleaned = 0;
         assert(PTR_ERR(publish(&dev, &node)) == -ENOMEM);
-        if (owner) detach_parent();
-        assert(!published && !owner && !live && !release_action);
+        assert(!group && !published && !owner && !live && !release_action);
+        assert(cleaned == (fault == 2 || fault == 4));
     }
     fault = 0;
+    for (int i = 0; i < 4096; ++i) {
+        cleaned = 0;
+        struct dsi_panel *p = publish(&dev, &node);
+        assert(!IS_ERR(p) && live == 1 && closed);
+        dsi_panel_put(p);
+        assert(!group && !owner && !live && cleaned == 1);
+    }
     permute(0, 0);
     printf("panel release orders=%d live=%d\n", cases, live);
 }
@@ -142,14 +172,17 @@ int main(void) {
 
 def provider_source():
     get = functions(DSI, "dsi_panel_get")
-    alloc = get[get.index("panel = devm_drm_panel_alloc("):get.index("dsi_panel_setup_vm_ops(")]
+    alloc = get[get.index("if (!of_node)"):get.index("dsi_panel_setup_vm_ops(")]
     publish = get[get.index("panel->drm_panel.dev ="):]
-    return (PROVIDER + functions(DSI, "dsi_panel_unregister", "dsi_panel_put") + """
+    return (PROVIDER + functions(DSI, "dsi_panel_free_config", "dsi_panel_unregister", "dsi_panel_put") + """
 static struct dsi_panel *publish(struct device *parent, struct device_node *of_node) {
     int rc;
     struct dsi_panel *panel;
-    char *new_panel_name = NULL;
-""" + alloc + "panel->parent = parent;\n" + publish + ORDERS)
+""" + alloc + """
+    panel->parent = parent;
+    panel->panel_of_node = of_node;
+    if (fault == 4) { rc = -ENOMEM; goto error; }
+""" + publish + ORDERS)
 
 
 CONSUMER = PRELUDE + r"""
@@ -271,7 +304,61 @@ int main(void) {
 """
 
 
+PACKETS = PRELUDE + r"""
+typedef unsigned int u32;
+typedef unsigned char u8;
+#define MIPI_DSI_MSG_BATCH_COMMAND 1
+#define GFP_KERNEL 0
+struct dsi_cmd_desc {
+    struct { u32 type, channel, flags, tx_len; u8 *tx_buf; } msg;
+    u32 ctrl, post_wait_ms;
+    bool last_command;
+};
+struct dsi_panel_cmd_set { u32 count; struct dsi_cmd_desc *cmds; };
+struct drm_panel_esd_config {
+    void *status_buf, *return_buf, *status_value, *status_valid_params, *status_cmds_rlen;
+    struct dsi_panel_cmd_set status_cmd;
+};
+static int allocations, fail;
+#define kzalloc(n, flags) (++allocations == fail ? NULL : calloc(1, n))
+#define kfree free
+"""
+
+PACKET_CHECK = r"""
+int main(void) {
+    const char request[] = {1,0,0,0,0,0,1,42, 1,0,0,0,0,0,1,43, 1,0,0,0,0,0,1,44};
+    for (fail = 0; fail <= 3; ++fail) {
+        struct drm_panel_esd_config c = {};
+        c.status_cmd.count = 3;
+        c.status_cmd.cmds = calloc(3, sizeof(*c.status_cmd.cmds));
+        allocations = 0;
+        assert(dsi_panel_create_cmd_packets(request, sizeof(request), 3, c.status_cmd.cmds)
+               == (fail ? -ENOMEM : 0));
+        for (int i = 0; i < 3; ++i) {
+            if (fail) assert(!c.status_cmd.cmds[i].msg.tx_buf);
+            else assert(*c.status_cmd.cmds[i].msg.tx_buf == 42 + i);
+        }
+        c.status_buf = malloc(4);
+        c.return_buf = malloc(4);
+        c.status_value = malloc(4);
+        c.status_valid_params = malloc(4);
+        c.status_cmds_rlen = malloc(4);
+        dsi_panel_esd_config_deinit(&c);
+        dsi_panel_esd_config_deinit(&c);
+        assert(!c.status_cmd.count && !c.status_cmd.cmds && !c.return_buf && !c.status_buf);
+    }
+    puts("ESD payload rollback and repeated config cleanup passed");
+}
+"""
+
+
 class PanelRefs(unittest.TestCase):
+    def test_status_packets(self):
+        check(PACKETS + functions(DSI, "dsi_panel_create_cmd_packets",
+                                  "dsi_panel_destroy_cmd_packets",
+                                  "dsi_panel_esd_config_deinit") + PACKET_CHECK,
+              "-Wno-unused-parameter", "-Wno-sign-compare")
+
     def test_provider(self):
         self.assertEqual(check(provider_source()), "panel release orders=1440 live=0")
 

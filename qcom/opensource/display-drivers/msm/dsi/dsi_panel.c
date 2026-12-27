@@ -1724,6 +1724,7 @@ static int dsi_panel_parse_avr_caps(struct dsi_panel *panel,
 			avr_caps->avr_step_fps_list, val);
 	if (rc) {
 		kfree(avr_caps->avr_step_fps_list);
+		avr_caps->avr_step_fps_list = NULL;
 		return rc;
 	}
 
@@ -2702,9 +2703,9 @@ int dsi_panel_create_cmd_packets(const char *data,
 
 	return rc;
 error_free_payloads:
-	for (i = i - 1; i >= 0; i--) {
-		cmd--;
-		kfree(cmd->msg.tx_buf);
+	while (i--) {
+		kfree(cmd[i].msg.tx_buf);
+		cmd[i].msg.tx_buf = NULL;
 	}
 
 	return rc;
@@ -2813,8 +2814,10 @@ static int dsi_panel_parse_cmd_sets_sub(struct dsi_panel_cmd_set *cmd,
 
 	return rc;
 error_free_mem:
+	dsi_panel_destroy_cmd_packets(cmd);
 	kfree(cmd->cmds);
 	cmd->cmds = NULL;
+	cmd->count = 0;
 error:
 	return rc;
 
@@ -4219,7 +4222,16 @@ static void dsi_panel_esd_config_deinit(struct drm_panel_esd_config *esd_config)
 	kfree(esd_config->status_value);
 	kfree(esd_config->status_valid_params);
 	kfree(esd_config->status_cmds_rlen);
+	if (esd_config->status_cmd.cmds)
+		dsi_panel_destroy_cmd_packets(&esd_config->status_cmd);
 	kfree(esd_config->status_cmd.cmds);
+	esd_config->status_cmd.cmds = NULL;
+	esd_config->status_cmd.count = 0;
+	esd_config->status_cmds_rlen = NULL;
+	esd_config->status_valid_params = NULL;
+	esd_config->status_value = NULL;
+	esd_config->return_buf = NULL;
+	esd_config->status_buf = NULL;
 }
 
 int dsi_panel_parse_esd_reg_read_configs(struct dsi_panel *panel)
@@ -4240,9 +4252,12 @@ int dsi_panel_parse_esd_reg_read_configs(struct dsi_panel *panel)
 	if (!esd_config)
 		return -EINVAL;
 
-	dsi_panel_parse_cmd_sets_sub(&esd_config->status_cmd,
-				DSI_CMD_SET_PANEL_STATUS, utils);
-	if (!esd_config->status_cmd.count) {
+	if (esd_config->status_buf)
+		return 0;
+
+	rc = dsi_panel_parse_cmd_sets_sub(&esd_config->status_cmd,
+					     DSI_CMD_SET_PANEL_STATUS, utils);
+	if (rc || !esd_config->status_cmd.count) {
 		DSI_ERR("panel status command parsing failed\n");
 		rc = -EINVAL;
 		goto error;
@@ -4254,7 +4269,7 @@ int dsi_panel_parse_esd_reg_read_configs(struct dsi_panel *panel)
 				esd_config->status_cmd.count)) {
 		DSI_ERR("Invalid status read length\n");
 		rc = -EINVAL;
-		goto error1;
+		goto error;
 	}
 
 #ifdef OPLUS_FEATURE_DISPLAY
@@ -4270,7 +4285,7 @@ int dsi_panel_parse_esd_reg_read_configs(struct dsi_panel *panel)
 		if (!dsi_panel_parse_esd_check_valid_params(panel,
 					esd_config->status_cmd.count)) {
 			rc = -EINVAL;
-			goto error2;
+			goto error;
 		}
 	}
 
@@ -4281,7 +4296,7 @@ int dsi_panel_parse_esd_reg_read_configs(struct dsi_panel *panel)
 
 	if (!status_len) {
 		rc = -EINVAL;
-		goto error2;
+		goto error;
 	}
 
 	/*
@@ -4300,7 +4315,7 @@ int dsi_panel_parse_esd_reg_read_configs(struct dsi_panel *panel)
 	} else {
 		DSI_ERR("error parse panel-status-value\n");
 		rc = -EINVAL;
-		goto error2;
+		goto error;
 	}
 
 	esd_config->status_value =
@@ -4308,20 +4323,20 @@ int dsi_panel_parse_esd_reg_read_configs(struct dsi_panel *panel)
 			GFP_KERNEL);
 	if (!esd_config->status_value) {
 		rc = -ENOMEM;
-		goto error2;
+		goto error;
 	}
 
 	esd_config->return_buf = kcalloc(status_len * esd_config->groups,
 			sizeof(unsigned char), GFP_KERNEL);
 	if (!esd_config->return_buf) {
 		rc = -ENOMEM;
-		goto error3;
+		goto error;
 	}
 
 	esd_config->status_buf = kzalloc(SZ_4K, GFP_KERNEL);
 	if (!esd_config->status_buf) {
 		rc = -ENOMEM;
-		goto error4;
+		goto error;
 	}
 
 	rc = utils->read_u32_array(utils->data,
@@ -4335,16 +4350,8 @@ int dsi_panel_parse_esd_reg_read_configs(struct dsi_panel *panel)
 
 	return 0;
 
-error4:
-	kfree(esd_config->return_buf);
-error3:
-	kfree(esd_config->status_value);
-error2:
-	kfree(esd_config->status_valid_params);
-	kfree(esd_config->status_cmds_rlen);
-error1:
-	kfree(esd_config->status_cmd.cmds);
 error:
+	dsi_panel_esd_config_deinit(esd_config);
 	return rc;
 }
 
@@ -4481,13 +4488,18 @@ static void dsi_panel_setup_vm_ops(struct dsi_panel *panel, bool trusted_vm_env)
 
 static const struct drm_panel_funcs dsi_drm_panel_funcs = { };
 
+static void dsi_panel_free_config(struct dsi_panel *panel)
+{
+	dsi_panel_esd_config_deinit(&panel->esd_config);
+	kfree(panel->avr_caps.avr_step_fps_list);
+}
+
 static void dsi_panel_unregister(void *data)
 {
 	struct dsi_panel *panel = data;
 
 	drm_panel_remove(&panel->drm_panel);
-	dsi_panel_esd_config_deinit(&panel->esd_config);
-	kfree(panel->avr_caps.avr_step_fps_list);
+	dsi_panel_free_config(panel);
 }
 
 struct dsi_panel *dsi_panel_get(struct device *parent,
@@ -4504,10 +4516,18 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	char *new_panel_name = NULL, *panel_type;
 	bool is_panel_xr;
 
+	/* Include the DRM allocator's private put action in each panel lifetime. */
+	if (!of_node)
+		return ERR_PTR(-EINVAL);
+	if (!devres_open_group(parent, of_node, GFP_KERNEL))
+		return ERR_PTR(-ENOMEM);
+
 	panel = devm_drm_panel_alloc(parent, struct dsi_panel, drm_panel,
 				     &dsi_drm_panel_funcs, DRM_MODE_CONNECTOR_DSI);
-	if (IS_ERR(panel))
-		return panel;
+	if (IS_ERR(panel)) {
+		rc = PTR_ERR(panel);
+		goto release_group;
+	}
 
 	dsi_panel_setup_vm_ops(panel, trusted_vm_env);
 
@@ -4527,7 +4547,7 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 
 		size += strlen(panel_type);
 
-		new_panel_name = kzalloc(size, GFP_KERNEL);
+		new_panel_name = devm_kzalloc(parent, size, GFP_KERNEL);
 		if (!new_panel_name) {
 			rc = -ENOMEM;
 			goto error;
@@ -4541,7 +4561,7 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 
 		size += strlen(panel_type);
 
-		new_panel_name = kzalloc(size, GFP_KERNEL);
+		new_panel_name = devm_kzalloc(parent, size, GFP_KERNEL);
 		if (!new_panel_name) {
 			rc = -ENOMEM;
 			goto error;
@@ -4699,17 +4719,20 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	drm_panel_add(&panel->drm_panel);
 	rc = devm_add_action_or_reset(parent, dsi_panel_unregister, panel);
 	if (rc)
-		goto error;
+		goto release_group;
 
+	devres_close_group(parent, of_node);
 	return panel;
 error:
-	kfree(new_panel_name);
+	dsi_panel_free_config(panel);
+release_group:
+	devres_release_group(parent, of_node);
 	return ERR_PTR(rc);
 }
 
 void dsi_panel_put(struct dsi_panel *panel)
 {
-	devm_release_action(panel->parent, dsi_panel_unregister, panel);
+	devres_release_group(panel->parent, panel->panel_of_node);
 }
 
 int dsi_panel_drv_init(struct dsi_panel *panel,

@@ -4688,6 +4688,7 @@ static int dsi_display_res_init(struct dsi_display *display)
 	return 0;
 error_panel_put:
 	dsi_panel_put(display->panel);
+	display->panel = NULL;
 error_ctrl_put:
 	for (i = i - 1; i >= 0; i--) {
 		ctrl = &display->ctrl[i];
@@ -4710,8 +4711,10 @@ static int dsi_display_res_deinit(struct dsi_display *display)
 		dsi_ctrl_put(ctrl->ctrl);
 	}
 
-	if (display->panel)
+	if (display->panel) {
 		dsi_panel_put(display->panel);
+		display->panel = NULL;
+	}
 
 	return rc;
 }
