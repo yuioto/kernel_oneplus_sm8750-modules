@@ -21,9 +21,29 @@
 
 static struct cam_res_mgr *cam_res;
 
-static void cam_res_mgr_free_res(void)
+static int cam_res_mgr_shared_pinctrl_select_state(int idx, bool active);
+
+static void cam_res_mgr_release_gpio(struct cam_gpio_res *gpio_res)
 {
 	struct cam_dev_res *dev_res, *dev_temp;
+	int idx = cam_res_mgr_util_get_idx_from_shared_pctrl_gpio(gpio_res->gpio);
+
+	if (idx >= 0)
+		cam_res_mgr_shared_pinctrl_select_state(idx, false);
+	list_for_each_entry_safe(dev_res, dev_temp, &gpio_res->dev_list, list) {
+		list_del_init(&dev_res->list);
+		CAM_MEM_FREE(dev_res);
+	}
+	list_del_init(&gpio_res->list);
+	if (gpio_res->gpiod)
+		gpiod_put(gpio_res->gpiod);
+	else if (!gpio_res->shared_raw)
+		gpio_free(gpio_res->gpio);
+	CAM_MEM_FREE(gpio_res);
+}
+
+static void cam_res_mgr_free_res(void)
+{
 	struct cam_gpio_res *gpio_res, *gpio_temp;
 	struct cam_flash_res *flash_res, *flash_temp;
 
@@ -32,17 +52,8 @@ static void cam_res_mgr_free_res(void)
 
 	mutex_lock(&cam_res->gpio_res_lock);
 	list_for_each_entry_safe(gpio_res, gpio_temp,
-		&cam_res->gpio_res_list, list) {
-		list_for_each_entry_safe(dev_res, dev_temp,
-			&gpio_res->dev_list, list) {
-			list_del_init(&dev_res->list);
-			CAM_MEM_FREE(dev_res);
-		}
-		list_del_init(&gpio_res->list);
-		if (gpio_res->gpiod)
-			gpiod_put(gpio_res->gpiod);
-		CAM_MEM_FREE(gpio_res);
-	}
+		&cam_res->gpio_res_list, list)
+		cam_res_mgr_release_gpio(gpio_res);
 	mutex_unlock(&cam_res->gpio_res_lock);
 
 	mutex_lock(&cam_res->flash_res_lock);
@@ -375,7 +386,8 @@ static int cam_res_mgr_shared_pinctrl_select_state(
 			idx);
 		rc = pinctrl_select_state(cam_res->pinctrl,
 			cam_res->pctrl_res[idx].active);
-		cam_res->pctrl_res[idx].pstatus = PINCTRL_STATUS_ACTIVE;
+		if (!rc)
+			cam_res->pctrl_res[idx].pstatus = PINCTRL_STATUS_ACTIVE;
 	} else if (!active &&
 		(cam_res->pctrl_res[idx].pstatus == PINCTRL_STATUS_ACTIVE)) {
 		CAM_DBG(CAM_RES,
@@ -383,7 +395,8 @@ static int cam_res_mgr_shared_pinctrl_select_state(
 			idx);
 		rc = pinctrl_select_state(cam_res->pinctrl,
 			cam_res->pctrl_res[idx].suspend);
-		cam_res->pctrl_res[idx].pstatus = PINCTRL_STATUS_SUSPEND;
+		if (!rc)
+			cam_res->pctrl_res[idx].pstatus = PINCTRL_STATUS_SUSPEND;
 	}
 
 	return rc;
@@ -449,23 +462,19 @@ int cam_res_mgr_gpio_request(struct device *dev, uint gpio,
 	int                          pctrl_idx = -1;
 	struct cam_gpio_res         *gpio_res = NULL;
 
+	if (!cam_res)
+		return -ENODEV;
+
 	mutex_lock(&cam_res->gpio_res_lock);
-	if (cam_res) {
-		gpio_res = cam_res_mgr_find_if_gpio_in_list(gpio);
-		if (gpio_res && (cam_res->shared_gpio_enabled ||
-				 gpio_res->gpiod || gpio_res->shared_raw))
-			gpio_found = true;
-		else
-			gpio_res = NULL;
+	gpio_res = cam_res_mgr_find_if_gpio_in_list(gpio);
+	if (gpio_res) {
+		if (list_empty(&gpio_res->dev_list)) {
+			rc = -EBUSY;
+			goto end;
+		}
+		gpio_found = true;
 	}
 
-	/*
-	 * gpio_found equal to false has two situation:
-	 * 1. shared gpio/pinctrl_gpio not enabled
-	 * 2. shared gpio/pinctrl_gpio enabled, but not find this gpio
-	 *    from the gpio_res_list
-	 * These two situations both need request gpio.
-	 */
 	if (!gpio_found) {
 		struct gpio_desc *gpiod = NULL;
 		bool shared_raw = false;
@@ -495,12 +504,11 @@ int cam_res_mgr_gpio_request(struct device *dev, uint gpio,
 
 							if (raw) {
 								if (flags & GPIOF_IN)
-									gpiod_direction_input(raw);
+									rc = gpiod_direction_input(raw);
 								else
-									gpiod_direction_output(raw,
+									rc = gpiod_direction_output(raw,
 										!!(flags & GPIOF_OUT_INIT_HIGH));
-								shared_raw = true;
-								rc = 0;
+								shared_raw = !rc;
 							}
 						}
 					}
@@ -540,7 +548,7 @@ int cam_res_mgr_gpio_request(struct device *dev, uint gpio,
 	 * Track consumers in dev_list for DT shared GPIOs as well as Linux 7.3
 	 * CONFIG_GPIO_SHARED proxy/raw GPIOs so concurrent sensors refcount properly.
 	 */
-	if (!gpio_found && cam_res &&
+	if (!gpio_found &&
 		(((cam_res->shared_gpio_enabled) &&
 		  (cam_res_mgr_gpio_is_in_shared_gpio(gpio) ||
 		   cam_res_mgr_gpio_is_in_shared_pctrl_gpio(gpio))) ||
@@ -551,13 +559,13 @@ int cam_res_mgr_gpio_request(struct device *dev, uint gpio,
 		if (rc) {
 			CAM_ERR(CAM_RES,
 				"add device to gpio res list failed rc: %d", rc);
+			cam_res_mgr_release_gpio(gpio_res);
 			goto end;
 		}
 	}
 
 	/* if shared gpio is in pinctrl gpio list */
-	if (!gpio_found && cam_res
-		&& cam_res->shared_gpio_enabled &&
+	if (!gpio_found && cam_res->shared_gpio_enabled &&
 		cam_res_mgr_gpio_is_in_shared_pctrl_gpio(gpio)) {
 		pctrl_idx =
 			cam_res_mgr_util_get_idx_from_shared_pctrl_gpio(gpio);
@@ -567,16 +575,19 @@ int cam_res_mgr_gpio_request(struct device *dev, uint gpio,
 			CAM_ERR(CAM_RES,
 				"pctrl_gpio: %u not found", gpio);
 			rc = -EINVAL;
+			cam_res_mgr_release_gpio(gpio_res);
 			goto end;
 		}
 
 		/* Update Pinctrl state to active */
-		cam_res_mgr_shared_pinctrl_select_state(pctrl_idx, true);
+		rc = cam_res_mgr_shared_pinctrl_select_state(pctrl_idx, true);
+		if (rc) {
+			cam_res_mgr_release_gpio(gpio_res);
+			goto end;
+		}
 	}
 
-	if (gpio_found && cam_res &&
-		(cam_res->shared_gpio_enabled ||
-		 gpio_res->gpiod || gpio_res->shared_raw)) {
+	if (gpio_found) {
 		struct cam_dev_res *dev_res = NULL;
 
 		list_for_each_entry(dev_res, &gpio_res->dev_list, list) {
@@ -633,11 +644,6 @@ static void cam_res_mgr_gpio_free(struct device *dev, uint gpio)
 {
 	bool                   gpio_found = false;
 	struct cam_gpio_res   *gpio_res = NULL;
-	bool                   is_shared_pctrl_gpio = false;
-	int                    pctrl_idx = -1;
-
-	is_shared_pctrl_gpio =
-			cam_res_mgr_gpio_is_in_shared_pctrl_gpio(gpio);
 
 	if (!cam_res) {
 		CAM_ERR(CAM_RES, "cam_res data is not avaialbe");
@@ -647,16 +653,13 @@ static void cam_res_mgr_gpio_free(struct device *dev, uint gpio)
 	mutex_lock(&cam_res->gpio_res_lock);
 	list_for_each_entry(gpio_res, &cam_res->gpio_res_list, list) {
 		if (gpio == gpio_res->gpio &&
-		    (cam_res->shared_gpio_enabled || gpio_res->gpiod ||
-		     gpio_res->shared_raw || gpio_res->owner_dev == dev)) {
+		    (!list_empty(&gpio_res->dev_list) || gpio_res->owner_dev == dev)) {
 			gpio_found = true;
 			break;
 		}
 	}
 
-	if (gpio_found && cam_res &&
-		(cam_res->shared_gpio_enabled ||
-		 gpio_res->gpiod || gpio_res->shared_raw)) {
+	if (gpio_found && !list_empty(&gpio_res->dev_list)) {
 		struct cam_dev_res *dev_res = NULL;
 
 		list_for_each_entry(dev_res,
@@ -670,25 +673,8 @@ static void cam_res_mgr_gpio_free(struct device *dev, uint gpio)
 	}
 
 	if (gpio_found && list_empty(&gpio_res->dev_list)) {
-		if (is_shared_pctrl_gpio) {
-			pctrl_idx =
-				cam_res_mgr_util_get_idx_from_shared_pctrl_gpio(
-					gpio);
-			if (pctrl_idx >= 0) {
-				cam_res_mgr_shared_pinctrl_select_state(
-					pctrl_idx, false);
-			} else {
-				CAM_ERR(CAM_RES, "invalid pinctrl idx: %d", pctrl_idx);
-			}
-		}
-
 		CAM_DBG(CAM_RES, "freeing gpio: %u", gpio);
-		list_del_init(&gpio_res->list);
-		if (gpio_res->gpiod)
-			gpiod_put(gpio_res->gpiod);
-		else if (!gpio_res->shared_raw)
-			gpio_free(gpio);
-		CAM_MEM_FREE(gpio_res);
+		cam_res_mgr_release_gpio(gpio_res);
 	}
 
 	mutex_unlock(&cam_res->gpio_res_lock);
@@ -729,8 +715,7 @@ int cam_res_mgr_gpio_set_value(unsigned int gpio, int value)
 		CAM_ERR(CAM_RES, "gpio: %u not found", gpio);
 		mutex_unlock(&cam_res->gpio_res_lock);
 		return -EINVAL;
-	} else if (!cam_res->shared_gpio_enabled &&
-		   !gpio_res->gpiod && !gpio_res->shared_raw) {
+	} else if (list_empty(&gpio_res->dev_list)) {
 		gpio_set_value_cansleep(gpio, value);
 		CAM_DBG(CAM_RES, "Set GPIO(%d) : %d", gpio, value);
 	} else {
@@ -801,9 +786,9 @@ static int cam_res_mgr_shared_pinctrl_init(
 		cam_res->pctrl_res[i].suspend =
 			pinctrl_lookup_state(cam_res->pinctrl,
 			pctrl_suspend);
-		if (IS_ERR_OR_NULL(cam_res->pctrl_res[i].active)) {
+		if (IS_ERR_OR_NULL(cam_res->pctrl_res[i].suspend)) {
 			CAM_ERR(CAM_RES,
-				"Failed to get the active state pinctrl handle");
+				"Failed to get the suspend state pinctrl handle");
 			return -EINVAL;
 		}
 		cam_res->pctrl_res[i].pstatus = PINCTRL_STATUS_GOT;
@@ -826,6 +811,7 @@ static int cam_res_mgr_parse_dt_shared_gpio(
 		"gpios-shared");
 
 	if (dt->num_shared_gpio <= 0) {
+		dt->num_shared_gpio = 0;
 		CAM_DBG(CAM_RES,
 			"Not found any shared gpio");
 		return -ENODEV;
@@ -862,6 +848,7 @@ static int cam_res_mgr_parse_dt_shared_pinctrl_gpio(
 		"gpios-shared-pinctrl");
 
 	if (dt->num_shared_pctrl_gpio <= 0) {
+		dt->num_shared_pctrl_gpio = 0;
 		CAM_DBG(CAM_RES,
 			"Not found any shared pinctrl res");
 		return -ENODEV;
@@ -972,6 +959,7 @@ static int cam_res_mgr_component_bind(struct device *dev,
 		CAM_ERR(CAM_RES,
 			"Error in parsing device tree, rc: %d", rc);
 		CAM_MEM_FREE(cam_res);
+		cam_res = NULL;
 		return rc;
 	}
 

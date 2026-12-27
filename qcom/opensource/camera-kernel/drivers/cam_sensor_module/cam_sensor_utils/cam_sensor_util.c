@@ -2043,7 +2043,7 @@ int msm_camera_pinctrl_init(
 	if (IS_ERR_OR_NULL(sensor_pctrl->gpio_state_active)) {
 		CAM_ERR(CAM_SENSOR_UTIL,
 			"Failed to get the active state pinctrl handle");
-		return -EINVAL;
+		goto put_pinctrl;
 	}
 	sensor_pctrl->gpio_state_suspend
 		= pinctrl_lookup_state(sensor_pctrl->pinctrl,
@@ -2051,10 +2051,15 @@ int msm_camera_pinctrl_init(
 	if (IS_ERR_OR_NULL(sensor_pctrl->gpio_state_suspend)) {
 		CAM_ERR(CAM_SENSOR_UTIL,
 			"Failed to get the suspend state pinctrl handle");
-		return -EINVAL;
+		goto put_pinctrl;
 	}
 
 	return 0;
+
+put_pinctrl:
+	devm_pinctrl_put(sensor_pctrl->pinctrl);
+	sensor_pctrl->pinctrl = NULL;
+	return -EINVAL;
 }
 
 int cam_sensor_bob_pwm_mode_switch(struct cam_hw_soc_info *soc_info,
@@ -2190,7 +2195,12 @@ int cam_sensor_core_power_up(struct cam_sensor_power_ctrl_t *ctrl,
 	rc = cam_sensor_util_request_gpio_table(soc_info, 1);
 	if (rc < 0) {
 		CAM_ERR(CAM_SENSOR_UTIL, "request gpio table failed");
-		return -EINVAL;
+		if (ctrl->cam_pinctrl_status) {
+			devm_pinctrl_put(ctrl->pinctrl_info.pinctrl);
+			ctrl->pinctrl_info.pinctrl = NULL;
+			ctrl->cam_pinctrl_status = 0;
+		}
+		return rc;
 	}
 
 	if (ctrl->cam_pinctrl_status) {
