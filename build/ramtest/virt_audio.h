@@ -4,7 +4,7 @@
 
 /* Keep vendor search order and use the system image's LLNDK list. */
 /* https://android.googlesource.com/platform/system/linkerconfig/+/refs/tags/android-17.0.0_r1/contents/namespace/vendordefault.cc */
-static void audio_linker(void)
+static void vendor_linker(void)
 {
 	static const char config[] =
 		"dir.audio = /linkerconfig\n"
@@ -49,6 +49,7 @@ static void audio_linker(void)
 		fail(path);
 }
 
+#ifdef PKR110_VM_AUDIO
 static void install_probe(const char *src_path, const char *dst_path)
 {
 	struct stat st;
@@ -61,30 +62,49 @@ static void install_probe(const char *src_path, const char *dst_path)
 		fail(src_path);
 }
 
-static void check_audio(void)
+#endif
+
+#ifdef PKR110_VM_COMPOSER
+#include "virt_composer.h"
+#endif
+
+static void check_vendor(void)
 {
+	unsigned long flags = MS_NOSUID | MS_NODEV;
+#ifdef PKR110_VM_AUDIO
 	static char *const env[] = { "PATH=", "ANDROID_ROOT=/system", NULL };
 	static char *const deps[] = { "linker64", "--list", "/vendor/bin/hw/audiohalservice.qti", NULL };
 	static char *const args[] = { "linker64", "/linkerconfig/audio", NULL };
-	const unsigned long flags = MS_NOSUID | MS_NODEV;
+#else
+	flags |= MS_NOEXEC;
+#endif
 #ifdef PKR110_VM_HEALTH
 	static char *const hal[] = { "linker64", "--list", "/vendor/bin/hw/android.hardware.health-service.hummer", NULL };
 	static char *const health[] = { "linker64", "/linkerconfig/health", NULL };
 	int fd;
 #endif
 
+#ifdef PKR110_VM_ART
 	if (umount(VM_LINKER))
 		fail("unmount ART linkerconfig");
+#endif
 	mount_fs("tmpfs", VM_LINKER, "tmpfs", flags, "size=2m,mode=755");
-	audio_linker();
+	vendor_linker();
+#ifdef PKR110_VM_AUDIO
 	install_probe("/audio", VM_LINKER "/audio");
+#endif
 #ifdef PKR110_VM_HEALTH
 	install_probe("/health", VM_LINKER "/health");
 #endif
 	mount_fs("tmpfs", VM_LINKER, "tmpfs", flags | MS_REMOUNT | MS_RDONLY, "");
+#ifdef PKR110_VM_COMPOSER
+	check_composer();
+#endif
+#ifdef PKR110_VM_AUDIO
 	image_exec(deps, env, -1);
 	puts("PKR110_VM audio service libraries resolved");
 	image_exec(args, env, -1);
+#endif
 #ifdef PKR110_VM_HEALTH
 	image_exec(hal, env, -1);
 	/* Expose only this guest's Binder endpoint to the unprivileged probe. */

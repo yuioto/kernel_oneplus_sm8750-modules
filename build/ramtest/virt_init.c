@@ -393,7 +393,7 @@ static void create_disks(void)
 {
 	static const char *const parts[] = {
 		"system",
-#ifdef PKR110_VM_AUDIO
+#if defined(PKR110_VM_AUDIO) || defined(PKR110_VM_COMPOSER)
 		"vendor", "odm",
 #endif
 	};
@@ -457,7 +457,7 @@ static void check_android(void)
 	};
 	static const char *const dirs[] = {
 		"/image/proc",
-#ifdef PKR110_VM_ART
+#if defined(PKR110_VM_ART) || defined(PKR110_VM_COMPOSER)
 		"/image/data", "/image/dev", "/image/linkerconfig", "/image/apex",
 #endif
 	};
@@ -501,7 +501,7 @@ static void image_exec(char *const argv[], char *const env[], int output)
 	}
 }
 
-#ifdef PKR110_VM_ART
+#if defined(PKR110_VM_ART) || defined(PKR110_VM_COMPOSER)
 #include "virt_art.h"
 #endif
 
@@ -524,8 +524,8 @@ static void check_userspace(void)
 	image_exec(deps, env, -1);
 	puts("PKR110_VM Android init libraries resolved");
 	image_exec(shell, bootstrap, -1);
-#ifdef PKR110_VM_ART
-	check_art();
+#if defined(PKR110_VM_ART) || defined(PKR110_VM_COMPOSER)
+	check_apex();
 #endif
 	if (umount("/image/proc"))
 		fail("unmount /image/proc");
@@ -559,16 +559,16 @@ int main(void)
 #endif
 	create_disks();
 	check_disk("/dev/system", "/image", "mounted");
-#ifdef PKR110_VM_AUDIO
+#if defined(PKR110_VM_AUDIO) || defined(PKR110_VM_COMPOSER)
 	check_disk("/dev/vendor", "/image/vendor", "vendor");
 	check_disk("/dev/odm", "/image/odm", "odm");
 #endif
 	check_zram();
 	check_android();
 	check_userspace();
-#ifdef PKR110_VM_AUDIO
+#if defined(PKR110_VM_AUDIO) || defined(PKR110_VM_COMPOSER)
 	if (umount("/image/odm") || umount("/image/vendor"))
-		fail("unmount audio images");
+		fail("unmount vendor images");
 #endif
 	if (umount("/image"))
 		fail("unmount image");

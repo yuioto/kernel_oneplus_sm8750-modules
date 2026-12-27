@@ -37,6 +37,27 @@ thread, and temporary file I/O on guest tmpfs. Like Android init it sets
 overcommit mode 1 in the throwaway guest for ART's virtual reservations.
 The host VM settings and input files stay unchanged.
 
+## Optional Hummer Composer3 check
+
+Use a trusted local Hummer target_files directory containing raw system,
+vendor and odm images plus the matching VENDOR files.
+
+~~~sh
+umask 022
+target=/path/to/target_files
+python3 -B build/ramtest/check_image.py --composer-target "$target" "$target/IMAGES/system.img"
+~~~
+
+This option uses the guest's read-only APEX mounts without requiring Java,
+D8 or the audio probe. The host checks the fixed Composer service path,
+AIDL v3 declaration and ARM64 executable. The guest compares those three
+files byte for byte with the mounted vendor image. Its unprivileged
+linker64 runs with --list in the existing vendor test namespace. The host
+checks the providers of six libraries, including Composer3, SDM and EGL.
+The probe never launches the Composer service. This covers load-time
+dependencies only. It cannot verify runtime plug-ins, Binder registration,
+callback delivery or physical display initialization.
+
 ## Optional Hummer audio check
 
 Use a local extracted target_files tree containing `IMAGES/vendor.img`,

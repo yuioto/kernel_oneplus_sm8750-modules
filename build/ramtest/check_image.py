@@ -13,7 +13,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE.parent))
 import verify_dist
-from ramtest import android_cc, audio_probe
+from ramtest import android_cc, audio_probe, composer_probe
 
 DRIVERS = ("virtio_pci_legacy_dev", "virtio_pci_modern_dev", "virtio_pci", "virtio_blk",
            "zsmalloc", "zram")
@@ -79,12 +79,14 @@ def copy_health_probe(probe, path):
     path.write_bytes(data)
 
 
-def make_ramdisk(args, work, *, upstream=False, art=False, audio=False, health=None):
+def make_ramdisk(args, work, *, upstream=False, art=False, audio=False, health=None, composer=None):
     flags = ("-DPKR110_VM_MAINLINE",) if upstream else ()
     if art:
         flags += ("-DPKR110_VM_ART",)
     if audio:
         flags += ("-DPKR110_VM_AUDIO",)
+    if composer is not None:
+        flags += ("-DPKR110_VM_COMPOSER",)
     if health is not None:
         if not audio or not art:
             raise ValueError("Health check requires ART and vendor mounts")
@@ -95,6 +97,8 @@ def make_ramdisk(args, work, *, upstream=False, art=False, audio=False, health=N
     entries = ["file /init init 755 0 0", "dir /dev 755 0 0", "dir /dev/binderfs 755 0 0",
                "dir /proc 755 0 0", "dir /sys 755 0 0", "dir /image 755 0 0",
                "nod /dev/console 600 0 0 c 5 1"]
+    if composer is not None:
+        entries.extend(composer_probe.prepare(composer, work))
     if art:
         build_probe(work)
         entries.append("file /probe.dex classes.dex 444 0 0")
@@ -124,7 +128,7 @@ def disk_options(image, name):
             "-device", f"virtio-blk-pci,drive={name},serial={name},disable-legacy=on"]
 
 
-def run_guest(dist, ramdisk, image, *, upstream=False, art=False, audio=None, health=False):
+def run_guest(dist, ramdisk, image, *, upstream=False, art=False, audio=None, health=False, composer=None):
     if health and not audio:
         raise ValueError("Health check requires vendor mounts")
     command = ["qemu-system-aarch64", "-machine", "virt,gic-version=3,highmem=off",
@@ -137,13 +141,17 @@ def run_guest(dist, ramdisk, image, *, upstream=False, art=False, audio=None, he
     if audio:
         if not art:
             raise ValueError("audio check requires ART and APEX mounts")
-        target, libs = audio
+        if composer is not None and audio[0] != composer:
+            raise ValueError("audio and Composer require the same vendor and odm images")
+    if audio or composer is not None:
+        target = audio[0] if audio else composer
         for part in audio_probe.PARTS:
             raw = target / "IMAGES" / f"{part}.img"
             command.extend(disk_options(raw, part))
             mounts[part] = raw.stat().st_size
+    apex = art or composer is not None
     try:
-        result = subprocess.run(command, timeout=240 if art else 90, stdin=subprocess.DEVNULL,
+        result = subprocess.run(command, timeout=240 if apex else 90, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
                                 errors="replace", check=False)
     except subprocess.TimeoutExpired as exc:
@@ -157,18 +165,21 @@ def run_guest(dist, ramdisk, image, *, upstream=False, art=False, audio=None, he
                 "PKR110_VM zram=lz4 bytes=4294967296 verified_pages=32",
                 *(f"PKR110_VM binder={name} protocol=8" for name in BINDERS),
                 *(f"PKR110_VM ipc={name} rounds=32" for name in BINDERS)}
-    if art:
+    if apex:
         expected.update(f"PKR110_VM APEX com.android.{name} read_only=1"
                         for name in ("runtime", "art", "i18n", "tzdata", "os.statsd", "tethering", "conscrypt"))
+    if art:
         expected.add("PKR110_VM ART uid=65534 bits=64 icu=zh-CN tz=Asia/Shanghai thread=ok tmp=ok")
     if audio:
-        expected.update(audio_probe.expected(libs))
+        expected.update(audio_probe.expected(audio[1]))
     if health:
         expected.add("PKR110_VM health time_to_full=10")
         expected.add("PKR110_VM health AIDL v5 current=12 overflow=2 invalid=1 average=120000 capacity=52 full=6100000")
     expected.add("PKR110_VM drivers=builtin" if upstream else "PKR110_VM drivers=modules")
     try:
         lines = guest_lines(result.stdout)
+        if composer is not None:
+            providers = composer_probe.verify_listing(lines)
         hints = {line for line in lines if line.startswith("PKR110_VM cpu.uclamp.latency_sensitive=")}
         active = {"PKR110_VM cpu.uclamp.latency_sensitive=1"}
         absent = {"PKR110_VM cpu.uclamp.latency_sensitive=absent"}
@@ -184,6 +195,9 @@ def run_guest(dist, ramdisk, image, *, upstream=False, art=False, audio=None, he
     except ValueError as exc:
         print(result.stdout, file=sys.stderr)
         raise ValueError(f"isolated boot check failed for {image.name}: {exc}") from exc
+    if composer is not None:
+        for name, path in sorted(providers.items()):
+            print(f"PKR110_VM composer dependency={name} provider={path}")
     for line in result.stdout.splitlines():
         if "deprecated workqueue" in line:
             print(line[line.find("["):])
@@ -199,6 +213,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--art", action="store_true",
                         help="run a Java probe using the image's ART, ICU and time zones (needs javac and d8)")
+    parser.add_argument("--composer-target", type=Path,
+                        help="check Hummer Composer3 files and linker dependencies without starting the service")
     parser.add_argument("--audio-target", type=Path,
                         help="also test libraries in a Hummer target_files directory (requires --art)")
     parser.add_argument("--health-probe", type=Path,
@@ -216,6 +232,9 @@ def main():
         parser.error("--health-probe requires --audio-target")
     if args.audio_target and not args.art:
         parser.error("--audio-target requires --art")
+    composer = args.composer_target.resolve() if args.composer_target else None
+    if composer and args.audio_target and composer != args.audio_target.resolve():
+        parser.error("--audio-target and --composer-target must refer to the same target_files tree")
     upstream = args.upstream_out is not None
     if upstream and (args.dist is not None or args.kout is not None):
         parser.error("--upstream-out cannot be combined with --dist or --kout")
@@ -223,7 +242,7 @@ def main():
         work = Path(tmp)
         if upstream:
             args.kout = args.upstream_out.resolve()
-            kernel, release = upstream_image(args.kout, art=args.art)
+            kernel, release = upstream_image(args.kout, art=args.art or composer is not None)
             args.dist = work
             (work / "Image").symlink_to(kernel)
             (work / "kernel.release").symlink_to(release)
@@ -236,10 +255,10 @@ def main():
             target = args.audio_target.resolve()
             audio = target, audio_probe.build(args, work, target)
         ramdisk = make_ramdisk(args, work, upstream=upstream, art=args.art, audio=bool(audio),
-                               health=args.health_probe)
+                               health=args.health_probe, composer=composer)
         for image in args.image:
             run_guest(args.dist, ramdisk, image.resolve(), upstream=upstream, art=args.art, audio=audio,
-                      health=bool(args.health_probe))
+                      health=bool(args.health_probe), composer=composer)
 
 
 if __name__ == "__main__":

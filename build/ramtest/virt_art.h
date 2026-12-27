@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Run a local DEX probe using only APEX files from the VM's read-only disk. */
+/* Use APEX files from the VM's read-only disk for the ART and vendor checks. */
 #include <linux/loop.h>
 #include <sys/sendfile.h>
 
@@ -76,6 +76,7 @@ static void mount_apex(const char *part, unsigned int index)
 	printf("PKR110_VM APEX com.android.%s read_only=1\n", part);
 }
 
+#ifdef PKR110_VM_ART
 /* Export the namespaces used by the independent core library test. */
 static void art_linker(void)
 {
@@ -116,14 +117,17 @@ static void art_linker(void)
 		fail(path);
 }
 
-#ifdef PKR110_VM_AUDIO
+#endif
+
+#if defined(PKR110_VM_AUDIO) || defined(PKR110_VM_COMPOSER)
 #include "virt_audio.h"
 #endif
 
-/* Run the image-free test mode used by AOSP art/tools/run-jdwp-tests.sh. */
-static void check_art(void)
+static void check_apex(void)
 {
 	static const char *const parts[] = { "runtime", "art", "i18n", "tzdata", "os.statsd", "tethering", "conscrypt" };
+#ifdef PKR110_VM_ART
+	/* Run the image-free test mode used by AOSP art/tools/run-jdwp-tests.sh. */
 	static char *const env[] = {
 		"PATH=", "ANDROID_DATA=/data", "ANDROID_ROOT=/system",
 		"ANDROID_ART_ROOT=/apex/com.android.art",
@@ -139,10 +143,11 @@ static void check_art(void)
 		"-Djava.io.tmpdir=/data/tmp",
 		"-cp", "/data/probe.dex", "HummerProbe", NULL,
 	};
-	unsigned int count = sizeof(parts) / sizeof(parts[0]);
-	unsigned long flags = MS_NOSUID | MS_NOEXEC | MS_NODEV;
 	struct stat st;
 	int src, dst;
+#endif
+	unsigned int count = sizeof(parts) / sizeof(parts[0]);
+	unsigned long flags = MS_NOSUID | MS_NOEXEC | MS_NODEV;
 
 	mount_fs("tmpfs", "/image/dev", "tmpfs", MS_NOSUID | MS_NOEXEC, "size=1m,mode=755");
 	if (mknod("/image/dev/null", S_IFCHR | 0644, makedev(1, 3)) ||
@@ -153,14 +158,17 @@ static void check_art(void)
 
 	mount_fs("tmpfs", VM_VOLATILE, "tmpfs", flags, "size=320m,mode=755");
 	mount_fs("tmpfs", "/image/apex", "tmpfs", flags, "size=1m,mode=755");
+#ifdef PKR110_VM_ART
 	if (mkdir(VM_VOLATILE "/tmp", 0700) || chown(VM_VOLATILE "/tmp", 65534, 65534))
 		fail("create guest scratch directory");
 	if (mkdir(VM_VOLATILE "/dalvik-cache", 0700) ||
 	    chown(VM_VOLATILE "/dalvik-cache", 65534, 65534))
 		fail("create guest bytecode directory");
+#endif
 	for (unsigned int i = 0; i < count; ++i)
 		mount_apex(parts[i], i);
 
+#ifdef PKR110_VM_ART
 	src = open("/probe.dex", O_RDONLY | O_CLOEXEC);
 	dst = open(VM_VOLATILE "/probe.dex", O_CREAT | O_EXCL | O_CLOEXEC | O_WRONLY, 0444);
 	if (src < 0 || dst < 0 || fstat(src, &st) || st.st_size <= 0 ||
@@ -171,8 +179,9 @@ static void check_art(void)
 	write_setting("/proc/sys/vm/overcommit_memory", "1");
 	art_linker();
 	image_exec(args, env, -1);
-#ifdef PKR110_VM_AUDIO
-	check_audio();
+#endif
+#if defined(PKR110_VM_AUDIO) || defined(PKR110_VM_COMPOSER)
+	check_vendor();
 #endif
 	while (count) {
 		char path[100];
@@ -183,5 +192,5 @@ static void check_art(void)
 	}
 	if (umount("/image/linkerconfig") || umount("/image/apex") ||
 	    umount(VM_VOLATILE) || umount("/image/dev"))
-		fail("unmount Java probe");
+		fail("unmount APEX probe");
 }
