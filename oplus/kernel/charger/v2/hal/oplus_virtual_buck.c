@@ -1094,12 +1094,13 @@ free_ship_gpio:
 static int oplus_vc_child_funcs_init(struct oplus_virtual_buck_ic *chip, int child_num)
 {
 	struct device_node *node = chip->dev->of_node;
-	struct device_node *func_node = NULL;
 	int i, m;
 	int rc = 0;
 
 	for (i = 0; i < child_num; i++) {
-		func_node = of_parse_phandle(node, "oplus,buck_ic_func_group", i);
+		struct device_node *func_node __free(device_node) =
+			of_parse_phandle(node, "oplus,buck_ic_func_group", i);
+
 		if (func_node == NULL) {
 			chg_err("can't get ic[%d] function group\n", i);
 			rc = -ENODATA;
@@ -1147,12 +1148,13 @@ err:
 static int oplus_vc_child_virqs_init(struct oplus_virtual_buck_ic *chip, int child_num)
 {
 	struct device_node *node = chip->dev->of_node;
-	struct device_node *virq_node = NULL;
 	int i, m;
 	int rc = 0;
 
 	for (i = 0; i < child_num; i++) {
-		virq_node = of_parse_phandle(node, "oplus,buck_ic_func_group", i);
+		struct device_node *virq_node __free(device_node) =
+			of_parse_phandle(node, "oplus,buck_ic_func_group", i);
+
 		if (virq_node == NULL) {
 			chg_err("can't get ic[%d] function group\n", i);
 			rc = -ENODATA;
@@ -1217,9 +1219,9 @@ static int oplus_vc_child_init(struct oplus_virtual_buck_ic *chip)
 	}
 	rc = of_property_count_elems_of_size(node, "oplus,buck_ic",
 					     sizeof(u32));
-	if (rc < 0) {
+	if (rc <= 0) {
 		chg_err("can't get buck ic number, rc=%d\n", rc);
-		return rc;
+		return rc ? rc : -EINVAL;
 	}
 	chip->child_num = rc;
 	chip->child_list = devm_kzalloc(
@@ -1229,13 +1231,14 @@ static int oplus_vc_child_init(struct oplus_virtual_buck_ic *chip)
 	if (chip->child_list == NULL) {
 		rc = -ENOMEM;
 		chg_err("alloc child ic memory error\n");
+		chip->child_num = 0;
 		return rc;
 	}
 
 	for (i = 0; i < chip->child_num; i++) {
 		chip->child_list[i].ic_dev = of_get_oplus_chg_ic(node, "oplus,buck_ic", i);
 		if (chip->child_list[i].ic_dev == NULL) {
-			chg_err("not find buck ic %d\n", i);
+			chg_debug("waiting for buck ic %d\n", i);
 			rc = -EAGAIN;
 			goto read_property_err;
 		}
@@ -1263,10 +1266,9 @@ child_virqs_init_err:
 		devm_kfree(chip->dev, chip->child_list[i].funcs);
 child_funcs_init_err:
 read_property_err:
-	for (; i >=0; i--)
-		chip->child_list[i].ic_dev = NULL;
 	devm_kfree(chip->dev, chip->child_list);
 	chip->child_list = NULL;
+	chip->child_num = 0;
 	return rc;
 }
 
@@ -1287,7 +1289,8 @@ static int oplus_chg_vb_init(struct oplus_chg_ic_dev *ic_dev)
 
 	rc = oplus_vc_child_init(chip);
 	if (rc < 0) {
-		chg_err("child list init error, rc=%d\n", rc);
+		if (rc != -EAGAIN)
+			chg_err("child list init error, rc=%d\n", rc);
 		goto child_list_init_err;
 	}
 
@@ -1340,7 +1343,7 @@ static int oplus_chg_vb_init(struct oplus_chg_ic_dev *ic_dev)
 	return 0;
 
 child_init_err:
-	for (m = i + 1; m > 0; m--)
+	for (m = min(i + 1, chip->child_num); m > 0; m--)
 		oplus_chg_ic_func(chip->child_list[m - 1].ic_dev, OPLUS_IC_FUNC_EXIT);
 virq_register_err:
 child_list_init_err:

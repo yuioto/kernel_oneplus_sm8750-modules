@@ -153,16 +153,15 @@ static void oplus_chg_vg_check_sub_btb_support(struct oplus_virtual_gauge_ic *ch
 }
 
 static int oplus_chg_vg_child_funcs_init(struct oplus_virtual_gauge_ic *chip,
-					 int child_num)
+					 struct device_node *node, int child_num)
 {
-	struct device_node *node = oplus_get_node_by_child_gauge(chip->dev->of_node);
-	struct device_node *func_node = NULL;
 	int i, m;
 	int rc = 0;
 
 	for (i = 0; i < child_num; i++) {
-		func_node =
+		struct device_node *func_node __free(device_node) =
 			of_parse_phandle(node, "oplus,gauge_ic_func_group", i);
+
 		if (func_node == NULL) {
 			chg_err("can't get ic[%d] function group\n", i);
 			rc = -ENODATA;
@@ -212,13 +211,13 @@ static int oplus_chg_vg_child_virqs_init(struct oplus_virtual_gauge_ic *chip,
 					 int child_num)
 {
 	struct device_node *node = chip->dev->of_node;
-	struct device_node *virq_node = NULL;
 	int i, m;
 	int rc = 0;
 
 	for (i = 0; i < child_num; i++) {
-		virq_node =
+		struct device_node *virq_node __free(device_node) =
 			of_parse_phandle(node, "oplus,gauge_ic_func_group", i);
+
 		if (virq_node == NULL) {
 			chg_err("can't get ic[%d] function group\n", i);
 			rc = -ENODATA;
@@ -271,9 +270,11 @@ static int oplus_chg_vg_child_init(struct oplus_virtual_gauge_ic *chip)
 
 	rc = of_property_count_elems_of_size(node, "oplus,gauge_ic",
 					     sizeof(u32));
-	if (rc < 0) {
+	if (rc <= 0) {
 		chg_err("can't get gauge ic number, rc=%d\n", rc);
-		return rc;
+		if (!rc)
+			rc = -EINVAL;
+		goto out;
 	}
 	chip->child_num = rc;
 	chip->child_list = devm_kzalloc(
@@ -283,7 +284,7 @@ static int oplus_chg_vg_child_init(struct oplus_virtual_gauge_ic *chip)
 	if (chip->child_list == NULL) {
 		rc = -ENOMEM;
 		chg_err("alloc child ic memory error\n");
-		return rc;
+		goto out;
 	}
 
 	for (i = 0; i < chip->child_num; i++) {
@@ -298,7 +299,7 @@ static int oplus_chg_vg_child_init(struct oplus_virtual_gauge_ic *chip)
 		}
 	}
 
-	rc = oplus_chg_vg_child_funcs_init(chip, chip->child_num);
+	rc = oplus_chg_vg_child_funcs_init(chip, node, chip->child_num);
 	if (rc < 0)
 		goto child_funcs_init_err;
 	rc = oplus_chg_vg_child_virqs_init(chip, chip->child_num);
@@ -308,17 +309,20 @@ static int oplus_chg_vg_child_init(struct oplus_virtual_gauge_ic *chip)
 	if (!chip->sub_btb.support)
 		oplus_chg_vg_check_sub_btb_support(chip);
 
-	return 0;
+	goto out;
 
 child_virqs_init_err:
 	for (i = 0; i < chip->child_num; i++)
 		devm_kfree(chip->dev, chip->child_list[i].funcs);
 child_funcs_init_err:
 read_property_err:
-	for (; i >= 0; i--)
-		chip->child_list[i].ic_dev = NULL;
 	devm_kfree(chip->dev, chip->child_list);
 	chip->child_list = NULL;
+out:
+	if (rc < 0)
+		chip->child_num = 0;
+	if (node != chip->dev->of_node)
+		of_node_put(node);
 	return rc;
 }
 

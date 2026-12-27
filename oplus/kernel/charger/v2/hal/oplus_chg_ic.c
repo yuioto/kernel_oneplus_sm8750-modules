@@ -97,9 +97,9 @@ struct oplus_chg_ic_dev *oplus_chg_ic_find_by_name(const char *name)
 struct oplus_chg_ic_dev *of_get_oplus_chg_ic(struct device_node *node,
 					     const char *prop_name, int index)
 {
-	struct device_node *ic_node;
+	struct device_node *ic_node __free(device_node) =
+		of_parse_phandle(node, prop_name, index);
 
-	ic_node = of_parse_phandle(node, prop_name, index);
 	if (!ic_node)
 		return NULL;
 
