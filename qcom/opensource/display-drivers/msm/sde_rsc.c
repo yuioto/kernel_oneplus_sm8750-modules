@@ -13,6 +13,7 @@
 #include <linux/of_address.h>
 #include <linux/component.h>
 #include <linux/slab.h>
+#include <linux/srcu.h>
 #include <linux/mutex.h>
 #include <linux/of_platform.h>
 #include <linux/delay.h>
@@ -74,6 +75,62 @@
 static struct sde_rsc_priv *rsc_prv_list[MAX_RSC_COUNT];
 static struct device *rpmh_dev[MAX_RSC_COUNT];
 
+static DEFINE_MUTEX(rsc_registry_lock);
+DEFINE_STATIC_SRCU(rsc_users);
+
+static struct sde_rsc_priv *sde_rsc_lookup(unsigned int index)
+{
+	if (index >= MAX_RSC_COUNT)
+		return NULL;
+
+	return smp_load_acquire(&rsc_prv_list[index]);
+}
+
+static int sde_rsc_publish(unsigned int index, struct sde_rsc_priv *rsc)
+{
+	if (index >= MAX_RSC_COUNT)
+		return -EINVAL;
+
+	guard(mutex)(&rsc_registry_lock);
+	if (rsc_prv_list[index])
+		return -EBUSY;
+	smp_store_release(&rsc_prv_list[index], rsc);
+	return 0;
+}
+
+static void sde_rsc_unpublish(struct sde_rsc_priv *rsc)
+{
+	struct sde_rsc_client *client, *next;
+	struct sde_rsc_event *event, *tmp;
+	unsigned int i;
+
+	guard(mutex)(&rsc_registry_lock);
+	for (i = 0; i < MAX_RSC_COUNT; i++)
+		if (rsc_prv_list[i] == rsc)
+			break;
+	if (i == MAX_RSC_COUNT)
+		return;
+
+	smp_store_release(&rsc_prv_list[i], NULL);
+	synchronize_srcu(&rsc_users);
+
+	/* Clients own their handles, which must not target a later probe. */
+	mutex_lock(&rsc->client_lock);
+	list_for_each_entry_safe(client, next, &rsc->client_list, list) {
+		list_del_init(&client->list);
+		WRITE_ONCE(client->rsc_index, MAX_RSC_COUNT);
+	}
+	list_for_each_entry_safe(event, tmp, &rsc->event_list, list) {
+		list_del_init(&event->list);
+		WRITE_ONCE(event->rsc_index, MAX_RSC_COUNT);
+	}
+	rsc->primary_client = NULL;
+	mutex_unlock(&rsc->client_lock);
+
+	/* Drain readers that sampled a handle's old index before invalidation. */
+	synchronize_srcu(&rsc_users);
+}
+
 /**
  * sde_rsc_client_create() - create the client for sde rsc.
  * Different displays like DSI, HDMI, DP, WB, etc should call this
@@ -105,12 +162,14 @@ struct sde_rsc_client *sde_rsc_client_create(u32 rsc_index, char *client_name,
 	} else if (rsc_index >= MAX_RSC_COUNT) {
 		pr_err("invalid rsc index\n");
 		return ERR_PTR(-EINVAL);
-	} else if (!rsc_prv_list[rsc_index]) {
+	}
+	guard(srcu)(&rsc_users);
+	rsc = sde_rsc_lookup(rsc_index);
+	if (!rsc) {
 		pr_debug("rsc not probed yet or not available\n");
 		return NULL;
 	}
 
-	rsc = rsc_prv_list[rsc_index];
 	client = kzalloc(sizeof(struct sde_rsc_client), GFP_KERNEL);
 	if (!client)
 		return ERR_PTR(-ENOMEM);
@@ -148,16 +207,20 @@ void sde_rsc_client_destroy(struct sde_rsc_client *client)
 	struct sde_rsc_priv *rsc;
 	enum sde_rsc_state state;
 
+	guard(mutex)(&rsc_registry_lock);
 	if (!client) {
 		pr_debug("invalid client\n");
 		goto end;
+	} else if (list_empty(&client->list)) {
+		kfree(client);
+		return;
 	} else if (client->rsc_index >= MAX_RSC_COUNT) {
 		pr_err("invalid rsc index\n");
 		goto end;
 	}
 
 	pr_debug("client %s destroyed\n", client->name);
-	rsc = rsc_prv_list[client->rsc_index];
+	rsc = sde_rsc_lookup(client->rsc_index);
 	if (!rsc)
 		goto end;
 
@@ -166,7 +229,7 @@ void sde_rsc_client_destroy(struct sde_rsc_client *client)
 	mutex_unlock(&rsc->client_lock);
 
 	if (state != SDE_RSC_IDLE_STATE) {
-		int wait_vblank_crtc_id;
+		int wait_vblank_crtc_id = SDE_RSC_INVALID_CRTC_ID;
 
 		sde_rsc_client_state_update(client, SDE_RSC_IDLE_STATE, NULL,
 				SDE_RSC_INVALID_CRTC_ID, &wait_vblank_crtc_id);
@@ -182,6 +245,8 @@ void sde_rsc_client_destroy(struct sde_rsc_client *client)
 		}
 	}
 	mutex_lock(&rsc->client_lock);
+	if (rsc->primary_client == client)
+		rsc->primary_client = NULL;
 	list_del_init(&client->list);
 	mutex_unlock(&rsc->client_lock);
 
@@ -200,7 +265,10 @@ struct sde_rsc_event *sde_rsc_register_event(int rsc_index, uint32_t event_type,
 	if (rsc_index >= MAX_RSC_COUNT) {
 		pr_err("invalid rsc index:%d\n", rsc_index);
 		return ERR_PTR(-EINVAL);
-	} else if (!rsc_prv_list[rsc_index]) {
+	}
+	guard(srcu)(&rsc_users);
+	rsc = sde_rsc_lookup(rsc_index);
+	if (!rsc) {
 		pr_err("rsc idx:%d not probed yet or not available\n",
 								rsc_index);
 		return ERR_PTR(-EINVAL);
@@ -209,7 +277,6 @@ struct sde_rsc_event *sde_rsc_register_event(int rsc_index, uint32_t event_type,
 		return ERR_PTR(-EINVAL);
 	}
 
-	rsc = rsc_prv_list[rsc_index];
 	evt = kzalloc(sizeof(struct sde_rsc_event), GFP_KERNEL);
 	if (!evt)
 		return ERR_PTR(-ENOMEM);
@@ -233,16 +300,20 @@ void sde_rsc_unregister_event(struct sde_rsc_event *event)
 {
 	struct sde_rsc_priv *rsc;
 
+	guard(mutex)(&rsc_registry_lock);
 	if (!event) {
 		pr_debug("invalid event client\n");
 		goto end;
+	} else if (list_empty(&event->list)) {
+		kfree(event);
+		return;
 	} else if (event->rsc_index >= MAX_RSC_COUNT) {
 		pr_err("invalid rsc index\n");
 		goto end;
 	}
 
 	pr_debug("event client destroyed\n");
-	rsc = rsc_prv_list[event->rsc_index];
+	rsc = sde_rsc_lookup(event->rsc_index);
 	if (!rsc)
 		goto end;
 
@@ -261,7 +332,9 @@ bool is_sde_rsc_available(int rsc_index)
 	if (rsc_index >= MAX_RSC_COUNT) {
 		pr_err("invalid rsc index:%d\n", rsc_index);
 		return false;
-	} else if (!rsc_prv_list[rsc_index]) {
+	}
+	guard(srcu)(&rsc_users);
+	if (!sde_rsc_lookup(rsc_index)) {
 		pr_debug("rsc idx:%d not probed yet or not available\n",
 								rsc_index);
 		return false;
@@ -278,13 +351,15 @@ enum sde_rsc_state get_sde_rsc_current_state(int rsc_index)
 	if (rsc_index >= MAX_RSC_COUNT) {
 		pr_err("invalid rsc index:%d\n", rsc_index);
 		return SDE_RSC_IDLE_STATE;
-	} else if (!rsc_prv_list[rsc_index]) {
+	}
+	guard(srcu)(&rsc_users);
+	rsc = sde_rsc_lookup(rsc_index);
+	if (!rsc) {
 		pr_err("rsc idx:%d not probed yet or not available\n",
 								rsc_index);
 		return SDE_RSC_IDLE_STATE;
 	}
 
-	rsc = rsc_prv_list[rsc_index];
 	return rsc->current_state;
 }
 EXPORT_SYMBOL_GPL(get_sde_rsc_current_state);
@@ -776,12 +851,13 @@ int sde_rsc_client_get_vsync_refcount(
 	if (!caller_client) {
 		pr_err("invalid client for rsc state update\n");
 		return -EINVAL;
-	} else if (caller_client->rsc_index >= MAX_RSC_COUNT) {
+	} else if (READ_ONCE(caller_client->rsc_index) >= MAX_RSC_COUNT) {
 		pr_err("invalid rsc index\n");
 		return -EINVAL;
 	}
 
-	rsc = rsc_prv_list[caller_client->rsc_index];
+	guard(srcu)(&rsc_users);
+	rsc = sde_rsc_lookup(READ_ONCE(caller_client->rsc_index));
 	if (!rsc)
 		return 0;
 
@@ -804,12 +880,13 @@ int sde_rsc_client_reset_vsync_refcount(
 	if (!caller_client) {
 		pr_err("invalid client for rsc state update\n");
 		return -EINVAL;
-	} else if (caller_client->rsc_index >= MAX_RSC_COUNT) {
+	} else if (READ_ONCE(caller_client->rsc_index) >= MAX_RSC_COUNT) {
 		pr_err("invalid rsc index\n");
 		return -EINVAL;
 	}
 
-	rsc = rsc_prv_list[caller_client->rsc_index];
+	guard(srcu)(&rsc_users);
+	rsc = sde_rsc_lookup(READ_ONCE(caller_client->rsc_index));
 	if (!rsc)
 		return 0;
 
@@ -837,12 +914,13 @@ bool sde_rsc_client_is_state_update_complete(
 	if (!caller_client) {
 		pr_err("invalid client for rsc state update\n");
 		return false;
-	} else if (caller_client->rsc_index >= MAX_RSC_COUNT) {
+	} else if (READ_ONCE(caller_client->rsc_index) >= MAX_RSC_COUNT) {
 		pr_err("invalid rsc index\n");
 		return false;
 	}
 
-	rsc = rsc_prv_list[caller_client->rsc_index];
+	guard(srcu)(&rsc_users);
+	rsc = sde_rsc_lookup(READ_ONCE(caller_client->rsc_index));
 	if (!rsc)
 		return false;
 
@@ -887,12 +965,13 @@ int sde_rsc_client_state_update(struct sde_rsc_client *caller_client,
 	if (!caller_client) {
 		pr_err("invalid client for rsc state update\n");
 		return -EINVAL;
-	} else if (caller_client->rsc_index >= MAX_RSC_COUNT) {
+	} else if (READ_ONCE(caller_client->rsc_index) >= MAX_RSC_COUNT) {
 		pr_err("invalid rsc index\n");
 		return -EINVAL;
 	}
 
-	rsc = rsc_prv_list[caller_client->rsc_index];
+	guard(srcu)(&rsc_users);
+	rsc = sde_rsc_lookup(READ_ONCE(caller_client->rsc_index));
 	if (!rsc)
 		return -EINVAL;
 
@@ -1013,13 +1092,14 @@ int sde_rsc_client_vote(struct sde_rsc_client *caller_client,
 	int rsc_index;
 	struct sde_rsc_priv *rsc;
 
-	if (caller_client && caller_client->rsc_index >= MAX_RSC_COUNT) {
+	if (caller_client && READ_ONCE(caller_client->rsc_index) >= MAX_RSC_COUNT) {
 		pr_err("invalid rsc client or client index\n");
 		return -EINVAL;
 	}
 
-	rsc_index = caller_client ? caller_client->rsc_index : SDE_RSC_INDEX;
-	rsc = rsc_prv_list[rsc_index];
+	guard(srcu)(&rsc_users);
+	rsc_index = caller_client ? READ_ONCE(caller_client->rsc_index) : SDE_RSC_INDEX;
+	rsc = sde_rsc_lookup(rsc_index);
 	if (!rsc || bus_id >= SDE_POWER_HANDLE_DBUS_ID_MAX)
 		return -EINVAL;
 
@@ -1042,13 +1122,14 @@ int sde_rsc_client_trigger_vote(struct sde_rsc_client *caller_client,
 	int rc = 0, rsc_index, i;
 	struct sde_rsc_priv *rsc;
 
-	if (caller_client && caller_client->rsc_index >= MAX_RSC_COUNT) {
+	if (caller_client && READ_ONCE(caller_client->rsc_index) >= MAX_RSC_COUNT) {
 		pr_err("invalid rsc index\n");
 		return -EINVAL;
 	}
 
-	rsc_index = caller_client ? caller_client->rsc_index : SDE_RSC_INDEX;
-	rsc = rsc_prv_list[rsc_index];
+	guard(srcu)(&rsc_users);
+	rsc_index = caller_client ? READ_ONCE(caller_client->rsc_index) : SDE_RSC_INDEX;
+	rsc = sde_rsc_lookup(rsc_index);
 	if (!rsc)
 		return -EINVAL;
 
@@ -1123,7 +1204,8 @@ void sde_rsc_debug_dump(u32 mux_sel)
 {
 	struct sde_rsc_priv *rsc;
 
-	rsc = rsc_prv_list[SDE_RSC_INDEX];
+	guard(srcu)(&rsc_users);
+	rsc = sde_rsc_lookup(SDE_RSC_INDEX);
 	if (!rsc)
 		return;
 
@@ -1591,7 +1673,11 @@ static void sde_rsc_deinit(struct platform_device *pdev,
 	if (!rsc)
 		return;
 
-	sde_rsc_resource_disable(rsc);
+	sde_rsc_unpublish(rsc);
+	debugfs_remove_recursive(rsc->debugfs_root);
+	platform_set_drvdata(pdev, NULL);
+	if (atomic_read(&rsc->resource_refcount))
+		sde_rsc_resource_disable(rsc);
 	if (rsc->sw_fs_enabled) {
 		if (rsc->pd_fs)
 			pm_runtime_put_sync(rsc->pd_fs);
@@ -1608,7 +1694,6 @@ static void sde_rsc_deinit(struct platform_device *pdev,
 		msm_dss_iounmap(&rsc->drv_io);
 
 	sde_power_resource_deinit(pdev, &rsc->phandle);
-	debugfs_remove_recursive(rsc->debugfs_root);
 	kfree(rsc);
 }
 
@@ -1711,8 +1796,8 @@ static int sde_rsc_probe(struct platform_device *pdev)
 {
 	int ret;
 	struct sde_rsc_priv *rsc;
-	char  name[MAX_RSC_CLIENT_NAME_LEN];
-	int index;
+	char name[MAX_RSC_CLIENT_NAME_LEN];
+	u32 index;
 
 	rsc = kzalloc(sizeof(*rsc), GFP_KERNEL);
 	if (!rsc) {
@@ -1732,6 +1817,8 @@ static int sde_rsc_probe(struct platform_device *pdev)
 	if (index >= MAX_RSC_COUNT) {
 		pr_err("sde rsc supports probe till MAX_RSC_COUNT=%d devices\n",
 			MAX_RSC_COUNT);
+		platform_set_drvdata(pdev, NULL);
+		kfree(rsc);
 		return -EINVAL;
 	}
 
@@ -1777,7 +1864,7 @@ static int sde_rsc_probe(struct platform_device *pdev)
 		goto sde_rsc_fail;
 	}
 
-	rsc->rpmh_dev = rpmh_dev[index];
+	rsc->rpmh_dev = READ_ONCE(rpmh_dev[index]);
 	if (IS_ERR_OR_NULL(rsc->rpmh_dev)) {
 		ret = !rsc->rpmh_dev ? -EINVAL : PTR_ERR(rsc->rpmh_dev);
 		rsc->rpmh_dev = NULL;
@@ -1830,7 +1917,7 @@ static int sde_rsc_probe(struct platform_device *pdev)
 
 	if (rsc->pd_fs)
 		/* Enable display GDSC and move it to HW control mode */
-		ret = pm_runtime_get_sync(rsc->pd_fs);
+		ret = pm_runtime_resume_and_get(rsc->pd_fs);
 	else if (rsc->fs)
 		ret = regulator_enable(rsc->fs);
 	if (ret) {
@@ -1846,7 +1933,8 @@ static int sde_rsc_probe(struct platform_device *pdev)
 		goto sde_rsc_fail;
 	}
 
-	if (sde_rsc_timer_calculate(rsc, NULL, SDE_RSC_IDLE_STATE))
+	ret = sde_rsc_timer_calculate(rsc, NULL, SDE_RSC_IDLE_STATE);
+	if (ret)
 		goto sde_rsc_fail;
 
 	sde_rsc_resource_disable(rsc);
@@ -1859,16 +1947,16 @@ static int sde_rsc_probe(struct platform_device *pdev)
 
 	pr_info("sde rsc index:%d probed successfully\n", index);
 
-	rsc_prv_list[index] = rsc;
+	ret = sde_rsc_publish(index, rsc);
+	if (ret)
+		goto sde_rsc_fail;
 	snprintf(name, MAX_RSC_CLIENT_NAME_LEN, "%s%d", "sde_rsc", index);
 	_sde_rsc_init_debugfs(rsc, name);
 
 	ret = component_add(&pdev->dev, &sde_rsc_comp_ops);
 	if (ret)
-		pr_debug("component add failed, ret=%d\n", ret);
-	ret = 0;
-
-	return ret;
+		goto sde_rsc_fail;
+	return 0;
 
 sde_rsc_fail:
 	sde_rsc_deinit(pdev, rsc);
@@ -1876,12 +1964,12 @@ rsc_alloc_fail:
 	return ret;
 }
 
-static int sde_rsc_remove(struct platform_device *pdev)
+static void sde_rsc_remove(struct platform_device *pdev)
 {
 	struct sde_rsc_priv *rsc = platform_get_drvdata(pdev);
 
+	component_del(&pdev->dev, &sde_rsc_comp_ops);
 	sde_rsc_deinit(pdev, rsc);
-	return 0;
 }
 
 static int sde_rsc_rpmh_probe(struct platform_device *pdev)
@@ -1898,18 +1986,17 @@ static int sde_rsc_rpmh_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	rpmh_dev[index] = &pdev->dev;
+	if (cmpxchg(&rpmh_dev[index], NULL, &pdev->dev))
+		return -EBUSY;
 	return 0;
 }
 
-int sde_rsc_rpmh_remove(struct platform_device *pdev)
+static void sde_rsc_rpmh_remove(struct platform_device *pdev)
 {
 	int i;
 
 	for (i = 0; i < MAX_RSC_COUNT; i++)
-		rpmh_dev[i] = NULL;
-
-	return 0;
+		cmpxchg(&rpmh_dev[i], &pdev->dev, NULL);
 }
 
 static const struct of_device_id dt_match[] = {
@@ -1949,6 +2036,7 @@ void __init sde_rsc_register(void)
 void __exit sde_rsc_unregister(void)
 {
 	platform_driver_unregister(&sde_rsc_platform_driver);
+	platform_driver_unregister(&sde_rsc_rpmh_driver);
 }
 
 void __init sde_rsc_rpmh_register(void)
