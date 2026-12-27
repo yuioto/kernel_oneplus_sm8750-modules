@@ -109,6 +109,9 @@ static void oplus_voocphy_update_lcf_curves_strategy_config(
 {
 	struct oplus_chg_strategy *strategy;
 
+	if (chip->lcf_num <= 0 || !chip->svooc_lcf_strategy)
+		return;
+
 	strategy = oplus_chg_strategy_alloc_by_param_head("low_curr_full_strategy", "svooc_lcf_strategy", param_head);
 	if (IS_ERR_OR_NULL(strategy)) {
 		chg_err("alloc svooc_lcf_strategy error, rc=%ld", PTR_ERR(strategy));
@@ -154,7 +157,9 @@ static int oplus_voocphy_reg_debug_config(struct oplus_voocphy_manager *chip)
 	return rc;
 }
 
-__maybe_unused static void oplus_voocphy_unreg_debug_config(struct oplus_voocphy_manager *chip)
+static void oplus_voocphy_unreg_debug_config(void *data)
 {
+	struct oplus_voocphy_manager *chip = data;
+
 	oplus_cfg_unregister(&chip->debug_cfg);
 }

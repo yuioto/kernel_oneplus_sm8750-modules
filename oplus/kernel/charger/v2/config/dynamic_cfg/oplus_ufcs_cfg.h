@@ -606,28 +606,31 @@ static void oplus_ufcs_update_low_curr_full_curves_config(
 	}
 }
 
-static void oplus_ufcs_update_new_low_curr_full_curves_config(
-	struct oplus_param_head *param_head, struct oplus_ufcs *chip)
+static void oplus_ufcs_update_lcf_group(struct oplus_param_head *head, const char *name,
+					struct oplus_chg_strategy **group, int count)
 {
 	struct oplus_chg_strategy *strategy;
 
-	strategy = oplus_chg_strategy_alloc_by_param_head("low_curr_full_strategy", "ufcs_oplus_lcf_strategy", param_head);
+	if (count <= 0 || !group)
+		return;
+
+	strategy = oplus_chg_strategy_alloc_by_param_head("low_curr_full_strategy", name, head);
 	if (IS_ERR_OR_NULL(strategy)) {
-		chg_err("alloc ufcs_oplus_lcf_strategy error, rc=%ld", PTR_ERR(strategy));
-	} else {
-		(void)oplus_chg_strategy_release(chip->oplus_lcf_strategy[0]);
-		chip->oplus_lcf_strategy[0] = strategy;
-		chg_info("[TEST]: update oplus_lcf_strategy startegy\n");
+		chg_err("alloc %s error, rc=%ld\n", name, PTR_ERR(strategy));
+		return;
 	}
 
-	strategy = oplus_chg_strategy_alloc_by_param_head("low_curr_full_strategy", "ufcs_third_lcf_strategy", param_head);
-	if (IS_ERR_OR_NULL(strategy)) {
-		chg_err("alloc ufcs_third_lcf_strategy error, rc=%ld", PTR_ERR(strategy));
-	} else {
-		(void)oplus_chg_strategy_release(chip->third_lcf_strategy[0]);
-		chip->third_lcf_strategy[0] = strategy;
-		chg_info("[TEST]: update third_lcf_strategy startegy\n");
-	}
+	oplus_chg_strategy_release(group[0]);
+	group[0] = strategy;
+}
+
+static void oplus_ufcs_update_new_low_curr_full_curves_config(
+	struct oplus_param_head *param_head, struct oplus_ufcs *chip)
+{
+	oplus_ufcs_update_lcf_group(param_head, "ufcs_oplus_lcf_strategy",
+				    chip->oplus_lcf_strategy, chip->oplus_lcf_num);
+	oplus_ufcs_update_lcf_group(param_head, "ufcs_third_lcf_strategy",
+				    chip->third_lcf_strategy, chip->third_lcf_num);
 }
 
 static void oplus_ufcs_update_lcf_curves_strategy_config(

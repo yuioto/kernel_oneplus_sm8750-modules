@@ -8280,7 +8280,12 @@ int oplus_register_voocphy(struct oplus_voocphy_manager *chip)
 		return ret;
 
 #if IS_ENABLED(CONFIG_OPLUS_DYNAMIC_CONFIG_CHARGER)
-	(void)oplus_voocphy_reg_debug_config(chip);
+	if (!oplus_voocphy_reg_debug_config(chip)) {
+		ret = devm_add_action_or_reset(chip->dev,
+					      oplus_voocphy_unreg_debug_config, chip);
+		if (ret)
+			return ret;
+	}
 #endif
 
 	ret = oplus_mms_wait_topic("plc", oplus_voocphy_subscribe_plc_topic, chip);
