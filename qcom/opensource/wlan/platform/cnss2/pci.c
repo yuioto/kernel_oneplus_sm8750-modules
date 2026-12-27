@@ -56,7 +56,6 @@
 #define QCN7605_PATH_PREFIX             "qcn7605/"
 #define KIWI_PATH_PREFIX		"kiwi/"
 #define MANGO_PATH_PREFIX		"mango/"
-#define PEACH_PATH_PREFIX		"peach/"
 #define COLOGNE_PATH_PREFIX		"wcn7760/"
 #define FIG_PATH_PREFIX		"fig/"
 #define DEFAULT_PHY_M3_FILE_NAME	"m3.bin"

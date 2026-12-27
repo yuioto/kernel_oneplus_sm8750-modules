@@ -74,6 +74,7 @@
 #define TIME_CLOCK_FREQ_HZ		19200000
 #define CNSS_RAMDUMP_MAGIC		0x574C414E
 #define CNSS_RAMDUMP_VERSION		0
+#define PEACH_PATH_PREFIX		"peach/"
 #define MAX_FIRMWARE_NAME_LEN		40
 #define FW_V1_NUMBER                    1
 #define FW_V2_NUMBER                    2

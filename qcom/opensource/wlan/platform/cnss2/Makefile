@@ -16,6 +16,11 @@ ccflags-y += -I$(WLAN_PLATFORM_ROOT)/../../securemsm-kernel/include/linux/
 ccflags-y += -I$(WLAN_PLATFORM_ROOT)/../../securemsm-kernel/include/uapi/linux/
 endif
 
+ifeq ($(CONFIG_CNSS2_HUMMER_RFID_BDF),y)
+CFLAGS_qmi.o += -DCONFIG_CNSS2_HUMMER_RFID_BDF
+CFLAGS_qmi.o += -I$(WLAN_PLATFORM_ROOT)/../../../../oplus/include
+endif
+
 obj-$(CONFIG_CNSS2) += cnss2.o
 
 cnss2-y := main.o

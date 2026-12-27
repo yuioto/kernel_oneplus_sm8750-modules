@@ -146,7 +146,7 @@ run_kbuild 21 "smem-mailbox" \
 
 run_kbuild 22 "wlan-platform (CNSS2)" \
   "$MODS/qcom/opensource/wlan/platform" "$MOUT/wlan-platform" \
-  "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/securemsm-kernel/Module.symvers $MOUT/smem-mailbox/Module.symvers" \
+  "$MOUT/qcom-gki-compat/Module.symvers $MOUT/qcom-soc/Module.symvers $MOUT/securemsm-kernel/Module.symvers $MOUT/smem-mailbox/Module.symvers $MOUT/oplus/Module.symvers" \
   KCFLAGS="$KCFLAGS_OOT" \
   WLAN_PLATFORM_ROOT="$MODS/qcom/opensource/wlan/platform" \
   CONFIG_CNSS2=m CONFIG_CNSS_OUT_OF_TREE=y CONFIG_CNSS2_QMI=y CONFIG_CNSS_QMI_SVC=m \
@@ -155,7 +155,7 @@ run_kbuild 22 "wlan-platform (CNSS2)" \
   CONFIG_CNSS2_SMMU_DB_SUPPORT=y CONFIG_CNSS_PLAT_IPC_QMI_SVC=m \
   CONFIG_WCNSS_MEM_PRE_ALLOC=m CONFIG_CNSS2_FMD_FEATURE_ENABLE=y \
   CONFIG_CNSS_GENL=m CONFIG_CNSS_UTILS=m CONFIG_FEATURE_SMEM_MAILBOX=y \
-  CONFIG_PCI_MSM=m
+  CONFIG_CNSS2_HUMMER_RFID_BDF=y CONFIG_PCI_MSM=m
 
 run_kbuild 23 "qcacld-3.0 (qca_cld3_peach_v2)" \
   "$MODS/qcom/opensource/wlan/qcacld-3.0" "$MOUT/qcacld-3.0-peach-v2" \

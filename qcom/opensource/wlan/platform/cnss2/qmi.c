@@ -15,6 +15,11 @@
 #include "qmi.h"
 #include "genl.h"
 
+#if defined(CONFIG_CNSS2_HUMMER_RFID_BDF) && !defined(OPLUS_FEATURE_WIFI_BDF)
+#include <linux/of.h>
+#include <soc/oplus/system/oplus_project.h>
+#endif
+
 #ifdef OPLUS_FEATURE_WIFI_BDF
 //Modify for: multi projects using different bdf
 #include <soc/oplus/system/oplus_project.h>
@@ -1101,6 +1106,47 @@ static char *cnss_bdf_type_to_str(enum cnss_bdf_type bdf_type)
 	}
 }
 
+#if defined(CONFIG_CNSS2_HUMMER_RFID_BDF) && !defined(OPLUS_FEATURE_WIFI_BDF)
+static bool cnss_copy_peach_bdf(struct device_node *np, char *dst)
+{
+	const char *name;
+
+	if (!np || of_property_read_string(np, "bdf_name", &name) ||
+	    !*name || strchr(name, '/') ||
+	    strlen(name) + sizeof(PEACH_PATH_PREFIX) > MAX_FIRMWARE_NAME_LEN)
+		return false;
+
+	strscpy(dst, name, MAX_FIRMWARE_NAME_LEN);
+	return true;
+}
+
+// Match the Hummer RF variant without Oplus DCS dependencies.
+// https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750/blob/48d6e0ff154ed/vendor/qcom/opensource/wlan/platform/cnss2/oplus_wifi.c
+static void cnss_apply_hummer_bdf(struct cnss_plat_data *plat_priv, char *dst)
+{
+	struct device_node *bdf __free(device_node) = NULL;
+	struct device_node *variant __free(device_node) = NULL;
+	char key[16];
+	int rf;
+
+	if (plat_priv->device_id != PEACH_DEVICE_ID || !is_project(24811))
+		return;
+
+	bdf = of_get_available_child_by_name(plat_priv->plat_dev->dev.of_node,
+					     "oplus_bdf");
+	if (!bdf || of_property_match_string(bdf, "project_type", "rfid") != 0)
+		return;
+
+	rf = get_Modem_Version();
+	if (rf >= 0) {
+		snprintf(key, sizeof(key), "rfid_%d", rf);
+		variant = of_get_available_child_by_name(bdf, key);
+	}
+	if (!cnss_copy_peach_bdf(variant, dst))
+		cnss_copy_peach_bdf(bdf, dst);
+}
+#endif
+
 static int cnss_get_bdf_file_name(struct cnss_plat_data *plat_priv,
 				  u32 bdf_type, char *filename,
 				  u32 filename_len)
@@ -1129,6 +1175,9 @@ static int cnss_get_bdf_file_name(struct cnss_plat_data *plat_priv,
 			else
 				snprintf(filename_tmp, filename_len,
 					 ELF_BDF_FILE_NAME);
+#ifdef CONFIG_CNSS2_HUMMER_RFID_BDF
+			cnss_apply_hummer_bdf(plat_priv, filename_tmp);
+#endif
 #else
 			cnss_get_oplus_bdf_file_name(plat_priv, filename_tmp, filename_len);
 			//Add for: select BDF by device-tree , bug id 7902090
