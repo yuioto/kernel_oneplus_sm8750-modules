@@ -3184,6 +3184,8 @@ static void __exit synx_exit(void)
 {
 	struct error_node *err_node, *err_node_tmp;
 
+	/* dma_fence_release() drops the last owner pin inside an RCU read section. */
+	synchronize_rcu();
 	smp_store_release(&synx_online, false);
 	cdev_del(&synx_dev->cdev);
 	device_destroy(synx_dev->class, synx_dev->dev);

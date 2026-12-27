@@ -622,7 +622,8 @@ static void bind_fence_release(struct dma_fence *fence)
 		struct kgsl_sharedmem_bind_fence, base);
 
 	kgsl_sharedmem_put_bind_op(bind_fence->op);
-	kfree(bind_fence);
+	dma_fence_free(fence);
+	module_put(THIS_MODULE);
 }
 
 static void
@@ -669,10 +670,10 @@ kgsl_sharedmem_bind_fence(struct kgsl_sharedmem_bind_op *op)
 		return ERR_PTR(-ENOMEM);
 	}
 
-	fd_install(fd, sync_file->file);
-
 	fence->fd = fd;
 	fence->op = op;
+	__module_get(THIS_MODULE);
+	fd_install(fd, sync_file->file);
 
 	return fence;
 }

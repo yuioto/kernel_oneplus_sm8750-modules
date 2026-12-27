@@ -4097,6 +4097,8 @@ static int __init kgsl_3d_init(void)
 
 static void __exit kgsl_3d_exit(void)
 {
+	/* dma_fence_release() drops the last owner pin inside an RCU read section. */
+	synchronize_rcu();
 	platform_driver_unregister(&adreno_platform_driver);
 	gmu_core_unregister();
 	kgsl_mmu_exit();

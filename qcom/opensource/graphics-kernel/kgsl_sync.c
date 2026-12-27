@@ -31,6 +31,7 @@ static DEFINE_RATELIMIT_STATE(_rs, HZ, 1);
 struct kgsl_hw_fence_client {
 	refcount_t refs;
 	struct work_struct release;
+	bool release_pinned;
 	void *handle;
 	void *queue;
 	phys_addr_t phys;
@@ -51,7 +52,13 @@ static void kgsl_hw_client_destroy(struct kgsl_hw_fence_client *client)
 
 static void kgsl_hw_client_release(struct work_struct *work)
 {
-	kgsl_hw_client_destroy(container_of(work, struct kgsl_hw_fence_client, release));
+	struct kgsl_hw_fence_client *client =
+		container_of(work, struct kgsl_hw_fence_client, release);
+	bool pinned = client->release_pinned;
+
+	kgsl_hw_client_destroy(client);
+	if (pinned)
+		module_put(THIS_MODULE);
 }
 
 static struct kgsl_hw_fence_client *kgsl_hw_client_get(void)
@@ -69,8 +76,11 @@ static struct kgsl_hw_fence_client *kgsl_hw_client_get(void)
 static void kgsl_hw_client_put(struct kgsl_hw_fence_client *client)
 {
 	/* The final fence can be released while holding a spinlock. */
-	if (refcount_dec_and_test(&client->refs))
+	if (refcount_dec_and_test(&client->refs)) {
+		/* During module exit kgsl_core_exit() drains the private queue. */
+		client->release_pinned = try_module_get(THIS_MODULE);
 		kgsl_schedule_work(&client->release);
+	}
 }
 
 int kgsl_hw_fence_init(struct kgsl_device *device)
@@ -1031,7 +1041,8 @@ long kgsl_ioctl_syncsource_create_fence(struct kgsl_device_private *dev_priv,
 	}
 	sfence->parent = syncsource;
 
-	/* Use a new fence context for each fence */
+	/* Even a failed sync_file_create() drops the fence via its release op. */
+	__module_get(THIS_MODULE);
 	dma_fence_init(&sfence->fence, &kgsl_syncsource_fence_ops,
 		&syncsource->lock, dma_fence_context_alloc(1), 1);
 
@@ -1142,8 +1153,8 @@ static void kgsl_syncsource_fence_release(struct dma_fence *fence)
 
 	/* Release the refcount on the syncsource */
 	kgsl_syncsource_put(sfence->parent);
-
-	kfree(sfence);
+	dma_fence_free(fence);
+	module_put(THIS_MODULE);
 }
 
 void kgsl_syncsource_process_release_syncsources(

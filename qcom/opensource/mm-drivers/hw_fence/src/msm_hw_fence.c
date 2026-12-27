@@ -887,6 +887,8 @@ static void __exit msm_hw_fence_exit(void)
 {
 	HWFNC_DBG_H("+\n");
 
+	/* dma_fence_release() drops the last owner pin inside an RCU read section. */
+	synchronize_rcu();
 	platform_driver_unregister(&msm_hw_fence_driver);
 	srcu_barrier(&hw_fence_clients_srcu);
 
