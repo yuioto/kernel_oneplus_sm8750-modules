@@ -308,6 +308,7 @@ struct oplus_mms_wired {
 	bool high_reverse_charging;
 	int power_role;
 	bool gauge_not_ready;
+	unsigned int init_retries;
 };
 
 static struct oplus_mms_wired *g_mms_wired;
@@ -4822,42 +4823,26 @@ static void oplus_mms_wired_init_work(struct work_struct *work)
 	struct oplus_mms_wired *chip = container_of(dwork,
 		struct oplus_mms_wired, mms_wired_init_work);
 	struct device_node *node = chip->dev->of_node;
-	static int retry = OPLUS_CHG_IC_INIT_RETRY_MAX;
 	int cc_detect;
 	int rc;
 
 	chip->buck_ic = of_get_oplus_chg_ic(node, "oplus,buck_ic", 0);
-	if (chip->buck_ic == NULL) {
-		if (retry > 0) {
-			retry--;
+	rc = chip->buck_ic ? oplus_chg_ic_func(chip->buck_ic, OPLUS_IC_FUNC_INIT) : -EAGAIN;
+	if (rc == -EAGAIN) {
+		if (chip->init_retries) {
+			chip->init_retries--;
 			schedule_delayed_work(&chip->mms_wired_init_work,
 				msecs_to_jiffies(OPLUS_CHG_IC_INIT_RETRY_DELAY));
-			return;
+		} else if (chip->buck_ic) {
+			chg_err("buck_ic init timeout\n");
 		} else {
 			chg_err("oplus,buck_ic not found\n");
 		}
-		retry = 0;
-		return;
-	}
-
-	rc = oplus_chg_ic_func(chip->buck_ic, OPLUS_IC_FUNC_INIT);
-	if (rc == -EAGAIN) {
-		if (retry > 0) {
-			retry--;
-			schedule_delayed_work(&chip->mms_wired_init_work,
-				msecs_to_jiffies(OPLUS_CHG_IC_INIT_RETRY_DELAY));
-			return;
-		} else {
-			chg_err("buck_ic init timeout\n");
-		}
-		retry = 0;
 		return;
 	} else if (rc < 0) {
 		chg_err("buck_ic init error, rc=%d\n", rc);
-		retry = 0;
 		return;
 	}
-	retry = 0;
 
 	chg_info("mms wired OPLUS_IC_FUNC_INIT success\n");
 
@@ -4869,7 +4854,7 @@ static void oplus_mms_wired_init_work(struct work_struct *work)
 	oplus_wired_output_enable(false);
 	cc_detect = oplus_wired_get_hw_detect();
 	if (cc_detect < 0) {
-		chg_err("can't get cc_detect status, rc=%d\n", rc);
+		chg_err("can't get cc_detect status, rc=%d\n", cc_detect);
 		chip->cc_detect_support = false;
 	} else if (cc_detect == CC_DETECT_NULL) {
 		chg_info("cc_detect not support\n");
@@ -7320,10 +7305,10 @@ static void oplus_mms_wired_value_init(struct oplus_mms_wired *chip)
 	chip->set_icl_done = false;
 	chip->gauge_not_ready = false;
 
-	schedule_delayed_work(&chip->mms_wired_init_work, 0);
-
 	mutex_init(&chip->bcc_curr_done_mutex);
 	oplus_mms_wired_bcc_parms_reset(chip);
+	chip->init_retries = OPLUS_CHG_IC_INIT_RETRY_MAX;
+	schedule_delayed_work(&chip->mms_wired_init_work, 0);
 }
 
 static void oplus_mms_wired_work_init(struct oplus_mms_wired *chip)
@@ -7421,6 +7406,7 @@ static int oplus_mms_wired_remove(struct platform_device *pdev)
 {
 	struct oplus_mms_wired *chip = platform_get_drvdata(pdev);
 
+	cancel_delayed_work_sync(&chip->mms_wired_init_work);
 	if (!IS_ERR_OR_NULL(chip->gauge_subs))
 		oplus_mms_unsubscribe(chip->gauge_subs);
 	if (chip->flash_mode_votable != NULL)

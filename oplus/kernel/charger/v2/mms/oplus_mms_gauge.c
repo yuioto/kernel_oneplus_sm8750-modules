@@ -2891,7 +2891,6 @@ static void oplus_mms_gauge_init_work(struct work_struct *work)
 		struct oplus_mms_gauge, hal_gauge_init_work);
 	struct device_node *node = oplus_get_node_by_child_gauge(chip->dev->of_node);
 	struct device_node *level_shift_node = NULL;
-	static int retry = OPLUS_CHG_IC_INIT_RETRY_MAX;
 	int rc;
 	int i = 0;
 	int j;
@@ -2902,18 +2901,19 @@ static void oplus_mms_gauge_init_work(struct work_struct *work)
 	/* only for project which define oplus,level_shift_ic in dtsi */
 	level_shift_node = of_parse_phandle(node, "oplus,level_shift_ic", 0);
 	if (level_shift_node) {
+		of_node_put(level_shift_node);
 		chip->level_shift_ic = of_get_oplus_chg_ic(node, "oplus,level_shift_ic", 0);
 		if (chip->level_shift_ic == NULL) {
-			chg_err("not find level shift ic\n");
+			chg_debug("waiting for level shift ic\n");
 			goto init_try_again;
 		}
 		rc = oplus_chg_ic_func(chip->level_shift_ic, OPLUS_IC_FUNC_INIT);
 		if (rc == -EAGAIN) {
-			chg_err("level_shift_ic init timeout\n");
+			chg_debug("waiting for level_shift_ic init\n");
 			goto init_try_again;
 		} else if (rc < 0) {
 			chg_err("level_shift_ic init error, rc=%d\n", rc);
-			retry = 0;
+			chip->init_retries = 0;
 		}
 	} else {
 		chip->level_shift_ic = NULL;
@@ -2921,11 +2921,18 @@ static void oplus_mms_gauge_init_work(struct work_struct *work)
 
 	rc = of_property_count_elems_of_size(node, "oplus,gauge_ic",
 					     sizeof(u32));
-	if (rc < 0) {
-		chg_err("can't get gauge ic number, rc=%d\n", rc);
-		goto init_try_again;
+	if (rc <= 0 || rc > GAUGE_IC_NUM_MAX) {
+		chg_err("invalid gauge ic count %d\n", rc);
+		goto init_error;
 	}
 	chip->child_num = rc;
+	rc = of_property_read_u32(node, "oplus,main_gauge", &chip->main_gauge);
+	if (rc < 0)
+		chip->main_gauge = 0;
+	if (chip->main_gauge < 0 || chip->main_gauge >= chip->child_num) {
+		chg_err("invalid main gauge %d\n", chip->main_gauge);
+		goto init_error;
+	}
 	chip->child_list = devm_kzalloc(
 		chip->dev,
 		sizeof(struct oplus_virtual_gauge_child) * chip->child_num,
@@ -2938,7 +2945,7 @@ static void oplus_mms_gauge_init_work(struct work_struct *work)
 	for (i = 0; i < chip->child_num; i++) {
 		chip->child_list[i].ic_dev = of_get_oplus_chg_ic(node, "oplus,gauge_ic", i);
 		if (chip->child_list[i].ic_dev == NULL) {
-			chg_err("not find gauge ic %d\n", i);
+			chg_debug("waiting for gauge ic %d\n", i);
 			goto init_try_again;
 		}
 		if (chip->child_num >= GAUGE_PARALLEL_IC_NUM_MIN) {
@@ -2954,21 +2961,14 @@ static void oplus_mms_gauge_init_work(struct work_struct *work)
 
 		rc = oplus_chg_ic_func(chip->child_list[i].ic_dev, OPLUS_IC_FUNC_INIT);
 		if (rc == -EAGAIN) {
-			chg_err("gauge_ic[%s] %d init timeout\n",
+			chg_debug("waiting for gauge_ic[%s] %d\n",
 				 chip->child_list[i].ic_dev->name, i);
 			goto init_try_again;
 		} else if (rc < 0) {
 			chg_err("gauge_ic[%s] %d init error, rc=%d\n",
 				 chip->child_list[i].ic_dev->name, i, rc);
-			retry = 0;
 			goto init_error;
 		}
-	}
-	retry = 0;
-	rc = of_property_read_u32(node, "oplus,main_gauge", &chip->main_gauge);
-	if (rc < 0) {
-		chg_err("can't get main charger index, rc=%d\n", rc);
-		chip->main_gauge = 0;
 	}
 	chip->gauge_ic = chip->child_list[chip->main_gauge].ic_dev;
 	chip->gauge_ic_comb[chip->main_gauge] = chip->child_list[chip->main_gauge].ic_dev;
@@ -3027,21 +3027,25 @@ static void oplus_mms_gauge_init_work(struct work_struct *work)
 
 	(void)oplus_mms_gauge_topic_init(chip);
 
+	if (node != chip->dev->of_node)
+		of_node_put(node);
 	return;
 init_try_again:
-	if (retry > 0) {
-		retry--;
+	if (chip->init_retries) {
+		chip->init_retries--;
 		schedule_delayed_work(&chip->hal_gauge_init_work,
 			msecs_to_jiffies(OPLUS_CHG_IC_INIT_RETRY_DELAY));
 	} else {
-		chg_err("oplus,gauge_ic not found\n");
+		chg_err("gauge ic init timeout\n");
 	}
 init_error:
+	if (node != chip->dev->of_node)
+		of_node_put(node);
 	if (chip->child_list) {
-		for (; i >= 0; i--)
-			chip->child_list[i].ic_dev = NULL;
 		devm_kfree(chip->dev, chip->child_list);
+		chip->child_list = NULL;
 	}
+	chip->child_num = 0;
 	return;
 }
 
@@ -6969,6 +6973,7 @@ static int oplus_mms_gauge_probe(struct platform_device *pdev)
 	if (chip->sec_chip == NULL)
 		chg_err("oplus_sec init error");
 
+	chip->init_retries = OPLUS_CHG_IC_INIT_RETRY_MAX;
 	schedule_delayed_work(&chip->hal_gauge_init_work, 0);
 
 	chg_info("probe success\n");
@@ -7000,6 +7005,7 @@ static int oplus_mms_gauge_remove(struct platform_device *pdev)
 	struct oplus_mms_gauge *chip = platform_get_drvdata(pdev);
 	int i;
 
+	cancel_delayed_work_sync(&chip->hal_gauge_init_work);
 	if (!IS_ERR_OR_NULL(chip->comm_subs))
 		oplus_mms_unsubscribe(chip->comm_subs);
 	if (!IS_ERR_OR_NULL(chip->wired_subs))

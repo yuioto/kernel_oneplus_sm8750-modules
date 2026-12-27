@@ -198,6 +198,7 @@ struct oplus_mms_gauge {
 #ifdef CONFIG_THERMAL
 	struct thermal_zone_device *main_batt_temp_tzd;
 #endif
+	unsigned int init_retries;
 };
 
 #endif /* __OPLUS_GAUGE_COMMON_H__ */
