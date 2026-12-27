@@ -165,6 +165,7 @@ run_kbuild 23 "qcacld-3.0 (qca_cld3_peach_v2)" \
   MODNAME=qca_cld3_peach_v2 \
   CHIP_NAME=peach_v2 \
   WLAN_PROFILE=sun_gki_peach-v2 \
+  WLAN_CTRL_NAME=wlan \
   WLAN_CFG_OVERRIDE="CONFIG_QCA_CLD_WLAN=m"
 
 run_kbuild 24 "audio-kernel + Oplus sia91xx (sipa) + hdmi_dlkm" \

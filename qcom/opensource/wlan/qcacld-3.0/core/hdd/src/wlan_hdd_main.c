@@ -20655,10 +20655,10 @@ static void hdd_inform_wifi_on(void)
 }
 #endif
 
-static int hdd_validate_wlan_string(const char __user *user_buf)
+static int hdd_validate_wlan_string(const char __user *user_buf, size_t count)
 {
-	char buf[15];
-	int i;
+	char buf[sizeof("WAIT_FOR_READY")] = {};
+	size_t i;
 	static const char * const wlan_str[] = {
 		[WLAN_OFF_STR] = "OFF",
 		[WLAN_ON_STR] = "ON",
@@ -20668,7 +20668,7 @@ static int hdd_validate_wlan_string(const char __user *user_buf)
 		[WLAN_FORCE_DISABLE_STR] = "FORCE_DISABLE"
 	};
 
-	if (copy_from_user(buf, user_buf, sizeof(buf))) {
+	if (copy_from_user(buf, user_buf, min(count, sizeof(buf)))) {
 		pr_err("Failed to read buffer\n");
 		return -EINVAL;
 	}
@@ -20818,7 +20818,7 @@ static ssize_t wlan_hdd_state_ctrl_param_write(struct file *filp,
 
 	hdd_enter();
 
-	id = hdd_validate_wlan_string(user_buf);
+	id = hdd_validate_wlan_string(user_buf, count);
 
 	switch (id) {
 	case WLAN_OFF_STR:
