@@ -1502,6 +1502,8 @@ static int get_gpio_dt_pinfo(struct platform_device *pdev)
 				pr_err("Failed to select sw_ctrl state, err = %d\n", ret);
 		}
 		bt_en = pinctrl_lookup_state(pinctrl1, "bt_en");
+		if (bt_en == ERR_PTR(-ENODEV) && pwr_data->is_ganges_dt)
+			bt_en = pinctrl_lookup_state(pinctrl1, "bt_uwb_en");
 		if (IS_ERR_OR_NULL(bt_en)) {
 			ret = PTR_ERR(bt_en);
 			pr_err("Failed to get bt_en state, err = %d\n", ret);
