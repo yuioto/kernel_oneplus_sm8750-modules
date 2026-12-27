@@ -15,6 +15,19 @@ from ramtest import audit_platform as audit
 
 
 class PlatformTests(unittest.TestCase):
+    def test_workspace_layouts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for path in ("kernel_oneplus_sm8750-modules", "kernel/oneplus/sm8750-modules",
+                         "private/devices/oneplus/sm8750-modules"):
+                with self.subTest(path=path):
+                    root = Path(tmp).resolve() / path.split("/")[0]
+                    build = root / path / "build"
+                    (build / "ramtest").mkdir(parents=True)
+                    (root / "build").symlink_to(build)
+                    linked = root / "build/ramtest/android_cc.py"
+                    with mock.patch.object(android_cc, "__file__", str(linked)):
+                        self.assertEqual(android_cc.kernel_root(), root)
+
     def test_multiplexed_console(self):
         warning = "[    2.083714][    T1] workqueue: use another queue\n"
         event = "PKR110_VM binder=hwbinder protocol=8"

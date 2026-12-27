@@ -12,6 +12,16 @@ HOST = Path("toolchains/llvm/prebuilt/linux-x86_64")
 NDK_VARS = ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK")
 
 
+def kernel_root():
+    """Mirror common.sh for repo linkfiles, platform trees and flat checkouts."""
+    modules = Path(__file__).resolve().parents[2]
+    if modules.parts[-4:] == ("private", "devices", "oneplus", "sm8750-modules"):
+        return modules.parents[3]
+    if modules.parts[-3:] == ("kernel", "oneplus", "sm8750-modules"):
+        return modules.parents[2]
+    return modules.parent
+
+
 def compiler(ndk=None, prebuilts=None):
     if ndk is not None and prebuilts is not None:
         raise ValueError("choose either a full NDK or the kernel prebuilts")
@@ -24,7 +34,7 @@ def compiler(ndk=None, prebuilts=None):
         target = "aarch64-linux-android31"
     else:
         if prebuilts is None:
-            workspace = Path(__file__).resolve().parents[4]
+            workspace = kernel_root().parent
             reference = Path(os.environ.get("OPLUS_HOST_REF", workspace / "oneplusoss_sm8750"))
             prebuilts = reference / "kernel_platform/prebuilts"
         prebuilts = prebuilts.resolve()

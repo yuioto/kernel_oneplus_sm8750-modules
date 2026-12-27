@@ -1,5 +1,36 @@
 # Android userspace checks on QEMU virt
 
+## Optional GSI frontend
+
+Install the ARM64 inspector and command-line wrapper from the kernel
+workspace root. This requires the Android NDK and `qemu-aarch64`. The
+installer runs offline tests and refuses to replace an existing directory.
+Pass a fresh directory name to install a second copy under `out/`.
+
+```sh
+umask 022
+export ANDROID_NDK_HOME=/opt/android-ndk
+bash build/ramtest/gsi/install.sh
+python3 -B out/gsi-tools/boot_gsi_ram.py --prep-only /path/to/system.img
+python3 -B out/gsi-tools/boot_gsi_ram.py --vm --art /path/to/system.img
+```
+
+Both image modes run locally. For a [signed RAM diagnostic](hummer/README.md),
+set `DIST` to the matching distribution, `probe` to the diagnostic directory
+and `packet` to the signed USB batch. This command verifies the pair offline.
+
+```sh
+umask 022
+python3 -B out/gsi-tools/boot_gsi_ram.py --kernel-only --verify-only \
+    --dist "$DIST" --probe-dir "$probe" --packet "$packet"
+```
+
+**Keep `--verify-only` for offline use.** With `--kernel-only`, `--preflight`
+queries a connected phone. Omitting both switches requests a reboot into
+the temporary kernel. This mode rejects Android system images.
+
+## Direct VM checks
+
 Run from the kernel workspace with a local raw arm64 system image and
 `qemu-system-aarch64` on PATH. The default ACK path checks `out/dist` first
 and uses the matching kernel build in `out/ack-7.3`. Use `--dist` and

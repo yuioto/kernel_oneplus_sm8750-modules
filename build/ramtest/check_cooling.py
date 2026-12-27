@@ -168,7 +168,7 @@ def check_result(console, release):
 
 def main():
     os.umask(0o022)
-    root = BASE.parents[2]
+    root = android_cc.kernel_root()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kout", type=Path, default=root / "out/ack-7.3")
     parser.add_argument("--modules", type=Path, default=root / "out/modules/qcom-soc")

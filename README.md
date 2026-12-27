@@ -1,5 +1,11 @@
 # kernel_oneplus_sm8750-modules
 
+On `yukire-aosp-7.3`, start with the [ACK 7.3 workspace](https://github.com/yuioto/kernel_oneplus_sm8750-manifest/tree/yukire-aosp-7.3).
+Use the [RAM diagnostic](build/ramtest/hummer/README.md) for signed USB
+module batches and the [offline image checks](build/ramtest/README.md)
+for GSI or Android images. Keep the 7.3 kernel and modules together.
+Stock 6.6 recovery requires its original kernel and module set.
+
 Clean-room Qualcomm CLO out-of-tree kernel modules and techpack devicetrees for **OnePlus SM8750 (PKR110 / `hummer` / Qualcomm `sun` / `pakala`)**.
 
 ## Upstream Baseline
@@ -19,7 +25,8 @@ All subtrees are imported directly from official CodeLinaro (`https://git.codeli
 ## Branches
 - `android15-6.6-clo`: Pure Qualcomm CLO upstream baseline (no OEM/distribution modifications).
 - `yukire-aosp`: Distribution branch for PKR110 (`hummer`) AOSP / custom ROM bringup.
+- `yukire-aosp-7.3`: ACK 7.3 kernel modules, device support and host tools for PKR110.
 
 ## Companion Repositories
-- Core kernel: `https://github.com/yuioto/kernel_oneplus_sm8750`
+- ACK 7.3 core kernel: `https://android.googlesource.com/kernel/common/+/refs/heads/android18-7.3`
 - SoC devicetrees: `https://github.com/yuioto/kernel_oneplus_sm8750-devicetrees`

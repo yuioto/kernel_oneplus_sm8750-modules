@@ -215,7 +215,7 @@ def run_guest(dist, ramdisk, image, *, upstream=False, art=False, audio=None, he
 
 def main():
     os.umask(0o022)
-    root = BASE.parents[2]
+    root = android_cc.kernel_root()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--art", action="store_true",
                         help="run a Java probe using the image's ART, ICU and time zones (needs javac and d8)")
