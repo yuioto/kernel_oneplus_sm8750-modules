@@ -1505,6 +1505,7 @@ static int msm_populate_dai_link_component_of_node(struct snd_soc_card *card)
 		struct snd_soc_dai_link *link = &card->dai_link[i];
 		struct snd_soc_dai_link_component *codecs;
 		unsigned int j, used = 0;
+		bool have_nodes = false;
 
 		if (!link->init)
 			link->init = msm_common_dai_link_init;
@@ -1534,8 +1535,17 @@ static int msm_populate_dai_link_component_of_node(struct snd_soc_card *card)
 					codec.name = NULL;
 				}
 			}
-			if (codec.of_node && !of_device_is_available(codec.of_node))
+			/* A name-only extension is the fallback for a link without DT codecs. */
+			if (codec.of_node) {
+				if (!of_device_is_available(codec.of_node))
+					continue;
+				if (!have_nodes) {
+					have_nodes = true;
+					used = 0;
+				}
+			} else if (have_nodes) {
 				continue;
+			}
 			codecs[used++] = codec;
 		}
 		if (!used)
