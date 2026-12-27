@@ -702,10 +702,11 @@ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
 		goto handler_end;
 	}
 
-	/* Preserve direct faults until the polling fallback has seen them. */
+	/* A direct conversion fault terminates the wait even without EOC. */
 	direct_done = !sdam_num && (status & ADC5_GEN3_STATUS1_EOC) &&
-		      (eoc_status & ADC5_GEN3_EOC_CHAN_0) && !(conv_err & BIT(0));
+		      (eoc_status & ADC5_GEN3_EOC_CHAN_0);
 	if (!sdam_num && (conv_err & BIT(0))) {
+		direct_done = true;
 		spin_lock(&adc->tm_lock);
 		adc->conv_err[0] |= BIT(0);
 		spin_unlock(&adc->tm_lock);
@@ -723,8 +724,11 @@ static irqreturn_t adc5_gen3_isr(int irq, void *dev_id)
 		adc5_gen3_dump_regs_debug(adc);
 
 		ret = adc5_gen3_clear_conv_fault(adc, sdam_num, conv_err);
-		if (ret < 0)
+		if (ret < 0) {
+			if (!sdam_num && (conv_err & BIT(0)))
+				complete(&adc->complete);
 			goto handler_end;
+		}
 
 		if (!sdam_num)
 			conv_err &= ~BIT(0);

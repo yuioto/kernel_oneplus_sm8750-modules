@@ -108,7 +108,7 @@ int main(void)
                         reg[s][ADC5_GEN3_TM_HIGH_STS + 1] = alert & 2 ? 2 : 0;
                         assert(adc5_gen3_isr(12 + s, &a) == IRQ_HANDLED);
                         int valid = err & (s ? 255 : 254);
-                        eoc += (a.complete != (!s && end && bit && !(err & 1)));
+                        eoc += (a.complete != (!s && ((end && bit) || (err & 1))));
                         tm += (a.tm_handler_work.scheduled != !!alert);
                         fault += (a.conv_err[s] != err || a.tm_err_handler_work.scheduled != !!valid);
                         if (a.tm_err_handler_work.scheduled)
@@ -125,6 +125,15 @@ int main(void)
         fail = i;
         assert(adc5_gen3_isr(13, &a) == IRQ_NONE);
         assert(!a.lock && !a.tm_lock);
+    }
+    reg[0][ADC5_GEN3_EOC_STS] = 0;
+    reg[0][ADC5_GEN3_STATUS1] = ADC5_GEN3_STATUS1_CONV_FAULT;
+    reg[0][ADC5_GEN3_CONV_ERROR_STS] = 1;
+    for (int i = 4; i <= 6; ++i) {
+        fail = i;
+        op = a.conv_err[0] = a.complete = 0;
+        assert(adc5_gen3_isr(12, &a) == IRQ_NONE);
+        assert(a.complete == 1 && a.conv_err[0] == 1 && !a.tm_lock);
     }
     reg[1][ADC5_GEN3_STATUS1] = reg[1][ADC5_GEN3_CONV_ERROR_STS] = 0;
     op = 0;
