@@ -375,6 +375,15 @@ struct hw_fence_soccp {
 	u32 ssr_cnt;
 };
 
+/* HLOS-only state protected by the corresponding hardware fence lock. */
+struct hw_fence_local {
+	u64 key;
+	u32 cancel_seq;
+	u32 owner_waits : 30;
+	u32 wait_control : 1;
+	u32 joining : 1;
+};
+
 /**
  * struct hw_fence_driver_data - Structure holding internal hw-fence driver data
  *
@@ -394,7 +403,7 @@ struct hw_fence_soccp {
  * @clients_num: number of supported hw fence clients (configured based on device-tree)
  * @hw_fences_tbl: pointer to the hw-fences table
  * @hw_fences_tbl_cnt: number of elements in the hw-fence table
- * @hlos_key_tbl: pointer to table of keys tracked by hlos only, same size as the hw-fences table
+ * @local: per-slot key and wait bookkeeping, never shared with the controller
  * @events: start address of hw fence debug events
  * @total_events: total number of hw fence debug events supported
  * @client_lock_tbl: pointer to the per-client locks table
@@ -465,7 +474,7 @@ struct hw_fence_driver_data {
 
 	/* HW Fences Table VA */
 	struct msm_hw_fence *hw_fences_tbl;
-	u64 *hlos_key_tbl;
+	struct hw_fence_local *local;
 	u32 hw_fences_tbl_cnt;
 
 	/* events */
@@ -668,10 +677,15 @@ int hw_fence_destroy_refcount(struct hw_fence_driver_data *drv_data, u64 hash, u
 struct hw_fence_wait {
 	u64 hash;
 	u64 old_data;
+	struct dma_fence_array *array;
+	u32 cancel_seq;
 	bool was_waiting;
-	bool added_control;
+	bool owner_wait;
+	bool cancel;
 };
 
+int hw_fence_pin_wait(struct hw_fence_driver_data *drv_data,
+	struct msm_hw_fence_client *client, struct dma_fence *fence, struct hw_fence_wait *wait);
 void hw_fence_rollback_wait(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *client, struct hw_fence_wait *wait);
 int hw_fence_process_fence_array(struct hw_fence_driver_data *drv_data,

@@ -694,8 +694,8 @@ static int init_hw_fences_table(struct hw_fence_driver_data *drv_data)
 	drv_data->hw_fences_tbl_cnt = drv_data->hw_fences_mem_desc.size /
 		sizeof(struct msm_hw_fence);
 
-	drv_data->hlos_key_tbl = kcalloc(drv_data->hw_fences_tbl_cnt, sizeof(u64), GFP_KERNEL);
-	if (!drv_data->hlos_key_tbl)
+	drv_data->local = kvcalloc(drv_data->hw_fences_tbl_cnt, sizeof(*drv_data->local), GFP_KERNEL);
+	if (!drv_data->local)
 		return -ENOMEM;
 
 	HWFNC_DBG_INIT("hw_fences_table:0x%pK cnt:%u\n", drv_data->hw_fences_tbl,
@@ -1074,7 +1074,7 @@ static bool _hw_fence_match(struct hw_fence_driver_data *drv_data, struct msm_hw
 	u64 hash, u64 context, u64 seqno, u64 hlos_key)
 {
 	return hw_fence->valid && (hw_fence->ctx_id == context) && (hw_fence->seq_id == seqno)
-		&& (drv_data->hlos_key_tbl[hash] == hlos_key);
+		&& (drv_data->local[hash].key == hlos_key);
 }
 
 /* clears everything but the 'valid' field */
@@ -1127,7 +1127,7 @@ static int  _unreserve_hw_fence(struct hw_fence_driver_data *drv_data,
 		 * cleared. This is okay because the entry will be set to a new value at the time
 		 * of next fence creation.
 		 */
-		drv_data->hlos_key_tbl[hash] = 0;
+		drv_data->local[hash].key = 0;
 	}
 
 	HWFNC_DBG_LUT("Removed ref on fence alloc:%d ctx:%llu seq:%llu refcount:0x%x hash:%u\n",
@@ -1164,7 +1164,7 @@ int hw_fence_destroy_refcount(struct hw_fence_driver_data *drv_data, u64 hash, u
 
 		/* unreserve this HW fence */
 		hw_fence->valid = 0;
-		drv_data->hlos_key_tbl[hash] = 0;
+		drv_data->local[hash].key = 0;
 	}
 
 	GLOBAL_ATOMIC_STORE(drv_data, &hw_fence->lock, 0); /* unlock */
@@ -1193,7 +1193,10 @@ static int _reserve_hw_fence(struct hw_fence_driver_data *drv_data,
 
 	hw_fence->pending_child_cnt = pending_child_cnt;
 
-	drv_data->hlos_key_tbl[hash] = hlos_key;
+	drv_data->local[hash] = (struct hw_fence_local) {
+		.key = hlos_key,
+		.joining = client_id == HW_FENCE_JOIN_FENCE_CLIENT_ID,
+	};
 
 	HWFNC_DBG_LUT("Reserved fence client:%d ctx:%llu seq:%llu pending_child:%u hash:%u\n",
 		client_id, context, seqno, pending_child_cnt, hash);
@@ -1609,7 +1612,7 @@ static int hw_fence_put_and_unlock(struct hw_fence_driver_data *drv_data, u32 cl
 
 		/* unreserve this HW fence */
 		hw_fence->valid = 0;
-		drv_data->hlos_key_tbl[hash] = 0;
+		drv_data->local[hash].key = 0;
 	}
 
 end:
@@ -1713,6 +1716,19 @@ static int _fence_ctl_signal(struct hw_fence_driver_data *drv_data,
 	return ret;
 }
 
+/* Never drop a creation-time control reference or a signal already in flight. */
+static void hw_fence_drop_wait_control(struct hw_fence_driver_data *drv_data,
+	struct msm_hw_fence *hw, u64 hash)
+{
+	struct hw_fence_local *local = &drv_data->local[hash];
+
+	if (local->wait_control && !local->owner_waits && !hw->wait_client_mask &&
+	    !hw->parents_cnt && !(hw->flags & MSM_HW_FENCE_FLAG_SIGNAL)) {
+		hw->refcount &= ~HW_FENCE_FCTL_REFCOUNT;
+		local->wait_control = false;
+	}
+}
+
 static void _cleanup_join_and_child_fences(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *client, u32 attached, struct dma_fence_array *array,
 	struct msm_hw_fence *join, u64 join_hash)
@@ -1740,6 +1756,7 @@ static void _cleanup_join_and_child_fences(struct hw_fence_driver_data *drv_data
 			child->parent_list[i] = child->parent_list[--count];
 			child->parent_list[count] = HW_FENCE_INVALID_PARENT_FENCE;
 			child->parents_cnt = count;
+			hw_fence_drop_wait_control(drv_data, child, hash);
 			skipped++;
 			break;
 		}
@@ -1748,8 +1765,9 @@ static void _cleanup_join_and_child_fences(struct hw_fence_driver_data *drv_data
 
 	/* An in-flight signal owns the controller reference until its last child. */
 	GLOBAL_ATOMIC_STORE(drv_data, &join->lock, 1);
-	join->wait_client_mask = 0;
-	complete = join->pending_child_cnt == skipped;
+	join->wait_client_mask &= ~BIT_ULL(client->client_id);
+	complete = skipped && join->pending_child_cnt == skipped &&
+		!(join->flags & MSM_HW_FENCE_FLAG_SIGNAL);
 	if (join->pending_child_cnt >= skipped)
 		join->pending_child_cnt -= skipped;
 	GLOBAL_ATOMIC_STORE(drv_data, &join->lock, 0);
@@ -1759,7 +1777,7 @@ static void _cleanup_join_and_child_fences(struct hw_fence_driver_data *drv_data
 }
 
 static bool _update_and_get_join_fence_signal_status(struct hw_fence_driver_data *drv_data,
-	struct msm_hw_fence *join_fence, u32 child_fence_error)
+	struct msm_hw_fence *join_fence, u32 child_fence_error, u64 *wait_mask)
 {
 	bool complete = false;
 
@@ -1769,6 +1787,8 @@ static bool _update_and_get_join_fence_signal_status(struct hw_fence_driver_data
 		join_fence->error |= child_fence_error;
 		if (!--join_fence->pending_child_cnt) {
 			join_fence->flags |= MSM_HW_FENCE_FLAG_SIGNAL;
+			if (wait_mask)
+				*wait_mask = join_fence->wait_client_mask;
 			complete = true;
 		}
 	}
@@ -1847,7 +1867,7 @@ int hw_fence_process_fence_array(struct hw_fence_driver_data *drv_data,
 			child_fence, &hash, &child_is_signaled, false);
 		if (child_is_signaled) {
 			signal_join_fence = _update_and_get_join_fence_signal_status(drv_data,
-				join_fence, child_fence->error);
+				join_fence, child_fence->error, NULL);
 			continue;
 		} else if (!hw_fence_child) {
 			HWFNC_ERR("Cannot find child fence context:%llu seqno:%llu hash:%llu\n",
@@ -1861,7 +1881,7 @@ int hw_fence_process_fence_array(struct hw_fence_driver_data *drv_data,
 
 			/* child fence is already signaled */
 			signal_join_fence = _update_and_get_join_fence_signal_status(drv_data,
-				join_fence, hw_fence_child->error);
+				join_fence, hw_fence_child->error, NULL);
 		} else {
 
 			/* child fence is not signaled */
@@ -1888,6 +1908,11 @@ int hw_fence_process_fence_array(struct hw_fence_driver_data *drv_data,
 		else
 			set_bit(MSM_HW_FENCE_FLAG_SIGNALED_BIT, &array->base.flags);
 	}
+	if (!ret) {
+		GLOBAL_ATOMIC_STORE(drv_data, &join_fence->lock, 1);
+		drv_data->local[*hash_join_fence].joining = false;
+		GLOBAL_ATOMIC_STORE(drv_data, &join_fence->lock, 0);
+	}
 	return ret;
 
 error_array:
@@ -1896,18 +1921,57 @@ error_array:
 	return ret;
 }
 
-/* Restore just this client's mask bit, then consume the temporary HLOS reference. */
+/* Pin the entire cancellation batch before modifying the first registration. */
+int hw_fence_pin_wait(struct hw_fence_driver_data *drv_data,
+	struct msm_hw_fence_client *client, struct dma_fence *fence, struct hw_fence_wait *wait)
+{
+	struct msm_hw_fence *hw;
+	u64 key = wait->array ? (u64)wait->array : (u64)fence;
+
+	hw = msm_hw_fence_find(drv_data, client, key, fence->context, fence->seqno, &wait->hash);
+	if (!hw)
+		return -ENOENT;
+	if (!wait->array)
+		return 0;
+
+	GLOBAL_ATOMIC_STORE(drv_data, &hw->lock, 1);
+	if (hw->fence_allocator != HW_FENCE_JOIN_FENCE_CLIENT_ID ||
+	    drv_data->local[wait->hash].joining) {
+		hw_fence_put_and_unlock(drv_data, client->client_id, hw, wait->hash);
+		return -EAGAIN;
+	}
+	GLOBAL_ATOMIC_STORE(drv_data, &hw->lock, 0);
+	return 0;
+}
+
+/* Restore just this client's registration, consuming only the temporary HLOS pin. */
 void hw_fence_rollback_wait(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence_client *client, struct hw_fence_wait *wait)
 {
 	struct msm_hw_fence *hw = &drv_data->hw_fences_tbl[wait->hash];
+	struct hw_fence_local *local = &drv_data->local[wait->hash];
 	enum hw_fence_client_data_id id = hw_fence_get_client_data_id(client->client_id_ext);
 	u64 bit = BIT_ULL(client->client_id);
 
 	GLOBAL_ATOMIC_STORE(drv_data, &hw->lock, 1);
-	if (hw->fence_allocator == client->client_id) {
-		if (wait->added_control)
-			hw->refcount &= ~HW_FENCE_FCTL_REFCOUNT;
+	if (wait->array) {
+		bool registered = hw->wait_client_mask & bit;
+
+		hw->wait_client_mask &= ~bit;
+		if (registered && !hw->wait_client_mask && hw->pending_child_cnt &&
+		    !(hw->flags & MSM_HW_FENCE_FLAG_SIGNAL)) {
+			GLOBAL_ATOMIC_STORE(drv_data, &hw->lock, 0);
+			_cleanup_join_and_child_fences(drv_data, client, wait->array->num_fences,
+						       wait->array, hw, wait->hash);
+			return;
+		}
+	} else if (hw->fence_allocator == client->client_id) {
+		if (wait->cancel) {
+			local->cancel_seq++;
+			local->owner_waits = 0;
+		} else if (wait->owner_wait && wait->cancel_seq == local->cancel_seq) {
+			local->owner_waits--;
+		}
 	} else {
 		if (wait->was_waiting)
 			hw->wait_client_mask |= bit;
@@ -1916,6 +1980,7 @@ void hw_fence_rollback_wait(struct hw_fence_driver_data *drv_data,
 		if (id < HW_FENCE_MAX_CLIENTS_WITH_DATA)
 			hw->client_data[id] = wait->old_data;
 	}
+	hw_fence_drop_wait_control(drv_data, hw, wait->hash);
 	hw_fence_put_and_unlock(drv_data, client->client_id, hw, wait->hash);
 }
 
@@ -1946,9 +2011,18 @@ int hw_fence_register_wait_client(struct hw_fence_driver_data *drv_data,
 	GLOBAL_ATOMIC_STORE(drv_data, &hw->lock, 1);
 	error = hw->error;
 	if (hw->fence_allocator == client->client_id) {
+		struct hw_fence_local *local = &drv_data->local[wait->hash];
+
 		if (!(hw->flags & MSM_HW_FENCE_FLAG_SIGNAL) &&
-		    !(hw->refcount & HW_FENCE_FCTL_REFCOUNT)) {
-			wait->added_control = true;
+		    (local->wait_control || !(hw->refcount & HW_FENCE_FCTL_REFCOUNT))) {
+			if (local->owner_waits == HW_FENCE_HLOS_REFCOUNT_MASK) {
+				hw_fence_put_and_unlock(drv_data, client->client_id, hw, wait->hash);
+				return -EOVERFLOW;
+			}
+			wait->owner_wait = true;
+			wait->cancel_seq = local->cancel_seq;
+			local->owner_waits++;
+			local->wait_control = true;
 			hw->refcount |= HW_FENCE_FCTL_REFCOUNT;
 		}
 	} else {
@@ -2028,7 +2102,7 @@ static void _signal_parent_fences(struct hw_fence_driver_data *drv_data,
 	struct msm_hw_fence *hw_fence, u32 parents_cnt, u64 hash, int error)
 {
 	struct msm_hw_fence *join_fence;
-	u64 parent_hash;
+	u64 parent_hash, wait_mask;
 	int i;
 
 	if (parents_cnt > MSM_HW_FENCE_MAX_JOIN_PARENTS) {
@@ -2046,10 +2120,10 @@ static void _signal_parent_fences(struct hw_fence_driver_data *drv_data,
 			continue;
 		}
 
-		if (_update_and_get_join_fence_signal_status(drv_data, join_fence, error)) {
-			/* no need to lock access to wait client mask for join fences */
-			_signal_all_wait_clients(drv_data, join_fence, join_fence->wait_client_mask,
-				parent_hash, join_fence->error);
+		if (_update_and_get_join_fence_signal_status(drv_data, join_fence, error,
+							     &wait_mask)) {
+			_signal_all_wait_clients(drv_data, join_fence, wait_mask, parent_hash,
+						 join_fence->error);
 
 			/* decrement refcount for signal on behalf of fence controller */
 			hw_fence_destroy_refcount(drv_data, parent_hash, HW_FENCE_FCTL_REFCOUNT);
@@ -2224,6 +2298,7 @@ int hw_fence_utils_cleanup_fence(struct hw_fence_driver_data *drv_data,
 			hw_fence_client->client_id, hw_fence->ctx_id,
 			hw_fence->seq_id);
 		hw_fence->wait_client_mask &= ~BIT_ULL(hw_fence_client->client_id);
+		hw_fence_drop_wait_control(drv_data, hw_fence, hash);
 
 		/* remove reference held by waiting client */
 		if (!(reset_flags & MSM_HW_FENCE_RESET_WITHOUT_DESTROY)) {

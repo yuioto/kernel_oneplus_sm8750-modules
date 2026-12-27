@@ -446,13 +446,10 @@ int msm_hw_fence_wait_update_v2(void *client_handle,
 			goto rollback;
 		}
 		array = to_dma_fence_array(fence);
+		waits[i].array = array;
 		if (!create) {
-			/* Pin all existing entries before removing any wait bits. */
-			u64 key = array ? (u64)array : (u64)fence;
-
-			if (!msm_hw_fence_find(drv_data, client, key, fence->context,
-					       fence->seqno, &waits[i].hash))
-				ret = -ENOENT;
+			waits[i].cancel = true;
+			ret = hw_fence_pin_wait(drv_data, client, fence, &waits[i]);
 		} else if (array) {
 			ret = hw_fence_process_fence_array(drv_data, client, array, &waits[i].hash,
 							   data);
@@ -793,7 +790,7 @@ static void msm_hw_fence_release(struct hw_fence_driver_data *drv_data)
 	hw_fence_utils_stop_soccp(drv_data);
 	hw_fence_utils_free_mem(drv_data);
 	kfree(drv_data->clients);
-	kfree(drv_data->hlos_key_tbl);
+	kvfree(drv_data->local);
 	kfree(drv_data->hw_fence_client_queue_size);
 	kfree(drv_data);
 }
