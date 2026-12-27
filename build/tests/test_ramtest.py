@@ -184,6 +184,11 @@ class PlatformTests(unittest.TestCase):
             run.return_value.returncode = 0
             run.return_value.stdout = "\n".join(lines)
             check_image.run_guest(work, work, image)
+            with self.assertRaisesRegex(ValueError, "BR_DEAD_REPLY"):
+                check_image.run_guest(work, work, image, binder_lifecycle=True)
+            run.return_value.stdout += "\nPKR110_VM binder lifecycle=reply,BR_DEAD_REPLY,reply peer_exit=73"
+            check_image.run_guest(work, work, image, binder_lifecycle=True)
+            self.assertEqual(run.call_args.args[0].count("-blockdev"), 1)
             for missing in lines:
                 run.return_value.stdout = "\n".join(line for line in lines if line != missing)
                 with self.subTest(missing=missing), self.assertRaises(ValueError):

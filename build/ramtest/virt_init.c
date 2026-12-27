@@ -389,6 +389,10 @@ static void check_binder(void)
 	}
 }
 
+#ifdef PKR110_VM_BINDER_LIFECYCLE
+#include "virt_binder_lifecycle.h"
+#endif
+
 static void create_disks(void)
 {
 	static const char *const parts[] = {
@@ -566,6 +570,9 @@ int main(void)
 	check_zram();
 	check_android();
 	check_userspace();
+#ifdef PKR110_VM_BINDER_LIFECYCLE
+	check_binder_lifecycle();
+#endif
 #if defined(PKR110_VM_AUDIO) || defined(PKR110_VM_COMPOSER)
 	if (umount("/image/odm") || umount("/image/vendor"))
 		fail("unmount vendor images");

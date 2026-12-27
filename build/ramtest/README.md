@@ -20,6 +20,22 @@ three Binder IPC paths, the Android cgroup layout and a compressed zram
 round trip. It verifies the read-only system mount, resolves init's
 libraries and starts a non-interactive shell as UID 65534.
 
+## Optional Binder lifecycle test
+
+~~~sh
+umask 022
+python3 -B build/ramtest/check_image.py --binder-lifecycle /path/to/system.img
+~~~
+
+The guest creates a private binderfs endpoint. Its first context manager
+answers a synchronous request, receives another request and exits with
+status 73 before replying. The client must receive BR_DEAD_REPLY within
+eight seconds and verify the child's exit status. A second manager then
+registers on the same node. A new client connection must complete a
+different request before the node is removed. This test uses synthetic
+peers only and can run independently of Composer and ART. It tests Binder
+transport behavior without reproducing a vendor process failure.
+
 ## Optional ART test
 
 Set ANDROID_BUILD_TOP to a built Android checkout to use its JDK and D8.

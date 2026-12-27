@@ -79,8 +79,11 @@ def copy_health_probe(probe, path):
     path.write_bytes(data)
 
 
-def make_ramdisk(args, work, *, upstream=False, art=False, audio=False, health=None, composer=None):
+def make_ramdisk(args, work, *, upstream=False, art=False, audio=False, health=None, composer=None,
+                 binder_lifecycle=False):
     flags = ("-DPKR110_VM_MAINLINE",) if upstream else ()
+    if binder_lifecycle:
+        flags += ("-DPKR110_VM_BINDER_LIFECYCLE",)
     if art:
         flags += ("-DPKR110_VM_ART",)
     if audio:
@@ -128,7 +131,8 @@ def disk_options(image, name):
             "-device", f"virtio-blk-pci,drive={name},serial={name},disable-legacy=on"]
 
 
-def run_guest(dist, ramdisk, image, *, upstream=False, art=False, audio=None, health=False, composer=None):
+def run_guest(dist, ramdisk, image, *, upstream=False, art=False, audio=None, health=False, composer=None,
+              binder_lifecycle=False):
     if health and not audio:
         raise ValueError("Health check requires vendor mounts")
     command = ["qemu-system-aarch64", "-machine", "virt,gic-version=3,highmem=off",
@@ -165,6 +169,8 @@ def run_guest(dist, ramdisk, image, *, upstream=False, art=False, audio=None, he
                 "PKR110_VM zram=lz4 bytes=4294967296 verified_pages=32",
                 *(f"PKR110_VM binder={name} protocol=8" for name in BINDERS),
                 *(f"PKR110_VM ipc={name} rounds=32" for name in BINDERS)}
+    if binder_lifecycle:
+        expected.add("PKR110_VM binder lifecycle=reply,BR_DEAD_REPLY,reply peer_exit=73")
     if apex:
         expected.update(f"PKR110_VM APEX com.android.{name} read_only=1"
                         for name in ("runtime", "art", "i18n", "tzdata", "os.statsd", "tethering", "conscrypt"))
@@ -213,6 +219,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--art", action="store_true",
                         help="run a Java probe using the image's ART, ICU and time zones (needs javac and d8)")
+    parser.add_argument("--binder-lifecycle", action="store_true",
+                        help="exercise Binder manager death and rebind on a private guest endpoint")
     parser.add_argument("--composer-target", type=Path,
                         help="check Hummer Composer3 files and linker dependencies without starting the service")
     parser.add_argument("--audio-target", type=Path,
@@ -255,10 +263,10 @@ def main():
             target = args.audio_target.resolve()
             audio = target, audio_probe.build(args, work, target)
         ramdisk = make_ramdisk(args, work, upstream=upstream, art=args.art, audio=bool(audio),
-                               health=args.health_probe, composer=composer)
+                               health=args.health_probe, composer=composer, binder_lifecycle=args.binder_lifecycle)
         for image in args.image:
             run_guest(args.dist, ramdisk, image.resolve(), upstream=upstream, art=args.art, audio=audio,
-                      health=bool(args.health_probe), composer=composer)
+                      health=bool(args.health_probe), composer=composer, binder_lifecycle=args.binder_lifecycle)
 
 
 if __name__ == "__main__":
