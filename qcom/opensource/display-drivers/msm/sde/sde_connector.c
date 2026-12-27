@@ -373,6 +373,14 @@ skip_incremental_update:
 }
 #endif
 
+static int sde_backlight_device_get_brightness(struct backlight_device *bd)
+{
+	struct sde_connector *c_conn = bl_get_data(bd);
+
+	return min_t(unsigned long, backlight_get_brightness(bd),
+		     READ_ONCE(c_conn->thermal_max_brightness));
+}
+
 static int sde_backlight_device_update_status(struct backlight_device *bd)
 {
 	int brightness;
@@ -401,20 +409,13 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 	oplus_adfr_osync_backlight_updated(c_conn, true);
 #endif /* OPLUS_FEATURE_DISPLAY_ADFR */
 
-	brightness = bd->props.brightness;
-
-	if ((bd->props.power != FB_BLANK_UNBLANK) ||
-			(bd->props.state & BL_CORE_FBBLANK) ||
-			(bd->props.state & BL_CORE_SUSPENDED))
-		brightness = 0;
+	brightness = sde_backlight_device_get_brightness(bd);
 
 	display = _sde_connector_get_display(c_conn);
 	if (!display)
 		return 0;
 	if (brightness > display->panel->bl_config.brightness_max_level)
 		brightness = display->panel->bl_config.brightness_max_level;
-	if (brightness > c_conn->thermal_max_brightness)
-		brightness = c_conn->thermal_max_brightness;
 
 	display->panel->bl_config.brightness = brightness;
 #ifdef OPLUS_FEATURE_DISPLAY
@@ -476,11 +477,6 @@ done:
 	return rc;
 }
 
-static int sde_backlight_device_get_brightness(struct backlight_device *bd)
-{
-	return 0;
-}
-
 static const struct backlight_ops sde_backlight_device_ops = {
 	.update_status = sde_backlight_device_update_status,
 	.get_brightness = sde_backlight_device_get_brightness,
@@ -494,7 +490,7 @@ static int sde_backlight_cooling_cb(struct notifier_block *nb,
 
 	c_conn = bl_get_data(bd);
 	SDE_DEBUG("bl: thermal max brightness cap:%lu\n", val);
-	c_conn->thermal_max_brightness = val;
+	WRITE_ONCE(c_conn->thermal_max_brightness, val);
 
 	sde_backlight_device_update_status(bd);
 	return 0;
@@ -569,6 +565,7 @@ static int sde_backlight_setup(struct sde_connector *c_conn,
 		return binding->backlight_id;
 	snprintf(bl_node_name, BL_NODE_NAME_SIZE, "panel%u-backlight",
 			binding->backlight_id);
+	c_conn->thermal_max_brightness = bl_config->brightness_max_level;
 	c_conn->bl_device = backlight_device_register(bl_node_name, dev->dev, c_conn,
 			&sde_backlight_device_ops, &props);
 	if (IS_ERR_OR_NULL(c_conn->bl_device)) {
@@ -578,7 +575,6 @@ static int sde_backlight_setup(struct sde_connector *c_conn,
 		ida_free(&sde_backlight_ids, binding->backlight_id);
 		return -ENODEV;
 	}
-	c_conn->thermal_max_brightness = bl_config->brightness_max_level;
 
 #ifdef OPLUS_FEATURE_DISPLAY
 	if (oplus_display_ops.backlight_setup_post) {
