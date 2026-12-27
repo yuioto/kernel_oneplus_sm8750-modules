@@ -3,12 +3,14 @@
  * Copyright (c) 2021-2023, Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/export.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/slab.h>
 #include <linux/usb/repeater.h>
 
 static LIST_HEAD(repeater_list);
@@ -19,54 +21,77 @@ struct usb_repeater_ref {
 	struct module *owner;
 };
 
+struct usb_repeater_entry {
+	struct list_head list;
+	struct usb_repeater *repeater;
+	struct usb_repeater_ref ref;
+	unsigned int users;
+	bool removing;
+	struct completion drained;
+};
+
+static struct usb_repeater_entry *usb_repeater_find(struct usb_repeater *r)
+{
+	struct usb_repeater_entry *entry;
+
+	list_for_each_entry(entry, &repeater_list, list)
+		if (entry->repeater == r)
+			return entry;
+
+	return NULL;
+}
+
 void usb_put_repeater(struct usb_repeater *r)
 {
-	struct device_driver *driver;
-	struct module *owner;
+	struct usb_repeater_entry *entry;
+	struct usb_repeater_ref ref;
+	unsigned long flags;
 
 	if (!r)
 		return;
 
-	driver = READ_ONCE(r->dev->driver);
-	owner = driver ? driver->owner : NULL;
-	put_device(r->dev);
-	module_put(owner);
+	spin_lock_irqsave(&repeater_lock, flags);
+	entry = usb_repeater_find(r);
+	if (WARN_ON_ONCE(!entry || !entry->users)) {
+		spin_unlock_irqrestore(&repeater_lock, flags);
+		return;
+	}
+	ref = entry->ref;
+	if (!--entry->users && entry->removing)
+		complete(&entry->drained);
+	spin_unlock_irqrestore(&repeater_lock, flags);
+
+	put_device(ref.dev);
+	module_put(ref.owner);
 }
 EXPORT_SYMBOL_GPL(usb_put_repeater);
-
-static struct usb_repeater *of_usb_find_repeater(struct device_node *node)
-{
-	struct usb_repeater *r;
-
-	if (!of_device_is_available(node))
-		return ERR_PTR(-ENODEV);
-
-	list_for_each_entry(r, &repeater_list, head) {
-		if (node != r->dev->of_node)
-			continue;
-		return r;
-	}
-
-	return ERR_PTR(-EPROBE_DEFER);
-}
 
 static struct usb_repeater *usb_repeater_acquire(struct device_node *node,
 						 struct usb_repeater_ref *ref)
 {
-	struct usb_repeater *r;
+	struct usb_repeater *r = ERR_PTR(-EPROBE_DEFER);
+	struct usb_repeater_entry *entry;
 	unsigned long flags;
 
+	if (!of_device_is_available(node))
+		return ERR_PTR(-ENODEV);
+
 	spin_lock_irqsave(&repeater_lock, flags);
-	r = of_usb_find_repeater(node);
-	if (IS_ERR(r))
-		goto out;
-	if (!r->dev->driver || !try_module_get(r->dev->driver->owner)) {
-		r = ERR_PTR(-ENODEV);
-		goto out;
+	list_for_each_entry(entry, &repeater_list, list) {
+		if (entry->removing || entry->ref.dev->of_node != node)
+			continue;
+		if (!try_module_get(entry->ref.owner)) {
+			r = ERR_PTR(-ENODEV);
+			break;
+		}
+		get_device(entry->ref.dev);
+		r = entry->repeater;
+		if (ref)
+			*ref = entry->ref;
+		else
+			entry->users++;
+		break;
 	}
-	ref->owner = r->dev->driver->owner;
-	ref->dev = get_device(r->dev);
-out:
 	spin_unlock_irqrestore(&repeater_lock, flags);
 	return r;
 }
@@ -83,6 +108,7 @@ static void devm_usb_repeater_release_by_node(struct device *dev, void *res)
 struct usb_repeater *devm_usb_get_repeater_by_node(struct device *dev,
 			struct device_node *node)
 {
+	struct usb_repeater_entry *entry;
 	struct usb_repeater_ref *ref;
 	struct usb_repeater *r;
 	unsigned long flags;
@@ -98,19 +124,23 @@ struct usb_repeater *devm_usb_get_repeater_by_node(struct device *dev,
 		return r;
 	}
 
-	if (!device_link_add(dev, ref->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
-		r = ERR_PTR(-EINVAL);
-		goto release;
-	}
-
-	/* Recheck after linking: unbind could have won the lookup race. */
-	spin_lock_irqsave(&repeater_lock, flags);
-	registered = of_usb_find_repeater(node) == r && r->dev == ref->dev;
-	spin_unlock_irqrestore(&repeater_lock, flags);
-	if (!registered) {
+	/* Serialize link creation with supplier unbind without nesting probe locks. */
+	if (!device_trylock(ref->dev)) {
 		r = ERR_PTR(-EPROBE_DEFER);
 		goto release;
 	}
+	spin_lock_irqsave(&repeater_lock, flags);
+	entry = usb_repeater_find(r);
+	registered = entry && !entry->removing && entry->ref.dev == ref->dev &&
+		     entry->ref.owner == ref->owner;
+	spin_unlock_irqrestore(&repeater_lock, flags);
+	if (!registered || !device_is_bound(ref->dev))
+		r = ERR_PTR(-EPROBE_DEFER);
+	else if (!device_link_add(dev, ref->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+		r = ERR_PTR(-EINVAL);
+	device_unlock(ref->dev);
+	if (IS_ERR(r))
+		goto release;
 
 	devres_add(dev, ref);
 	return r;
@@ -148,9 +178,7 @@ EXPORT_SYMBOL_GPL(devm_usb_get_repeater_by_phandle);
 
 struct usb_repeater *usb_get_repeater_by_node(struct device_node *node)
 {
-	struct usb_repeater_ref ref;
-
-	return usb_repeater_acquire(node, &ref);
+	return usb_repeater_acquire(node, NULL);
 }
 EXPORT_SYMBOL_GPL(usb_get_repeater_by_node);
 
@@ -188,14 +216,31 @@ EXPORT_SYMBOL_GPL(usb_get_repeater_by_phandle);
  */
 int usb_add_repeater_dev(struct usb_repeater *r)
 {
-	if (!r || !r->dev) {
+	struct usb_repeater_entry *entry;
+	unsigned long flags;
+
+	if (!r || !r->dev || !r->dev->driver) {
 		pr_err("no repeater device\n");
 		return -EINVAL;
 	}
 
-	spin_lock(&repeater_lock);
-	list_add_tail(&r->head, &repeater_list);
-	spin_unlock(&repeater_lock);
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry)
+		return -ENOMEM;
+
+	entry->repeater = r;
+	entry->ref.dev = r->dev;
+	entry->ref.owner = r->dev->driver->owner;
+	init_completion(&entry->drained);
+
+	spin_lock_irqsave(&repeater_lock, flags);
+	if (usb_repeater_find(r)) {
+		spin_unlock_irqrestore(&repeater_lock, flags);
+		kfree(entry);
+		return -EEXIST;
+	}
+	list_add_tail(&entry->list, &repeater_list);
+	spin_unlock_irqrestore(&repeater_lock, flags);
 
 	return 0;
 }
@@ -207,12 +252,25 @@ EXPORT_SYMBOL_GPL(usb_add_repeater_dev);
  */
 void usb_remove_repeater_dev(struct usb_repeater *r)
 {
+	struct usb_repeater_entry *entry;
 	unsigned long flags;
 
 	spin_lock_irqsave(&repeater_lock, flags);
-	if (r)
-		list_del(&r->head);
+	entry = usb_repeater_find(r);
+	if (!entry || entry->removing) {
+		spin_unlock_irqrestore(&repeater_lock, flags);
+		return;
+	}
+	entry->removing = true;
+	if (entry->users) {
+		/* Short-lived controller reads must finish before provider devres. */
+		spin_unlock_irqrestore(&repeater_lock, flags);
+		wait_for_completion(&entry->drained);
+		spin_lock_irqsave(&repeater_lock, flags);
+	}
+	list_del(&entry->list);
 	spin_unlock_irqrestore(&repeater_lock, flags);
+	kfree(entry);
 }
 EXPORT_SYMBOL_GPL(usb_remove_repeater_dev);
 
