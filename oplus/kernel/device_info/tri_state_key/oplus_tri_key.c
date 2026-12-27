@@ -2447,12 +2447,14 @@ static ssize_t proc_hall_data_calib_read(struct file *file, char __user *user_bu
 	} else {
 		if (g_the_chip->threeaxis_hall_support) {
 			TRI_KEY_LOG("g_the_chip->threeaxis_hall_support\n");
+			mutex_lock(&g_the_chip->mtx);
 			snprintf(page, HALL_CALIB_NUM, "%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
 			g_the_chip->threeaxis_calib_data[0], g_the_chip->threeaxis_calib_data[1],
 			g_the_chip->threeaxis_calib_data[2], g_the_chip->threeaxis_calib_data[3],
 			g_the_chip->threeaxis_calib_data[4], g_the_chip->threeaxis_calib_data[5],
 			g_the_chip->threeaxis_calib_data[6], g_the_chip->threeaxis_calib_data[7],
 			g_the_chip->threeaxis_calib_data[8]);
+			mutex_unlock(&g_the_chip->mtx);
 		} else {
 			snprintf(page, HALL_CALIB_NUM, "%d,%d,%d,%d,%d,%d,%d,%d\n",
 			g_the_chip->dnhall_upv, g_the_chip->uphall_upv,
@@ -2462,6 +2464,42 @@ static ssize_t proc_hall_data_calib_read(struct file *file, char __user *user_bu
 		}
 	}
 	ret = simple_read_from_buffer(user_buf, count, ppos, page, strlen(page));
+	return ret;
+}
+
+static int threeaxis_apply_calibration(struct extcon_dev_data *chip, const int *data)
+{
+	struct dhall_data_xyz sample = chip->hall_value, previous = chip->pre_hall_value;
+	int position = chip->position, state = chip->state, interf = chip->interf;
+	int saved_position = last_position, saved_interf = last_interf;
+	int saved[9];
+	int ret;
+
+	if (!chip->bus_ready)
+		return -EAGAIN;
+	ret = threeaxis_get_data(chip);
+	if (ret < 0) {
+		chip->hall_value = sample;
+		return ret;
+	}
+
+	memcpy(saved, chip->threeaxis_calib_data, sizeof(saved));
+	memcpy(chip->threeaxis_calib_data, data, sizeof(saved));
+	threeaxis_judge_interference(chip);
+	ret = threeaxis_update_position(chip, 0, 0, 0);
+	if (ret >= 0)
+		ret = threeaxis_reupdata_threshold(chip);
+	if (ret >= 0)
+		return 0;
+
+	memcpy(chip->threeaxis_calib_data, saved, sizeof(saved));
+	chip->hall_value = sample;
+	chip->pre_hall_value = previous;
+	chip->position = position;
+	chip->state = state;
+	chip->interf = interf;
+	last_position = saved_position;
+	last_interf = saved_interf;
 	return ret;
 }
 
@@ -2479,15 +2517,14 @@ static ssize_t proc_hall_data_calib_write(struct file *file, const char __user *
 	TRI_KEY_LOG("%s: call.\n", __func__);
 	if (!g_the_chip) {
 		TRI_KEY_ERR("g_the_chip null\n");
-		return count;
+		return -ENODEV;
 	}
-	if (count >= HALL_CALIB_NUM) {
-		return count;
-	}
+	if (!count || count >= HALL_CALIB_NUM)
+		return -EINVAL;
 	ret = copy_from_user(temp, buffer, count);
 	if (ret) {
 		 TRI_KEY_ERR("%s: read proc input error.\n", __func__);
-		return count;
+		return -EFAULT;
 	}
 	TRI_KEY_LOG("temp is %s:\n", temp);
 	if (g_the_chip->threeaxis_hall_support) {
@@ -2495,17 +2532,11 @@ static ssize_t proc_hall_data_calib_write(struct file *file, const char __user *
 		if (sscanf(temp, "%d,%d,%d,%d,%d,%d,%d,%d,%d", &data[0], &data[1], &data[2],
 			&data[3], &data[4], &data[5], &data[6], &data[7], &data[8]) == 9) {
 			mutex_lock(&g_the_chip->mtx);
-			g_the_chip->threeaxis_calib_data[0] = data[0];
-			g_the_chip->threeaxis_calib_data[1] = data[1];
-			g_the_chip->threeaxis_calib_data[2] = data[2];
-			g_the_chip->threeaxis_calib_data[3] = data[3];
-			g_the_chip->threeaxis_calib_data[4] = data[4];
-			g_the_chip->threeaxis_calib_data[5] = data[5];
-			g_the_chip->threeaxis_calib_data[6] = data[6];
-			g_the_chip->threeaxis_calib_data[7] = data[7];
-			g_the_chip->threeaxis_calib_data[8] = data[8];
-			TRI_KEY_LOG("data[%d %d %d %d %d %d %d %d %d]\n", data[0], data[1],
-					data[2], data[3], data[4], data[5], data[6], data[7], data[8]);
+			err = threeaxis_apply_calibration(g_the_chip, data);
+			if (err < 0) {
+				mutex_unlock(&g_the_chip->mtx);
+				return err;
+			}
 
 			#if defined(CONFIG_OPLUS_FEATURE_FEEDBACK) || defined(CONFIG_OPLUS_FEATURE_FEEDBACK_MODULE)
 				scnprintf(payload, sizeof(payload),
@@ -2515,18 +2546,6 @@ static ssize_t proc_hall_data_calib_write(struct file *file, const char __user *
 						g_the_chip->threeaxis_calib_data[6], g_the_chip->threeaxis_calib_data[7], g_the_chip->threeaxis_calib_data[8]);
 				oplus_kevent_fb(FB_TRI_STATE_KEY, TRIKEY_FB_CALIB_DATA_TYPE, payload);
 			#endif
-			if (!g_the_chip->bus_ready)
-				goto unlock;
-			err = threeaxis_get_data(g_the_chip);
-			if (err < 0)
-				goto unlock;
-			threeaxis_judge_interference(g_the_chip);
-			err = threeaxis_update_position(g_the_chip, 0, 0, 0);
-			if (err < 0)
-				goto unlock;
-			err = threeaxis_reupdata_threshold(g_the_chip);
-			if (err < 0)
-				goto unlock;
 			report_key_value(g_the_chip);
 
 			if (g_the_chip->health_monitor_support) {
@@ -2536,13 +2555,13 @@ static ssize_t proc_hall_data_calib_write(struct file *file, const char __user *
 			} else {
 				TRI_KEY_LOG("not to save first position in healthinfo\n");
 			}
-unlock:
 			mutex_unlock(&g_the_chip->mtx);
 		} else {
 			TRI_KEY_LOG("sscanf fail\n");
 			if (g_the_chip->exception_upload_support) {
 				tri_key_exception_report(&g_the_chip->tri_excep_data, EXCEP_CAL, TRI_KEY_CALI_TYPE, sizeof(TRI_KEY_CALI_TYPE));
 			}
+			return -EINVAL;
 		}
 	} else {
 		if (sscanf(temp, "%d,%d,%d,%d,%d,%d", &data[0], &data[1], &data[2],
@@ -2560,6 +2579,7 @@ unlock:
 			if (g_the_chip->exception_upload_support) {
 				tri_key_exception_report(&g_the_chip->tri_excep_data, EXCEP_CAL, TRI_KEY_CALI_TYPE, sizeof(TRI_KEY_CALI_TYPE));
 			}
+			return -EINVAL;
 		}
 			initialCalibValue(g_the_chip->dnhall_upv, g_the_chip->dnhall_mdv,
 				g_the_chip->dnhall_dnv, g_the_chip->uphall_upv,
@@ -3370,6 +3390,7 @@ static int init_parse_dts(struct device *dev, struct extcon_dev_data *g_the_chip
 			TRI_KEY_LOG(" %s default_position_xtolen is not sepecifit! using default\n", __func__);
 			g_the_chip->default_up_xdata = 3000;
 			g_the_chip->default_down_xdata = 3000;
+			ret = 0;
 		} else {
 			g_the_chip->default_up_xdata = temp_array[0];
 			g_the_chip->default_down_xdata = temp_array[1];

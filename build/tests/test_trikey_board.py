@@ -67,7 +67,9 @@ static int of_property_read_bool(struct device_node *np,const char *k) {
     return !strcmp(k,"new_posupdate_support") || !strcmp(k,"threeaxis_hall_support")
         || !strcmp(k,"health_monitor_support") || !strcmp(k,"exception_upload_support");
 }
+static int omit_default;
 static int of_property_read_u32_array(struct device_node *np,const char *k,int *out,int n) {
+    if (omit_default && !strcmp(k,"default_position_xtolen")) return -EINVAL;
 '''
 for key, values in cfg.items():
     data = ",".join(map(str, values))
@@ -151,6 +153,9 @@ static void show(const char *tag) {
 }
 int main(void) {
     setbuf(stdout,NULL);
+    omit_default=1;
+    assert(!init_parse_dts(&dev,&hall) && hall.default_up_xdata==3000 && hall.default_down_xdata==3000);
+    omit_default=0;
     assert(ak09970_reset_device(&chip)>=0);
     for(int s=-1;s<=1;s+=2) {
         printf("orientation %d\n",s);

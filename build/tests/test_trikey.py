@@ -519,7 +519,8 @@ def events_source():
                         "threeaxis_hall_update_threshold", "threeaxis_reupdata_threshold",
                         "threeaxis_update_position_V2", "threeaxis_update_position", "threeaxis_get_position",
                         "report_key_value", "threeaxis_position_state", "threeaxis_judge_calibration_data", "threeaxis_hall_irq_handler",
-                        "trikey_speedup_resume", "trikey_register_threeaxis", "proc_hall_data_calib_write")
+                        "trikey_speedup_resume", "trikey_register_threeaxis", "threeaxis_apply_calibration",
+                        "proc_hall_data_calib_write")
     return PRELUDE + r"""
 #include <pthread.h>
 #include <sched.h>
@@ -652,12 +653,28 @@ static void initial_positions(struct extcon_dev_data template, struct dhall_oper
     keys = syncs = thresholds = samples = 0;
     const char cal[] = "6000,1000,100,0,7000,100,-6000,1000,100";
     frame = (struct dhall_data_xyz){6000,1000,100,6083,1};
-    proc_hall_data_calib_write(NULL,cal,strlen(cal),NULL);
+    struct extcon_dev_data before=chip;
+    int old_pos=last_position, old_interf=last_interf;
+    assert(proc_hall_data_calib_write(NULL,"1,2",3,NULL)==-EINVAL);
+    chip.bus_ready=false;
+    assert(proc_hall_data_calib_write(NULL,cal,strlen(cal),NULL)==-EAGAIN);
+    chip.bus_ready=true;
+    fail_at=1;
+    assert(proc_hall_data_calib_write(NULL,cal,strlen(cal),NULL)==-EIO);
+    fail_at=0;
+    frame.hall_x=3100;
+    assert(proc_hall_data_calib_write(NULL,cal,strlen(cal),NULL)==-EAGAIN);
+    frame.hall_x=6000;
+    assert(proc_hall_data_calib_write(NULL,cal,strlen(cal),NULL)==-EIO);
+    assert(!memcmp(before.threeaxis_calib_data,chip.threeaxis_calib_data,sizeof(chip.threeaxis_calib_data)));
+    assert(chip.position==before.position && chip.interf==before.interf && chip.state==before.state);
+    assert(chip.hall_value.hall_x==before.hall_value.hall_x && chip.pre_hall_value.hall_x==before.pre_hall_value.hall_x);
+    assert(last_position==old_pos && last_interf==old_interf && !chip.mtx);
     fprintf(stderr, "calibration threshold error: key events=%d writes=%d\n",keys,thresholds);
     invalid += keys != 0 || thresholds != 1;
     fail_threshold = false;
     keys = syncs = thresholds = samples = 0;
-    proc_hall_data_calib_write(NULL,cal,strlen(cal),NULL);
+    assert(proc_hall_data_calib_write(NULL,cal,strlen(cal),NULL)==(ssize_t)strlen(cal));
     invalid += keys != 2 || thresholds != 1 || chip.state != 1;
     keys = syncs = thresholds = samples = 0;
     frame.hall_x = 3100;
