@@ -2971,6 +2971,19 @@ int sde_kms_mmu_attach(struct sde_kms *sde_kms, bool secure_only)
 	return 0;
 }
 
+static void sde_kms_release_mode_resources(struct msm_drm_private *priv)
+{
+	unsigned int i;
+
+	if (!priv)
+		return;
+	for (i = 0; i < priv->num_crtcs; i++)
+		sde_crtc_release_sysfs(priv->crtcs[i]);
+	for (i = 0; i < priv->num_encoders; i++)
+		if (priv->encoders[i]->funcs->destroy == sde_encoder_destroy)
+			sde_encoder_release_resources(priv->encoders[i]);
+}
+
 static void sde_kms_destroy(struct msm_kms *kms)
 {
 	struct sde_kms *sde_kms;
@@ -2988,6 +3001,8 @@ static void sde_kms_destroy(struct msm_kms *kms)
 		return;
 	}
 
+	/* Workers and IRQs are drained, but KMS and the component devices are still live. */
+	sde_kms_release_mode_resources(dev->dev_private);
 	_sde_kms_hw_destroy(sde_kms, to_platform_device(dev->dev));
 	kfree(sde_kms);
 }

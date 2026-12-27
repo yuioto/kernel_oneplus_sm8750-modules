@@ -679,6 +679,7 @@ struct drm_encoder *sde_encoder_init(struct drm_device *dev,
  */
 void sde_encoder_destroy(struct drm_encoder *drm_enc);
 void sde_encoder_quiesce(struct drm_encoder *encoder);
+void sde_encoder_release_resources(struct drm_encoder *encoder);
 
 /**
  * sde_encoder_prepare_commit - prepare encoder at the very beginning of an

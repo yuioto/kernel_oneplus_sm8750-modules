@@ -847,21 +847,32 @@ static void sde_crtc_event_notify(struct drm_crtc *crtc, uint32_t type, void *pa
 			DRMID(crtc), type, payload, *data);
 }
 
-static void sde_crtc_destroy(struct drm_crtc *crtc)
+void sde_crtc_release_sysfs(struct drm_crtc *crtc)
 {
 	struct sde_crtc *sde_crtc = to_sde_crtc(crtc);
 
-	SDE_DEBUG("\n");
+	if (sde_crtc->sysfs_dev) {
+		device_unregister(sde_crtc->sysfs_dev);
+		sde_crtc->sysfs_dev = NULL;
+	}
+	if (sde_crtc->vsync_event_sf) {
+		sysfs_put(sde_crtc->vsync_event_sf);
+		sde_crtc->vsync_event_sf = NULL;
+	}
+	if (sde_crtc->retire_frame_event_sf) {
+		sysfs_put(sde_crtc->retire_frame_event_sf);
+		sde_crtc->retire_frame_event_sf = NULL;
+	}
+}
+
+static void sde_crtc_destroy(struct drm_crtc *crtc)
+{
+	struct sde_crtc *sde_crtc;
 
 	if (!crtc)
 		return;
-
-	if (sde_crtc->vsync_event_sf)
-		sysfs_put(sde_crtc->vsync_event_sf);
-	if (sde_crtc->retire_frame_event_sf)
-		sysfs_put(sde_crtc->retire_frame_event_sf);
-	if (sde_crtc->sysfs_dev)
-		device_unregister(sde_crtc->sysfs_dev);
+	sde_crtc = to_sde_crtc(crtc);
+	sde_crtc_release_sysfs(crtc);
 
 	if (sde_crtc->blob_info)
 		drm_property_blob_put(sde_crtc->blob_info);

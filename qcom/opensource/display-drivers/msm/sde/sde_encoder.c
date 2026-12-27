@@ -991,6 +991,21 @@ static void sde_encoder_destroy_phys_all(struct sde_encoder_virt *enc)
 	enc->num_phys_encs = 0;
 }
 
+void sde_encoder_release_resources(struct drm_encoder *drm_enc)
+{
+	struct sde_encoder_virt *enc = to_sde_encoder_virt(drm_enc);
+	int i;
+
+	mutex_lock(&enc->enc_lock);
+	if (enc->rsc_client) {
+		sde_rsc_client_destroy(enc->rsc_client);
+		enc->rsc_client = NULL;
+	}
+	for (i = 0; i < ARRAY_SIZE(enc->phys_encs); i++)
+		sde_encoder_phys_wb_release_fb(enc->phys_encs[i]);
+	mutex_unlock(&enc->enc_lock);
+}
+
 void sde_encoder_destroy(struct drm_encoder *drm_enc)
 {
 	struct sde_encoder_virt *enc;
@@ -999,8 +1014,8 @@ void sde_encoder_destroy(struct drm_encoder *drm_enc)
 		return;
 	enc = to_sde_encoder_virt(drm_enc);
 	sde_encoder_quiesce(drm_enc);
+	sde_encoder_release_resources(drm_enc);
 	mutex_lock(&enc->enc_lock);
-	sde_rsc_client_destroy(enc->rsc_client);
 	sde_encoder_destroy_phys_all(enc);
 	mutex_unlock(&enc->enc_lock);
 

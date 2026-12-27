@@ -2278,6 +2278,18 @@ static bool _sde_encoder_phys_wb_is_idle(struct sde_encoder_phys *phys_enc)
 	return sde_vbif_get_xin_status(phys_enc->sde_kms, &xin_status);
 }
 
+static void sde_wb_put_fb(struct drm_framebuffer **fb,
+			  struct msm_gem_address_space **aspace)
+{
+	if (!*fb)
+		return;
+	if (*aspace)
+		msm_framebuffer_cleanup(*fb, *aspace);
+	drm_framebuffer_put(*fb);
+	*fb = NULL;
+	*aspace = NULL;
+}
+
 static void _sde_encoder_phys_wb_reset_state(struct sde_encoder_phys *phys_enc)
 {
 	struct sde_encoder_phys_wb *wb_enc = to_sde_encoder_phys_wb(phys_enc);
@@ -2287,12 +2299,7 @@ static void _sde_encoder_phys_wb_reset_state(struct sde_encoder_phys *phys_enc)
 	phys_enc->enable_state = SDE_ENC_DISABLED;
 
 	/* cleanup any pending buffer */
-	if (wb_enc->wb_fb && wb_enc->wb_aspace) {
-		msm_framebuffer_cleanup(wb_enc->wb_fb, wb_enc->wb_aspace);
-		drm_framebuffer_put(wb_enc->wb_fb);
-		wb_enc->wb_fb = NULL;
-		wb_enc->wb_aspace = NULL;
-	}
+	sde_wb_put_fb(&wb_enc->wb_fb, &wb_enc->wb_aspace);
 
 	sde_crtc = to_sde_crtc(sde_enc->crtc);
 	if (sde_crtc)
@@ -2453,12 +2460,7 @@ static int sde_encoder_phys_wb_wait_for_commit_done(struct sde_encoder_phys *phy
 
 end:
 	/* cleanup any pending previous buffer */
-	if (wb_enc->old_fb && wb_enc->old_aspace) {
-		msm_framebuffer_cleanup(wb_enc->old_fb, wb_enc->old_aspace);
-		drm_framebuffer_put(wb_enc->old_fb);
-		wb_enc->old_fb = NULL;
-		wb_enc->old_aspace = NULL;
-	}
+	sde_wb_put_fb(&wb_enc->old_fb, &wb_enc->old_aspace);
 
 	return rc;
 }
@@ -2611,7 +2613,7 @@ static int _sde_encoder_phys_wb_init_internal_fb(struct sde_encoder_phys_wb *wb_
 
 	wb_enc->bo_disable[0] = msm_gem_new(dev, size, MSM_BO_SCANOUT | MSM_BO_WC);
 	if (IS_ERR_OR_NULL(wb_enc->bo_disable[0])) {
-		ret = PTR_ERR(wb_enc->bo_disable[0]);
+		ret = wb_enc->bo_disable[0] ? PTR_ERR(wb_enc->bo_disable[0]) : -ENOMEM;
 		wb_enc->bo_disable[0] = NULL;
 
 		SDE_ERROR("[enc:%d wb:%d] failed to create bo; ret:%d\n",
@@ -2626,7 +2628,7 @@ static int _sde_encoder_phys_wb_init_internal_fb(struct sde_encoder_phys_wb *wb_
 
 	fb = msm_framebuffer_init(dev, &mode_cmd, wb_enc->bo_disable);
 	if (IS_ERR_OR_NULL(fb)) {
-		ret = PTR_ERR(fb);
+		ret = fb ? PTR_ERR(fb) : -ENOMEM;
 		drm_gem_object_put(wb_enc->bo_disable[0]);
 		wb_enc->bo_disable[0] = NULL;
 
@@ -2637,9 +2639,14 @@ static int _sde_encoder_phys_wb_init_internal_fb(struct sde_encoder_phys_wb *wb_
 
 	/* prepare the backing buffer now so that it's available later */
 	ret = msm_framebuffer_prepare(fb, aspace);
-	if (!ret)
-		wb_enc->fb_disable = fb;
-	return ret;
+	if (ret) {
+		drm_framebuffer_unregister_private(fb);
+		drm_framebuffer_put(fb);
+		wb_enc->bo_disable[0] = NULL;
+		return ret;
+	}
+	wb_enc->fb_disable = fb;
+	return 0;
 }
 
 /**
@@ -2652,9 +2659,13 @@ static void _sde_encoder_phys_wb_destroy_internal_fb(
 	if (!wb_enc)
 		return;
 
+	sde_wb_put_fb(&wb_enc->old_fb, &wb_enc->old_aspace);
+	sde_wb_put_fb(&wb_enc->wb_fb, &wb_enc->wb_aspace);
 	if (wb_enc->fb_disable) {
+		msm_framebuffer_cleanup(wb_enc->fb_disable,
+					wb_enc->base.sde_kms->aspace[SDE_IOMMU_DOMAIN_UNSECURE]);
 		drm_framebuffer_unregister_private(wb_enc->fb_disable);
-		drm_framebuffer_remove(wb_enc->fb_disable);
+		drm_framebuffer_put(wb_enc->fb_disable);
 		wb_enc->fb_disable = NULL;
 		wb_enc->bo_disable[0] = NULL;
 	}
@@ -2875,11 +2886,15 @@ static void sde_encoder_phys_wb_destroy(struct sde_encoder_phys *phys_enc)
 		return;
 	wb_enc = to_sde_encoder_phys_wb(phys_enc);
 
-	SDE_DEBUG("[enc:%d wb:%d]\n", DRMID(phys_enc->parent), WBID(wb_enc));
-
 	_sde_encoder_phys_wb_destroy_internal_fb(wb_enc);
 
 	kfree(wb_enc);
+}
+
+void sde_encoder_phys_wb_release_fb(struct sde_encoder_phys *phys_enc)
+{
+	if (phys_enc && phys_enc->ops.destroy == sde_encoder_phys_wb_destroy)
+		_sde_encoder_phys_wb_destroy_internal_fb(to_sde_encoder_phys_wb(phys_enc));
 }
 
 void sde_encoder_phys_wb_add_enc_to_minidump(struct sde_encoder_phys *phys_enc)
@@ -3099,7 +3114,8 @@ struct sde_encoder_phys *sde_encoder_phys_wb_init(struct sde_enc_phys_init_param
 	}
 
 	/* create internal buffer for disable logic */
-	if (_sde_encoder_phys_wb_init_internal_fb(wb_enc, DRM_FORMAT_RGB888, 2, 1, 6)) {
+	ret = _sde_encoder_phys_wb_init_internal_fb(wb_enc, DRM_FORMAT_RGB888, 2, 1, 6);
+	if (ret) {
 		SDE_ERROR("[enc:%d, wb:%d] failed to init internal fb\n",
 				DRMID(phys_enc->parent), WBID(wb_enc));
 		goto fail_wb_init;

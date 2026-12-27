@@ -723,7 +723,9 @@ struct sde_encoder_phys *sde_encoder_phys_cmd_init(
 #if IS_ENABLED(CONFIG_DRM_SDE_WB)
 struct sde_encoder_phys *sde_encoder_phys_wb_init(
 		struct sde_enc_phys_init_params *p);
+void sde_encoder_phys_wb_release_fb(struct sde_encoder_phys *phys_enc);
 #else
+static inline void sde_encoder_phys_wb_release_fb(struct sde_encoder_phys *phys_enc) { }
 static inline
 struct sde_encoder_phys *sde_encoder_phys_wb_init(
 		struct sde_enc_phys_init_params *p)
