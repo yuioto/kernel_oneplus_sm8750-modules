@@ -170,10 +170,63 @@ static int create_label(const char *label, const char *details)
 }
 
 static const char *const usb_devices[] = {
-	"100000.clock-controller", "139004.qcom,gdsc", "15000000.apps-smmu",
+	"100000.clock-controller", "139004.qcom,gdsc", "adc8000.rsc", "adcb000.crm",
+	"af21000.crm", "soc:interconnect@1", "24100000.interconnect",
+	"1780000.interconnect", "16f2000.anoc_1_qtb", "15000000.apps-smmu",
 	"88e0000.qcom,msm-eud", "88e3000.hsphy", "soc:usb_nop_phy",
 	"a8c000.i2c", "a600000.ssusb", UDC, UDC_ALT,
 };
+
+static bool wcd_bound(void)
+{
+	DIR *dir = opendir(DEVICES "a8c000.i2c");
+	struct dirent *e;
+	bool found = false;
+
+	if (!dir)
+		return false;
+	while ((e = readdir(dir))) {
+		char path[64];
+		const char *bus;
+
+		if (strncmp(e->d_name, "i2c-", 4))
+			continue;
+		bus = e->d_name + 4;
+		if (!*bus || strlen(bus) > 10 || bus[strspn(bus, "0123456789")])
+			continue;
+		snprintf(path, sizeof(path), "i2c-%.10s/%.10s-000e/driver", bus, bus);
+		if (!faccessat(dirfd(dir), path, F_OK, 0)) {
+			found = true;
+			break;
+		}
+	}
+	closedir(dir);
+	return found;
+}
+
+static void log_suppliers(const char *name)
+{
+	char path[384], state[32];
+	struct dirent *e;
+	DIR *dir;
+	int logged = 0;
+
+	snprintf(path, sizeof(path), DEVICES "%s", name);
+	dir = opendir(path);
+	if (!dir)
+		return;
+	while (logged < 8 && (e = readdir(dir))) {
+		if (strncmp(e->d_name, "supplier:", 9))
+			continue;
+		snprintf(path, sizeof(path), DEVICES "%s/%s/status", name, e->d_name);
+		if (read_text(path, state, sizeof(state)) || !strcmp(state, "active") ||
+		    !strcmp(state, "available"))
+			continue;
+		dprintf(kmsg, "<5>HUMMER-SMOKE %s %.96s %s\n", name, e->d_name, state);
+		logged++;
+	}
+	closedir(dir);
+}
 
 static void log_usb_devices(const char *stage)
 {
@@ -196,9 +249,9 @@ static void log_usb_devices(const char *stage)
 		snprintf(path, sizeof(path), DEVICES "%s/waiting_for_supplier", name);
 		read_text(path, line, sizeof(line));
 		dprintf(kmsg, "<5>HUMMER-SMOKE %s unbound waiting=%.1s\n", name, line);
+		log_suppliers(name);
 	}
-	log_line(access("/sys/bus/i2c/devices/9-000e/driver", F_OK) ?
-		 "WCD not bound" : "WCD bound");
+	log_line(wcd_bound() ? "WCD bound" : "WCD not bound");
 
 	if (mount("debugfs", "/sys/kernel/debug", "debugfs",
 		  MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL))

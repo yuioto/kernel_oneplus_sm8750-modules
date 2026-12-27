@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from verify_dist import image_size, require
 
-EXPECTED = "printk.devkmsg=on loglevel=7 panic=5 fw_devlink.strict=0 deferred_probe_timeout=5 rdinit=/init"
+EXPECTED = "printk.devkmsg=on loglevel=7 panic=5 rdinit=/init"
 
 
 def validate(out):

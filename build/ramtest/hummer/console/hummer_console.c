@@ -83,15 +83,14 @@ static int sync_console(struct notifier_block *nb, unsigned long action, void *a
 	return NOTIFY_DONE;
 }
 
-static void sync_shutdown_console(struct kmsg_dumper *dumper,
-				  struct kmsg_dump_detail *detail)
+static void sync_dump_console(struct kmsg_dumper *dumper,
+			      struct kmsg_dump_detail *detail)
 {
-	if (detail->reason == KMSG_DUMP_SHUTDOWN)
-		clean_console();
+	clean_console();
 }
 
 static struct kmsg_dumper console_dumper = {
-	.dump = sync_shutdown_console,
+	.dump = sync_dump_console,
 	.max_reason = KMSG_DUMP_SHUTDOWN,
 };
 

@@ -40,7 +40,10 @@ Keep the Sun camera and display clock providers in the early list. The
 USB parent has interconnect suppliers whose BCM voters depend on the
 camera RSC and display CRM. The relevant dependencies include device
 tree references and a CRM name lookup outside the module symbol graph.
-Loading the two clock providers does not load a camera or display stack.
+The 74-module list includes both providers. Use the default device-link
+policy and probe timeout. An unbound device can have a dormant supplier
+even when waiting_for_supplier is zero. The probe logs those links and
+looks for address 0x0e under a8c000.i2c regardless of adapter number.
 
 ## Optional restart log
 
