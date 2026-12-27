@@ -39,7 +39,7 @@ struct mms_msg { int prio, type, payload, item_id; bool sync; struct list_head l
 struct oplus_mms;
 struct desc { void (*update)(struct oplus_mms *, bool); };
 struct oplus_mms {
-    pthread_mutex_t msg_lock, sync_msg_lock, changed_lock;
+    pthread_mutex_t msg_lock, sync_msg_lock, changed_lock, subscribe_lock;
     struct list_head msg_list;
     struct delayed_work msg_work, update_work;
     bool changed, removing;
@@ -62,6 +62,14 @@ static void queue_delayed_work(int wq, struct delayed_work *dw, int delay) {
 #define cancel_delayed_work(w) ((w)->work.pending = false)
 #define cancel_delayed_work_sync(w) cancel_delayed_work(w)
 static void oplus_mms_notify_caller(struct oplus_mms *, struct mms_msg *);
+#undef WRITE_ONCE
+#define WRITE_ONCE(var,value) do { \
+    if ((void *)&(var) == &mms->removing) { \
+        assert(pthread_mutex_trylock(&mms->subscribe_lock) == EBUSY); \
+        assert(pthread_mutex_trylock(&mms->changed_lock) == EBUSY); \
+    } \
+    (var) = (value); \
+} while (0)
 """ + functions(MMS, "__oplus_mms_publish_msg", "oplus_mms_publish_msg", "oplus_mms_publish_msg_sync",
                 "oplus_mms_msg_work", "oplus_mms_stop_messages", "oplus_mms_set_publish_interval",
                 "oplus_mms_stop_publish", "oplus_mms_restore_publish", "oplus_mms_update_work") + r"""
@@ -89,6 +97,7 @@ int main(void) {
     struct desc desc = {update};
     struct oplus_mms m = {
         .msg_lock = PTHREAD_MUTEX_INITIALIZER, .sync_msg_lock = PTHREAD_MUTEX_INITIALIZER,
+        .subscribe_lock = PTHREAD_MUTEX_INITIALIZER,
         .changed_lock = PTHREAD_MUTEX_INITIALIZER, .desc = &desc, .static_update_interval = 250,
     };
     INIT_LIST_HEAD(&m.msg_list);

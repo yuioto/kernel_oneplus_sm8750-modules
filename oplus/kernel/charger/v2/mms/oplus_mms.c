@@ -1310,9 +1310,11 @@ static void oplus_mms_stop_messages(struct oplus_mms *mms)
 
 	mutex_lock(&mms->sync_msg_lock);
 	mutex_lock(&mms->msg_lock);
+	spin_lock(&mms->subscribe_lock);
 	spin_lock_irq(&mms->changed_lock);
 	WRITE_ONCE(mms->removing, true);
 	spin_unlock_irq(&mms->changed_lock);
+	spin_unlock(&mms->subscribe_lock);
 	mutex_unlock(&mms->msg_lock);
 	mutex_unlock(&mms->sync_msg_lock);
 
