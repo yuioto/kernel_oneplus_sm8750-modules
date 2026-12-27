@@ -20,6 +20,7 @@
 struct sdam_chip {
 	struct regmap			*regmap;
 	struct nvmem_config		sdam_config;
+	struct nvmem_cell_info		ocp;
 	unsigned int			base;
 	unsigned int			size;
 };
@@ -108,6 +109,48 @@ static int sdam_write(void *priv, unsigned int offset, void *val,
 	return rc;
 }
 
+/* The Hummer bootloader DT includes an unused cross-byte field from another board. */
+static void sdam_hummer_legacy_cells(struct sdam_chip *sdam, struct device_node *np)
+{
+	struct device_node *unused, *ocp;
+	const char *model;
+	u32 reg[2], bits[2];
+
+	/* Only static trees allow borrowing the cell node through config.cells. */
+	if (IS_ENABLED(CONFIG_OF_DYNAMIC) || sdam->base != 0x7000 ||
+	    !np || !np->parent || !of_node_name_eq(np->parent, "qcom,pmk8550") ||
+	    of_property_read_string(of_root, "model", &model) ||
+	    strcmp(model, "Qualcomm Technologies, Inc. Sun MTP,hummer") ||
+	    of_get_child_count(np) != 2)
+		return;
+
+	unused = of_get_child_by_name(np, "sm1510_present");
+	ocp = of_get_child_by_name(np, "ocp-log");
+	if (!unused || !ocp || !of_device_is_available(ocp) ||
+	    of_property_count_u32_elems(unused, "reg") != 2 ||
+	    of_property_read_u32_array(unused, "reg", reg, 2) ||
+	    reg[0] != 0x5d || reg[1] != 1 ||
+	    of_property_count_u32_elems(unused, "bits") != 2 ||
+	    of_property_read_u32_array(unused, "bits", bits, 2) ||
+	    bits[0] != 5 || bits[1] != 5 ||
+	    of_property_present(ocp, "bits") ||
+	    of_property_count_u32_elems(ocp, "reg") != 2 ||
+	    of_property_read_u32_array(ocp, "reg", reg, 2) ||
+	    reg[0] != 0x76 || reg[1] != 6 || !sdam_is_valid(sdam, reg[0], reg[1]))
+		goto out;
+
+	sdam->ocp.name = "ocp-log";
+	sdam->ocp.np = ocp;
+	sdam->ocp.offset = reg[0];
+	sdam->ocp.bytes = reg[1];
+	sdam->sdam_config.add_legacy_fixed_of_cells = false;
+	sdam->sdam_config.cells = &sdam->ocp;
+	sdam->sdam_config.ncells = 1;
+out:
+	of_node_put(ocp);
+	of_node_put(unused);
+}
+
 static int sdam_probe(struct platform_device *pdev)
 {
 	struct sdam_chip *sdam;
@@ -149,6 +192,7 @@ static int sdam_probe(struct platform_device *pdev)
 	sdam->sdam_config.reg_read = sdam_read;
 	sdam->sdam_config.reg_write = sdam_write;
 	sdam->sdam_config.priv = sdam;
+	sdam_hummer_legacy_cells(sdam, pdev->dev.of_node);
 
 	nvmem = devm_nvmem_register(&pdev->dev, &sdam->sdam_config);
 	if (IS_ERR(nvmem)) {
