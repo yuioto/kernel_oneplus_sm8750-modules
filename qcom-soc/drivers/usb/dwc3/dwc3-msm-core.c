@@ -4433,9 +4433,11 @@ disable_gdsc:
 
 static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 {
-	int ret;
+	bool wake_irq, resume_ss, ss_resumed = false;
 	struct dwc3 *dwc = NULL;
 	struct usb_irq *uirq;
+	unsigned int hs_flags;
+	int ret;
 
 	if (mdwc->dwc3)
 		dwc = platform_get_drvdata(mdwc->dwc3);
@@ -4459,17 +4461,16 @@ static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 	pm_stay_awake(mdwc->dev);
 
 	ret = __dwc3_msm_resume(mdwc);
-	if (ret < 0)
+	if (ret < 0) {
+		dwc3_msm_update_bus_bw(mdwc, BUS_VOTE_NONE);
 		goto error;
-	/*
-	 * Disable any wakeup events that were enabled if pwr_event_irq
-	 * is used as wakeup interrupt.
-	 */
-	if (mdwc->use_pwr_event_for_wakeup &&
-			!(mdwc->lpm_flags & MDWC3_SS_PHY_SUSPEND)) {
-		disable_irq_nosync(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
-		dwc3_msm_set_ss_pwr_events(mdwc, false);
 	}
+
+	/* Mask the IRQ until resume commits, leaving wake events armed on error. */
+	wake_irq = mdwc->use_pwr_event_for_wakeup &&
+		   !(mdwc->lpm_flags & MDWC3_SS_PHY_SUSPEND);
+	if (wake_irq)
+		disable_irq_nosync(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
 
 	/*
 	 * RT resume PHY subsystem unconditionally. This would ensure that
@@ -4482,7 +4483,7 @@ static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 		if (ret < 0) {
 			dev_err(mdwc->dev, "%s:failed to resume usb3_phy\n",
 					__func__);
-			goto error;
+			goto suspend_controller;
 		}
 	}
 	if (mdwc->usb2_phy) {
@@ -4490,20 +4491,50 @@ static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 		if (ret < 0) {
 			dev_err(mdwc->dev, "%s:failed to resume usb2_phy\n",
 					__func__);
-			goto error;
+			goto put_usb3;
 		}
 	}
 	/* Resume SS PHY */
-	if (dwc3_msm_get_max_speed(mdwc) >= USB_SPEED_SUPER &&
-			mdwc->lpm_flags & MDWC3_SS_PHY_SUSPEND) {
+	resume_ss = dwc3_msm_get_max_speed(mdwc) >= USB_SPEED_SUPER &&
+		    (mdwc->lpm_flags & MDWC3_SS_PHY_SUSPEND);
+	if (resume_ss) {
 		dwc3_set_ssphy_orientation_flag(mdwc);
 		/* Send orientation to USB3 PHY subsystem */
 		dwc3_msm_typec_switch_set(mdwc, mdwc->typec_orientation);
 
 		if (!mdwc->in_host_mode || mdwc->disable_host_ssphy_powerdown ||
-			(mdwc->in_host_mode && mdwc->max_rh_port_speed != USB_SPEED_HIGH))
-			usb_phy_set_suspend(mdwc->ss_phy, 0);
+		    mdwc->max_rh_port_speed != USB_SPEED_HIGH) {
+			ret = usb_phy_set_suspend(mdwc->ss_phy, 0);
+			if (ret < 0)
+				goto put_usb2;
+			ss_resumed = true;
+		}
+	}
 
+	hs_flags = dwc3_msm_get_usbphy_flags(mdwc->hs_phy) & (PHY_HSFS_MODE | PHY_LS_MODE);
+	dwc3_msm_clear_usbphy_flags(mdwc->hs_phy, hs_flags);
+	ret = usb_phy_set_suspend(mdwc->hs_phy, 0);
+	if (ret < 0)
+		goto restore_hs;
+
+	/* Recover from controller power collapse */
+	if (mdwc->lpm_flags & MDWC3_POWER_COLLAPSE) {
+		dev_dbg(mdwc->dev, "%s: exit power collapse\n", __func__);
+
+		ret = dwc3_msm_power_collapse_por(mdwc);
+		if (ret < 0) {
+			dev_err(mdwc->dev, "Controller power-on failed: %d\n", ret);
+			goto suspend_hs;
+		}
+
+		mdwc->lpm_flags &= ~MDWC3_POWER_COLLAPSE;
+	}
+
+	/* Only change controller registers once both PHYs and the core are ready. */
+	if (wake_irq)
+		dwc3_msm_set_ss_pwr_events(mdwc, false);
+	mdwc->phy_flags &= ~(PHY_HSFS_MODE | PHY_LS_MODE);
+	if (resume_ss) {
 		dwc3_msm_clear_usbphy_flags(mdwc->ss_phy, DEVICE_IN_SS_MODE);
 		mdwc->lpm_flags &= ~MDWC3_SS_PHY_SUSPEND;
 
@@ -4527,39 +4558,6 @@ static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 				dwc3_msm_write_reg(mdwc->base, DWC3_GUCTL5, reg);
 			}
 		}
-	}
-
-	dwc3_msm_clear_usbphy_flags(mdwc->hs_phy, (PHY_HSFS_MODE | PHY_LS_MODE));
-	mdwc->phy_flags &= ~(PHY_HSFS_MODE | PHY_LS_MODE);
-	/* Resume HS PHY */
-	usb_phy_set_suspend(mdwc->hs_phy, 0);
-
-	/* Recover from controller power collapse */
-	if (mdwc->lpm_flags & MDWC3_POWER_COLLAPSE) {
-		dev_dbg(mdwc->dev, "%s: exit power collapse\n", __func__);
-
-		ret = dwc3_msm_power_collapse_por(mdwc);
-		if (ret < 0) {
-			dev_err(mdwc->dev, "%s: Controller was not turned on properly\n",
-						__func__);
-			if (mdwc->fw_managed_pwr) {
-				ret = dwc3_msm_modeled_d0_to_d3(mdwc);
-				if (ret) {
-					dev_err(mdwc->dev,
-					"power state transit failed d0 to d3 with %d\n",
-						ret);
-					goto error;
-				}
-			} else {
-				dwc3_clk_enable_disable(mdwc, false,
-					mdwc->lpm_flags & MDWC3_POWER_COLLAPSE);
-				dwc3_msm_config_gdsc(mdwc, 0);
-				goto error;
-			}
-
-		}
-
-		mdwc->lpm_flags &= ~MDWC3_POWER_COLLAPSE;
 	}
 
 	atomic_set(&mdwc->in_lpm, 0);
@@ -4602,8 +4600,23 @@ static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 
 	return 0;
 
+suspend_hs:
+	usb_phy_set_suspend(mdwc->hs_phy, 1);
+restore_hs:
+	dwc3_msm_set_usbphy_flags(mdwc->hs_phy, hs_flags);
+	if (ss_resumed)
+		usb_phy_set_suspend(mdwc->ss_phy, 1);
+put_usb2:
+	if (mdwc->usb2_phy)
+		pm_runtime_put_sync(mdwc->usb2_phy->dev.parent);
+put_usb3:
+	if (mdwc->usb3_phy)
+		pm_runtime_put_sync(mdwc->usb3_phy->dev.parent);
+suspend_controller:
+	if (wake_irq)
+		enable_irq(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
+	__dwc3_msm_suspend(mdwc);
 error:
-	dwc3_msm_update_bus_bw(mdwc, BUS_VOTE_NONE);
 	pm_relax(mdwc->dev);
 	clear_bit(WAIT_FOR_LPM, &mdwc->inputs);
 	mutex_unlock(&mdwc->suspend_resume_mutex);
