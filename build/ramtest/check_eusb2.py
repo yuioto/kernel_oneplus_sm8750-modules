@@ -25,8 +25,13 @@ CASES = ("basic", "writes", "reads", "tuned", "default", "default", "reset", "en
 MACHINE = "virt,gic-version=3,highmem=off,mte=on"
 
 
-def kernel_events():
+BOARD_HZ = 38400000
+REF_FSEL = {BOARD_HZ: 0x60, 19200000: 0x40}
+
+
+def kernel_events(rate=BOARD_HZ):
     yield "providers bound"
+    yield f"PASS M31 FSEL={REF_FSEL[rate]:x} in both roles"
     yield "PASS device and host, repeated init, bus suspend and detach"
     yield "PASS 34 PMIC write failures and retries"
     yield "PASS 14 status read outcomes and retries"
@@ -46,7 +51,7 @@ def kernel_events():
     yield "PASS five independent regulator consumers retained"
 
 
-def check_result(console, release):
+def check_result(console, release, rate=BOARD_HZ):
     if console.count("KernelAddressSanitizer initialized (hw-tags, mode=sync,") != 1:
         raise ValueError("expected synchronous hardware KASAN")
     if console.count(NOTICE) != 1:
@@ -66,7 +71,7 @@ def check_result(console, release):
         raise ValueError("missing, extra or reordered guest results")
     # printk can be delivered between two characters of a userspace result.
     kernel = [m.group().split("] ", 1)[1].rstrip() for m in check_image.PRINTK.finditer(console)]
-    want = [f"VIRT_EUSB {msg}" for msg in kernel_events()] * 3
+    want = [f"VIRT_EUSB {msg}" for msg in kernel_events(rate)] * 3
     if [row for row in kernel if row.startswith("VIRT_EUSB ")] != want:
         raise ValueError("unexpected regulator, reset or PMIC test sequence")
     if not kernel or kernel[-1] != "reboot: Power down":
@@ -87,6 +92,18 @@ def parameters(fdt, blob):
     override = tree.getprop(phy, "qcom,param-override-seq", quiet=(fdt.NOTFOUND,))
     if override != -fdt.NOTFOUND:
         raise ValueError("unmodelled M31 override")
+    if (bytes(tree.getprop(phy, "clock-names")) != b"ref_clk_src\0ref_clk\0" or
+            len(tree.getprop(phy, "clocks")) != 16):
+        raise ValueError("unexpected M31 clock names or count")
+    source, slot, gate, index = struct.unpack(">4I", tree.getprop(phy, "clocks"))
+    rpmh, tcsr = (tree.node_offset_by_phandle(n) for n in (source, gate))
+    xo = tree.path_offset("/soc/clocks/xo_board")
+    # Sun RPMH_CXO_PAD_CLK uses xo_board divided by two.
+    if (b"qcom,sun-rpmh-clk" not in tree.getprop(rpmh, "compatible").split(b"\0") or slot != 27 or
+            b"qcom,sun-tcsrcc" not in tree.getprop(tcsr, "compatible").split(b"\0") or index != 2 or
+            bytes(tree.getprop(xo, "clock-output-names")) != b"xo_board\0" or
+            bytes(tree.getprop(xo, "clock-frequency")) != cells(BOARD_HZ * 2)):
+        raise ValueError("unexpected Hummer M31 clock source or gate")
     ref = tree.getprop(phy, "usb-repeater")
     if len(ref) != 4:
         raise ValueError("expected one PMIC repeater reference")
@@ -121,7 +138,9 @@ def board_settings(fdt, dist, merged):
     return settings.pop()
 
 
-def make_guest_tree(fdt, blob, settings):
+def make_guest_tree(fdt, blob, settings, rate=BOARD_HZ):
+    if rate not in REF_FSEL:
+        raise ValueError("unsupported virtual M31 reference rate")
     tree = fdt.Fdt(blob)
     if bytes(tree.getprop(0, "compatible")) != b"linux,dummy-virt\0":
         raise ValueError("expected an unmodified QEMU virt tree")
@@ -129,7 +148,7 @@ def make_guest_tree(fdt, blob, settings):
     if bytes(tree.getprop(memory, "reg")) != cells(0, 0x40000000, 0, 0x40000000):
         raise ValueError("unexpected guest memory")
     data = tree.as_bytearray()
-    if any(fdt.fdt_node_offset_by_phandle(data, n) != -fdt.NOTFOUND for n in range(0xa00, 0xa09)):
+    if any(fdt.fdt_node_offset_by_phandle(data, n) != -fdt.NOTFOUND for n in range(0xa00, 0xa0a)):
         raise ValueError("guest phandles overlap the test devices")
     tree.resize(tree.totalsize() + 16384)
 
@@ -157,15 +176,16 @@ def make_guest_tree(fdt, blob, settings):
         "vdd18-supply": cells(0xa04), "vdd3-supply": cells(0xa05),
         "qcom,param-override-seq": device, "qcom,host-param-override-seq": host,
     })
-    add("/", "virt-ref-clock", {
-        "compatible": "fixed-clock", "phandle": cells(0xa07), "#clock-cells": cells(0),
-        "clock-frequency": cells(19200000),
-    })
+    for name, handle in (("virt-ref-clock", 0xa07), ("virt-ref-gate", 0xa09)):
+        add("/", name, {
+            "compatible": "fixed-clock", "phandle": cells(handle), "#clock-cells": cells(0),
+            "clock-frequency": cells(rate),
+        })
     add("/", "hsphy@68000000", {
         "compatible": "qcom,usb-m31-eusb2-phy", "reg": cells(0, 0x68000000, 0, 0x29c,
                                                            0, 0x68001000, 0, 4),
         "reg-names": "eusb2_phy_base\0eud_detect_reg", "test,ram-only": b"",
-        "clocks": cells(0xa07, 0xa07), "clock-names": "ref_clk_src\0ref_clk",
+        "clocks": cells(0xa07, 0xa09), "clock-names": "ref_clk_src\0ref_clk",
         "resets": cells(0xa00, 0), "reset-names": "phy_reset", "vdd_refgen-supply": cells(0xa01),
         "vdd-supply": cells(0xa02), "vdda12-supply": cells(0xa03),
         "qcom,vdd-voltage-level": vdd, "usb-repeater": cells(0xa06),
@@ -250,21 +270,23 @@ def main():
                        cwd=work, stdin=subprocess.DEVNULL, check=True, timeout=30)
         try:
             settings = board_settings(libfdt, dist, args.dtbs.resolve())
-            tree = make_guest_tree(libfdt, (work / "base.dtb").read_bytes(), settings)
+            base = (work / "base.dtb").read_bytes()
+            trees = {hz: make_guest_tree(libfdt, base, settings, hz) for hz in REF_FSEL}
         except libfdt.FdtException as exc:
             raise ValueError(f"invalid board or guest tree: {exc}") from exc
-        (work / "test.dtb").write_bytes(tree)
         build_provider(work, kout, vermagic)
         make_ramdisk(work, kout, dist, args.ndk)
-        result = subprocess.run([
-            *qemu(MACHINE), "-serial", "stdio", "-kernel", dist / "Image", "-initrd", "init.cpio",
-            "-dtb", "test.dtb", "-append", "console=ttyAMA0 panic=-1 loglevel=7 kasan=on kasan.mode=sync",
-        ], cwd=work, timeout=120, check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
-        print(result.stdout)
-        result.check_returncode()
-        check_result(result.stdout, vermagic.split()[0])
-        print("PASS three complete eUSB2 cycles on dummy-virt")
+        for hz, tree in trees.items():
+            (work / "test.dtb").write_bytes(tree)
+            result = subprocess.run([
+                *qemu(MACHINE), "-serial", "stdio", "-kernel", dist / "Image", "-initrd", "init.cpio",
+                "-dtb", "test.dtb", "-append", "console=ttyAMA0 panic=-1 loglevel=7 kasan=on kasan.mode=sync",
+            ], cwd=work, timeout=120, check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+            print(result.stdout)
+            result.check_returncode()
+            check_result(result.stdout, vermagic.split()[0], hz)
+            print(f"PASS three complete eUSB2 cycles on dummy-virt at {hz} Hz")
 
 
 if __name__ == "__main__":

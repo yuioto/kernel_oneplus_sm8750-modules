@@ -75,13 +75,19 @@ python3 -B build/ramtest/check_eusb2.py --kout out/ack-7.3 --dist out/dist --dtb
 The runner checks the image, kernel release, symbol versions, SoC DTBs,
 board overlays and both DT containers. It reads the host and device tuning
 pairs and all three voltage levels from each of the four applied Hummer
-trees. A change to those values requires reviewing the expected PMIC writes.
-Only these properties go into a new QEMU virt tree. Its test provider uses
+trees. Check the reference clock against the Sun RPMh provider. Output 27
+uses the 76.8 MHz board oscillator divided by two. Review the expected
+PMIC writes and rates if the board or clock driver changes.
+
+Two QEMU boots cover the 38.4 MHz board rate and the alternate 19.2 MHz
+setting. Each checks the FSEL bits in both USB roles against the requested
+rate. Two separate fixed clocks stand in for the source and gate. This
+does not exercise the physical clock controller. The test provider uses
 a reserved 8 KiB RAM window, five virtual regulators, a reset controller
 and a PMIC register map. No disks, networking or physical devices are
 attached. The guest has no SCM device node.
 
-Each of three cycles loads the distributed drivers, tests host and device
+Each boot runs three cycles. Each cycle loads the drivers, tests host and device
 mode, repeated init, suspend, disconnect, failed writes, status reads,
 debug field selection, reset and regulator recovery with shared consumers,
 then unloads in reverse order. Success requires both console traces, the

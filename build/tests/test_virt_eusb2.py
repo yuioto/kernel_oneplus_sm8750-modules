@@ -37,6 +37,13 @@ class VirtEusbTests(unittest.TestCase):
         split = self.log.replace("_OK reads", "_OK re[    2.100000][    T1] status:OK\r\nads")
         vm.check_result(split, "test")
 
+    def test_frequency_readback(self):
+        alternate = self.log.replace("FSEL=60", "FSEL=40")
+        vm.check_result(alternate, "test", 19200000)
+        for trace, rate in ((self.log, 19200000), (alternate, 38400000)):
+            with self.assertRaisesRegex(ValueError, "sequence"):
+                vm.check_result(trace, "test", rate)
+
     def test_missing_step(self):
         for i in range(len(self.lines)):
             with self.subTest(line=i), self.assertRaises(ValueError):
@@ -107,8 +114,19 @@ class VirtEusbTreeTests(unittest.TestCase):
         self.assertEqual(tree.getprop(phy, "qcom,vdd-voltage-level"), self.settings[2])
         self.assertEqual(tree.getprop(phy, "test,ram-only"), b"")
 
+    def test_reference_clocks(self):
+        for rate in (38400000, 19200000):
+            tree = libfdt.Fdt(vm.make_guest_tree(libfdt, self.tree.as_bytearray(), self.settings, rate))
+            phy = tree.path_offset("/hsphy@68000000")
+            self.assertEqual(tree.getprop(phy, "clocks"), vm.cells(0xa07, 0xa09))
+            for name in ("virt-ref-clock", "virt-ref-gate"):
+                clock = tree.path_offset("/" + name)
+                self.assertEqual(tree.getprop(clock, "clock-frequency"), vm.cells(rate))
+        with self.assertRaisesRegex(ValueError, "reference rate"):
+            vm.make_guest_tree(libfdt, self.tree.as_bytearray(), self.settings, 24000000)
+
     def test_reject_guest_conflicts(self):
-        for handle in range(0xa00, 0xa09):
+        for handle in range(0xa00, 0xa0a):
             self.tree.setprop(0, "phandle", vm.cells(handle))
             with self.subTest(handle=handle), self.assertRaisesRegex(ValueError, "phandles"):
                 self.build()
@@ -131,6 +149,18 @@ class VirtEusbTreeTests(unittest.TestCase):
         tree = libfdt.Fdt(blob)
         tree.resize(tree.totalsize() + 1024)
         phy = libfdt.fdt_node_offset_by_compatible(tree.as_bytearray(), -1, "qcom,usb-m31-eusb2-phy")
+        xo = tree.path_offset("/soc/clocks/xo_board")
+        tree.setprop(xo, "clock-frequency", vm.cells(38400000))
+        with self.assertRaisesRegex(ValueError, "clock source"):
+            vm.parameters(libfdt, tree.as_bytearray())
+        tree.setprop(xo, "clock-frequency", vm.cells(76800000))
+        clocks = bytes(tree.getprop(phy, "clocks"))
+        for offset in (4, 12):
+            changed = clocks[:offset] + vm.cells(0) + clocks[offset + 4:]
+            tree.setprop(phy, "clocks", changed)
+            with self.assertRaisesRegex(ValueError, "clock source"):
+                vm.parameters(libfdt, tree.as_bytearray())
+        tree.setprop(phy, "clocks", clocks)
         tree.setprop(phy, "qcom,vdd-voltage-level", vm.cells(0, 880000))
         with self.assertRaisesRegex(ValueError, "VDD"):
             vm.parameters(libfdt, tree.as_bytearray())

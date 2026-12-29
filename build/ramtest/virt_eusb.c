@@ -310,6 +310,7 @@ static bool check_step(bool ok, int line)
 
 static int basic(struct usb_phy *phy)
 {
+	u32 fsel = 0;
 	int i;
 
 	if (!EXPECT(votes(false)))
@@ -317,7 +318,12 @@ static int basic(struct usb_phy *phy)
 	for (i = 0; i < 4; i++) {
 		phy->flags = i % 2 ? USB_HOST : 0;
 		ready_at = i + 1;
+		writel(0, window + 0x54);
 		if (!EXPECT(!start_phy(phy)))
+			return -EINVAL;
+		if (!i)
+			fsel = readl(window + 0x54) & GENMASK(6, 4);
+		if (!EXPECT(fsel && (readl(window + 0x54) & GENMASK(6, 4)) == fsel))
 			return -EINVAL;
 		if (!EXPECT(votes(true) && polls == ready_at && pmic[0x46] == 0x80))
 			return -EINVAL;
@@ -355,6 +361,7 @@ static int basic(struct usb_phy *phy)
 	ready_at = 1;
 	if (!EXPECT(starts == stops))
 		return -EINVAL;
+	pr_info("VIRT_EUSB PASS M31 FSEL=%x in both roles\n", fsel);
 	pr_info("VIRT_EUSB PASS device and host, repeated init, bus suspend and detach\n");
 	return 0;
 }
