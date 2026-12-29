@@ -462,19 +462,23 @@ static void msm_m31_eusb2_write_readback(void __iomem *base, u32 offset,
 		pr_err("write: %x to offset: %x FAILED\n", val, offset);
 }
 
-static void msm_m31_eusb2_phy_reset(struct m31_eusb2_phy *phy)
+static int msm_m31_eusb2_phy_reset(struct m31_eusb2_phy *phy)
 {
 	int ret;
 
 	ret = reset_control_assert(phy->phy_reset);
-	if (ret)
-		dev_err(phy->phy.dev, "phy reset assert failed\n");
+	if (ret) {
+		dev_err(phy->phy.dev, "phy reset assert failed: %d\n", ret);
+		return ret;
+	}
 
 	usleep_range(100, 150);
 
 	ret = reset_control_deassert(phy->phy_reset);
 	if (ret)
-		dev_err(phy->phy.dev, "phy reset deassert failed\n");
+		dev_err(phy->phy.dev, "phy reset deassert failed: %d\n", ret);
+
+	return ret;
 }
 
 static void eusb2_phy_write_seq(struct m31_eusb2_phy *phy, u32 *seq, int cnt)
@@ -632,7 +636,7 @@ static int msm_m31_eusb2_phy_init(struct usb_phy *uphy)
 {
 	struct m31_eusb2_phy *phy = container_of(uphy, struct m31_eusb2_phy, phy);
 	const struct eusb_phy_cfg *cfg = phy->cfg;
-	bool had_power, had_repeater;
+	bool had_power, had_repeater, had_clocks;
 	int ret;
 
 	guard(mutex)(&phy->lock);
@@ -650,6 +654,7 @@ static int msm_m31_eusb2_phy_init(struct usb_phy *uphy)
 		}
 	}
 
+	had_clocks = phy->clocks_enabled;
 	had_power = phy->power_enabled;
 	had_repeater = phy->repeater_powered;
 	ret = msm_m31_eusb2_phy_power(phy, true);
@@ -664,7 +669,12 @@ static int msm_m31_eusb2_phy_init(struct usb_phy *uphy)
 	if (ret)
 		goto err_power;
 
-	msm_m31_eusb2_phy_reset(phy);
+	ret = msm_m31_eusb2_phy_reset(phy);
+	if (ret) {
+		if (!had_clocks)
+			msm_m31_eusb2_phy_clocks(phy, false);
+		goto err_power;
+	}
 
 	msm_m31_eusb2_phy_write_configs(phy, cfg->init_seq, cfg->init_seq_num);
 	msm_m31_eusb2_ref_clk_init(uphy);

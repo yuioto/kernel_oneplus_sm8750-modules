@@ -155,8 +155,18 @@ static int of_property_read_variable_u32_array(int node, const char *name,
 static void debugfs_remove_recursive(struct dentry *d) { assert(d->live); d->live = false; }
 #define is_eud_debug_mode_active(p) (keepalive)
 #define qcom_scm_io_writel(a,b) ((void)0)
-#define msm_m31_eusb2_phy_reset(p) (++phy_resets)
-#define msm_m31_eusb2_phy_write_configs(p,t,n) ((void)(n))
+static int reset_step, deasserts, configs;
+static int reset_control_assert(struct reset_control *r)
+{
+    ++phy_resets;
+    return reset_step == 1 ? -EREMOTEIO : 0;
+}
+static int reset_control_deassert(struct reset_control *r)
+{
+    ++deasserts;
+    return reset_step == 2 ? -ETIMEDOUT : 0;
+}
+#define msm_m31_eusb2_phy_write_configs(p,t,n) (++configs, (void)(n))
 #define msm_m31_eusb2_ref_clk_init(p) ((void)0)
 #define msm_m31_eusb2_parameter_override(p) ((void)0)
 static int usb_add_phy_dev(struct usb_phy *u)
@@ -316,6 +326,40 @@ static void write_failure_lifecycle(void)
     }
     puts("cold and repeated register write failures passed");
 }
+static void reset_paths(void)
+{
+    for (int mode = 0; mode < 4; ++mode) {
+        for (int step = 1; step <= 2; ++step) {
+            setup();
+            struct usb_phy *u = bind_phy();
+            if (mode == 1 || mode == 2) {
+                assert(!u->init(u));
+                if (mode == 2) {
+                    assert(!u->notify_connect(u, SPEED_HIGH));
+                    assert(!u->set_suspend(u, 1));
+                }
+            } else if (mode == 3) {
+                assert(!u->set_suspend(u, 0));
+            }
+            int votes = enables - disables, s = src.refs, r = ref.refs;
+            int old = deasserts, cfg = configs;
+            bool clocks = phy.clocks_enabled;
+            clear_io();
+            reset_step = step;
+            assert(u->init(u) == (step == 1 ? -EREMOTEIO : -ETIMEDOUT));
+            assert(configs == cfg && deasserts == old + (step == 2));
+            assert(src.refs == s && ref.refs == r && phy.clocks_enabled == clocks);
+            assert(enables - disables == votes && phy.power_enabled == !!votes);
+            assert(phy.repeater_powered == !!votes);
+            reset_step = 0;
+            clear_io();
+            assert(!u->init(u) && configs == cfg + 3);
+            unbind();
+            released();
+        }
+    }
+    puts("8 M31 reset failure paths passed");
+}
 static void errors(void)
 {
     for (int i = 1; i <= 19; ++i) {
@@ -450,6 +494,7 @@ int main(void)
     work_paths();
     clk_paths();
     errors();
+    reset_paths();
     write_failure_lifecycle();
     suspended_detach();
     suspend_after_reinit();
@@ -469,8 +514,8 @@ def lifecycle(source, modules):
     code = code.replace(declaration(code, 'struct m31_eusb2_phy'),
                         TYPES + declaration(phy, "struct eusb_phy_cfg") + real_phy)
     code = code.replace('assert(lo == 10 && hi == 20);',
-                        'if (lo == 1500 && hi == 2000) return;\n    assert(lo == 10 && hi == 20);')
-    callbacks = ['phy_clocks', 'repeater_powerdown', 'phy_keepalive', 'phy_powerdown', 'phy_init',
+                        'if ((lo == 1500 && hi == 2000) || (lo == 100 && hi == 150)) return;\n    assert(lo == 10 && hi == 20);')
+    callbacks = ['phy_reset', 'phy_clocks', 'repeater_powerdown', 'phy_keepalive', 'phy_powerdown', 'phy_init',
                  'phy_set_suspend', 'phy_notify_connect', 'phy_notify_disconnect',
                  'phy_vbus_draw_work', 'phy_set_power', 'phy_create_debugfs',
                  'phy_probe', 'phy_remove']
@@ -487,5 +532,6 @@ class M31Lifecycle(unittest.TestCase):
                 result = check(code, "-Wno-unused-parameter", "-Wno-unused-function",
                                "-DSERIALIZED", "-pthread", *flags)
                 self.assertIn("128 init/remove races passed", result)
+                self.assertIn("8 M31 reset failure paths passed", result)
                 self.assertIn("unready=0 bad_work=0 after_drain=0 unmatched_clock=0 "
                               "active_on_remove=0 bad_status=0 cold_leak=0 suspended_detach=0", result)
