@@ -662,6 +662,7 @@ struct dwc3_msm {
 	u32			cap_length;
 
 	bool			fw_managed_pwr;
+	bool			gdsc_enabled;
 	int			pd_count;
 	struct device		**pd_devs;
 };
@@ -3064,6 +3065,9 @@ static int dwc3_msm_config_gdsc(struct dwc3_msm *mdwc, int on)
 	if (mdwc->fw_managed_pwr)
 		return 0;
 
+	if (mdwc->gdsc_enabled == !!on)
+		return 0;
+
 	if (IS_ERR_OR_NULL(mdwc->dwc3_gdsc))
 		return -EPERM;
 
@@ -3084,7 +3088,8 @@ static int dwc3_msm_config_gdsc(struct dwc3_msm *mdwc, int on)
 		}
 	}
 
-	return ret;
+	mdwc->gdsc_enabled = on;
+	return 0;
 }
 
 static int dwc3_msm_link_clk_reset(struct dwc3_msm *mdwc, bool assert)
@@ -4066,7 +4071,10 @@ static int dwc3_clk_enable_disable(struct dwc3_msm *mdwc, bool enable, bool togg
 
 	dev_dbg(mdwc->dev, "%s: set core clk rate %ld\n", __func__,
 		core_clk_rate);
-	clk_set_rate(mdwc->core_clk, core_clk_rate);
+	ret = clk_set_rate(mdwc->core_clk, core_clk_rate);
+	if (ret < 0)
+		goto disable_noc_aggr_clk;
+
 	ret = clk_prepare_enable(mdwc->core_clk);
 	if (ret < 0) {
 		dev_err(mdwc->dev, "%s: core_clk enable failed\n", __func__);
@@ -4367,29 +4375,34 @@ static int __dwc3_msm_resume(struct dwc3_msm *mdwc)
 		/* Restore controller power collapse */
 		if (mdwc->lpm_flags & MDWC3_POWER_COLLAPSE) {
 			dev_dbg(mdwc->dev, "%s: exit power collapse\n", __func__);
+			/* Finish a failed power-off before taking a new vote. */
+			if (mdwc->gdsc_enabled) {
+				ret = dwc3_msm_config_gdsc(mdwc, 0);
+				if (ret < 0)
+					return ret;
+			}
+
 			ret = dwc3_msm_config_gdsc(mdwc, 1);
 			if (ret < 0)
 				return ret;
 
 			ret = reset_control_assert(mdwc->core_reset);
-			if (ret)
-				dev_err(mdwc->dev, "%s:core_reset assert failed\n",
-						__func__);
+			if (ret) {
+				dev_err(mdwc->dev, "core reset assert failed: %d\n", ret);
+				goto disable_gdsc;
+			}
 			/* HW requires a short delay for reset to take place properly */
 			usleep_range(1000, 1200);
 			ret = reset_control_deassert(mdwc->core_reset);
-			if (ret)
-				dev_err(mdwc->dev, "%s:core_reset deassert failed\n",
-						__func__);
+			if (ret) {
+				dev_err(mdwc->dev, "core reset deassert failed: %d\n", ret);
+				goto disable_gdsc;
+			}
 		}
 
 		ret = dwc3_clk_enable_disable(mdwc, true, mdwc->lpm_flags & MDWC3_POWER_COLLAPSE);
-		if (ret < 0) {
-			/* Perform controller power collapse */
-			if (mdwc->lpm_flags & MDWC3_POWER_COLLAPSE)
-				dwc3_msm_config_gdsc(mdwc, 0);
-			return ret;
-		}
+		if (ret < 0)
+			goto disable_gdsc;
 	} else {
 		if (mdwc->lpm_flags & MDWC3_POWER_COLLAPSE) {
 			ret = dwc3_msm_modeled_d3_to_d0(mdwc);
@@ -4410,9 +4423,13 @@ static int __dwc3_msm_resume(struct dwc3_msm *mdwc)
 		}
 	}
 
+	return 0;
+
+disable_gdsc:
+	if (mdwc->lpm_flags & MDWC3_POWER_COLLAPSE)
+		dwc3_msm_config_gdsc(mdwc, 0);
 	return ret;
 }
-
 
 static int dwc3_msm_resume(struct dwc3_msm *mdwc)
 {
@@ -6716,6 +6733,8 @@ put_dwc3:
 		pm_runtime_put_noidle(mdwc->dev);
 	device_init_wakeup(mdwc->dev, false);
 err:
+	if (mdwc->gdsc_enabled)
+		dwc3_msm_config_gdsc(mdwc, 0);
 	for (i = 0; i < ARRAY_SIZE(mdwc->icc_paths); i++)
 		icc_put(mdwc->icc_paths[i]);
 	usb_put_redriver(mdwc->redriver);
@@ -6809,6 +6828,8 @@ static void dwc3_msm_remove(struct platform_device *pdev)
 	}
 
 release:
+	if (mdwc->gdsc_enabled)
+		dwc3_msm_config_gdsc(mdwc, 0);
 	device_init_wakeup(mdwc->dev, false);
 	usb_put_redriver(mdwc->redriver);
 	for (i = 0; i < ARRAY_SIZE(mdwc->icc_paths); i++)
