@@ -357,7 +357,7 @@ disable:
 	return ret ?: err;
 }
 
-static void msm_m31_eusb2_write_readback(void __iomem *base, u32 offset,
+static int msm_m31_eusb2_write_readback(void __iomem *base, u32 offset,
 					const u32 mask, u32 val)
 {
 	u32 write_val, tmp = readl_relaxed(base + offset);
@@ -371,8 +371,12 @@ static void msm_m31_eusb2_write_readback(void __iomem *base, u32 offset,
 	tmp = readl_relaxed(base + offset);
 	tmp &= mask;		/* clear other bits */
 
-	if (tmp != val)
+	if (tmp != val) {
 		pr_err("write: %x to offset: %x FAILED\n", val, offset);
+		return -EIO;
+	}
+
+	return 0;
 }
 
 static int msm_m31_eusb2_phy_reset(struct m31_eusb2_phy *phy)
@@ -406,14 +410,14 @@ static void eusb2_phy_write_seq(struct m31_eusb2_phy *phy, u32 *seq, int cnt)
 	}
 }
 
-static void msm_m31_eusb2_tune_field(struct m31_eusb2_phy *phy, u32 offset, u8 value)
+static int msm_m31_eusb2_tune_field(struct m31_eusb2_phy *phy, u32 offset, u8 value)
 {
 	const struct eusb_phy_cfg *cfg = phy->cfg;
 	const struct eusb_phy_tbl *tbl = cfg->override_seq;
 	int i;
 
 	if (value == U8_MAX)
-		return;
+		return 0;
 
 	/* The SE0 timeout entry is not a debug override. */
 	for (i = 0; i < cfg->override_seq_num; i++) {
@@ -422,43 +426,61 @@ static void msm_m31_eusb2_tune_field(struct m31_eusb2_phy *phy, u32 offset, u8 v
 		if (tbl[i].offset != offset || !mask)
 			continue;
 
-		if (value <= (mask >> __ffs(mask)))
-			msm_m31_eusb2_write_readback(phy->base, offset, mask,
-						     (u32)value << __ffs(mask));
-		return;
+		if (value > (mask >> __ffs(mask)))
+			return 0;
+
+		return msm_m31_eusb2_write_readback(phy->base, offset, mask,
+						    (u32)value << __ffs(mask));
 	}
+
+	return 0;
 }
 
-static void msm_m31_eusb2_parameter_override(struct m31_eusb2_phy *phy)
+static int msm_m31_eusb2_parameter_override(struct m31_eusb2_phy *phy)
 {
+	int ret;
+
 	eusb2_phy_write_seq(phy, phy->param_override_seq,
 			    phy->param_override_seq_cnt);
 
-	msm_m31_eusb2_tune_field(phy, USB_PHY_XCFGI_39_32, READ_ONCE(phy->xcfgi_39_32));
-	msm_m31_eusb2_tune_field(phy, USB_PHY_XCFGI_71_64, READ_ONCE(phy->xcfgi_71_64));
-	msm_m31_eusb2_tune_field(phy, USB_PHY_XCFGI_31_24, READ_ONCE(phy->xcfgi_31_24));
-	msm_m31_eusb2_tune_field(phy, USB_PHY_XCFGI_7_0, READ_ONCE(phy->xcfgi_7_0));
+	ret = msm_m31_eusb2_tune_field(phy, USB_PHY_XCFGI_39_32,
+				       READ_ONCE(phy->xcfgi_39_32));
+	if (ret)
+		return ret;
+	ret = msm_m31_eusb2_tune_field(phy, USB_PHY_XCFGI_71_64,
+				       READ_ONCE(phy->xcfgi_71_64));
+	if (ret)
+		return ret;
+	ret = msm_m31_eusb2_tune_field(phy, USB_PHY_XCFGI_31_24,
+				       READ_ONCE(phy->xcfgi_31_24));
+	if (ret)
+		return ret;
+
+	return msm_m31_eusb2_tune_field(phy, USB_PHY_XCFGI_7_0,
+					READ_ONCE(phy->xcfgi_7_0));
 }
 
-static void msm_m31_eusb2_ref_clk_init(struct usb_phy *uphy)
+static int msm_m31_eusb2_ref_clk_init(struct usb_phy *uphy)
 {
 	unsigned long ref_clk_freq;
 	struct m31_eusb2_phy *phy = container_of(uphy, struct m31_eusb2_phy, phy);
+	u32 fsel;
 
 	ref_clk_freq = clk_get_rate(phy->ref_clk_src);
 	switch (ref_clk_freq) {
 	case 19200000:
-		msm_m31_eusb2_write_readback(phy->base, USB_PHY_HS_PHY_CTRL_COMMON0,
-							FSEL, FSEL_19_2_MHZ_VAL);
+		fsel = FSEL_19_2_MHZ_VAL;
 		break;
 	case 38400000:
-		msm_m31_eusb2_write_readback(phy->base, USB_PHY_HS_PHY_CTRL_COMMON0,
-							FSEL, FSEL_38_4_MHZ_VAL);
+		fsel = FSEL_38_4_MHZ_VAL;
 		break;
 	default:
-		dev_err(uphy->dev, "unsupported ref_clk_freq:%lu\n",
-						ref_clk_freq);
+		dev_err(uphy->dev, "unsupported ref_clk_freq:%lu\n", ref_clk_freq);
+		return -EINVAL;
 	}
+
+	return msm_m31_eusb2_write_readback(phy->base, USB_PHY_HS_PHY_CTRL_COMMON0,
+					    FSEL, fsel);
 }
 
 static int msm_m31_eusb2_repeater_reset_and_init(struct m31_eusb2_phy *phy)
@@ -490,21 +512,23 @@ static int msm_m31_eusb2_repeater_reset_and_init(struct m31_eusb2_phy *phy)
 }
 
 
-static void msm_m31_eusb2_phy_write_configs(struct m31_eusb2_phy *phy,
-					const struct eusb_phy_tbl tbl[],
-					int num)
+static int msm_m31_eusb2_phy_write_configs(struct m31_eusb2_phy *phy,
+					   const struct eusb_phy_tbl tbl[], int num)
 {
-	int i;
 	const struct eusb_phy_tbl *t = tbl;
+	int i, ret;
 
-	for (i = 0 ; i < num; i++, t++) {
+	for (i = 0; i < num; i++, t++) {
 		dev_dbg(phy->phy.dev, "Offset:%x BitMask:%x Value:%x",
-					t->offset, t->bit_mask, t->val);
+			t->offset, t->bit_mask, t->val);
 
-		msm_m31_eusb2_write_readback(phy->base,
-					t->offset, t->bit_mask,
-					t->val << __ffs(t->bit_mask));
+		ret = msm_m31_eusb2_write_readback(phy->base, t->offset, t->bit_mask,
+						   t->val << __ffs(t->bit_mask));
+		if (ret)
+			return ret;
 	}
+
+	return 0;
 }
 
 static int msm_m31_eusb2_repeater_powerdown(struct m31_eusb2_phy *phy)
@@ -593,20 +617,29 @@ static int msm_m31_eusb2_phy_init(struct usb_phy *uphy)
 		goto err_power;
 
 	ret = msm_m31_eusb2_phy_reset(phy);
-	if (ret) {
-		if (!had_clocks)
-			msm_m31_eusb2_phy_clocks(phy, false);
-		goto err_power;
-	}
-
-	msm_m31_eusb2_phy_write_configs(phy, cfg->init_seq, cfg->init_seq_num);
-	msm_m31_eusb2_ref_clk_init(uphy);
-	msm_m31_eusb2_phy_write_configs(phy, cfg->override_seq, cfg->override_seq_num);
-	msm_m31_eusb2_parameter_override(phy);
-	msm_m31_eusb2_phy_write_configs(phy, cfg->reset_seq, cfg->reset_seq_num);
+	if (ret)
+		goto err_clocks;
+	ret = msm_m31_eusb2_phy_write_configs(phy, cfg->init_seq, cfg->init_seq_num);
+	if (ret)
+		goto err_clocks;
+	ret = msm_m31_eusb2_ref_clk_init(uphy);
+	if (ret)
+		goto err_clocks;
+	ret = msm_m31_eusb2_phy_write_configs(phy, cfg->override_seq, cfg->override_seq_num);
+	if (ret)
+		goto err_clocks;
+	ret = msm_m31_eusb2_parameter_override(phy);
+	if (ret)
+		goto err_clocks;
+	ret = msm_m31_eusb2_phy_write_configs(phy, cfg->reset_seq, cfg->reset_seq_num);
+	if (ret)
+		goto err_clocks;
 
 	return 0;
 
+err_clocks:
+	if (!had_clocks)
+		msm_m31_eusb2_phy_clocks(phy, false);
 err_power:
 	/* The parent and child can initialize the same PHY. */
 	if (!had_power)

@@ -21,6 +21,9 @@ TYPES = r"""
 #define USB_PHY_TYPE_USB2 2
 #define POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT 1
 #define __iomem
+#define GENMASK(h, l) ((BIT((h) + 1) - 1) & ~(BIT(l) - 1))
+#define U8_MAX UINT8_MAX
+#define __ffs(v) __builtin_ctz(v)
 typedef uint64_t phys_addr_t;
 enum usb_device_speed { SPEED_HIGH };
 struct device { int of_node; };
@@ -59,7 +62,28 @@ static struct platform_device pdev;
 static struct resource resource;
 static struct power_supply psy;
 static struct dentry entry;
-static struct eusb_phy_cfg config;
+static u32 mmio[0x29c / 4];
+static int configs, fail_at, mismatches, ref_hz;
+static bool after_write;
+#define clk_get_rate(c) ((unsigned long)ref_hz)
+#define pr_err(...) (++mismatches)
+static u32 readl_relaxed(void *addr)
+{
+    u32 *p = addr;
+    assert(p >= mmio && p < mmio + ARRAY_SIZE(mmio));
+    bool fail = after_write && fail_at && configs == fail_at;
+    after_write = false;
+    if (fail) fail_at = 0;
+    return *p ^ (fail ? 0xff : 0);
+}
+static void writel_relaxed(u32 val, void *addr)
+{
+    u32 *p = addr;
+    assert(p >= mmio && p < mmio + ARRAY_SIZE(mmio));
+    *p = val;
+    after_write = true;
+    ++configs;
+}
 static int clk_calls, fail_clk, no_ref, keepalive, add_error, lookup_error, property_error;
 static int on_publish, on_remove, on_put, published, phy_resets, issue;
 static int work_bad, clk_bad, late_work, stale_vote, early_init, cold_leak, wrong_ret, suspend_leak;
@@ -131,10 +155,10 @@ static void power_supply_put(struct power_supply *p)
 static void platform_set_drvdata(struct platform_device *d, void *v) { d->data = v; }
 static void *platform_get_drvdata(struct platform_device *d) { return d->data; }
 static void *devm_kzalloc(void *d, size_t n, int f) { return &phy; }
-#define of_device_get_match_data(d) (&config)
+#define of_device_get_match_data(d) (&m31_eusb_phy_cfg)
 #define devm_usb_get_repeater_by_phandle(d,p,i) (&er.ur)
 #define platform_get_resource_byname(p,t,n) (&resource)
-#define devm_ioremap_resource(d,r) ((void *)(r))
+#define devm_ioremap_resource(d,r) ((void *)mmio)
 #define devm_clk_get(d,n) (&src)
 #define devm_clk_get_optional(d,n) (no_ref ? NULL : &ref)
 #define devm_reset_control_get(d,n) NULL
@@ -167,7 +191,7 @@ static int of_property_read_variable_u32_array(int node, const char *name,
 static void debugfs_remove_recursive(struct dentry *d) { assert(d->live); d->live = false; }
 #define is_eud_debug_mode_active(p) (keepalive)
 #define qcom_scm_io_writel(a,b) ((void)0)
-static int reset_step, deasserts, configs;
+static int reset_step, deasserts;
 static int reset_control_assert(struct reset_control *r)
 {
     ++phy_resets;
@@ -178,9 +202,6 @@ static int reset_control_deassert(struct reset_control *r)
     ++deasserts;
     return reset_step == 2 ? -ETIMEDOUT : 0;
 }
-#define msm_m31_eusb2_phy_write_configs(p,t,n) (++configs, (void)(n))
-#define msm_m31_eusb2_ref_clk_init(p) ((void)0)
-#define msm_m31_eusb2_parameter_override(p) ((void)0)
 static int usb_add_phy_dev(struct usb_phy *u)
 {
     assert(!published && u == &phy.phy);
@@ -207,6 +228,10 @@ CASES = r"""
 static void setup(void)
 {
     start();
+    configs = fail_at = mismatches = 0;
+    after_write = false;
+    memset(mmio, 0, sizeof(mmio));
+    ref_hz = 38400000;
     vdd_cells = 3;
     tune_bytes = -EINVAL;
     tune_error = no_mem = 0;
@@ -368,12 +393,83 @@ static void reset_paths(void)
             assert(phy.repeater_powered == !!votes);
             reset_step = 0;
             clear_io();
-            assert(!u->init(u) && configs == cfg + 3);
+            assert(!u->init(u) && configs == cfg + 18);
             unbind();
             released();
         }
     }
     puts("8 M31 reset failure paths passed");
+}
+static void readback_paths(void)
+{
+    int bad = 0, tested = 0, invalid = 0;
+    const int rates[] = { 19200000, 38400000 };
+    for (int rate = 0; rate < 2; ++rate)
+    for (int host = 0; host < 2; ++host)
+    for (int tuning = 0; tuning < 2; ++tuning)
+    for (int mode = 0; mode < 4; ++mode) {
+        int total = tuning ? 22 : 18;
+        for (int step = 1; step <= total; ++step) {
+            setup();
+            ref_hz = rates[rate];
+            struct usb_phy *u = bind_phy();
+            u->flags = host ? PHY_HOST_MODE : 0;
+            if (tuning) {
+                phy.xcfgi_39_32 = 1;
+                phy.xcfgi_71_64 = 11;
+                phy.xcfgi_31_24 = 7;
+                phy.xcfgi_7_0 = 3;
+            }
+            if (mode == 1 || mode == 2) {
+                assert(!u->init(u));
+                if (mode == 2) {
+                    assert(!u->notify_connect(u, SPEED_HIGH));
+                    assert(!u->set_suspend(u, 1));
+                }
+            } else if (mode == 3) {
+                assert(!u->set_suspend(u, 0));
+            }
+            int votes = enables - disables, s = src.refs, r = ref.refs;
+            bool clocks = phy.clocks_enabled;
+            clear_io();
+            fail_at = step;
+            configs = mismatches = 0;
+            int ret = u->init(u);
+            assert(!fail_at && mismatches == 1);
+            if (!ret) bad++;
+            else {
+                assert(ret == -EIO && configs == step);
+                assert(src.refs == s && ref.refs == r && phy.clocks_enabled == clocks);
+                assert(enables - disables == votes && phy.power_enabled == !!votes);
+                assert(phy.repeater_powered == !!votes);
+            }
+            clear_io();
+            configs = mismatches = 0;
+            assert(!u->init(u) && configs == total && !mismatches);
+            assert((mmio[0x54 / 4] & 0x70) == (rate ? 0x60 : 0x40));
+            unbind();
+            released();
+            tested++;
+        }
+    }
+    const int unsupported[] = { 0, 24000000, 76800000 };
+    for (int i = 0; i < 3; ++i) {
+        setup();
+        struct usb_phy *u = bind_phy();
+        ref_hz = unsupported[i];
+        int ret = u->init(u);
+        if (!ret) invalid++;
+        else {
+            assert(ret == -EINVAL && !src.refs && !ref.refs);
+            released();
+        }
+        clear_io();
+        ref_hz = 38400000;
+        assert(!u->init(u) && (mmio[0x54 / 4] & 0x70) == 0x60);
+        unbind();
+        released();
+    }
+    printf("M31 accepted readback=%d/%d unsupported=%d/3\n", bad, tested, invalid);
 }
 static void probe_properties(void)
 {
@@ -592,6 +688,7 @@ int main(void)
     clk_paths();
     errors();
     reset_paths();
+    readback_paths();
     supply_errors();
     probe_properties();
     write_failure_lifecycle();
@@ -610,8 +707,8 @@ def lifecycle(source, modules):
     code = translation_unit(source, modules).split('static void power_paths(void)')[0]
     real_phy = declaration(phy, "struct m31_eusb2_phy")
     real_phy = real_phy.removesuffix("};") + "bool detect;\n};"
-    code = code.replace(declaration(code, 'struct m31_eusb2_phy'),
-                        TYPES + declaration(phy, "struct eusb_phy_cfg") + real_phy)
+    tables = phy[phy.index('#define USB_PHY_UTMI_CTRL0'):phy.index('struct m31_eusb2_phy {')]
+    code = code.replace(declaration(code, 'struct m31_eusb2_phy'), TYPES + tables + real_phy)
     code = code.replace('assert(lo == 10 && hi == 20);',
                         'if ((lo == 1500 && hi == 2000) || (lo == 100 && hi == 150)) return;\n    assert(lo == 10 && hi == 20);')
     callbacks = ['phy_reset', 'phy_clocks', 'repeater_powerdown', 'phy_keepalive', 'phy_powerdown', 'phy_init',
@@ -619,6 +716,9 @@ def lifecycle(source, modules):
                  'phy_vbus_draw_work', 'phy_set_power', 'phy_create_debugfs',
                  'phy_probe', 'phy_remove']
     names = ['msm_m31_eusb2_' + fn for fn in callbacks if 'msm_m31_eusb2_' + fn + '(' in phy]
+    names[:0] = ['msm_m31_eusb2_write_readback', 'eusb2_phy_write_seq', 'msm_m31_eusb2_tune_field',
+                 'msm_m31_eusb2_parameter_override', 'msm_m31_eusb2_ref_clk_init',
+                 'msm_m31_eusb2_phy_write_configs']
     params = (source / USB / 'msm-eusb2-params.h').read_text()
     read_pairs = functions(params, 'msm_eusb2_read_overrides')
     return '\n'.join([code, STUBS, read_pairs, functions(phy, *names), CASES])
@@ -634,6 +734,7 @@ class M31Lifecycle(unittest.TestCase):
                                "-DSERIALIZED", "-pthread", *flags)
                 self.assertIn("128 init/remove races passed", result)
                 self.assertIn("8 M31 reset failure paths passed", result)
+                self.assertIn("M31 accepted readback=0/640 unsupported=0/3", result)
                 self.assertIn("26 USB DT property cases passed", result)
                 self.assertIn("45 release retries and 105 failed activation and rollback combinations passed", result)
                 self.assertIn("unready=0 bad_work=0 after_drain=0 unmatched_clock=0 "

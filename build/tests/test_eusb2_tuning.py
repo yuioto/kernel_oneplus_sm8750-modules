@@ -8,6 +8,7 @@ from test_lpm import functions
 
 STUBS = r"""
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -65,7 +66,7 @@ int main(void)
     for (int f = 0; f < 4; ++f) {
         for (unsigned int val = 0; val <= U8_MAX; ++val) {
             memset(regs, 0x24, sizeof(regs));
-            msm_m31_eusb2_phy_write_configs(&phy, cfg->override_seq, cfg->override_seq_num);
+            assert(!msm_m31_eusb2_phy_write_configs(&phy, cfg->override_seq, cfg->override_seq_num));
             assert(regs[0x1a8 / 4] == 0x242424a4);
             assert(regs[0x16c / 4] == 0x24242420 && regs[0x17c / 4] == 0x24242427);
             assert(regs[0x168 / 4] == 0x24242420 && regs[0x15c / 4] == 0x24242424);
@@ -77,7 +78,7 @@ int main(void)
             if (valid) want[pos] = (want[pos] & ~masks[f]) | (val << shifts[f]);
             writes = errors = 0;
             *fields[f] = val;
-            msm_m31_eusb2_parameter_override(&phy);
+            assert(!msm_m31_eusb2_parameter_override(&phy));
             *fields[f] = U8_MAX;
             if (regs[0x1a8 / 4] != 0x242424a4) ++timeout;
             if (errors || writes != 4 + valid || memcmp(want, regs, sizeof(want))) {
