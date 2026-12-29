@@ -26,6 +26,7 @@
 #include <linux/init.h>
 #include <linux/slab.h>
 #include <linux/input.h>
+#include <linux/kobject.h>
 #include <linux/ioport.h>
 #include <linux/platform_device.h>
 #include <linux/gpio.h>
@@ -1489,6 +1490,8 @@ fail:
 
 static void report_key_value(struct extcon_dev_data *chip)
 {
+	short old_state = chip->state;
+
 	if (chip->position == DOWN_STATE) {
 		chip->state = 3;
 		input_report_key(chip->input_dev, KEY_F3, 3);
@@ -1510,8 +1513,22 @@ static void report_key_value(struct extcon_dev_data *chip)
 		input_sync(chip->input_dev);
 		input_report_key(chip->input_dev, KEY_F3, 0);
 		input_sync(chip->input_dev);
-	} else
+	} else {
 		TRI_KEY_LOG("no report\n");
+		return;
+	}
+
+	if (chip->threeaxis_hall_support && chip->new_posupdate_support &&
+	    chip->state != old_state) {
+		char state[24];
+		char *envp[2] = { state, NULL };
+		int ret;
+
+		snprintf(state, sizeof(state), "SWITCH_STATE=%d", chip->state);
+		ret = kobject_uevent_env(&chip->input_dev->dev.kobj, KOBJ_CHANGE, envp);
+		if (ret)
+			TRI_KEY_ERR("slider uevent failed: %d\n", ret);
+	}
 }
 
 static int report_calibration_location(struct extcon_dev_data *chip)

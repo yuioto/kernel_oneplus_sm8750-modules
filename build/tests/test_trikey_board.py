@@ -2,7 +2,7 @@
 """Run the Hummer hall, PM and panel callbacks with AK09970 samples in both orientations."""
 import unittest
 
-from test_trikey import BUS, CORE, HALL, check, functions
+from test_trikey import BUS, CORE, HALL, SLIDER_EVENTS, SLIDER_INPUT, check, functions
 
 # hummer-oplus-tp-24811.dtsi, magnachip@10
 cfg = {
@@ -35,6 +35,7 @@ static void next(void) {
 static int i2c_transfer(''').replace('    memcpy(m[1].buf, frames', '    if (*m[0].buf == 0x17) next();\n    memcpy(m[1].buf, frames')
 code += r'''
 typedef int irqreturn_t;
+''' + SLIDER_INPUT + r'''
 typedef int64_t s64, ktime_t;
 struct device_node { int ignored; };
 struct device { struct device_node *of_node; };
@@ -47,6 +48,7 @@ struct dhall_operations {
     bool (*update_threeaxis_threshold)(int,short,short,struct dhall_data_xyz *,int);
 };
 struct extcon_dev_data {
+    struct input_dev *input_dev;
     struct dhall_operations *dhall_up_ops,*dhall_down_ops,*threeaxis_dhall_ops;
     int mtx,position,interf,threeaxis_calib_data[9],tolen[3];
     short state,dhall_data0,dhall_data1;
@@ -97,9 +99,7 @@ enum { DRM_PANEL_EVENT_BLANK, DRM_PANEL_EVENT_UNBLANK, DRM_PANEL_EVENT_BLANK_LP,
 #define check_deformation_interference_position(...) abort()
 #define tri_healthinfo_report(...) ((void)0)
 #define reupdata_threshold(c) abort()
-#define input_report_key(d,k,v) do { ++keys; assert((keys%2 ? hall.state : 0) == (v)); } while (0)
-#define input_sync(d) (++syncs)
-'''
+''' + SLIDER_EVENTS
 code += functions(CORE, 'deformation_interference_dts','init_parse_dts','threeaxis_hall_get_data',
                 'oplus_hall_get_data','threeaxis_get_data','threeaxis_reboot_get_position',
                 'threeaxis_judge_interference','threeaxis_hall_update_threshold','threeaxis_reupdata_threshold',
@@ -117,19 +117,24 @@ static void reset(void) {
 static void start(int s) {
     memset(&hall,0,sizeof(hall));
     assert(!init_parse_dts(&dev,&hall) && hall.new_posupdate_support && !hall.deformation_interference_support);
+    hall.input_dev=&input;
     hall.threeaxis_dhall_ops=&ops; hall.bus_ready=true;
     chip.irq=97; chip.irq_registered=true; chip.irq_wake=true; chip.ws=1;
     int a[9]={6000*s,1000,100,0,7000,100,-6000*s,1000,100};
     memcpy(hall.threeaxis_calib_data,a,sizeof(a));
+    notices=0; last_notice=1;
     hall.state=1; hall.position=last_position=UP_STATE;
     hall.pre_hall_value=(struct dhall_data_xyz){6000*s,1000,100,6083,1};
     reset();
 }
 static void irq(void) {
+    int prev=hall.state, before=notices;
     assert(ak09970_irq_handler(97,&client)==IRQ_HANDLED && !awake && !hall.mtx);
     assert(syncs==keys);
+    assert(notices==before+(prev!=hall.state) && last_notice==hall.state);
 }
 static void panel(int type) {
+    int prev=hall.state, before=notices;
     struct panel_event_notification ev={type,{true}};
     trikey_panel_notifier_callback(PRIMARY,&ev,NULL);
     if (pending) {
@@ -137,6 +142,7 @@ static void panel(int type) {
         trikey_speedup_resume(NULL);
         assert(!hall.mtx && syncs==keys);
     }
+    assert(notices==before+(prev!=hall.state) && last_notice==hall.state);
 }
 static void asleep(void) {
     panel(DRM_PANEL_EVENT_BLANK);
@@ -217,7 +223,8 @@ int main(void) {
             reset(); add(x,y,3500); add(x,y,3500); irq();
             assert(hall.interf==1 && hall.state==p[i] && keys==2 && writes==4);
         }
-        puts("stable offset: UP MID DOWN UP DOWN MID UP");
+        assert(notices==6 && last_notice==1);
+        puts("stable offset: UP MID DOWN UP DOWN MID UP, six changes");
     }
 }
 '''

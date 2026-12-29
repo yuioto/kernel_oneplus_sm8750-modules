@@ -513,6 +513,32 @@ int main(void) {
 }
 """
 
+SLIDER_INPUT = r"""
+#define KEY_F3 61
+#define KOBJ_CHANGE 2
+struct input_dev { struct { int kobj; } dev; };
+static struct input_dev input;
+"""
+
+SLIDER_EVENTS = r"""
+static int last;
+#define input_report_key(d,k,v) do { assert((k) == KEY_F3); if (keys++ % 2 == 0) { \
+    assert((v) == g_the_chip->state); last = (v); } else { assert((v) == 0); } } while (0)
+#define input_sync(d) (++syncs)
+static int notices, last_notice;
+static int kobject_uevent_env(int *kobj, int action, char **envp) {
+    char expected[24];
+    assert(kobj == &input.dev.kobj && action == KOBJ_CHANGE && g_the_chip->mtx);
+    assert(g_the_chip->threeaxis_hall_support && g_the_chip->new_posupdate_support);
+    assert(last == g_the_chip->state && last != last_notice && keys == syncs);
+    snprintf(expected, sizeof(expected), "SWITCH_STATE=%d", last);
+    assert(envp[0] && !strcmp(envp[0], expected) && !envp[1]);
+    ++notices;
+    last_notice = last;
+    return 0;
+}
+"""
+
 def events_source():
     helpers = functions(CORE, "threeaxis_hall_get_data", "oplus_hall_get_data", "threeaxis_get_data",
                         "threeaxis_reboot_get_position", "threeaxis_judge_interference",
@@ -521,7 +547,7 @@ def events_source():
                         "report_key_value", "threeaxis_position_state", "threeaxis_judge_calibration_data", "threeaxis_hall_irq_handler",
                         "trikey_speedup_resume", "trikey_register_threeaxis", "threeaxis_apply_calibration",
                         "proc_hall_data_calib_write")
-    return PRELUDE + r"""
+    return PRELUDE + SLIDER_INPUT + r"""
 #include <pthread.h>
 #include <sched.h>
 static pthread_mutex_t host_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -533,7 +559,6 @@ typedef int64_t s64, ktime_t;
 #define ktime_get() 1
 #define ktime_to_ms(t) (t)
 #define fallthrough __attribute__((fallthrough))
-#define KEY_F3 61
 struct work_struct { int ignored; };
 struct history_data { int dhall_data0, dhall_data1, state, msecs64, interf_type; struct dhall_data_xyz hall_value; };
 struct dhall_operations {
@@ -542,6 +567,7 @@ struct dhall_operations {
     bool (*update_threeaxis_threshold)(int, short, short, struct dhall_data_xyz *, int);
 };
 struct extcon_dev_data {
+    struct input_dev *input_dev;
     struct dhall_operations *dhall_down_ops, *dhall_up_ops, *threeaxis_dhall_ops;
     struct dhall_data_xyz hall_value, pre_hall_value;
     short dhall_data0, dhall_data1, state;
@@ -558,8 +584,9 @@ static struct extcon_dev_data *g_the_chip;
 static struct extcon_dev_data *g_hall_dev;
 static int tri_key_mutex, sample_step, inverted;
 static int last_position = -1, last_interf = -1;
-static int invalid_irq, samples, fail_at, not_ready, thresholds, health, keys, syncs, last;
+static int invalid_irq, samples, fail_at, not_ready, thresholds, health, keys, syncs;
 static bool fail_threshold, concurrent;
+""" + SLIDER_EVENTS + r"""
 static struct dhall_data_xyz frame;
 static int get_frame(struct dhall_data_xyz *out) {
     if (concurrent) {
@@ -588,9 +615,6 @@ static bool update(int p, short l, short h, struct dhall_data_xyz *d, int invert
 #define check_position(...) abort()
 #define tri_healthinfo_report(...) (++health)
 #define reupdata_threshold(c) abort()
-#define input_report_key(d,k,v) do { assert((k) == KEY_F3); if (keys++ % 2 == 0) { \
-    assert((v) == g_the_chip->state); last = (v); } else { assert((v) == 0); } } while (0)
-#define input_sync(d) (++syncs)
 #define devm_add_action_or_reset(...) 0
 #define init_parse_dts(...) 0
 #define trikey_register_input(...) 0
@@ -710,11 +734,14 @@ static void *events(void *resume) {
 }
 int main(void) {
     struct dhall_operations ops = { .get_threeaxis_data = get_frame, .update_threeaxis_threshold = update };
-    struct extcon_dev_data chip = { .threeaxis_dhall_ops = &ops, .threeaxis_hall_support = true,
+    struct extcon_dev_data chip = { .input_dev = &input, .threeaxis_dhall_ops = &ops,
+        .threeaxis_hall_support = true,
         .health_monitor_support = true, .bus_ready = true, .new_posupdate_support = true,
         .default_up_xdata = 3000, .default_down_xdata = 3000,
         .interf_exist_sumlimit = 4000, .interf_exist_zlimit = 2000 };
     initial_positions(chip,&ops);
+    assert(notices == 2 && last_notice == 3);
+    notices = last_notice = 0;
     g_the_chip = &chip;
     frame = (struct dhall_data_xyz) { 6000, 1000, 100, 6083, 1 };
     fail_at = 1;
@@ -735,6 +762,7 @@ int main(void) {
     threeaxis_hall_irq_handler(0);
     assert(keys == 6 && last == 3 && chip.threeaxis_calib_data[6] == -6000);
     assert(!health && thresholds == 3 && keys == syncs);
+    assert(notices == 3 && last_notice == 3);
 
     for (int sign = -1; sign <= 1; sign += 2) {
         chip.threeaxis_calib_data[0] = sign * 6000;
@@ -749,6 +777,7 @@ int main(void) {
         }
     }
     assert(health == 360 && thresholds == 183 && !invalid_irq);
+    assert(notices == 183 && last_notice == 3);
     int before = keys, reads = samples;
     chip.bus_ready = false;
     threeaxis_hall_irq_handler(0);
@@ -784,6 +813,16 @@ int main(void) {
     assert(!pthread_join(irq_thread, NULL) && !pthread_join(resume_thread, NULL));
     assert(keys == before + 1024 && samples == reads + 1024 && keys == syncs);
     assert(thresholds == 186 + 1024 && !chip.mtx && !invalid_irq);
+    assert(notices == 184 && last_notice == 1);
+    chip.threeaxis_hall_support = false;
+    chip.position = DOWN_STATE;
+    report_key_value(&chip);
+    chip.threeaxis_hall_support = true;
+    chip.new_posupdate_support = false;
+    chip.position = MID_STATE;
+    report_key_value(&chip);
+    assert(notices == 184 && chip.state == 2);
+    puts("uevent: V2 changes only, no repeats or legacy notifications");
     puts("events: three calibration positions, 180 V2 changes, stale frame faults and 512 IRQ/resume pairs");
 }
 """
