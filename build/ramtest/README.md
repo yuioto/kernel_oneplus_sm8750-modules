@@ -60,6 +60,27 @@ three Binder IPC paths, the Android cgroup layout and a compressed zram
 round trip. It verifies the read-only system mount, resolves init's
 libraries and starts a non-interactive shell as UID 65534.
 
+## Optional shared-policy CPUFreq test
+
+From the kernel workspace, use a matching ACK build directory and distribution.
+The check verifies both inputs and loads the distributed `msm_performance.ko`
+on an eight-CPU QEMU virt machine with synchronous hardware KASAN.
+
+```sh
+umask 022
+export ANDROID_NDK_HOME=/opt/android-ndk
+python3 -B build/ramtest/check_cpufreq.py --kout out/ack-7.3 --dist out/dist
+```
+
+The guest exercises two independent shared policies, concurrent per-CPU
+minimum and maximum requests, user limits, hotplug and policy replacement.
+It requires `PKR110_CPUFREQ_PASS` and every intermediate result. The
+disposable `virt_policy.ko` uses two frequency tables in memory and accepts
+only the eight-CPU virtual machine. It stays out of the distribution and
+USB diagnostics. The check does not measure SCMI latency, thermal response,
+power draw or application performance.
+
+
 ## Optional Binder lifecycle test
 
 ~~~sh

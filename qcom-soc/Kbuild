@@ -390,6 +390,9 @@ qcom-cpufreq-hw-y := drivers/cpufreq/qcom-cpufreq-hw.o
 obj-m += qcom-cpufreq-thermal.o
 qcom-cpufreq-thermal-y := drivers/cpufreq/qcom-cpufreq-thermal.o
 
+obj-m += msm_performance.o
+msm_performance-y := drivers/soc/qcom/msm_performance.o
+
 obj-m += qcom-hv-haptics.o
 qcom-hv-haptics-y := drivers/input/misc/qcom-hv-haptics.o
 
