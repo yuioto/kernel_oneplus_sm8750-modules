@@ -3589,6 +3589,12 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	return qtee_shmbridge_driver_init();
 }
 
+static void qcom_scm_remove(struct platform_device *pdev)
+{
+	/* Probe registers the bridge only after finding an SCM device. */
+	qtee_shmbridge_driver_exit();
+}
+
 static void qcom_scm_shutdown(struct platform_device *pdev)
 {
 	idr_destroy(&__scm->waitq.idr);
@@ -3621,6 +3627,7 @@ static struct platform_driver qcom_scm_driver = {
 		.suppress_bind_attrs = true,
 	},
 	.probe = qcom_scm_probe,
+	.remove = qcom_scm_remove,
 	.shutdown = qcom_scm_shutdown,
 };
 
@@ -3634,7 +3641,6 @@ subsys_initcall(qcom_scm_init);
 static void __exit qcom_scm_exit(void)
 {
 	__qcom_scm_qcpe_exit();
-	qtee_shmbridge_driver_exit();
 	platform_driver_unregister(&qcom_scm_driver);
 }
 module_exit(qcom_scm_exit);
