@@ -60,6 +60,40 @@ three Binder IPC paths, the Android cgroup layout and a compressed zram
 round trip. It verifies the read-only system mount, resolves init's
 libraries and starts a non-interactive shell as UID 65534.
 
+## Optional Hummer eUSB2 test
+
+Use a matching ACK output, module distribution and merged DT directory.
+Install the Python libfdt bindings and use the same Clang and pahole as
+the kernel. Run from the kernel workspace.
+
+```sh
+umask 022
+export ANDROID_NDK_HOME=/opt/android-ndk
+python3 -B build/ramtest/check_eusb2.py --kout out/ack-7.3 --dist out/dist --dtbs out/dtbs/merged
+```
+
+The runner checks the image, kernel release, symbol versions, SoC DTBs,
+board overlays and both DT containers. It reads the host and device tuning
+pairs and all three voltage levels from each of the four applied Hummer
+trees. A change to those values requires reviewing the expected PMIC writes.
+Only these properties go into a new QEMU virt tree. Its test provider uses
+a reserved 8 KiB RAM window, five virtual regulators, a reset controller
+and a PMIC register map. No disks, networking or physical devices are
+attached. The guest has no SCM device node.
+
+Each of three cycles loads the distributed drivers, tests host and device
+mode, repeated init, suspend, disconnect, failed writes, status reads,
+debug field selection, reset and regulator recovery with shared consumers,
+then unloads in reverse order. Success requires both console traces, the
+expected release, synchronous hardware KASAN and a complete shutdown.
+The current unsigned vendor build prints one expected module notice.
+A kernel diagnostic, mismatched tools or missing step fails the run.
+
+The provider is disposable. Keep it out of dist, Android images and
+physical USB test payloads. These checks exercise driver callbacks and
+kernel accounting. Electrical timing, signal integrity and phone suspend
+still require separate hardware tests.
+
 ## Optional shared-policy CPUFreq test
 
 From the kernel workspace, use a matching ACK build directory and distribution.
