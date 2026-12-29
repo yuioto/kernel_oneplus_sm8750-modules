@@ -186,6 +186,32 @@ This skips the phone's first stage, normal boot scripts, userdata,
 other hardware services and Android framework. It does not test storage setup,
 device firmware, phone bootability or the full APEX set.
 
+### Android memory boot
+
+```sh
+umask 022
+export ANDROID_NDK_HOME=/opt/android-ndk
+python3 -B build/ramtest/check_init.py /path/to/target-files \
+    --log memory.log --memory "$ANDROID_HOST_OUT/bin"
+```
+
+Use this mode separately from `--power`. It needs the Android host build's
+`fsck.erofs` and `mkfs.erofs` and temporary space for one unpacked partition.
+It reads the two MGLRU actions from vendor.img and builds an extra read-only
+EROFS disk from the uncompressed runtime, i18n, tzdata, virt and statsd
+APEXes in system.img. The VM starts apexd in VM mode. Its /data is a
+4 MiB tmpfs, with no external backing device.
+
+After statsd starts, the guest sends a synthetic boot-completed event to
+the selected actions and the system image's mmd.rc. The check requires
+mmd_setup to exit successfully, a single 4 GiB zram swap at priority
+32758, a final MGLRU mask of 0x0003 and a running mmd process. The host
+checks three more seconds for startup errors. The configured lz4 choice,
+disabled writeback and 1000 ms TTL are input checks. The live observations
+cover swap activation, size, priority and the enabled mask. Android service
+lifetime, device memory pressure and power draw require separate tests.
+
+
 ## Interpreting results
 
 Each `check_image.py` guest must emit the expected records and `PKR110_VM_PASS`. This tests

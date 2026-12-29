@@ -415,6 +415,9 @@ static void create_disks(void)
 		"system",
 #ifdef PKR110_VM_SECOND_STAGE
 		"vendor", "odm", "system_ext", "product",
+#ifdef PKR110_VM_MEMORY
+		"selected",
+#endif
 #elif defined(PKR110_VM_AUDIO) || defined(PKR110_VM_COMPOSER)
 		"vendor", "odm",
 #endif

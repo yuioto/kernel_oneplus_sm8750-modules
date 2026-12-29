@@ -47,6 +47,10 @@ int main(void)
 	character("/dev/ptmx", 5, 2, 0666);
 	character("/dev/console", 5, 1, 0600);
 	load_virtio();
+#ifdef PKR110_VM_MEMORY
+	load_driver("/zsmalloc.ko");
+	load_driver("/zram.ko");
+#endif
 	create_disks();
 	check_disk("/dev/system", "/image", "system");
 	check_disk("/dev/system_ext", "/image/system_ext", "system_ext");
@@ -59,6 +63,14 @@ int main(void)
 	make_dir("/image/mnt/product");
 	mount_fs("tmpfs", "/image/debug_ramdisk", "tmpfs", nx, "mode=0755");
 	mount_fs("tmpfs", "/image/second_stage_resources", "tmpfs", nx, "mode=0755");
+#ifdef PKR110_VM_MEMORY
+	mount_fs("tmpfs", "/image/data", "tmpfs", nx, "mode=0771,size=4m");
+	make_dir("/image/data/per_boot");
+	make_dir("/image/data/misc");
+	check_disk("/dev/selected", "/image/system/apex", "selected");
+	mount_fs("/board.rc", "/image/vendor/etc/init/hw/init.target.rc", NULL, MS_BIND, NULL);
+	mount_fs("/hummer.rc", "/image/vendor/etc/init/init.hummer.rc", NULL, MS_BIND, NULL);
+#endif
 	mount_fs("/test.rc", "/image/init.environ.rc", NULL, MS_BIND, NULL);
 	mount_fs("/dev", "/image/dev", NULL, MS_MOVE, NULL);
 	mount_fs("/proc", "/image/proc", NULL, MS_MOVE, NULL);

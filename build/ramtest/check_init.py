@@ -15,7 +15,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE.parent))
 import verify_dist
-from ramtest import android_cc
+from ramtest import android_cc, init_memory
 from ramtest import check_image as vm
 
 PARTS = ("system", "vendor", "odm", "system_ext", "product")
@@ -54,16 +54,26 @@ def init_script(target, power):
 
 
 def build(args, work):
-    (work / "test.rc").write_text(init_script(args.target, args.power))
+    script = init_script(args.target, args.power)
+    if args.memory:
+        script = script.replace("/system/bin/apexd --bootstrap", "/system/bin/apexd --vm")
+        script += "\n" + (BASE / "virt_memory.rc").read_text()
+    (work / "test.rc").write_text(script)
     flags = ["-DPKR110_VM_SECOND_STAGE"]
     if args.power:
         flags.append("-DPKR110_VM_POWER")
+    if args.memory:
+        flags.append("-DPKR110_VM_MEMORY")
     android_cc.build(BASE / "virt_init.c", work / "init", ndk=args.ndk, prebuilts=args.prebuilts,
                      cflags=flags)
     entries = ["file /init init 755 0 0", "file /test.rc test.rc 444 0 0",
                *(f"dir /{name} 755 0 0" for name in ("dev", "sys", "proc", "image")),
                "nod /dev/console 600 0 0 c 5 1"]
-    for module in ("virtio_pci_legacy_dev", "virtio_pci_modern_dev", "virtio_pci", "virtio_blk"):
+    modules = ["virtio_pci_legacy_dev", "virtio_pci_modern_dev", "virtio_pci", "virtio_blk"]
+    if args.memory:
+        modules.extend(["zsmalloc", "zram"])
+        entries.extend(["file /board.rc board.rc 444 0 0", "file /hummer.rc hummer.rc 444 0 0"])
+    for module in modules:
         name = module + ".ko"
         (work / name).symlink_to(args.dist / "system_dlkm/lib/modules" / name)
         entries.append(f"file /{name} {name} 400 0 0")
@@ -81,12 +91,13 @@ def command(image, ramdisk, parts):
             "androidboot.selinux=enforcing androidboot.hardware=qcom "
             "androidboot.slot_suffix=_a androidboot.init_rc=/init.environ.rc"),
            "-display", "none", "-nic", "none", "-no-reboot", "-serial", "stdio", "-monitor", "none"]
-    for part in PARTS:
+    disks = PARTS + ("selected",) if "selected" in parts else PARTS
+    for part in disks:
         cmd.extend(vm.disk_options(parts[part], part))
     return cmd
 
 
-def observe(cmd, log, timeout=120, *, power=False):
+def observe(cmd, log, timeout=120, *, power=False, memory=False):
     # Allow a short interval for a vendor process exit or registration error.
     data = bytearray()
     deadline = time.monotonic() + timeout
@@ -110,6 +121,12 @@ def observe(cmd, log, timeout=120, *, power=False):
                 log.flush()
                 if len(data) > limit:
                     raise ValueError("unexpectedly large guest log")
+                if memory:
+                    if settle is None and any(event in data for event in (
+                            init_memory.DONE.encode(), b"PKR110_MEM disabled", b"exited with status 1 ",
+                            b"init: Service 'mmd' (pid ", b"init: Service 'statsd' (pid ")):
+                        settle = time.monotonic() + 3
+                    continue
                 if power:
                     if settle is None and (POWER_READY.encode() in data or
                                            b"init: Service 'vendor.power' (pid " in data):
@@ -129,10 +146,12 @@ def observe(cmd, log, timeout=120, *, power=False):
                     proc.wait()
 
 
-def check(console, release, sizes, *, power=False):
+def check(console, release, sizes, *, power=False, memory=False):
     userspace = set(vm.guest_lines(console))
     expected = {f"PKR110_VM kernel={release} enforcing=1", "PKR110_VM drivers=modules"}
     expected.update(f"PKR110_VM {p}=erofs bytes={sizes[p]} read_only=1" for p in PARTS)
+    if memory:
+        expected.add(f"PKR110_VM selected=erofs bytes={sizes['selected']} read_only=1")
     if expected - userspace:
         raise ValueError(f"missing guest reports: {sorted(expected - userspace)}")
     problems = [line for line in console.splitlines() if BAD.search(line)]
@@ -140,7 +159,7 @@ def check(console, release, sizes, *, power=False):
         raise ValueError(f"{len(problems)} init or kernel diagnostics, first: {problems[0]}")
     if not re.search(r"init: Service 'apexd-bootstrap' \(pid \d+\) exited with status 0\b", console):
         raise ValueError("APEX bootstrap did not exit successfully")
-    if not re.search(r"apexd-bootstrap: Activated [1-9]\d* packages\.", console):
+    if not memory and not re.search(r"apexd-bootstrap: Activated [1-9]\d* packages\.", console):
         raise ValueError("no bootstrap APEX activated")
     for key in ("init: Loading SELinux policy", "init: init second stage started!",
                 "init: Created socket '/dev/socket/property_service_for_system'",
@@ -156,12 +175,17 @@ def check(console, release, sizes, *, power=False):
             raise ValueError(f"missing or repeated Android event: {key}")
     if not console.index("servicemanager: Starting sm instance") < console.index(READY) < console.index(END):
         raise ValueError("unexpected Binder readiness sequence")
-    if re.findall(r"\binit: Parsing file ([^\r\n]+)", console) != ["/init.environ.rc..."]:
+    scripts = re.findall(r"\binit: Parsing file ([^\r\n]+)", console)
+    if memory:
+        init_memory.check(console, [s.removesuffix("...") for s in scripts])
+    elif scripts != ["/init.environ.rc..."]:
         raise ValueError("unexpected boot script")
     services = re.findall(r"\binit: starting service '([^']+)'", console)
     expected_services = ["ueventd", "apexd-bootstrap", "servicemanager"]
     if power:
         expected_services.append("vendor.power")
+    if memory:
+        expected_services.extend(init_memory.SERVICES)
     if services != expected_services:
         raise ValueError("unexpected Android service list")
     if power:
@@ -188,7 +212,10 @@ def main():
     group.add_argument("--ndk", type=Path)
     group.add_argument("--prebuilts", type=Path)
     parser.add_argument("--log", type=Path, required=True, help="new guest console log")
-    parser.add_argument("--power", action="store_true", help="also exercise the packaged QTI Power HAL")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--memory", type=Path, metavar="HOST_BIN",
+                      help="test Android zram setup with the Android EROFS tools in HOST_BIN")
+    mode.add_argument("--power", action="store_true", help="also exercise the packaged QTI Power HAL")
     args = parser.parse_args()
     args.dist, args.kout = args.dist.resolve(), args.kout.resolve()
     parts = {p: args.target.resolve() / "IMAGES" / (p + ".img") for p in PARTS}
@@ -199,10 +226,15 @@ def main():
     release = (args.dist / "kernel.release").read_text().strip()
     sizes = {p: parts[p].stat().st_size for p in PARTS}
     with tempfile.TemporaryDirectory(prefix="hummer-init-") as tmp:
+        if args.memory:
+            parts["selected"] = init_memory.prepare(parts, Path(tmp), args.memory.resolve())
+            sizes["selected"] = parts["selected"].stat().st_size
         cmd = command(image, build(args, Path(tmp)), parts)
         with args.log.open("xb") as log:
-            console = observe(cmd, log, power=args.power)
-    check(console, release, sizes, power=args.power)
+            console = observe(cmd, log, power=args.power, memory=bool(args.memory))
+    check(console, release, sizes, power=args.power, memory=bool(args.memory))
+    if args.memory:
+        print("Android mmd_setup: 4 GiB zram, priority 32758, MGLRU 0x0003 and service startup passed")
     print(f"{release} PKR110 init: SELinux, properties, project 24811, coldboot, APEX and Binder passed")
     if args.power:
         print("Power HAL process and device VINTF lookup passed")

@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+# Only the two board MGLRU actions are present in the guest vendor scripts.
+import /vendor/etc/init/hw/init.target.rc
+import /system/etc/init/mmd.rc
+import /vendor/etc/init/init.hummer.rc
+
+on property:servicemanager.ready=true && property:init.svc.servicemanager=running
+    restorecon /data/per_boot /data/misc
+    mkdir /dev/cpuctl/background
+    mkdir /data/misc/stats-active-metric 0770 statsd system
+    mkdir /data/misc/stats-atoms 0775 statsd system
+    mkdir /data/misc/stats-data 0770 statsd system
+    mkdir /data/misc/stats-data/restricted-data 0770 statsd system
+    mkdir /data/misc/stats-metadata 0770 statsd system
+    mkdir /data/misc/stats-service 0770 statsd system
+    mkdir /data/misc/train-info 0770 statsd system
+    start statsd
+
+on property:init.svc.statsd=running
+    write /dev/kmsg "PKR110_MEM zram=${mmd.zram.enabled} capacity=${mmd.zram.size} algo=${mmd.zram.comp_algorithm} priority=${mmd.zram.device_priority} backing=${mmd.zram.writeback.enabled}"
+    setprop sys.boot_completed 1
+
+on property:mmd.enabled_aconfig=true
+    write /dev/kmsg "PKR110_MEM feature=true"
+
+on property:mmd.enabled_aconfig=false
+    write /dev/kmsg "PKR110_MEM disabled"
+
+on property:mmd.setup_complete=true && property:init.svc.mmd_setup=stopped
+    write /dev/kmsg "PKR110_MEM service=${init.svc.mmd_setup} complete=${mmd.setup_complete}"
+    write /dev/kmsg "PKR110_MEM /sys/kernel/mm/lru_gen/enabled"
+    copy /sys/kernel/mm/lru_gen/enabled /dev/kmsg
+    start mmd
+
+on property:init.svc.mmd=running && property:mmd.setup_complete=true
+    write /dev/kmsg "PKR110_MEM daemon=${init.svc.mmd}"
+    write /dev/kmsg "PKR110_MEM done"

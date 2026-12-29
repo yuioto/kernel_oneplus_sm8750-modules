@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ramtest import check_init as init
+from ramtest import init_memory as mem
 
 
 class AndroidInitTests(unittest.TestCase):
@@ -88,6 +89,76 @@ class AndroidInitTests(unittest.TestCase):
                 fstab.write_text(f"vendor /vendor erofs {flags} wait,logical\n")
                 with self.assertRaisesRegex(ValueError, "EROFS"):
                     init.init_script(root, True)
+
+    def test_memory_actions(self):
+        expected = [mem.LRU + "enabled 0x0003", mem.LRU + "min_ttl_ms 1000"]
+        section = "on property:sys.boot_completed=1\n" + "".join(f"    {s}\n" for s in expected)
+        text = "on boot\n    start other\n\n" + section + "\n    # comment\non late-init\n    start other\n"
+        self.assertEqual(mem.action(text, expected), section)
+        for changed in ("", text + section, text.replace("0x0003", "1"), text.replace("1000", "0"),
+                        text.replace("on late-init", "    start extra\non late-init")):
+            with self.subTest(text=changed), self.assertRaises(ValueError):
+                mem.action(changed, expected)
+
+    def test_memory_boot(self):
+        sizes = dict(self.sizes, selected=8192)
+
+        def check(lines):
+            init.check("\r\n".join(lines) + "\r\n", "test", sizes, memory=True)
+
+        base = list(self.events)
+        idx = base.index("apexd-bootstrap: Activated 4 packages.")
+        base[idx:idx + 1] = [
+            "PKR110_VM selected=erofs bytes=8192 read_only=1",
+            *(f"init: Parsing file {p}..." for p in mem.IMPORTS),
+            "apexd-vm: Found pre-installed APEX /system/apex/com.android.os.statsd.apex",
+            "apexd-vm: Activated 7 packages.",
+            *(f"init: Parsing file {p}..." for p in sorted(mem.APEX_INIT)),
+        ]
+        trigger = "init: processing action (sys.boot_completed=1) from ("
+        actions = [
+            "init: starting service 'statsd'...",
+            mem.CONFIG, trigger + mem.BOARD + ":1)", trigger + mem.SYSTEM + ":20)",
+            f"init: starting service '{mem.EXEC}'...",
+            f"init: Service '{mem.EXEC}' (pid 96) exited with status 0 waiting",
+            trigger + mem.DEVICE + ":1)", "PKR110_MEM feature=true",
+            "init: starting service 'mmd_setup'...",
+            "zram0: detected capacity change from 0 to 8388608",
+            "Adding 4194300k swap on /dev/block/zram0.  Priority:32758 extents:1 across:4194300k SS",
+            "init: Service 'mmd_setup' (pid 97) exited with status 0 oneshot",
+            "PKR110_MEM service=stopped complete=true",
+            "PKR110_MEM /sys/kernel/mm/lru_gen/enabled", "[   7.02][    T1] 0x0003",
+            "init: starting service 'mmd'...", "init: ... started service 'mmd' has pid 99", mem.DONE,
+        ]
+        check(base + actions)
+        for i, event in enumerate(actions):
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                check(base + actions[:i] + actions[i + 1:])
+        for old, new in (("8192 read_only=1", "8192 read_only=0"), ("0x0003", "0x0001"),
+                         ("4194300", "4194296"), ("32758 extents", "0 extents"), ("8388608", "4096"),
+                         ("algo=lz4", "algo=lzo"), ("backing=false", "backing=true"),
+                         ("status 0 oneshot", "status 1 oneshot"), ("Activated 7", "Activated 4")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                check([line.replace(old, new) for line in base + actions])
+        for event in (actions[10], actions[-1], "init: Parsing file /vendor/etc/init/hw/init.qcom.rc...",
+                      "init: Service 'mmd' (pid 99) exited", "init: Service 'statsd' (pid 91) exited",
+                      "avc:  denied", "apexd-vm: failed to activate", "CANNOT LINK EXECUTABLE"):
+            with self.subTest(extra=event), self.assertRaises(ValueError):
+                check(base + actions + [event])
+        with self.assertRaises(ValueError):
+            check(base + actions[:2] + actions[2:4][::-1] + actions[4:])
+        with self.assertRaises(ValueError):
+            self.verify(base + actions)
+
+    def test_memory_disk(self):
+        with tempfile.TemporaryDirectory() as work:
+            parts = {p: Path(work) / p for p in (*init.PARTS, "selected")}
+            for p in parts.values():
+                p.write_bytes(bytes(4096))
+            args = init.command("kernel", "ramdisk", parts)
+            drives = [json.loads(args[i + 1]) for i, arg in enumerate(args) if arg == "-blockdev"]
+            self.assertEqual([d["node-name"] for d in drives], [*init.PARTS, "selected"])
+            self.assertTrue(all(d["read-only"] and d["file"]["read-only"] for d in drives))
 
     def test_diagnostics(self):
         for error in (
