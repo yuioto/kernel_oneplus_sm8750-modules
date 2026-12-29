@@ -489,33 +489,38 @@ static void eusb2_phy_write_seq(struct m31_eusb2_phy *phy, u32 *seq, int cnt)
 	}
 }
 
-static void msm_m31_eusb2_parameter_override(struct m31_eusb2_phy *phy)
+static void msm_m31_eusb2_tune_field(struct m31_eusb2_phy *phy, u32 offset, u8 value)
 {
 	const struct eusb_phy_cfg *cfg = phy->cfg;
 	const struct eusb_phy_tbl *tbl = cfg->override_seq;
+	int i;
 
-	/* override init sequence using devicetree based values */
+	if (value == U8_MAX)
+		return;
+
+	/* The SE0 timeout entry is not a debug override. */
+	for (i = 0; i < cfg->override_seq_num; i++) {
+		u32 mask = tbl[i].bit_mask;
+
+		if (tbl[i].offset != offset || !mask)
+			continue;
+
+		if (value <= (mask >> __ffs(mask)))
+			msm_m31_eusb2_write_readback(phy->base, offset, mask,
+						     (u32)value << __ffs(mask));
+		return;
+	}
+}
+
+static void msm_m31_eusb2_parameter_override(struct m31_eusb2_phy *phy)
+{
 	eusb2_phy_write_seq(phy, phy->param_override_seq,
-		phy->param_override_seq_cnt);
-	/* override tune params using debugfs based values */
+			    phy->param_override_seq_cnt);
 
-	/* USB_PHY_XCFGI_39_32 */
-	if (phy->xcfgi_39_32 != 0xFF)
-		msm_m31_eusb2_write_readback(phy->base, tbl[0].offset,
-				tbl[0].bit_mask, phy->xcfgi_39_32 << 2);
-	/* USB_PHY_XCFGI_71_64 */
-	if (phy->xcfgi_71_64 != 0xFF)
-		msm_m31_eusb2_write_readback(phy->base, tbl[1].offset,
-				tbl[1].bit_mask, phy->xcfgi_71_64);
-	/* USB_PHY_XCFGI_31_24 */
-	if (phy->xcfgi_31_24 != 0xFF)
-		msm_m31_eusb2_write_readback(phy->base, tbl[2].offset,
-				tbl[2].bit_mask, phy->xcfgi_31_24);
-	/* USB_PHY_XCFGI_7_0 */
-	if (phy->xcfgi_7_0 != 0xFF)
-		msm_m31_eusb2_write_readback(phy->base, tbl[3].offset,
-				tbl[3].bit_mask, phy->xcfgi_7_0);
-
+	msm_m31_eusb2_tune_field(phy, USB_PHY_XCFGI_39_32, READ_ONCE(phy->xcfgi_39_32));
+	msm_m31_eusb2_tune_field(phy, USB_PHY_XCFGI_71_64, READ_ONCE(phy->xcfgi_71_64));
+	msm_m31_eusb2_tune_field(phy, USB_PHY_XCFGI_31_24, READ_ONCE(phy->xcfgi_31_24));
+	msm_m31_eusb2_tune_field(phy, USB_PHY_XCFGI_7_0, READ_ONCE(phy->xcfgi_7_0));
 }
 
 static void msm_m31_eusb2_ref_clk_init(struct usb_phy *uphy)
