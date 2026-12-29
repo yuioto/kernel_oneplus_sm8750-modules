@@ -17,13 +17,14 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/firmware/qcom/qcom_scm.h>
-#include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/usb/dwc3-msm.h>
 #include <linux/usb/phy.h>
 #include <linux/usb/repeater.h>
+
+#include "../msm-eusb2-power.h"
 
 #define USB_PHY_UTMI_CTRL0		(0x3c)
 #define OPMODE_MASK			(0x3 << 3)
@@ -211,9 +212,9 @@ struct m31_eusb2_phy {
 	struct clk		*ref_clk;
 	struct reset_control	*phy_reset;
 
-	struct regulator	*vdd;
-	struct regulator	*vdda12;
-	struct regulator	*vdd_refgen;
+	struct msm_eusb2_supply	vdd;
+	struct msm_eusb2_supply	vdda12;
+	struct msm_eusb2_supply	vdd_refgen;
 	int			vdd_levels[3]; /* none, low, high */
 
 	struct mutex		lock;
@@ -221,7 +222,7 @@ struct m31_eusb2_phy {
 	bool			clocks_enabled;
 	bool			power_enabled;
 	bool			repeater_powered;
-	bool			suspended;
+	bool			repeater_cleanup;
 	bool			cable_connected;
 	bool			ref_clk_enable;
 
@@ -299,149 +300,60 @@ static void msm_m31_eusb2_phy_update_eud_detect(struct m31_eusb2_phy *phy, bool 
 
 static int msm_m31_eusb2_phy_power(struct m31_eusb2_phy *phy, bool on)
 {
-	int ret = 0;
+	int ret = 0, err;
 
-	dev_dbg(phy->phy.dev, "turn %s regulators. power_enabled:%d\n",
-			on ? "on" : "off", phy->power_enabled);
-
-	if (phy->power_enabled == on) {
-		dev_dbg(phy->phy.dev, "PHYs' regulators are already ON.\n");
+	if (on && phy->power_enabled)
 		return 0;
+
+	if (!on) {
+		if (phy->power_enabled) {
+			msm_m31_eusb2_phy_update_eud_detect(phy, false);
+			/* Complete EUD reset before releasing any supply. */
+			mb();
+			phy->power_enabled = false;
+		}
+		goto disable;
 	}
 
-	if (!on)
-		goto clear_eud_det;
-
-	ret = regulator_set_load(phy->vdd_refgen, USB_HSPHY_VDD_HPM_LOAD);
-	if (ret < 0) {
-		dev_err(phy->phy.dev, "Unable to set HPM of vdd_refgen:%d\n", ret);
-		goto err_vdd;
-	}
-
-	ret = regulator_set_voltage(phy->vdd_refgen, phy->vdd_levels[1],
-				    phy->vdd_levels[2]);
+	ret = msm_eusb2_supply_enable(&phy->vdd_refgen, USB_HSPHY_VDD_HPM_LOAD,
+				      phy->vdd_levels[1], phy->vdd_levels[2]);
 	if (ret) {
-		dev_err(phy->phy.dev,
-			"Unable to set voltage for hsusb vdd_refgen\n");
-		goto put_vdd_refgen_lpm;
+		dev_err(phy->phy.dev, "failed to enable vdd_refgen: %d\n", ret);
+		goto disable;
 	}
 
-	ret = regulator_enable(phy->vdd_refgen);
+	ret = msm_eusb2_supply_enable(&phy->vdd, USB_HSPHY_VDD_HPM_LOAD,
+				      phy->vdd_levels[1], phy->vdd_levels[2]);
 	if (ret) {
-		dev_err(phy->phy.dev, "Unable to enable VDD refgen\n");
-		goto unconfig_vdd_refgen;
+		dev_err(phy->phy.dev, "failed to enable vdd: %d\n", ret);
+		goto disable;
 	}
 
-	ret = regulator_set_load(phy->vdd, USB_HSPHY_VDD_HPM_LOAD);
-	if (ret < 0) {
-		dev_err(phy->phy.dev, "Unable to set HPM of vdd:%d\n", ret);
-		goto disable_vdd_refgen;
-	}
-
-	ret = regulator_set_voltage(phy->vdd, phy->vdd_levels[1],
-				    phy->vdd_levels[2]);
+	ret = msm_eusb2_supply_enable(&phy->vdda12, USB_HSPHY_1P2_HPM_LOAD,
+				      USB_HSPHY_1P2_VOL_MIN, USB_HSPHY_1P2_VOL_MAX);
 	if (ret) {
-		dev_err(phy->phy.dev, "Unable to set voltage for hsusb vdd\n");
-		goto put_vdd_lpm;
+		dev_err(phy->phy.dev, "failed to enable vdda12: %d\n", ret);
+		goto disable;
 	}
 
-	ret = regulator_enable(phy->vdd);
-	if (ret) {
-		dev_err(phy->phy.dev, "Unable to enable VDD\n");
-		goto unconfig_vdd;
-	}
-
-	ret = regulator_set_load(phy->vdda12, USB_HSPHY_1P2_HPM_LOAD);
-	if (ret < 0) {
-		dev_err(phy->phy.dev, "Unable to set HPM of vdda12:%d\n", ret);
-		goto disable_vdd;
-	}
-
-	ret = regulator_set_voltage(phy->vdda12, USB_HSPHY_1P2_VOL_MIN,
-						USB_HSPHY_1P2_VOL_MAX);
-	if (ret) {
-		dev_err(phy->phy.dev,
-				"Unable to set voltage for vdda12:%d\n", ret);
-		goto put_vdda12_lpm;
-	}
-
-	ret = regulator_enable(phy->vdda12);
-	if (ret) {
-		dev_err(phy->phy.dev, "Unable to enable vdda12:%d\n", ret);
-		goto unset_vdda12;
-	}
-
-	/* Make sure all the writes are processed before setting EUD_DETECT */
+	/* Bring EUD out of reset only after all supply writes complete. */
 	mb();
-	/* Set eud_detect_reg after powering on eUSB PHY rails to bring EUD out of reset */
 	msm_m31_eusb2_phy_update_eud_detect(phy, true);
-
 	phy->power_enabled = true;
-	dev_dbg(phy->phy.dev, "eUSB2_PHY's regulators are turned ON.\n");
-	return ret;
+	return 0;
 
-clear_eud_det:
-	/* Clear eud_detect_reg to put EUD in reset */
-	msm_m31_eusb2_phy_update_eud_detect(phy, false);
+disable:
+	err = msm_eusb2_supply_disable(&phy->vdda12, 0, USB_HSPHY_1P2_VOL_MAX);
+	if (!err)
+		err = msm_eusb2_supply_disable(&phy->vdd, phy->vdd_levels[0],
+					       phy->vdd_levels[2]);
+	if (!err)
+		err = msm_eusb2_supply_disable(&phy->vdd_refgen, phy->vdd_levels[0],
+					       phy->vdd_levels[2]);
+	if (err)
+		dev_err(phy->phy.dev, "failed to release PHY supplies: %d\n", err);
 
-	/* Make sure clearing EUD_DETECT is completed before turning off the regulators */
-	mb();
-
-	ret = regulator_disable(phy->vdda12);
-	if (ret)
-		dev_err(phy->phy.dev, "Unable to disable vdda12:%d\n", ret);
-
-unset_vdda12:
-	ret = regulator_set_voltage(phy->vdda12, 0, USB_HSPHY_1P2_VOL_MAX);
-	if (ret)
-		dev_err(phy->phy.dev,
-			"Unable to set (0) voltage for vdda12:%d\n", ret);
-
-put_vdda12_lpm:
-	ret = regulator_set_load(phy->vdda12, 0);
-	if (ret < 0)
-		dev_err(phy->phy.dev, "Unable to set LPM of vdda12\n");
-
-disable_vdd:
-	ret = regulator_disable(phy->vdd);
-	if (ret)
-		dev_err(phy->phy.dev, "Unable to disable vdd:%d\n", ret);
-
-unconfig_vdd:
-	ret = regulator_set_voltage(phy->vdd, phy->vdd_levels[0],
-				    phy->vdd_levels[2]);
-	if (ret)
-		dev_err(phy->phy.dev, "unable to set voltage for hsusb vdd\n");
-
-put_vdd_lpm:
-	ret = regulator_set_load(phy->vdd, 0);
-	if (ret < 0)
-		dev_err(phy->phy.dev, "Unable to set LPM of vdd\n");
-
-disable_vdd_refgen:
-	ret = regulator_disable(phy->vdd_refgen);
-	if (ret)
-		dev_err(phy->phy.dev, "Unable to disable vdd_refgen:%d\n", ret);
-
-unconfig_vdd_refgen:
-	ret = regulator_set_voltage(phy->vdd_refgen, phy->vdd_levels[0],
-				    phy->vdd_levels[2]);
-	if (ret)
-		dev_err(phy->phy.dev,
-			"unable to set voltage for hsusb vdd_refgen\n");
-
-put_vdd_refgen_lpm:
-	ret = regulator_set_load(phy->vdd_refgen, 0);
-	if (ret < 0)
-		dev_err(phy->phy.dev, "Unable to set LPM of vdd_refgen\n");
-
-	/* case handling when regulator turning on failed */
-	if (!phy->power_enabled)
-		return -EINVAL;
-err_vdd:
-	phy->power_enabled = false;
-	dev_dbg(phy->phy.dev, "eusb2_PHY's regulators are turned OFF.\n");
-	return ret;
+	return ret ?: err;
 }
 
 static void msm_m31_eusb2_write_readback(void __iomem *base, u32 offset,
@@ -555,6 +467,7 @@ static int msm_m31_eusb2_repeater_reset_and_init(struct m31_eusb2_phy *phy)
 	if (phy->ur)
 		phy->ur->flags = phy->phy.flags;
 
+	phy->repeater_cleanup = true;
 	ret = usb_repeater_powerup(phy->ur);
 	if (ret) {
 		dev_err(phy->phy.dev, "repeater powerup failed: %d\n", ret);
@@ -593,15 +506,24 @@ static void msm_m31_eusb2_phy_write_configs(struct m31_eusb2_phy *phy,
 	}
 }
 
-static void msm_m31_eusb2_repeater_powerdown(struct m31_eusb2_phy *phy)
+static int msm_m31_eusb2_repeater_powerdown(struct m31_eusb2_phy *phy)
 {
-	if (!phy->repeater_powered)
-		return;
+	int ret = 0, err;
 
-	/* Hold the repeater in reset after powering down the PHY. */
-	usb_repeater_reset(phy->ur, false);
-	usb_repeater_powerdown(phy->ur);
-	phy->repeater_powered = false;
+	if (!phy->repeater_cleanup)
+		return 0;
+
+	/* A retry may have only a partial power vote left. */
+	if (phy->repeater_powered) {
+		ret = usb_repeater_reset(phy->ur, false);
+		phy->repeater_powered = false;
+	}
+
+	err = usb_repeater_powerdown(phy->ur);
+	if (!err)
+		phy->repeater_cleanup = false;
+
+	return ret ?: err;
 }
 
 static int msm_m31_eusb2_phy_keepalive(struct m31_eusb2_phy *phy)
@@ -693,16 +615,20 @@ err_power:
 	return ret;
 }
 
-static void msm_m31_eusb2_phy_powerdown(struct m31_eusb2_phy *phy)
+static int msm_m31_eusb2_phy_powerdown(struct m31_eusb2_phy *phy)
 {
+	int ret, err;
+
 	if (phy->ref_clk_enable) {
 		clk_disable_unprepare(phy->ref_clk);
 		phy->ref_clk_enable = false;
 	}
 
 	msm_m31_eusb2_phy_clocks(phy, false);
-	msm_m31_eusb2_phy_power(phy, false);
-	msm_m31_eusb2_repeater_powerdown(phy);
+	ret = msm_m31_eusb2_phy_power(phy, false);
+	err = msm_m31_eusb2_repeater_powerdown(phy);
+
+	return ret ?: err;
 }
 
 static int msm_m31_eusb2_phy_set_suspend(struct usb_phy *uphy, int suspend)
@@ -716,14 +642,6 @@ static int msm_m31_eusb2_phy_set_suspend(struct usb_phy *uphy, int suspend)
 		return -ENODEV;
 
 	bus_suspend = READ_ONCE(phy->cable_connected) || (phy->phy.flags & PHY_HOST_MODE);
-	/* A second init or a cable disconnect changes the required suspend state. */
-	if (phy->suspended && suspend && !phy->clocks_enabled &&
-	    (bus_suspend || (!phy->power_enabled && !phy->ref_clk_enable &&
-			     !phy->repeater_powered && !phy->re_enable_eud))) {
-		dev_dbg(uphy->dev, "USB PHY is already suspended\n");
-		return 0;
-	}
-
 	dev_dbg(uphy->dev, "phy->flags:0x%x\n", phy->phy.flags);
 	if (suspend) {
 		/* Bus suspend handling */
@@ -746,7 +664,7 @@ static int msm_m31_eusb2_phy_set_suspend(struct usb_phy *uphy, int suspend)
 				phy->ref_clk_enable = true;
 			}
 
-			goto suspend_exit;
+			return 0;
 		}
 
 		/* Cable disconnect handling */
@@ -758,19 +676,12 @@ static int msm_m31_eusb2_phy_set_suspend(struct usb_phy *uphy, int suspend)
 
 		/* With EUD spoof disconnect, keep clk and ldos on */
 		if (phy->phy.flags & EUD_SPOOF_DISCONNECT || is_eud_debug_mode_active(phy))
-			goto suspend_exit;
+			return 0;
 
-		msm_m31_eusb2_phy_powerdown(phy);
-	} else {
-		/* Bus resume and cable connect handling */
-		ret = msm_m31_eusb2_phy_clocks(phy, true);
-		if (ret)
-			return ret;
+		return msm_m31_eusb2_phy_powerdown(phy);
 	}
 
-suspend_exit:
-	phy->suspended = !!suspend;
-	return 0;
+	return msm_m31_eusb2_phy_clocks(phy, true);
 }
 
 static int msm_m31_eusb2_phy_notify_connect(struct usb_phy *uphy,
@@ -945,24 +856,24 @@ static int msm_m31_eusb2_phy_probe(struct platform_device *pdev)
 		goto err_ret;
 	}
 
-	phy->vdd = devm_regulator_get(dev, "vdd");
-	if (IS_ERR(phy->vdd)) {
+	phy->vdd.reg = devm_regulator_get(dev, "vdd");
+	if (IS_ERR(phy->vdd.reg)) {
 		dev_err(dev, "unable to get vdd supply\n");
-		ret = PTR_ERR(phy->vdd);
+		ret = PTR_ERR(phy->vdd.reg);
 		goto err_ret;
 	}
 
-	phy->vdda12 = devm_regulator_get(dev, "vdda12");
-	if (IS_ERR(phy->vdda12)) {
+	phy->vdda12.reg = devm_regulator_get(dev, "vdda12");
+	if (IS_ERR(phy->vdda12.reg)) {
 		dev_err(dev, "unable to get vdda12 supply\n");
-		ret = PTR_ERR(phy->vdda12);
+		ret = PTR_ERR(phy->vdda12.reg);
 		goto err_ret;
 	}
 
-	phy->vdd_refgen = devm_regulator_get(dev, "vdd_refgen");
-	if (IS_ERR(phy->vdd_refgen)) {
+	phy->vdd_refgen.reg = devm_regulator_get(dev, "vdd_refgen");
+	if (IS_ERR(phy->vdd_refgen.reg)) {
 		dev_err(dev, "unable to get vdd_refgen supply\n");
-		ret = PTR_ERR(phy->vdd_refgen);
+		ret = PTR_ERR(phy->vdd_refgen.reg);
 		goto err_ret;
 	}
 
@@ -1029,7 +940,8 @@ static int msm_m31_eusb2_phy_probe(struct platform_device *pdev)
 
 	ret = usb_add_phy_dev(&phy->phy);
 	if (ret) {
-		msm_m31_eusb2_phy_powerdown(phy);
+		if (msm_m31_eusb2_phy_powerdown(phy))
+			msm_m31_eusb2_phy_powerdown(phy);
 		goto err_ret;
 	}
 
@@ -1056,7 +968,8 @@ static void msm_m31_eusb2_phy_remove(struct platform_device *pdev)
 
 	guard(mutex)(&phy->lock);
 	phy->removing = true;
-	msm_m31_eusb2_phy_powerdown(phy);
+	if (msm_m31_eusb2_phy_powerdown(phy))
+		msm_m31_eusb2_phy_powerdown(phy);
 }
 
 static const struct of_device_id msm_usb_id_table[] = {

@@ -48,12 +48,12 @@ struct usb_repeater {
 struct regulator { int votes, load, min_uv; };
 struct m31_eusb2_phy {
     struct { unsigned int flags; } phy;
-    struct regulator *vdd, *vdda12, *vdd_refgen;
+    struct msm_eusb2_supply vdd, vdda12, vdd_refgen;
     int vdd_levels[3];
-    bool power_enabled, detect, repeater_powered;
+    bool power_enabled, detect, repeater_powered, repeater_cleanup;
     struct usb_repeater *ur;
 };
-static int regulator_ops, fail_op, enables, disables;
+static int regulator_ops, fail_op, enables, disables, releases, fail_release;
 static int reads, sleeps, ready_on, read_errors, reset_error, resets, force_writes;
 static int revision_error, tune_writes, seq_count;
 static unsigned int seq[8];
@@ -63,19 +63,22 @@ static bool failed(void) { return ++regulator_ops == fail_op; }
 static int regulator_enable(struct regulator *r)
 {
     if (failed()) return -EIO;
+    assert(!r->votes && r->load && r->min_uv);
     ++r->votes;
     ++enables;
     return 0;
 }
 static int regulator_disable(struct regulator *r)
 {
-    assert(r->votes > 0);
+    assert(r->votes == 1 && !r->load);
+    if (++releases == fail_release) return -EREMOTEIO;
     --r->votes;
     ++disables;
     return 0;
 }
 static int regulator_set_load(struct regulator *r, int n)
 {
+    if (!n && ++releases == fail_release) return -EREMOTEIO;
     if (n && failed()) return -EIO;
     r->load = n;
     return 0;
@@ -83,13 +86,14 @@ static int regulator_set_load(struct regulator *r, int n)
 static int regulator_set_voltage(struct regulator *r, int n, int max)
 {
     assert(n <= max);
+    if (!n && ++releases == fail_release) return -EREMOTEIO;
     if (n && failed()) return -EIO;
     r->min_uv = n;
     return 0;
 }
 static void msm_m31_eusb2_phy_update_eud_detect(struct m31_eusb2_phy *p, bool set)
 {
-    assert(p->vdd_refgen->votes && p->vdd->votes && p->vdda12->votes);
+    assert(p->vdd_refgen.reg->votes && p->vdd.reg->votes && p->vdda12.reg->votes);
     p->detect = set;
 }
 static void usleep_range(int lo, int hi)
@@ -159,7 +163,7 @@ static void clear_io(void)
     reads = sleeps = read_errors = reset_error = resets = force_writes = 0;
     revision_error = seq_count = tune_writes = 0;
     writes = bad_write = debug_writes = 0;
-    regulator_ops = fail_op = 0;
+    regulator_ops = fail_op = releases = fail_release = 0;
     ready_on = 1;
 }
 
@@ -175,8 +179,8 @@ static void start(void)
     er.ur.powerup = eusb2_repeater_powerup;
     er.ur.powerdown = eusb2_repeater_powerdown;
     er.ur.get_version = eusb2_repeater_get_version;
-    er.vdd18 = &rails[3];
-    er.vdd3 = &rails[4];
+    er.vdd18.reg = &rails[3];
+    er.vdd3.reg = &rails[4];
     er.usb2_crossover = er.iusb2 = er.res_fsdif = er.hsdisc = UINT8_MAX;
     er.squelch_u = er.usb2_slew = er.usb2_equ = er.usb2_preem = UINT8_MAX;
     er.hs_comp_current = er.eusb_slew = er.eusb_equ = er.eusb_hs_comp_current = UINT8_MAX;
@@ -184,9 +188,9 @@ static void start(void)
     er.param_override_seq_cnt = 4;
     er.host_param_override_seq = host_tune;
     er.host_param_override_seq_cnt = 2;
-    phy.vdd_refgen = &rails[0];
-    phy.vdd = &rails[1];
-    phy.vdda12 = &rails[2];
+    phy.vdd_refgen.reg = &rails[0];
+    phy.vdd.reg = &rails[1];
+    phy.vdda12.reg = &rails[2];
     phy.vdd_levels[1] = 750000;
     phy.vdd_levels[2] = 950000;
     phy.ur = &er.ur;
@@ -204,7 +208,7 @@ static void power_paths(void)
     for (int i = 1; i <= 9; ++i) {
         start();
         fail_op = i;
-        assert(msm_m31_eusb2_phy_power(&phy, true) < 0);
+        assert(msm_m31_eusb2_phy_power(&phy, true) == -EIO);
         assert(!phy.power_enabled && !phy.detect);
         if (rails[0].votes) ++leaked;
         released();
@@ -221,7 +225,7 @@ static void power_paths(void)
     for (int i = 1; i <= 8; ++i) {
         clear_io();
         fail_op = 9;
-        assert(msm_m31_eusb2_phy_power(&phy, true) < 0);
+        assert(msm_m31_eusb2_phy_power(&phy, true) == -EIO);
         assert(rails[0].votes == 0);
         assert(!rails[1].votes && !rails[2].votes);
     }
@@ -232,7 +236,7 @@ static void power_paths(void)
         fail_op = i;
         int ret = msm_m31_eusb2_repeater_reset_and_init(&phy);
         if (!ret) ++swallowed;
-        assert(ret == -EINVAL && !resets && !reads && !tune_writes);
+        assert(ret == -EIO && !resets && !reads && !tune_writes);
         released();
         clear_io();
         assert(!msm_m31_eusb2_repeater_reset_and_init(&phy));
@@ -396,6 +400,11 @@ def translation_unit(source, modules):
     definitions += re.search(r'^#define INIT_MAX_CNT.*$', repeater, re.MULTILINE)[0] + '\n'
     definitions += '\n'.join(re.findall(r'^#define USB_HSPHY_(?:VDD_HPM|1P2).*$', phy, re.MULTILINE))
     code = STUBS.replace('static int regmap_update_bits', definitions + '\nstatic int regmap_update_bits')
+    supplies = (source / USB / 'msm-eusb2-power.h').read_text()
+    state = supplies[supplies.index('struct msm_eusb2_supply {'):supplies.index('static inline int')]
+    code = code.replace('struct m31_eusb2_phy {', state + 'struct m31_eusb2_phy {')
+    for name in ('enable', 'disable'):
+        code += function(supplies, 'msm_eusb2_supply_' + name)
     for name in ('powerup', 'powerdown', 'reset', 'init', 'get_version'):
         code += function(header, 'usb_repeater_' + name)
     for name in ('reg_read', 'bulk_reg_write', 'reg_write', 'masked_write', 'update_seq',

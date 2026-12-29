@@ -360,6 +360,45 @@ static void reset_paths(void)
     }
     puts("8 M31 reset failure paths passed");
 }
+static void supply_errors(void)
+{
+    for (int step = 1; step <= 15; ++step) {
+        for (int mode = 0; mode <= 2; ++mode) {
+            setup();
+            struct usb_phy *u = bind_phy();
+            assert(!u->init(u));
+            fail_release = step;
+            if (mode != 2) {
+                assert(u->set_suspend(u, 1) == -EREMOTEIO);
+                assert(!src.refs && !ref.refs && !phy.detect);
+                clear_io();
+                if (mode == 1) {
+                    assert(!u->set_suspend(u, 1));
+                    released();
+                }
+                assert(!u->init(u) && enables - disables == 5);
+                assert(!u->set_suspend(u, 1));
+                released();
+            }
+            unbind();
+            assert(releases >= step && !phy.repeater_cleanup);
+            released();
+        }
+        for (int fail = 1; fail < step; ++fail) {
+            setup();
+            struct usb_phy *u = bind_phy();
+            fail_op = step;
+            fail_release = fail;
+            assert(u->init(u) == -EIO && releases >= fail);
+            assert(!phy.detect && !src.refs && !ref.refs);
+            clear_io();
+            assert(!u->init(u) && enables - disables == 5);
+            unbind();
+            released();
+        }
+    }
+    puts("45 release retries and 105 failed activation and rollback combinations passed");
+}
 static void errors(void)
 {
     for (int i = 1; i <= 19; ++i) {
@@ -495,6 +534,7 @@ int main(void)
     clk_paths();
     errors();
     reset_paths();
+    supply_errors();
     write_failure_lifecycle();
     suspended_detach();
     suspend_after_reinit();
@@ -533,5 +573,6 @@ class M31Lifecycle(unittest.TestCase):
                                "-DSERIALIZED", "-pthread", *flags)
                 self.assertIn("128 init/remove races passed", result)
                 self.assertIn("8 M31 reset failure paths passed", result)
+                self.assertIn("45 release retries and 105 failed activation and rollback combinations passed", result)
                 self.assertIn("unready=0 bad_work=0 after_drain=0 unmatched_clock=0 "
                               "active_on_remove=0 bad_status=0 cold_leak=0 suspended_detach=0", result)

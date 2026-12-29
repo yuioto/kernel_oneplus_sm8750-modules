@@ -10,12 +10,13 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
-#include <linux/regulator/consumer.h>
 #include <linux/usb/dwc3-msm.h>
 #include <linux/usb/repeater.h>
 #ifdef OPLUS_FEATURE_CHG_BASIC
 #include <linux/proc_fs.h>
 #endif
+
+#include "../msm-eusb2-power.h"
 
 #define EUSB2_3P0_VOL_MIN			3075000 /* uV */
 #define EUSB2_3P0_VOL_MAX			3300000 /* uV */
@@ -97,8 +98,8 @@ struct eusb2_repeater {
 	struct usb_repeater	ur;
 	struct regmap		*regmap;
 	u16			reg_base;
-	struct regulator	*vdd18;
-	struct regulator	*vdd3;
+	struct msm_eusb2_supply	vdd18;
+	struct msm_eusb2_supply	vdd3;
 	bool			power_enabled;
 
 	struct dentry		*root;
@@ -242,103 +243,39 @@ static void eusb2_repeater_create_debugfs(struct eusb2_repeater *er)
 
 static int eusb2_repeater_power(struct eusb2_repeater *er, bool on)
 {
-	int ret = 0;
+	int ret = 0, err;
 
-	dev_dbg(er->ur.dev, "%s turn %s regulators. power_enabled:%d\n",
-			__func__, on ? "on" : "off", er->power_enabled);
-
-	if (er->power_enabled == on) {
-		dev_dbg(er->ur.dev, "regulators' regulators are already ON.\n");
+	if (on && er->power_enabled)
 		return 0;
-	}
-
 	if (!on)
-		goto disable_vdd3;
+		goto disable;
 
-	ret = regulator_set_load(er->vdd18, EUSB2_1P8_HPM_LOAD);
-	if (ret < 0) {
-		dev_err(er->ur.dev, "Unable to set HPM of vdd18:%d\n", ret);
-		goto err_vdd18;
-	}
-
-	ret = regulator_set_voltage(er->vdd18, EUSB2_1P8_VOL_MIN,
-						EUSB2_1P8_VOL_MAX);
+	ret = msm_eusb2_supply_enable(&er->vdd18, EUSB2_1P8_HPM_LOAD,
+				      EUSB2_1P8_VOL_MIN, EUSB2_1P8_VOL_MAX);
 	if (ret) {
-		dev_err(er->ur.dev,
-				"Unable to set voltage for vdd18:%d\n", ret);
-		goto put_vdd18_lpm;
+		dev_err(er->ur.dev, "failed to enable vdd18: %d\n", ret);
+		goto disable;
 	}
 
-	ret = regulator_enable(er->vdd18);
+	ret = msm_eusb2_supply_enable(&er->vdd3, EUSB2_3P0_HPM_LOAD,
+				      EUSB2_3P0_VOL_MIN, EUSB2_3P0_VOL_MAX);
 	if (ret) {
-		dev_err(er->ur.dev, "Unable to enable vdd18:%d\n", ret);
-		goto unset_vdd18;
-	}
-
-	ret = regulator_set_load(er->vdd3, EUSB2_3P0_HPM_LOAD);
-	if (ret < 0) {
-		dev_err(er->ur.dev, "Unable to set HPM of vdd3:%d\n", ret);
-		goto disable_vdd18;
-	}
-
-	ret = regulator_set_voltage(er->vdd3, EUSB2_3P0_VOL_MIN,
-						EUSB2_3P0_VOL_MAX);
-	if (ret) {
-		dev_err(er->ur.dev,
-				"Unable to set voltage for vdd3:%d\n", ret);
-		goto put_vdd3_lpm;
-	}
-
-	ret = regulator_enable(er->vdd3);
-	if (ret) {
-		dev_err(er->ur.dev, "Unable to enable vdd3:%d\n", ret);
-		goto unset_vdd3;
+		dev_err(er->ur.dev, "failed to enable vdd3: %d\n", ret);
+		goto disable;
 	}
 
 	er->power_enabled = true;
-	dev_dbg(er->ur.dev, "eUSB2 repeater egulators are turned ON.\n");
-	return ret;
+	return 0;
 
-disable_vdd3:
-	ret = regulator_disable(er->vdd3);
-	if (ret)
-		dev_err(er->ur.dev, "Unable to disable vdd3:%d\n", ret);
-
-unset_vdd3:
-	ret = regulator_set_voltage(er->vdd3, 0, EUSB2_3P0_VOL_MAX);
-	if (ret)
-		dev_err(er->ur.dev,
-			"Unable to set (0) voltage for vdd3:%d\n", ret);
-
-put_vdd3_lpm:
-	ret = regulator_set_load(er->vdd3, 0);
-	if (ret < 0)
-		dev_err(er->ur.dev, "Unable to set (0) HPM of vdd3\n");
-
-disable_vdd18:
-	ret = regulator_disable(er->vdd18);
-	if (ret)
-		dev_err(er->ur.dev, "Unable to disable vdd18:%d\n", ret);
-
-unset_vdd18:
-	ret = regulator_set_voltage(er->vdd18, 0, EUSB2_1P8_VOL_MAX);
-	if (ret)
-		dev_err(er->ur.dev,
-			"Unable to set (0) voltage for vdd18:%d\n", ret);
-
-put_vdd18_lpm:
-	ret = regulator_set_load(er->vdd18, 0);
-	if (ret < 0)
-		dev_err(er->ur.dev, "Unable to set LPM of vdd18\n");
-
-err_vdd18:
-	/* case handling when regulator turning on failed */
-	if (!er->power_enabled)
-		return -EINVAL;
-
+disable:
 	er->power_enabled = false;
-	dev_dbg(er->ur.dev, "eUSB2 repeater's regulators are turned OFF.\n");
-	return ret;
+	err = msm_eusb2_supply_disable(&er->vdd3, 0, EUSB2_3P0_VOL_MAX);
+	if (!err)
+		err = msm_eusb2_supply_disable(&er->vdd18, 0, EUSB2_1P8_VOL_MAX);
+	if (err)
+		dev_err(er->ur.dev, "failed to release repeater supplies: %d\n", err);
+
+	return ret ?: err;
 }
 
 static int eusb2_repeater_apply_tuning(struct eusb2_repeater *er)
@@ -678,17 +615,17 @@ static int eusb2_repeater_probe(struct platform_device *pdev)
 	}
 
 	er->reg_base = base;
-	er->vdd3 = devm_regulator_get(dev, "vdd3");
-	if (IS_ERR(er->vdd3)) {
+	er->vdd3.reg = devm_regulator_get(dev, "vdd3");
+	if (IS_ERR(er->vdd3.reg)) {
 		dev_err(dev, "unable to get vdd3 supply\n");
-		ret = PTR_ERR(er->vdd3);
+		ret = PTR_ERR(er->vdd3.reg);
 		goto err_probe;
 	}
 
-	er->vdd18 = devm_regulator_get(dev, "vdd18");
-	if (IS_ERR(er->vdd18)) {
+	er->vdd18.reg = devm_regulator_get(dev, "vdd18");
+	if (IS_ERR(er->vdd18.reg)) {
 		dev_err(dev, "unable to get vdd18 supply\n");
-		ret = PTR_ERR(er->vdd18);
+		ret = PTR_ERR(er->vdd18.reg);
 		goto err_probe;
 	}
 
@@ -739,7 +676,8 @@ static void eusb2_repeater_remove(struct platform_device *pdev)
 
 	debugfs_remove_recursive(er->root);
 	usb_remove_repeater_dev(&er->ur);
-	eusb2_repeater_power(er, false);
+	if (eusb2_repeater_power(er, false))
+		eusb2_repeater_power(er, false);
 }
 
 static const struct of_device_id eusb2_repeater_id_table[] = {
