@@ -143,3 +143,14 @@ MKDTBOIMG="$(_find_tool "${MKDTBOIMG:-}" \
 
 FDTGET="${FDTGET:-$(command -v fdtget || true)}"
 FDTPUT="${FDTPUT:-$(command -v fdtput || true)}"
+
+hummer_check_kernel() {
+  python3 -B "$BUILD_DIR/check_kernel.py" "$KSRC" "$KOUT"
+}
+
+hummer_require_kernel() {
+  hummer_check_kernel || {
+    echo "Rebuild the matching ACK and modules with build/build.sh --all" >&2
+    return 1
+  }
+}

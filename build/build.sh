@@ -4,7 +4,7 @@
 # targeting unmodified Google ACK android18-7.3 (Linux 7.3.x).
 #
 # Usage:
-#   ./build/build.sh             # Build modules + DTBs + pack out/dist (assumes core Image exists, or builds it if missing)
+#   ./build/build.sh             # Build modules + DTBs + dist, rebuilding the ACK if missing or stale
 #   ./build/build.sh --all       # Rebuild core ACK Image + all 32 module stages + DTBs + out/dist
 #   ./build/build.sh --kernel    # Rebuild core ACK Image only
 #   ./build/build.sh --modules   # Rebuild all 32 OOT module stages only
@@ -29,7 +29,7 @@ case "$MODE" in
     "$BUILD_DIR/pack_dist.sh"
     ;;
   --default)
-    if [[ ! -f "$KOUT/arch/arm64/boot/Image" || ! -f "$KOUT/Module.symvers" ]]; then
+    if ! hummer_check_kernel; then
       "$BUILD_DIR/build_kernel.sh"
     fi
     "$BUILD_DIR/build_modules.sh"

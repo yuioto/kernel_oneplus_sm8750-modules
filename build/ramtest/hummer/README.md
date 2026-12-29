@@ -81,6 +81,10 @@ release manifest, hardware scope, boot modules, receiver or ABI.
 ### Module iteration
 
 Run the commands from the same ACK workspace with the variables above.
+The checkout must still match the configured kernel release, header,
+uncompressed Image and embedded configuration. After an ACK update,
+build a matching kernel and modules with `build/build.sh --all` before
+creating a new diagnostic.
 The scratch directory is specific to a module and baseline. Kbuild can
 reuse its objects between edits. The builder uses flock to prevent two
 writers and only publishes a new .ko after a successful build and strip.

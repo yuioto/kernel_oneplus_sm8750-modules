@@ -6,6 +6,7 @@ set -euo pipefail
 umask 022
 
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/common.sh"
+hummer_require_kernel
 
 mapfile -t OOT_STAGES < "$BUILD_DIR/modules.stages"
 ram_stage=

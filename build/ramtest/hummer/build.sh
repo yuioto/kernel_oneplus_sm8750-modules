@@ -18,6 +18,7 @@ export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-yuioto}" KBUILD_BUILD_HOST="${KBU
 JOBS="${JOBS:-4}"
 # shellcheck source=../../common.sh
 source "$here/../../common.sh"
+hummer_require_kernel
 export PYTHONPATH="$BUILD_DIR"
 mkboot="${MKBOOTIMG:-$ROOT/system/tools/mkbootimg/mkbootimg.py}"
 if [[ ! -f "$mkboot" && -n "$OPLUS_HOST_REF" ]]; then

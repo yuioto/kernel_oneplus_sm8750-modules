@@ -16,7 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 from ramtest.hummer import check_archive, ram_sign, smoke_check, smoke_stage, transfer
-from verify_dist import require
+from verify_dist import check_embedded_config, require
 
 ABL_B = "7309be791157270f68fd203211e8e3dc5bf6cb63c62e8a25d91518763c919d86"
 ANDROID = ("22d9", "2769")
@@ -78,12 +78,7 @@ def check_files(out, dist, work, packet=None):
     with gzip.open(out / "initramfs.cpio.gz") as stream:
         check_archive.audit(stream, root)
     image_data = smoke_check.validate(out)
-    marker = b"IKCFG_ST\x1f\x8b"
-    require(image_data.count(marker) == 1, "missing embedded kernel configuration")
-    begin = image_data.index(marker) + 8
-    end = image_data.find(b"IKCFG_ED", begin)
-    require(end > begin and gzip.decompress(image_data[begin:end]) == (out / "config").read_bytes(),
-            "embedded configuration mismatch")
+    check_embedded_config(image_data, (out / "config").read_bytes())
     del image_data
     data = (out / "boot-ram.img").read_bytes()
     require(sha(data) == sums.split()[0], "boot image changed during validation")

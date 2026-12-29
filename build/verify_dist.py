@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Check the actual arm64 ELF modules, GKI exports and Android load lists."""
 import argparse
+import gzip
 import hashlib
 import json
 import mmap
@@ -39,6 +40,15 @@ def image_size(path):
     require(1024 * 1024 <= path.stat().st_size <= size < IMAGE_LIMIT,
             f"{path}: invalid image_size={size}, file={path.stat().st_size}, ceiling={IMAGE_LIMIT}")
     return size
+
+
+def check_embedded_config(image_data, config):
+    marker = b"IKCFG_ST\x1f\x8b"
+    require(image_data.count(marker) == 1, "missing embedded kernel configuration")
+    begin = image_data.index(marker) + 8
+    end = image_data.find(b"IKCFG_ED", begin)
+    require(end > begin and gzip.decompress(image_data[begin:end]) == config,
+            "embedded configuration mismatch")
 
 
 def cstring(blob, offset):
