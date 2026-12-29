@@ -20,7 +20,7 @@ static noreturn void stop(const char *error)
 	if (error)
 		printf("PKR110_VM_FAIL %s errno=%d\n", error, errno);
 	fflush(NULL);
-	if (!in_guest)
+	if (!in_guest || getpid() != 1)
 		_exit(1);
 	syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
 		LINUX_REBOOT_CMD_POWER_OFF, NULL);

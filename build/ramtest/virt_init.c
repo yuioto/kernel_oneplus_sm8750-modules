@@ -26,9 +26,13 @@
 #include <unistd.h>
 #include "android_image.h"
 
+static bool in_guest;
+
 static void __attribute__((noreturn)) poweroff(void)
 {
 	fflush(NULL);
+	if (!in_guest || getpid() != 1)
+		_exit(1);
 	syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
 		LINUX_REBOOT_CMD_POWER_OFF, NULL);
 	_exit(1);
@@ -86,6 +90,7 @@ static void check_virt(void)
 	if (fd < 0 || read(fd, buf, sizeof(buf)) != sizeof(virt) || memcmp(buf, virt, sizeof(virt)))
 		fail("expected QEMU virt");
 	close(fd);
+	in_guest = true;
 }
 
 static void load_virtio(void)

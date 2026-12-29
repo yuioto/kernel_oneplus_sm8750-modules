@@ -18,11 +18,15 @@
 #include <time.h>
 #include <unistd.h>
 
+static bool in_guest;
+
 static noreturn void stop(const char *error)
 {
 	if (error)
 		printf("PKR110_VM_FAIL %s errno=%d\n", error, errno);
 	fflush(NULL);
+	if (!in_guest || getpid() != 1)
+		_exit(1);
 	syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
 		LINUX_REBOOT_CMD_POWER_OFF, NULL);
 	_exit(1);
@@ -67,6 +71,7 @@ static void guest_check(void)
 	if (read_one("/sys/firmware/devicetree/base/compatible", buf, sizeof(buf)) !=
 	    (int)sizeof(machine) || memcmp(buf, machine, sizeof(machine)))
 		stop("machine");
+	in_guest = true;
 	printf("PKR110_VM cpufreq=%s %s %s 4096\n", u.release, u.machine, buf);
 }
 
