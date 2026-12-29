@@ -6,7 +6,6 @@ import filecmp
 import os
 import re
 import selectors
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,14 +14,21 @@ from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE.parent))
-from ramtest import android_cc, check_image as vm
 import verify_dist
+from ramtest import android_cc
+from ramtest import check_image as vm
 
 PARTS = ("system", "vendor", "odm", "system_ext", "product")
 READY = "init: processing action (servicemanager.ready=true) from (/init.environ.rc:"
 REPORT = "PKR110_INIT property event "
 END = REPORT + "state=running ready=true"
 COLD = "ueventd: Coldboot took "
+POWER_READY = "Found android.hardware.power.IPower/default in device VINTF manifest."
+POWER_SERVICE = """service vendor.power /vendor/bin/hw/android.hardware.power-service-qti
+    class hal
+    user system
+    group system
+"""
 BAD = re.compile(
     r"Multiple same specifications|avc:\s+denied|Do not have permissions to set|[Uu]nknown flag:|ignoring duplicate subsystem"
     r"|Failed to initialize property area|Could not read line from|(?:init|ueventd): .*\.rc:\s*\d+: "
@@ -31,10 +37,29 @@ BAD = re.compile(
 )
 
 
+def init_script(target, power):
+    text = (BASE / "virt_second_stage.rc").read_text()
+    if not power:
+        return text
+    etc = target / "VENDOR/etc"
+    service = (etc / "init/android.hardware.power-service-qti.rc").read_text()
+    if service.partition("\non post-fs")[0].split() != POWER_SERVICE.split():
+        raise ValueError("unexpected Hummer Power HAL service")
+    entries = [line.partition("#")[0].split() for line in (etc / "fstab.qcom").read_text().splitlines()]
+    if [row[:4] for row in entries if row[1:3] == ["/vendor", "erofs"]] != [
+            ["vendor", "/vendor", "erofs", "ro"]]:
+        raise ValueError("expected read-only vendor EROFS entry")
+    return (text + "\non property:servicemanager.ready=true && property:init.svc.servicemanager=running\n"
+            "    start vendor.power\n\n" + POWER_SERVICE)
+
+
 def build(args, work):
+    (work / "test.rc").write_text(init_script(args.target, args.power))
+    flags = ["-DPKR110_VM_SECOND_STAGE"]
+    if args.power:
+        flags.append("-DPKR110_VM_POWER")
     android_cc.build(BASE / "virt_init.c", work / "init", ndk=args.ndk, prebuilts=args.prebuilts,
-                     cflags=("-DPKR110_VM_SECOND_STAGE",))
-    shutil.copyfile(BASE / "virt_second_stage.rc", work / "test.rc")
+                     cflags=flags)
     entries = ["file /init init 755 0 0", "file /test.rc test.rc 444 0 0",
                *(f"dir /{name} 755 0 0" for name in ("dev", "sys", "proc", "image")),
                "nod /dev/console 600 0 0 c 5 1"]
@@ -52,28 +77,31 @@ def command(image, ramdisk, parts):
     cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3,highmem=off",
            "-nodefaults", "-no-user-config", "-cpu", "max", "-accel", "tcg", "-m", "1024",
            "-smp", "2", "-kernel", image, "-initrd", ramdisk, "-append",
-           "console=ttyAMA0 loglevel=7 printk.devkmsg=on panic=-1 enforcing=1 "
-           "androidboot.selinux=enforcing androidboot.hardware=qcom "
-           "androidboot.slot_suffix=_a androidboot.init_rc=/init.environ.rc",
+           ("console=ttyAMA0 loglevel=7 printk.devkmsg=on panic=-1 enforcing=1 "
+            "androidboot.selinux=enforcing androidboot.hardware=qcom "
+            "androidboot.slot_suffix=_a androidboot.init_rc=/init.environ.rc"),
            "-display", "none", "-nic", "none", "-no-reboot", "-serial", "stdio", "-monitor", "none"]
     for part in PARTS:
         cmd.extend(vm.disk_options(parts[part], part))
     return cmd
 
 
-def observe(cmd, log, timeout=120):
-    # PID 1 stays alive after the test action. Stop only this guest after the last event.
+def observe(cmd, log, timeout=120, *, power=False):
+    # Allow a short interval for a vendor process exit or registration error.
     data = bytearray()
     deadline = time.monotonic() + timeout
+    settle = None
     limit = 4 * 1024 * 1024
     with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as proc, selectors.DefaultSelector() as sel:
         try:
             sel.register(proc.stdout, selectors.EVENT_READ)
             while True:
-                left = deadline - time.monotonic()
+                left = min(settle or deadline, deadline) - time.monotonic()
                 if left <= 0 or not sel.select(left):
-                    raise ValueError("timed out waiting for Android coldboot and Binder readiness")
+                    if settle is not None and settle <= deadline:
+                        return data.decode(errors="replace")
+                    raise ValueError("timed out waiting for Android guest readiness")
                 chunk = os.read(proc.stdout.fileno(), 65536)
                 if not chunk:
                     raise ValueError("guest exited before completing coldboot")
@@ -82,6 +110,11 @@ def observe(cmd, log, timeout=120):
                 log.flush()
                 if len(data) > limit:
                     raise ValueError("unexpectedly large guest log")
+                if power:
+                    if settle is None and (POWER_READY.encode() in data or
+                                           b"init: Service 'vendor.power' (pid " in data):
+                        settle = time.monotonic() + 3
+                    continue
                 if REPORT.encode() in data and COLD.encode() in data:
                     end = max(data.find(REPORT.encode()), data.find(COLD.encode()))
                     if b"\n" in data[end:]:
@@ -96,7 +129,7 @@ def observe(cmd, log, timeout=120):
                     proc.wait()
 
 
-def check(console, release, sizes):
+def check(console, release, sizes, *, power=False):
     userspace = set(vm.guest_lines(console))
     expected = {f"PKR110_VM kernel={release} enforcing=1", "PKR110_VM drivers=modules"}
     expected.update(f"PKR110_VM {p}=erofs bytes={sizes[p]} read_only=1" for p in PARTS)
@@ -126,8 +159,22 @@ def check(console, release, sizes):
     if re.findall(r"\binit: Parsing file ([^\r\n]+)", console) != ["/init.environ.rc..."]:
         raise ValueError("unexpected boot script")
     services = re.findall(r"\binit: starting service '([^']+)'", console)
-    if services != ["ueventd", "apexd-bootstrap", "servicemanager"]:
+    expected_services = ["ueventd", "apexd-bootstrap", "servicemanager"]
+    if power:
+        expected_services.append("vendor.power")
+    if services != expected_services:
         raise ValueError("unexpected Android service list")
+    if power:
+        started = re.findall(r"init: \.\.\. started service 'vendor\.power' has pid (\d+)", console)
+        if len(started) != 1 or console.index("init: starting service 'vendor.power'") < console.index(END):
+            raise ValueError("missing or misplaced Power HAL start")
+        event = (f"servicemanager: Caller(pid={started[0]},uid=1000,sid=u:r:hal_power_default:s0) "
+                 + POWER_READY)
+        if console.count(event) != 1 or console.index(event) < console.index("init: starting service 'vendor.power'"):
+            raise ValueError("Power HAL did not reach the device VINTF lookup")
+        if re.search(r"init: Service 'vendor\.power' \(pid |CANNOT LINK|Fatal signal|Could not register"
+                     r"|NULL VINTF|Ignoring <transport>|Could not linkToDeath", console):
+            raise ValueError("Power HAL or manifest diagnostic")
 
 
 def main():
@@ -141,6 +188,7 @@ def main():
     group.add_argument("--ndk", type=Path)
     group.add_argument("--prebuilts", type=Path)
     parser.add_argument("--log", type=Path, required=True, help="new guest console log")
+    parser.add_argument("--power", action="store_true", help="also exercise the packaged QTI Power HAL")
     args = parser.parse_args()
     args.dist, args.kout = args.dist.resolve(), args.kout.resolve()
     parts = {p: args.target.resolve() / "IMAGES" / (p + ".img") for p in PARTS}
@@ -153,9 +201,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hummer-init-") as tmp:
         cmd = command(image, build(args, Path(tmp)), parts)
         with args.log.open("xb") as log:
-            console = observe(cmd, log)
-    check(console, release, sizes)
+            console = observe(cmd, log, power=args.power)
+    check(console, release, sizes, power=args.power)
     print(f"{release} PKR110 init: SELinux, properties, project 24811, coldboot, APEX and Binder passed")
+    if args.power:
+        print("Power HAL process and device VINTF lookup passed")
 
 
 if __name__ == "__main__":

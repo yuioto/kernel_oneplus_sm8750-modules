@@ -3,10 +3,10 @@
 """Check the Android second stage diagnostics and read-only QEMU arguments."""
 import io
 import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ramtest import check_init as init
@@ -43,6 +43,51 @@ class AndroidInitTests(unittest.TestCase):
         for i, line in enumerate(self.events):
             with self.subTest(event=line), self.assertRaises(ValueError):
                 self.verify(self.events[:i] + self.events[i + 1:])
+
+    def test_power_startup(self):
+        def verify(events):
+            init.check("\n".join(events) + "\n", "test", self.sizes, power=True)
+
+        start = "init: starting service 'vendor.power'..."
+        running = "init: ... started service 'vendor.power' has pid 159"
+        lookup = "servicemanager: Caller(pid=159,uid=1000,sid=u:r:hal_power_default:s0) " + init.POWER_READY
+        events = self.events + [start, running, lookup]
+        verify(events)
+        with self.assertRaisesRegex(ValueError, "unexpected Android service"):
+            self.verify(events)
+        for changed in (events[:-1], events + [start], events + [lookup],
+                        [start] + self.events + [running, lookup],
+                        self.events + [start, lookup],
+                        events + ["init: Service 'vendor.power' (pid 159) exited with status 127"],
+                        events + ["libvintf: Ignoring <transport> on manifest"],
+                        events + ["CANNOT LINK EXECUTABLE"], events + ["Could not linkToDeath"]):
+            with self.assertRaises(ValueError):
+                verify(changed)
+        for word in ("pid=159", "uid=1000", "hal_power_default", "IPower/default"):
+            with self.subTest(word=word), self.assertRaises(ValueError):
+                verify(events[:-1] + [lookup.replace(word, "other")])
+
+    def test_power_launch_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertNotIn("vendor.power", init.init_script(root, False))
+            etc = root / "VENDOR/etc"
+            (etc / "init").mkdir(parents=True)
+            service = etc / "init/android.hardware.power-service-qti.rc"
+            fstab = etc / "fstab.qcom"
+            service.write_text(init.POWER_SERVICE + "\non post-fs\n    start other\n")
+            fstab.write_text("vendor /vendor erofs ro wait,logical\nvendor /vendor ext4 ro wait\n")
+            script = init.init_script(root, True)
+            self.assertIn(init.POWER_SERVICE, script)
+            self.assertNotIn("start other", script)
+            service.write_text(init.POWER_SERVICE.replace("user system", "user root"))
+            with self.assertRaisesRegex(ValueError, "service"):
+                init.init_script(root, True)
+            service.write_text(init.POWER_SERVICE)
+            for flags in ("rw", "ro,nosuid"):
+                fstab.write_text(f"vendor /vendor erofs {flags} wait,logical\n")
+                with self.assertRaisesRegex(ValueError, "EROFS"):
+                    init.init_script(root, True)
 
     def test_diagnostics(self):
         for error in (
@@ -97,16 +142,19 @@ class AndroidInitTests(unittest.TestCase):
 
     def test_monitor(self):
         log = io.BytesIO()
-        cmd = [sys.executable, "-c", "import time; print(%r, flush=True); time.sleep(20)" %
-               "\n".join(self.events)]
+        events = "\n".join(self.events)
+        cmd = [sys.executable, "-c", f"import time; print({events!r}, flush=True); time.sleep(20)"]
         self.assertEqual(init.observe(cmd, log), log.getvalue().decode())
-        cmd = [sys.executable, "-c", "print(%r)" %
-               (init.COLD + "1.0 seconds\n" + init.REPORT + "state=stopped ready=false")]
+        stopped = init.COLD + "1.0 seconds\n" + init.REPORT + "state=stopped ready=false"
+        cmd = [sys.executable, "-c", f"print({stopped!r})"]
         self.assertIn("state=stopped", init.observe(cmd, log))
         with self.assertRaisesRegex(ValueError, "exited"):
             init.observe([sys.executable, "-c", "print('incomplete')"], log)
         with self.assertRaisesRegex(ValueError, "timed out"):
             init.observe([sys.executable, "-c", "import time; time.sleep(20)"], log, timeout=0.1)
+        with self.assertRaisesRegex(ValueError, "timed out"):
+            script = f"print({init.POWER_READY!r}, flush=True); import time; time.sleep(20)"
+            init.observe([sys.executable, "-c", script], log, timeout=0.15, power=True)
 
 
 if __name__ == "__main__":

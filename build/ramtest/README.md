@@ -172,8 +172,18 @@ readiness event. Only ueventd, apexd-bootstrap and servicemanager are
 started. The host stops this guest after the readiness action and coldboot.
 An unexpected service, init parsing error or property denial fails the run.
 
+Use the optional `--power` check with the matching extracted `VENDOR/`
+tree to start one additional process. The QEMU vendor mount follows the
+read-only EROFS entry in `fstab.qcom` so init can enter the Power HAL's
+SELinux domain. The service definition must match the built-in test
+definition. No vendor post-fs actions run. The guest must report the
+expected PID, UID and domain during the service manager's VINTF lookup.
+The host monitors three more seconds for startup failures. A restart or
+an ignored AIDL transport fails the check. Use a separate Binder client
+to test sessions and version reporting.
+
 This skips the phone's first stage, normal boot scripts, userdata,
-hardware services and Android framework. It does not test storage setup,
+other hardware services and Android framework. It does not test storage setup,
 device firmware, phone bootability or the full APEX set.
 
 ## Interpreting results

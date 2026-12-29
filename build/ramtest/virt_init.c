@@ -471,6 +471,11 @@ static void check_disk(const char *device, const char *target, const char *repor
 	/* Android init needs its SELinux domain transition on the system mount. */
 	if (!strcmp(target, "/image"))
 		flags &= ~MS_NOSUID;
+#ifdef PKR110_VM_POWER
+	/* Use the product's read-only vendor mount for the Power HAL transition. */
+	if (!strcmp(target, "/image/vendor"))
+		flags &= ~MS_NOSUID;
+#endif
 #endif
 	mount_fs(device, target, fs, flags, !strcmp(fs, "ext4") ? "noload" : "");
 	printf("PKR110_VM %s=%s bytes=%llu read_only=%d\n", report, fs, bytes, ro);
