@@ -151,9 +151,34 @@ guest tmpfs. It checks the real BatteryMonitor through a local AIDL v5 proxy.
 This covers current, average, full capacity, estimated charging time and
 capacity status. It does not check remote callback delivery or hardware.
 
+## Android 17 init and Binder startup
+
+Run the Hummer check with a target-files directory containing raw EROFS
+images in `IMAGES/`. Use a new path for each console log. The default
+kernel paths and optional `--kout` and `--dist` pair work as above.
+
+```sh
+umask 022
+export ANDROID_NDK_HOME=/opt/android-ndk
+python3 -B build/ramtest/check_init.py /path/to/target-files --log init.log
+```
+
+A QEMU-only first stage mounts system, system_ext, product, vendor and
+odm from read-only virtio disks. It selects a small test rc in RAM and
+runs the image's Android init through SELinux setup and second stage.
+The test requires enforcing mode, the product project ID, both property
+sockets, ueventd coldboot, APEX bootstrap and a Binder service manager
+readiness event. Only ueventd, apexd-bootstrap and servicemanager are
+started. The host stops this guest after the readiness action and coldboot.
+An unexpected service, init parsing error or property denial fails the run.
+
+This skips the phone's first stage, normal boot scripts, userdata,
+hardware services and Android framework. It does not test storage setup,
+device firmware, phone bootability or the full APEX set.
+
 ## Interpreting results
 
-Each guest must emit the expected records and `PKR110_VM_PASS`. This tests
+Each `check_image.py` guest must emit the expected records and `PKR110_VM_PASS`. This tests
 a subset of Android userspace. Android init, framework and vendor services
 stay stopped. No phone, stock data, hardware key services or persistent
 guest storage participate. Successful results cannot establish phone boot

@@ -76,15 +76,6 @@ static void create_node(const char *sysfs, const char *node, mode_t mode)
 		fail(node);
 }
 
-static void write_setting(const char *path, const char *value)
-{
-	int fd = open(path, O_WRONLY | O_CLOEXEC);
-	size_t len = strlen(value);
-
-	if (fd < 0 || write(fd, value, len) != (ssize_t)len || close(fd))
-		fail(path);
-}
-
 static void check_virt(void)
 {
 	static const char virt[] = "linux,dummy-virt";
@@ -95,6 +86,29 @@ static void check_virt(void)
 	if (fd < 0 || read(fd, buf, sizeof(buf)) != sizeof(virt) || memcmp(buf, virt, sizeof(virt)))
 		fail("expected QEMU virt");
 	close(fd);
+}
+
+static void load_virtio(void)
+{
+#ifdef PKR110_VM_MAINLINE
+	puts("PKR110_VM drivers=builtin");
+#else
+	load_driver("/virtio_pci_legacy_dev.ko");
+	load_driver("/virtio_pci_modern_dev.ko");
+	load_driver("/virtio_pci.ko");
+	load_driver("/virtio_blk.ko");
+	puts("PKR110_VM drivers=modules");
+#endif
+}
+
+#ifndef PKR110_VM_SECOND_STAGE
+static void write_setting(const char *path, const char *value)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	size_t len = strlen(value);
+
+	if (fd < 0 || write(fd, value, len) != (ssize_t)len || close(fd))
+		fail(path);
 }
 
 static void expect_value(const char *path, const char *expected)
@@ -393,11 +407,15 @@ static void check_binder(void)
 #include "virt_binder_lifecycle.h"
 #endif
 
+#endif /* !PKR110_VM_SECOND_STAGE */
+
 static void create_disks(void)
 {
 	static const char *const parts[] = {
 		"system",
-#if defined(PKR110_VM_AUDIO) || defined(PKR110_VM_COMPOSER)
+#ifdef PKR110_VM_SECOND_STAGE
+		"vendor", "odm", "system_ext", "product",
+#elif defined(PKR110_VM_AUDIO) || defined(PKR110_VM_COMPOSER)
 		"vendor", "odm",
 #endif
 	};
@@ -430,7 +448,7 @@ static void create_disks(void)
 
 static void check_disk(const char *device, const char *target, const char *report)
 {
-	const unsigned long flags = MS_RDONLY | MS_NOSUID | MS_NODEV;
+	unsigned long flags = MS_RDONLY | MS_NOSUID | MS_NODEV;
 	unsigned long long bytes;
 	int ro = 0;
 	int fd;
@@ -449,10 +467,18 @@ static void check_disk(const char *device, const char *target, const char *repor
 		errno = EINVAL;
 		fail("unsupported or truncated Android filesystem");
 	}
+#ifdef PKR110_VM_SECOND_STAGE
+	/* Android init needs its SELinux domain transition on the system mount. */
+	if (!strcmp(target, "/image"))
+		flags &= ~MS_NOSUID;
+#endif
 	mount_fs(device, target, fs, flags, !strcmp(fs, "ext4") ? "noload" : "");
 	printf("PKR110_VM %s=%s bytes=%llu read_only=%d\n", report, fs, bytes, ro);
 }
 
+#ifdef PKR110_VM_SECOND_STAGE
+#include "virt_second_stage.h"
+#else
 static void check_android(void)
 {
 	static const char *const files[] = {
@@ -552,15 +578,7 @@ int main(void)
 	check_cgroups();
 	mount_fs("binder", "/dev/binderfs", "binder", MS_NOSUID | MS_NOEXEC, "");
 	check_binder();
-#ifdef PKR110_VM_MAINLINE
-	puts("PKR110_VM drivers=builtin");
-#else
-	load_driver("/virtio_pci_legacy_dev.ko");
-	load_driver("/virtio_pci_modern_dev.ko");
-	load_driver("/virtio_pci.ko");
-	load_driver("/virtio_blk.ko");
-	puts("PKR110_VM drivers=modules");
-#endif
+	load_virtio();
 	create_disks();
 	check_disk("/dev/system", "/image", "mounted");
 #if defined(PKR110_VM_AUDIO) || defined(PKR110_VM_COMPOSER)
@@ -582,3 +600,4 @@ int main(void)
 	puts("PKR110_VM_PASS");
 	poweroff();
 }
+#endif /* PKR110_VM_SECOND_STAGE */
