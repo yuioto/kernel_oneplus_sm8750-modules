@@ -28,6 +28,8 @@ STUBS = r"""
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof(*(a)))
+#define READ_ONCE(x) (x)
 #define BIT(x) (1U << (x))
 #define PHY_HOST_MODE BIT(0)
 #define container_of(p, type, member) ((type *)((char *)(p) - offsetof(type, member)))
@@ -55,6 +57,8 @@ static int regulator_ops, fail_op, enables, disables;
 static int reads, sleeps, ready_on, read_errors, reset_error, resets, force_writes;
 static int revision_error, tune_writes, seq_count;
 static unsigned int seq[8];
+static int writes, bad_write, debug_writes;
+static u8 clock_values[2], debug_values[12];
 static bool failed(void) { return ++regulator_ops == fail_op; }
 static int regulator_enable(struct regulator *r)
 {
@@ -101,10 +105,18 @@ static int regmap_update_bits(struct regmap *map, int reg, u8 mask, u8 value)
         assert(mask == EUSB2_RPTR_EN && (value == mask || !value));
         return reset_error;
     }
-    assert(reg == EUSB2_FORCE_EN_5 || reg == EUSB2_FORCE_VAL_5);
-    assert(value == mask || !value);
-    ++force_writes;
-    return 0;
+    if (reg >= 0x50 && reg <= 0x5b) {
+        static const u8 masks[] = { 7, 15, 7, 7, 7, 3, 3, 7, 3, 3, 3, 3 };
+        assert(mask == masks[reg - 0x50] && value <= mask);
+        assert(debug_writes < 12 && reg == 0x50 + debug_writes);
+        debug_values[debug_writes++] = value;
+    } else {
+        assert(force_writes < 2);
+        assert(reg == (force_writes ? EUSB2_FORCE_VAL_5 : EUSB2_FORCE_EN_5));
+        assert(mask == BIT(6) && (value == mask || !value));
+        clock_values[force_writes++] = value;
+    }
+    return ++writes == bad_write ? -EREMOTEIO : 0;
 }
 static int regmap_bulk_write(struct regmap *map, int reg, const void *data, size_t n)
 {
@@ -112,7 +124,7 @@ static int regmap_bulk_write(struct regmap *map, int reg, const void *data, size
     assert(n == 1 && seq_count < 8);
     seq[seq_count++] = ((unsigned int)reg << 8) | *(const u8 *)data;
     ++tune_writes;
-    return 0;
+    return ++writes == bad_write ? -EREMOTEIO : 0;
 }
 static int regmap_bulk_read(struct regmap *map, int reg, void *data, size_t n)
 {
@@ -146,6 +158,7 @@ static void clear_io(void)
 {
     reads = sleeps = read_errors = reset_error = resets = force_writes = 0;
     revision_error = seq_count = tune_writes = 0;
+    writes = bad_write = debug_writes = 0;
     regulator_ops = fail_op = 0;
     ready_on = 1;
 }
@@ -282,6 +295,65 @@ static void repeated_init(void)
     released();
     puts("host/device tuning, repeated init at polls 1..5, reset failure, revision, absent repeater: checked");
 }
+static void write_errors(void)
+{
+    static u32 hummer[] = { 14, 0x51, 7, 0x52, 7, 0x53, 4, 0x54, 2, 0x55, 3, 0x57 };
+    static const u8 values[] = { 7, 14, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3 };
+    int total = 0, incorrect = 0;
+    for (int role = 0; role < 3; ++role) {
+        start();
+        phy.phy.flags = role == 1 ? PHY_HOST_MODE : 0;
+        er.param_override_seq = hummer;
+        er.param_override_seq_cnt = ARRAY_SIZE(hummer);
+        unsigned int expected[] = { 0x510e, 0x5207, 0x5307, 0x5404, 0x5502, 0x5703, 0x5203 };
+        int count = 6 + (role == 1);
+#ifdef OPLUS_FEATURE_CHG_BASIC
+        if (role == 1) {
+            count = 1;
+            expected[0] = 0x5203;
+        } else if (role == 2) {
+            repeater_parameters_seq[0] = 1;
+            repeater_parameters_seq[1] = 0x55;
+            repeater_parameters_cnt = 2;
+            count = 1;
+            expected[0] = 0x5501;
+        }
+#else
+        if (role == 2)
+            count = er.param_override_seq_cnt = 0;
+#endif
+        for (int debug = 0; debug <= 1; ++debug) {
+            if (debug) {
+                er.usb2_crossover = 7; er.iusb2 = 14; er.res_fsdif = 6; er.hsdisc = 5;
+                er.squelch_u = 4; er.usb2_slew = 3; er.usb2_equ = 2; er.usb2_preem = 1;
+                er.hs_comp_current = 0; er.eusb_slew = 1; er.eusb_equ = 2; er.eusb_hs_comp_current = 3;
+            }
+            int length = count + debug * 12 + 2;
+            for (int i = 1; i <= length; ++i) {
+                clear_io();
+                bad_write = i;
+                int ret = msm_m31_eusb2_repeater_reset_and_init(&phy);
+                ++total;
+                if (ret != -EREMOTEIO || reads || writes != i) ++incorrect;
+                clear_io();
+                assert(!msm_m31_eusb2_repeater_reset_and_init(&phy));
+                assert(enables == 2 && !disables && writes == length && reads == 1);
+                assert(seq_count == count && !memcmp(seq, expected, count * sizeof(*seq)));
+                assert(debug_writes == 12 * debug);
+                if (debug) assert(!memcmp(debug_values, values, sizeof(values)));
+                assert(force_writes == 2 && clock_values[0] == clock_values[1]);
+                assert(clock_values[0] == (role == 1 ? BIT(6) : 0));
+            }
+        }
+#ifdef OPLUS_FEATURE_CHG_BASIC
+        repeater_parameters_cnt = 0;
+#endif
+        assert(!usb_repeater_powerdown(phy.ur));
+        released();
+    }
+    printf("register write failures: incorrect=%d/%d\n", incorrect, total);
+    assert(!incorrect);
+}
 static void polls(void)
 {
     int incorrect = 0;
@@ -308,6 +380,7 @@ int main(void)
 {
     power_paths();
     repeated_init();
+    write_errors();
     polls();
     return 0;
 }
@@ -325,10 +398,8 @@ def translation_unit(source, modules):
     code = STUBS.replace('static int regmap_update_bits', definitions + '\nstatic int regmap_update_bits')
     for name in ('powerup', 'powerdown', 'reset', 'init', 'get_version'):
         code += function(header, 'usb_repeater_' + name)
-    for name in ('reg_read', 'bulk_reg_write', 'reg_write', 'masked_write', 'get_version',
-                 'power', 'init', 'reset', 'powerup', 'powerdown'):
-        if name == 'get_version':
-            code += re.search(r'^static void eusb2_repeater_update_seq\(.*?^\}', repeater, re.MULTILINE | re.DOTALL)[0] + '\n'
+    for name in ('reg_read', 'bulk_reg_write', 'reg_write', 'masked_write', 'update_seq',
+                 'get_version', 'power', 'apply_tuning', 'init', 'reset', 'powerup', 'powerdown'):
         code += function(repeater, 'eusb2_repeater_' + name)
     code += function(phy, 'msm_m31_eusb2_phy_power')
     code += function(phy, 'msm_m31_eusb2_repeater_reset_and_init')
@@ -343,4 +414,5 @@ class Eusb2Test(unittest.TestCase):
                 flags = ["-DOPLUS_FEATURE_CHG_BASIC"] if oplus else []
                 result = check(code, *flags)
                 self.assertIn("leaked_refgen=0/9 swallowed_repeater=0/6", result)
+                self.assertIn(f"register write failures: incorrect=0/{64 if oplus else 74}", result)
                 self.assertIn("incorrect=0/192", result)

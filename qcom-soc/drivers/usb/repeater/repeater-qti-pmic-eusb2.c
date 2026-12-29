@@ -89,11 +89,9 @@
 /* Force Enable registers */
 #define EUSB2_FORCE_EN_5		0xE8
 #define F_CLK_19P2M_EN			BIT(6)
-#define F_CLK_19P2M_EN_SHIFT		6
 
 #define EUSB2_FORCE_VAL_5		0xED
 #define V_CLK_19P2M_EN			BIT(6)
-#define V_CLK_19P2M_EN_SHIFT		6
 
 struct eusb2_repeater {
 	struct usb_repeater	ur;
@@ -178,22 +176,21 @@ static int eusb2_repeater_masked_write(struct eusb2_repeater *er,
 	return ret;
 }
 
-static void eusb2_repeater_update_seq(struct eusb2_repeater *er,
-						u32 *seq, u8 cnt)
+static int eusb2_repeater_update_seq(struct eusb2_repeater *er,
+				     const u32 *seq, u8 cnt)
 {
-	int i;
+	int i, ret;
 
 	dev_dbg(er->ur.dev, "param override seq count:%d\n", cnt);
-	for (i = 0; i < cnt; i = i+2) {
-#ifdef OPLUS_FEATURE_CHG_BASIC
-		dev_err(er->ur.dev, "write 0x%02x to 0x%02x\n",
-						seq[i], seq[i+1]);
-#else
+	for (i = 0; i < cnt; i += 2) {
 		dev_dbg(er->ur.dev, "write 0x%02x to 0x%02x\n",
-						seq[i], seq[i+1]);
-#endif
-		eusb2_repeater_reg_write(er, seq[i+1], seq[i]);
+			seq[i], seq[i + 1]);
+		ret = eusb2_repeater_reg_write(er, seq[i + 1], seq[i]);
+		if (ret)
+			return ret;
 	}
+
+	return 0;
 }
 
 static int eusb2_repeater_get_version(struct usb_repeater *ur)
@@ -344,6 +341,54 @@ err_vdd18:
 	return ret;
 }
 
+static int eusb2_repeater_apply_tuning(struct eusb2_repeater *er)
+{
+	const struct {
+		u8 reg;
+		u8 mask;
+		u8 value;
+	} params[] = {
+		{ EUSB2_TUNE_USB2_CROSSOVER, TUNE_USB2_CROSSOVER_MASK,
+		  READ_ONCE(er->usb2_crossover) },
+		{ EUSB2_TUNE_IUSB2, TUNE_IUSB2_MASK,
+		  READ_ONCE(er->iusb2) },
+		{ EUSB2_TUNE_RES_FSDIF, TUNE_RES_FSIDF_MASK,
+		  READ_ONCE(er->res_fsdif) },
+		{ EUSB2_TUNE_HSDISC, TUNE_HSDISC_MASK,
+		  READ_ONCE(er->hsdisc) },
+		{ EUSB2_TUNE_SQUELCH_U, TUNE_SQELCH_U_MASK,
+		  READ_ONCE(er->squelch_u) },
+		{ EUSB2_TUNE_USB2_SLEW, TUNE_USB2_SLEW_MASK,
+		  READ_ONCE(er->usb2_slew) },
+		{ EUSB2_TUNE_USB2_EQU, TUNE_USB2_EQU_MASK,
+		  READ_ONCE(er->usb2_equ) },
+		{ EUSB2_TUNE_USB2_PREEM, TUNE_USB2_PREEM_MASK,
+		  READ_ONCE(er->usb2_preem) },
+		{ EUSB2_TUNE_USB2_HS_COMP_CUR, TUNE_USB2_HS_COMP_CURRENT_MASK,
+		  READ_ONCE(er->hs_comp_current) },
+		{ EUSB2_TUNE_EUSB_SLEW, TUNE_EUSB_SLEW_MASK,
+		  READ_ONCE(er->eusb_slew) },
+		{ EUSB2_TUNE_EUSB_EQU, TUNE_EUSB_EQU_MASK,
+		  READ_ONCE(er->eusb_equ) },
+		{ EUSB2_TUNE_EUSB_HS_COMP_CUR, TUNE_EUSB_HS_COMP_CUR_MASK,
+		  READ_ONCE(er->eusb_hs_comp_current) },
+	};
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(params); i++) {
+		if (params[i].value > params[i].mask)
+			continue;
+
+		ret = eusb2_repeater_masked_write(er, params[i].reg,
+						  params[i].mask, params[i].value);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 #define INIT_MAX_CNT 5
 static int eusb2_repeater_init(struct usb_repeater *ur)
 {
@@ -351,100 +396,47 @@ static int eusb2_repeater_init(struct usb_repeater *ur)
 	struct eusb2_repeater *er =
 			container_of(ur, struct eusb2_repeater, ur);
 	unsigned int rptr_init_cnt = INIT_MAX_CNT;
+	bool host = ur->flags & PHY_HOST_MODE;
 	int ret;
 
 #ifdef OPLUS_FEATURE_CHG_BASIC
-	if (ur->flags & PHY_HOST_MODE) {
-		eusb2_repeater_update_seq(er, er->host_param_override_seq,
-				er->host_param_override_seq_cnt);
+	if (host) {
+		ret = eusb2_repeater_update_seq(er, er->host_param_override_seq,
+						er->host_param_override_seq_cnt);
 	} else if (repeater_parameters_cnt > 0) {
-		dev_err(er->ur.dev, "use oplus repeater parameters");
-		eusb2_repeater_update_seq(er, repeater_parameters_seq,
-				repeater_parameters_cnt);
+		dev_dbg(er->ur.dev, "use oplus repeater parameters\n");
+		ret = eusb2_repeater_update_seq(er, repeater_parameters_seq,
+						repeater_parameters_cnt);
 	} else {
-		eusb2_repeater_update_seq(er, er->param_override_seq,
-				er->param_override_seq_cnt);
+		ret = eusb2_repeater_update_seq(er, er->param_override_seq,
+						er->param_override_seq_cnt);
 	}
 #else
 	/* override init sequence using devicetree based values */
-	eusb2_repeater_update_seq(er, er->param_override_seq,
-			er->param_override_seq_cnt);
+	ret = eusb2_repeater_update_seq(er, er->param_override_seq,
+					er->param_override_seq_cnt);
 
-	if (ur->flags & PHY_HOST_MODE)
-		eusb2_repeater_update_seq(er, er->host_param_override_seq,
-				er->host_param_override_seq_cnt);
+	if (!ret && host)
+		ret = eusb2_repeater_update_seq(er, er->host_param_override_seq,
+						er->host_param_override_seq_cnt);
 #endif
+	if (ret)
+		return ret;
 
-	/* override tune params using debugfs based values */
-	if (er->usb2_crossover <= 0x7)
-		eusb2_repeater_masked_write(er, EUSB2_TUNE_USB2_CROSSOVER,
-			TUNE_USB2_CROSSOVER_MASK, er->usb2_crossover);
+	ret = eusb2_repeater_apply_tuning(er);
+	if (ret)
+		return ret;
 
-	if (er->iusb2 <= 0xf)
-		eusb2_repeater_masked_write(er, EUSB2_TUNE_IUSB2,
-			TUNE_IUSB2_MASK, er->iusb2);
+	/* Host CM.Lx workaround bits survive role changes on shared supplies. */
+	ret = eusb2_repeater_masked_write(er, EUSB2_FORCE_EN_5,
+					  F_CLK_19P2M_EN, host ? F_CLK_19P2M_EN : 0);
+	if (ret)
+		return ret;
 
-	if (er->res_fsdif <= 0x7)
-		eusb2_repeater_masked_write(er, EUSB2_TUNE_RES_FSDIF,
-			TUNE_RES_FSIDF_MASK, er->res_fsdif);
-
-	if (er->hsdisc <= 0x7)
-		eusb2_repeater_masked_write(er, EUSB2_TUNE_HSDISC,
-			TUNE_HSDISC_MASK, er->hsdisc);
-
-	if (er->squelch_u <= 0x7)
-		eusb2_repeater_masked_write(er, EUSB2_TUNE_SQUELCH_U,
-			TUNE_SQELCH_U_MASK, er->squelch_u);
-
-	if (er->usb2_slew <= 0x3)
-		eusb2_repeater_masked_write(er, EUSB2_TUNE_USB2_SLEW,
-			TUNE_USB2_SLEW_MASK, er->usb2_slew);
-
-	if (er->usb2_equ <= 0x3)
-		eusb2_repeater_masked_write(er, EUSB2_TUNE_USB2_EQU,
-			TUNE_USB2_EQU_MASK, er->usb2_equ);
-
-	if (er->usb2_preem <= 0x7)
-		eusb2_repeater_masked_write(er, EUSB2_TUNE_USB2_PREEM,
-			TUNE_USB2_PREEM_MASK, er->usb2_preem);
-
-	if (er->hs_comp_current <= 0x3)
-		eusb2_repeater_masked_write(er, EUSB2_TUNE_USB2_HS_COMP_CUR,
-			TUNE_USB2_HS_COMP_CURRENT_MASK, er->hs_comp_current);
-
-	if (er->eusb_slew <= 0x3)
-		eusb2_repeater_masked_write(er, EUSB2_TUNE_EUSB_SLEW,
-			TUNE_EUSB_SLEW_MASK, er->eusb_slew);
-
-	if (er->eusb_equ <= 0x3)
-		eusb2_repeater_masked_write(er, EUSB2_TUNE_EUSB_EQU,
-			TUNE_EUSB_EQU_MASK, er->eusb_equ);
-
-	if (er->eusb_hs_comp_current <= 0x3)
-		eusb2_repeater_masked_write(er, EUSB2_TUNE_EUSB_HS_COMP_CUR,
-			TUNE_EUSB_HS_COMP_CUR_MASK, er->eusb_hs_comp_current);
-	/*
-	 * CM.Lx is prohibited when repeater is already into Lx state as
-	 * per eUSB 1.2 Spec. Below implement software workaround until
-	 * PHY and controller is fixing seen observation.
-	 */
-	if (ur->flags & PHY_HOST_MODE) {
-		eusb2_repeater_masked_write(er, EUSB2_FORCE_EN_5,
-			F_CLK_19P2M_EN, (1 << F_CLK_19P2M_EN_SHIFT));
-		eusb2_repeater_masked_write(er, EUSB2_FORCE_VAL_5,
-			V_CLK_19P2M_EN, (1 << V_CLK_19P2M_EN_SHIFT));
-	} else {
-		/*
-		 * In device mode clear host mode related workaround as there
-		 * is no repeater reset available, and enable/disable of
-		 * repeater doesn't clear previous value due to shared
-		 * regulators (say host <-> device mode switch).
-		 */
-		eusb2_repeater_masked_write(er, EUSB2_FORCE_EN_5,
-			F_CLK_19P2M_EN, (0 << F_CLK_19P2M_EN_SHIFT));
-		eusb2_repeater_masked_write(er, EUSB2_FORCE_VAL_5,
-			V_CLK_19P2M_EN, (0 << V_CLK_19P2M_EN_SHIFT));
-	}
+	ret = eusb2_repeater_masked_write(er, EUSB2_FORCE_VAL_5,
+					  V_CLK_19P2M_EN, host ? V_CLK_19P2M_EN : 0);
+	if (ret)
+		return ret;
 
 	/* Wait for RPTR_STATUS for OK */
 	do {

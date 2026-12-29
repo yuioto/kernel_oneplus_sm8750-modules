@@ -289,6 +289,33 @@ static void clk_paths(void)
     if (u->set_suspend(u, 0) != -EIO || src.refs || ref.refs != 1) ++wrong_ret;
     unbind();
 }
+static void write_failure_lifecycle(void)
+{
+    for (int active = 0; active <= 1; ++active) {
+        for (int i = 1; i <= 4; ++i) {
+            setup();
+            struct usb_phy *u = bind_phy();
+            keepalive = active;
+            bad_write = i;
+            assert(u->init(u) == -EREMOTEIO);
+            assert(!phy_resets && !reads && !src.refs && !ref.refs && !phy.repeater_powered);
+            released();
+            clear_io();
+            assert(!u->init(u));
+            int clocks = src.refs + ref.refs, refs = enables, old = phy_resets;
+            clear_io();
+            bad_write = i;
+            assert(u->init(u) == -EREMOTEIO && !reads && old == phy_resets);
+            assert(phy.power_enabled && phy.repeater_powered && er.power_enabled);
+            assert(enables == refs && enables - disables == 5 && src.refs + ref.refs == clocks);
+            clear_io();
+            assert(!u->init(u));
+            unbind();
+            released();
+        }
+    }
+    puts("cold and repeated register write failures passed");
+}
 static void errors(void)
 {
     for (int i = 1; i <= 19; ++i) {
@@ -423,6 +450,7 @@ int main(void)
     work_paths();
     clk_paths();
     errors();
+    write_failure_lifecycle();
     suspended_detach();
     suspend_after_reinit();
     printf("unready=%d bad_work=%d after_drain=%d unmatched_clock=%d active_on_remove=%d "
