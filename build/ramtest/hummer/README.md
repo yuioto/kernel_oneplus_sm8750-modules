@@ -159,6 +159,40 @@ USB streaming and restart logging are mutually exclusive. Keep hardware
 storage, security processors, NFC, key services, firmware updates and any
 second Android userspace outside this diagnostic.
 
+### Replay two signed revisions in QEMU
+
+This offline test uses the same host transport, receiver, catalog, public
+key and startup modules as the signed diagnostic. Its temporary guest
+runs a separate PID 1 on QEMU virt with dummy_hcd, CDC ACM and a private
+socket pair. It boots the matching normal ACK Image and one test
+initramfs for all five runs. It never opens a host USB port or starts
+the phone. Keep the original diagnostic for physical testing.
+
+Use two signed batches from the same build, each with the same set of
+at least two providers. Change at least one module between builds.
+For example, sign both revisions with
+`--only buildvariant panel_event_notifier` and use `--replace` for the
+rebuilt panel notifier each time. Project and IPC providers need real
+hardware and are excluded here. Set `first` and `second` to the two
+packet paths. Run from the configured ACK workspace with the NDK,
+Mbed TLS and public key variables from the first build.
+
+```sh
+set -e
+umask 022
+source build/common.sh
+python3 -B "$tools/check_stream.py" --ksrc "$KSRC" --kout "$KOUT" \
+    --dist "$DIST" --image "$probe" --logs "$PWD/out/usb-logs-1" \
+    "$first" "$second"
+```
+
+Use a fresh log directory. The test compiles the upstream USB simulator
+and signs that temporary helper with the local ACK build key. It does
+not need the USB signing key. Both valid revisions must load. An
+unsigned manifest, an unsigned last module and a modified last module
+must all leave the entire streamed batch unloaded. Each guest must
+restart. These checks cover transfer and registration only.
+
 ## Optional restart log
 
 Add `--console` before the new output directory in the build command to
