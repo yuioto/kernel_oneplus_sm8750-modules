@@ -600,7 +600,15 @@ static int lpm_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 		return 0;
 
 	if (cpu_gov->cpu_off_invoked)
-		return 0;
+		goto out;
+
+	/* A failed entry cannot continue a timer-interrupted idle interval. */
+	if (cpu_gov->last_idx < 0) {
+		hrtimer_try_to_cancel(&cpu_gov->histtimer);
+		cpu_gov->history_invalid = false;
+		cpu_gov->htmr_wkup = false;
+		cpu_gov->pred_type = LPM_PRED_RESET;
+	}
 
 	do_div(latency_req, NSEC_PER_USEC);
 	cpu_gov->predicted = 0;
@@ -667,6 +675,9 @@ done:
 	trace_lpm_gov_select(i, latency_req, duration_ns, reason);
 	trace_gov_pred_select(cpu_gov->pred_type, cpu_gov->predicted, htime);
 
+out:
+	/* Only ->reflect() confirms that the CPU entered an idle state. */
+	cpu_gov->last_idx = -1;
 	return i;
 }
 

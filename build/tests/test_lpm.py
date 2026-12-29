@@ -40,7 +40,11 @@ struct work_struct { int unused; };
 struct hrtimer { int unused; };
 struct kobj_attribute { int unused; };
 struct cpumask { unsigned int bits; };
-struct cpuidle_device { ktime_t last_residency_ns; };
+struct cpuidle_device {
+    ktime_t last_residency_ns;
+    unsigned int cpu;
+    struct { int disable; } states_usage[4];
+};
 struct cpuidle_state { unsigned int target_residency, exit_latency; s64 target_residency_ns; };
 struct cpuidle_driver { int state_count; struct cpuidle_state states[4]; };
 struct generic_pm_domain {
@@ -83,6 +87,18 @@ static ktime_t now;
 static ktime_t ktime_get(void) { return now; }
 static int current_cpu;
 static int raw_smp_processor_id(void) { return current_cpu; }
+#define this_cpu_ptr(p) per_cpu_ptr(p,current_cpu)
+#define cpu_active(cpu) true
+#define IS_ENABLED(opt) 0
+#define BIT(n) (1UL << (n))
+#define tick_nohz_get_sleep_length(delta) 10000000LL
+#define get_cpus_qos(mask) 1000000000LL
+#define biastimer_start(value) abort()
+#define trace_lpm_gov_select(...) ((void)0)
+#define trace_gov_pred_select(...) ((void)0)
+static unsigned int timer_us;
+#define histtimer_start(value) (timer_us=(value))
+#define hrtimer_try_to_cancel(timer) (timer_us=0)
 """
 
 CASES = r"""
@@ -162,6 +178,53 @@ int main(int argc, char **argv)
         update_cluster_history(&c);
         assert(c.history[1].residency==100 && c.history[1].entry_time==20);
         assert(c.history[2].entry_time==31 && c.nsamp==2 && c.samples_idx==2);
+    } else if (!strcmp(argv[1],"rejected") || !strcmp(argv[1],"timer_abort")) {
+        bool stop_tick=true, interrupted=!strcmp(argv[1],"timer_abort");
+        struct history_lpm *history=&p->lpm_history;
+        p->last_idx=-1;
+        drv.state_count=2;
+        drv.states[0].exit_latency=1;
+        drv.states[1].exit_latency=222;
+        drv.states[1].target_residency=560;
+        drv.states[1].target_residency_ns=560000;
+        for (int i=0; i<MAXSAMPLES; i++) {
+            assert(lpm_select(&drv,&dev,&stop_tick)==1);
+            dev.last_residency_ns=interrupted ? 317000 : 882000;
+            lpm_reflect(&dev,1);
+        }
+        assert(lpm_select(&drv,&dev,&stop_tick)==!interrupted);
+        if (interrupted) {
+            assert(timer_us==195);
+            timer_us=0;
+            dev.last_residency_ns=195000;
+            lpm_reflect(&dev,0);
+            p->history_invalid=true;
+            assert(lpm_select(&drv,&dev,&stop_tick)==1 && p->htmr_wkup);
+        }
+        struct history_lpm saved=*history;
+        /* ACK skips ->reflect() on both rescheduling and driver rejection. */
+        dev.last_residency_ns=0;
+        assert(lpm_select(&drv,&dev,&stop_tick)==!interrupted);
+        assert(!memcmp(&saved,history,sizeof(saved)) && !p->htmr_wkup);
+        assert(timer_us==(interrupted ? 214 : 0));
+        timer_us=0;
+        dev.last_residency_ns=80000;
+        lpm_reflect(&dev,0);
+        lpm_select(&drv,&dev,&stop_tick);
+        assert(history->mode[saved.samples_idx]==0 && history->resi[saved.samples_idx]==79);
+        assert(history->samples_idx==saved.samples_idx+1);
+        if (!interrupted)
+            return 0;
+        /* Cancel an outstanding prediction before the next tick query. */
+        assert(timer_us);
+        dev.last_residency_ns=0;
+        prediction_disabled=true;
+        lpm_select(&drv,&dev,&stop_tick);
+        assert(!timer_us);
+        p->history_invalid=true;
+        prediction_disabled=false;
+        lpm_select(&drv,&dev,&stop_tick);
+        assert(!p->history_invalid && !p->htmr_wkup);
     } else if (!strcmp(argv[1],"cpu_wake")) {
         p->last_idx=1; p->htmr_wkup=true;
         p->lpm_history.samples_idx=p->lpm_history.nsamp=1;
@@ -183,8 +246,12 @@ class GovernorTests(unittest.TestCase):
         harness = "\n".join((
             PRELUDE, data, "static struct lpm_cpu lpm_cpu_data[8];",
             "static void clear_cpu_predict_history(void) {}",
+            "static struct cluster_governor *cluster_gov_ops;",
+            CPU[CPU.index("#define LPM_SELECT_STATE_DISABLED"):CPU.index("bool prediction_disabled;")],
             functions(CPU, "find_deviation", "cpu_predict", "update_cpu_history",
-                      "update_ipi_history", "ipi_raise", "ipi_entry"),
+                      "update_ipi_history", "ipi_raise", "ipi_entry",
+                      "check_cpu_isactive", "lpm_disallowed", "start_prediction_timer",
+                      "lpm_select", "lpm_reflect"),
             functions(CLUSTER, "cluster_predict", "clear_cluster_history", "update_cluster_history"),
             CASES,
         ))
@@ -195,7 +262,7 @@ class GovernorTests(unittest.TestCase):
                             "-fno-sanitize-recover=all", "-x", "c", "-", "-lm", "-o", path],
                            input=harness, text=True, timeout=30, check=True)
             for scenario in ("ipi", "resume", "deadline", "premature", "expired", "modes",
-                             "cpu_wake", "cluster_wake"):
+                             "cpu_wake", "cluster_wake", "rejected", "timer_abort"):
                 with self.subTest(scenario=scenario):
                     subprocess.run([path, scenario], cwd=dirname, timeout=10, check=True)
 
