@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -30,6 +31,7 @@ class AndroidInitTests(unittest.TestCase):
             "init: starting service 'servicemanager'...",
             "servicemanager: Starting sm instance on /dev/binder",
             "PKR110_INIT Android=17 sdk=37 first=35 abi=arm64-v8a",
+            "PKR110_INIT type=userdebug tags=test-keys debug=1",
             "PKR110_INIT model=PKR110 board=sun project=24811 hw=qcom",
             "PKR110_INIT late-init coldboot=true ueventd=running rc=/init.environ.rc",
             "init: processing action (servicemanager.ready=true) from (/init.environ.rc:15)",
@@ -89,6 +91,91 @@ class AndroidInitTests(unittest.TestCase):
                 fstab.write_text(f"vendor /vendor erofs {flags} wait,logical\n")
                 with self.assertRaisesRegex(ValueError, "EROFS"):
                     init.init_script(root, True)
+
+    def test_gsi_init(self):
+        sizes = {key: self.sizes[key] for key in init.GSI_PARTS}
+        events = ["PKR110_VM gsi=bundled product=system/product system_ext=system/system_ext"]
+        for item in self.events:
+            if item.startswith(("PKR110_VM product=", "PKR110_VM system_ext=")):
+                continue
+            item = item.replace("system=erofs", "system=ext4")
+            events.append(item.replace("model=PKR110 board=sun project=24811",
+                                       "model=GSI on ARM64 board=sun project=unset"))
+
+        def check(lines):
+            with redirect_stdout(io.StringIO()):
+                init.check("\n".join(lines), "test", sizes, gsi=True)
+
+        check(events)
+        check([item.replace("system=ext4", "system=erofs") for item in events])
+        check(events + [f"init: Parsing file {p}" for p in init.GSI_VIRT_RC])
+        for old, new in (("gsi=bundled", "gsi=split"), ("system=ext4", "system=raw"),
+                         ("debug=1", "debug=unknown"), ("tags=test-keys", "tags="),
+                         ("board=sun", "board=other"), ("project=unset", "project=other"),
+                         ("kernel=test enforcing=1", "kernel=test enforcing=0"),
+                         ("vendor=erofs", "vendor=ext4"), ("read_only=1", "read_only=0")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                check([s.replace(old, new) for s in events])
+        for bad in ("init: Parsing file /apex/com.android.virt/etc/other.rc...",
+                    "init: starting service 'vmnic'...", "init: Could not update logical partition",
+                    "init: /system/bin/secilc exited with status 255", "avc:  denied",
+                    "PKR110_VM system=ext4 bytes=4096 read_only=1",
+                    "PKR110_VM system=raw bytes=4096 read_only=0",
+                    "PKR110_VM product=erofs bytes=4096 read_only=1",
+                    "PKR110_VM system_ext=erofs bytes=4096 read_only=1",
+                    "PKR110_VM kernel=test enforcing=0", "PKR110_VM drivers=modules"):
+            with self.subTest(event=bad), self.assertRaises(ValueError):
+                check(events + [bad])
+        with self.assertRaises(ValueError):
+            self.verify(events)
+        for script in init.GSI_VIRT_RC:
+            with self.assertRaises(ValueError):
+                check(events + [f"init: Parsing file {script}"])
+        with self.assertRaises(ValueError):
+            self.verify(self.events + [events[0]])
+
+    def test_gsi_read_only_properties(self):
+        warning = ("[    9.11][    T1] init: Could not set 'ro.build.type' to 'userdebug' "
+                   "while loading .prop filesRead-only property was already set")
+        with redirect_stderr(io.StringIO()) as captured:
+            self.assertFalse(list(init.diagnostics(warning, True)))
+            self.assertIn(warning, captured.getvalue())
+            self.assertTrue(list(init.diagnostics(warning, False)))
+            for bad in (warning.replace("ro.build.type", "ro.product.model"),
+                        warning.replace("Read-only", "Unknown"), warning + "\n" + warning):
+                self.assertTrue(list(init.diagnostics(bad, True)))
+
+    def test_gsi_compiler_warning(self):
+        before = "init: Compiling SELinux policy"
+        after = "init: Loading SELinux policy"
+        warning = ('[    9.07][    T1] init: /system/bin/secilc: linker: Warning: '
+                   'failed to find generated linker configuration from "/linkerconfig/ld.config.txt"')
+        valid = "\n".join([before, warning, warning.replace("linker:", "WARNING: linker:"), after])
+        with redirect_stderr(io.StringIO()) as captured:
+            self.assertFalse(list(init.diagnostics(valid, True)))
+            self.assertIn(warning, captured.getvalue())
+            self.assertTrue(list(init.diagnostics(valid, False)))
+            for text in (warning, valid.replace(after, ""), valid.replace("ld.config", "other"),
+                         valid + "\n" + warning, valid.replace(after, warning + "\n" + after),
+                         valid.replace("WARNING: linker:", "linker:"),
+                         valid + "\ninit: Failed to initialize property area"):
+                with self.subTest(text=text):
+                    self.assertTrue(list(init.diagnostics(text, True)))
+
+    def test_gsi_disks(self):
+        with tempfile.TemporaryDirectory() as work:
+            parts = {p: Path(work) / p for p in init.GSI_PARTS}
+            for p in parts.values():
+                p.write_bytes(bytes(4096))
+            args = init.command("kernel", "ramdisk", parts, gsi=True)
+            disks = [json.loads(args[i + 1]) for i, opt in enumerate(args) if opt == "-blockdev"]
+            self.assertEqual([d["node-name"] for d in disks], ["system", "vendor", "odm"])
+            self.assertTrue(all(d["read-only"] and d["file"]["read-only"] for d in disks))
+            for extra in ("selected", "product", "system_ext"):
+                with self.subTest(extra=extra), self.assertRaises(ValueError):
+                    init.command("kernel", "ramdisk", {**parts, extra: parts["system"]}, gsi=True)
+            with self.assertRaises(ValueError):
+                init.command("kernel", "ramdisk", parts)
 
     def test_memory_actions(self):
         expected = [mem.LRU + "enabled 0x0003", mem.LRU + "min_ttl_ms 1000"]

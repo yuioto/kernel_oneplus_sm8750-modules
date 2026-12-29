@@ -26,7 +26,9 @@ class Tests(unittest.TestCase):
                       ["--prep-only", "--vm", "file"], ["--prep-only"], ["--vm"],
                       ["--art", "file"], ["--prep-only", "--art", "file"],
                       ["--vm", "--vendor-ro", "file"], ["--prep-only", "/dev/null"],
-                      ["--kernel-only"], ["--kernel-only", "--probe-dir", "p", "system.img"],
+                      ["--vm-init", "target", "image"], ["--vm-init", "target", "--log", "log"],
+                      ["--vm", "--log", "log", "image"], ["--kernel-only"],
+                      ["--kernel-only", "--probe-dir", "p", "system.img"],
                       ["--kernel-only", "--probe-dir", "p", "--vm"], ["--preflight", "--vm", "file"],
                       ["--kernel-only", "--verify-only", "--preflight", "--probe-dir", "p"],
                       ["--prep-only", "--packet", "m", "system.img"],
@@ -38,6 +40,33 @@ class Tests(unittest.TestCase):
                 result = invoke([*PYTHON, *flags])
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(b"usage:", result.stderr)
+
+    def test_vm_init(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image, log = root / "gsi.img", root / "guest.log"
+            image.write_bytes(b"test")
+            prefix = ["boot_gsi_ram.py", "--vm-init", tmp, "--dist", tmp, "--kout", tmp]
+            with patch.object(sys, "argv", [*prefix, "--log", str(log), str(image)]), \
+                    patch.object(boot_gsi_ram.subprocess, "run") as run:
+                self.assertEqual(boot_gsi_ram.main(), 0)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args_list[0].args[0], [*GSI, "--inspect", image])
+                run.assert_called_with([
+                    sys.executable, "-B", boot_gsi_ram.CHECK.with_name("check_init.py"),
+                    "--gsi", image, "--log", log, "--dist", root.resolve(), "--kout", root.resolve(),
+                    "--", root.resolve()], check=True)
+
+            for options in (["--kernel-only", "--probe-dir", tmp], ["--vm"], ["--prep-only"],
+                            ["--preflight"], ["--verify-only"], ["--packet", str(image)],
+                            ["--probe-dir", tmp], ["--art"], [str(image)]):
+                with self.subTest(opts=options), patch.object(sys, "stderr"), \
+                        patch.object(sys, "argv", [*prefix, "--log", str(log), str(image), *options]), \
+                        patch.object(boot_gsi_ram.subprocess, "run") as run:
+                    with self.assertRaises(SystemExit) as error:
+                        boot_gsi_ram.main()
+                    self.assertEqual(error.exception.code, 2)
+                    run.assert_not_called()
 
     def test_packet_forwarding(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -20,6 +20,9 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prep-only", action="store_true", help="inspect local raw files without mounting")
     mode.add_argument("--vm", action="store_true", help="check Binder, zram, init libraries and the image shell in QEMU")
+    mode.add_argument("--vm-init", type=Path, metavar="TARGET",
+                      help="boot Android 17 GSI init with vendor and ODM from target-files on QEMU virt")
+    parser.add_argument("--log", type=Path, help="new console log for --vm-init")
     mode.add_argument("--kernel-only", action="store_true",
                       help="reboot into the RAM kernel unless --verify-only or --preflight is set")
     action = parser.add_mutually_exclusive_group()
@@ -35,6 +38,8 @@ def main():
     args = parser.parse_args()
     if args.art and not args.vm:
         parser.error("--art requires --vm")
+    if bool(args.vm_init) != bool(args.log) or (args.vm_init and len(args.image) != 1):
+        parser.error("--vm-init requires one GSI and --log, which is exclusive to this mode")
     if args.kernel_only:
         if args.image or not args.probe_dir:
             parser.error("--kernel-only requires --probe-dir and does not accept Android images")
@@ -54,6 +59,11 @@ def main():
             parser.error(f"expected a regular file: {image}")
         subprocess.run(["qemu-aarch64", HERE / "gsi_boot", "--inspect", image],
                        stdin=subprocess.DEVNULL, timeout=30, check=True)
+    if args.vm_init:
+        subprocess.run([sys.executable, "-B", CHECK.with_name("check_init.py"),
+                        "--gsi", images[0], "--log", args.log.absolute(),
+                        "--dist", args.dist.resolve(), "--kout", args.kout.resolve(),
+                        "--", args.vm_init.resolve()], check=True)
     if args.vm:
         options = ["--art"] if args.art else []
         subprocess.run([sys.executable, "-B", CHECK, *options, "--dist", args.dist.resolve(),

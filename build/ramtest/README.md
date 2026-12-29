@@ -15,7 +15,16 @@ python3 -B out/gsi-tools/boot_gsi_ram.py --prep-only /path/to/system.img
 python3 -B out/gsi-tools/boot_gsi_ram.py --vm --art /path/to/system.img
 ```
 
-Both image modes run locally. For a [signed RAM diagnostic](hummer/README.md),
+For a raw Android 17 GSI with matching Hummer vendor and ODM images, use
+[the init check](#gsi-init) with the unpacked Hummer target-files directory.
+
+```sh
+umask 022
+python3 -B out/gsi-tools/boot_gsi_ram.py --vm-init /path/to/target-files \
+    --log gsi-init.log /path/to/gsi.img
+```
+
+All three image modes run locally. For a [signed RAM diagnostic](hummer/README.md),
 set `DIST` to the matching distribution, `probe` to the diagnostic directory
 and `packet` to the signed USB batch. This command verifies the pair offline.
 
@@ -185,6 +194,41 @@ to test sessions and version reporting.
 This skips the phone's first stage, normal boot scripts, userdata,
 other hardware services and Android framework. It does not test storage setup,
 device firmware, phone bootability or the full APEX set.
+
+### GSI init
+
+`--vm-init` runs the GSI's Android init with three read-only disks in
+QEMU virt. The Android 17 system must use raw ext4 (mounted with `noload`)
+or EROFS. It must link `/product` and `/system_ext` to directories of the
+same names under `/system`. The other images are `IMAGES/vendor.img` and
+`IMAGES/odm.img` from the Hummer target. The guest uses a RAM fstab for
+these three disks. There are no dynamic partitions or user data.
+
+The test reports the actual model, build type, tags and debuggable flag.
+Some GSIs select the last three values before loading build.prop. A single
+read-only conflict per such property is printed for the GSI. Other property
+assignment failures fail the test. The check requires the Hummer board,
+hardware and first API level. A missing product project ID is accepted for
+the GSI only. If init recompiles the policy, the test prints the two known
+forms of the early secilc linker warning about missing `ld.config.txt` and
+still requires a successful policy load. The guest may parse the three
+virtualization APEX service declarations but must not start them.
+
+To include the same Power HAL check as above, use the direct VM command
+and supply the matching extracted `VENDOR/` tree too.
+
+```sh
+umask 022
+export ANDROID_NDK_HOME=/opt/android-ndk
+python3 -B build/ramtest/check_init.py /path/to/target-files \
+    --gsi /path/to/gsi.img --power --log gsi-power.log
+```
+
+The GSI check cannot be combined with `--memory`, `--art` or any phone
+option. It ends before framework startup. A GSI can pass early init and
+still lack a compatibility matrix for the Hummer HAL instances or the
+7.3 kernel. Check the full VINTF combination separately with Android's
+`checkvintf` before drawing any conclusions about system compatibility.
 
 ### Android memory boot
 

@@ -12,6 +12,41 @@ static void character(const char *name, int maj, int min, mode_t mode)
 		fail(name);
 }
 
+#ifdef PKR110_VM_GSI
+static void check_gsi_dir(const char *name)
+{
+	char path[80], link[80], expected[80];
+	struct stat st;
+	ssize_t size;
+
+	snprintf(path, sizeof(path), "/image/%s", name);
+	snprintf(expected, sizeof(expected), "/system/%s", name);
+	size = readlink(path, link, sizeof(link));
+	if (size != (ssize_t)strlen(expected) || memcmp(link, expected, size))
+		fail("expected a GSI with bundled product and system_ext");
+	snprintf(path, sizeof(path), "/image%s", expected);
+	if (lstat(path, &st) || !S_ISDIR(st.st_mode))
+		fail(path);
+}
+
+static void setup_gsi(void)
+{
+	const char *fs = check_disk("/dev/system", "/image", "system");
+	int fd;
+
+	check_gsi_dir("product");
+	check_gsi_dir("system_ext");
+	/* This virt machine has no dynamic product or system_ext partitions. */
+	fd = open("/guest.fstab", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0444);
+	if (fd < 0 || dprintf(fd, "/dev/system /system %s ro%s wait\n"
+			   "/dev/vendor /vendor erofs ro wait\n"
+			   "/dev/odm /odm erofs ro wait\n",
+			   fs, !strcmp(fs, "ext4") ? ",noload" : "") < 0 || close(fd))
+		fail("guest fstab");
+	puts("PKR110_VM gsi=bundled product=system/product system_ext=system/system_ext");
+}
+#endif
+
 int main(void)
 {
 	const unsigned long nx = MS_NOEXEC | MS_NODEV | MS_NOSUID;
@@ -28,7 +63,8 @@ int main(void)
 	mount_fs("proc", "/proc", "proc", nx, "hidepid=2,gid=3009");
 	mount_fs("sysfs", "/sys", "sysfs", nx, "");
 	check_virt();
-	mount_fs("selinuxfs", "/sys/fs/selinux", "selinuxfs", nx, "");
+	/* Android's policy compiler writes its unused contexts to selinuxfs/null. */
+	mount_fs("selinuxfs", "/sys/fs/selinux", "selinuxfs", MS_NOEXEC | MS_NOSUID, "");
 	fd = open("/sys/fs/selinux/enforce", O_RDONLY | O_CLOEXEC);
 	if (fd < 0 || read(fd, &c, 1) != 1 || c != '1' || close(fd))
 		fail("expected enforcing SELinux");
@@ -52,9 +88,13 @@ int main(void)
 	load_driver("/zram.ko");
 #endif
 	create_disks();
+#ifdef PKR110_VM_GSI
+	setup_gsi();
+#else
 	check_disk("/dev/system", "/image", "system");
 	check_disk("/dev/system_ext", "/image/system_ext", "system_ext");
 	check_disk("/dev/product", "/image/product", "product");
+#endif
 	check_disk("/dev/vendor", "/image/vendor", "vendor");
 	check_disk("/dev/odm", "/image/odm", "odm");
 
@@ -70,6 +110,9 @@ int main(void)
 	check_disk("/dev/selected", "/image/system/apex", "selected");
 	mount_fs("/board.rc", "/image/vendor/etc/init/hw/init.target.rc", NULL, MS_BIND, NULL);
 	mount_fs("/hummer.rc", "/image/vendor/etc/init/init.hummer.rc", NULL, MS_BIND, NULL);
+#endif
+#ifdef PKR110_VM_GSI
+	mount_fs("/guest.fstab", "/image/vendor/etc/fstab.qcom", NULL, MS_BIND, NULL);
 #endif
 	mount_fs("/test.rc", "/image/init.environ.rc", NULL, MS_BIND, NULL);
 	mount_fs("/dev", "/image/dev", NULL, MS_MOVE, NULL);

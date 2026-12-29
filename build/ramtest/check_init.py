@@ -18,7 +18,10 @@ import verify_dist
 from ramtest import android_cc, init_memory
 from ramtest import check_image as vm
 
-PARTS = ("system", "vendor", "odm", "system_ext", "product")
+GSI_PARTS = ("system", "vendor", "odm")
+PARTS = (*GSI_PARTS, "system_ext", "product")
+GSI_VIRT_RC = [f"/apex/com.android.virt/etc/{name}.rc..."
+               for name in ("vfio_handler", "virtualizationservice", "vmnic")]
 READY = "init: processing action (servicemanager.ready=true) from (/init.environ.rc:"
 REPORT = "PKR110_INIT property event "
 END = REPORT + "state=running ready=true"
@@ -33,6 +36,7 @@ BAD = re.compile(
     r"Multiple same specifications|avc:\s+denied|Do not have permissions to set|[Uu]nknown flag:|ignoring duplicate subsystem"
     r"|Failed to initialize property area|Could not read line from|(?:init|ueventd): .*\.rc:\s*\d+: "
     r"|SELinux:.*[Pp]ermissive mode|(?:init|ueventd|apexd-bootstrap|servicemanager): .*\b(?i:failed|fatal|error)\b"
+    r"|init: Could not update logical partition|init: /system/bin/secilc exited with status [1-9]"
     r"|Kernel panic|BUG:|Oops:|Call trace:|WARNING: CPU:|PKR110_VM_FAIL"
 )
 
@@ -60,6 +64,8 @@ def build(args, work):
         script += "\n" + (BASE / "virt_memory.rc").read_text()
     (work / "test.rc").write_text(script)
     flags = ["-DPKR110_VM_SECOND_STAGE"]
+    if args.gsi:
+        flags.append("-DPKR110_VM_GSI")
     if args.power:
         flags.append("-DPKR110_VM_POWER")
     if args.memory:
@@ -83,7 +89,7 @@ def build(args, work):
     return work / "init.cpio"
 
 
-def command(image, ramdisk, parts):
+def command(image, ramdisk, parts, *, gsi=False):
     cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3,highmem=off",
            "-nodefaults", "-no-user-config", "-cpu", "max", "-accel", "tcg", "-m", "1024",
            "-smp", "2", "-kernel", image, "-initrd", ramdisk, "-append",
@@ -91,7 +97,11 @@ def command(image, ramdisk, parts):
             "androidboot.selinux=enforcing androidboot.hardware=qcom "
             "androidboot.slot_suffix=_a androidboot.init_rc=/init.environ.rc"),
            "-display", "none", "-nic", "none", "-no-reboot", "-serial", "stdio", "-monitor", "none"]
-    disks = PARTS + ("selected",) if "selected" in parts else PARTS
+    disks = GSI_PARTS if gsi else PARTS
+    if "selected" in parts and not gsi:
+        disks += ("selected",)
+    if set(parts) != set(disks):
+        raise ValueError("unexpected init disk layout")
     for part in disks:
         cmd.extend(vm.disk_options(parts[part], part))
     return cmd
@@ -146,27 +156,91 @@ def observe(cmd, log, timeout=120, *, power=False, memory=False):
                     proc.wait()
 
 
-def check(console, release, sizes, *, power=False, memory=False):
-    userspace = set(vm.guest_lines(console))
+def check_gsi(console, userspace, sizes):
+    system = {f"PKR110_VM system={fs} bytes={sizes['system']} read_only=1" for fs in ("ext4", "erofs")}
+    match = system & userspace
+    if len(match) != 1:
+        raise ValueError("missing GSI read-only mount")
+    model = re.findall(r"PKR110_INIT model=([^\r\n]+)", console)
+    if len(model) != 1 or not re.fullmatch(r"\S[^\r\n]* board=sun project=(?:unset|24811) hw=qcom", model[0]):
+        raise ValueError(f"unexpected GSI device properties: {model}")
+    print(f"GSI model={model[0]}")
+    return match
+
+
+def diagnostics(console, gsi):
+    # A GSI can require recompilation before init generates the linker configuration.
+    compiling = False
+    warnings = set()
+    properties = set()
+    for line in console.splitlines():
+        if gsi and "init: Compiling SELinux policy" in line:
+            compiling = True
+        if "init: Loading SELinux policy" in line:
+            compiling = False
+        if "init: Could not set " in line:
+            # Some GSIs preselect their release identity before loading build.prop.
+            prop = re.fullmatch(
+                r"(?:\[\s*\d+\.\d+\]\[\s*T1\]\s+)?init: Could not set '(ro\.build\.tags|ro\.build\.type|"
+                r"ro\.debuggable)' to '[a-z0-9,-]+' while loading \.prop filesRead-only property was already set",
+                line)
+            if gsi and prop and prop[1] not in properties:
+                properties.add(prop[1])
+                print(line, file=sys.stderr)
+                continue
+            yield line
+            continue
+        if not BAD.search(line):
+            continue
+        if compiling and re.fullmatch(
+                r"(?:\[\s*\d+\.\d+\]\[\s*T1\]\s+)?init: /system/bin/secilc: (?:WARNING: )?linker: Warning: "
+                r'failed to find generated linker configuration from "/linkerconfig/ld\.config\.txt"', line):
+            message = line[line.index("init:"):]
+            if message in warnings:
+                yield line
+            warnings.add(message)
+            print(line, file=sys.stderr)
+            continue
+        yield line
+    if compiling:
+        yield "incomplete policy load"
+
+
+def check(console, release, sizes, *, power=False, memory=False, gsi=False):
+    reports = [line for line in vm.guest_lines(console) if line.startswith("PKR110_VM ")]
+    userspace = set(reports)
     expected = {f"PKR110_VM kernel={release} enforcing=1", "PKR110_VM drivers=modules"}
-    expected.update(f"PKR110_VM {p}=erofs bytes={sizes[p]} read_only=1" for p in PARTS)
+    partitions = PARTS
+    if gsi:
+        expected.update(check_gsi(console, userspace, sizes))
+        partitions = ("vendor", "odm")
+        expected.add("PKR110_VM gsi=bundled product=system/product system_ext=system/system_ext")
+    expected.update(f"PKR110_VM {p}=erofs bytes={sizes[p]} read_only=1" for p in partitions)
     if memory:
         expected.add(f"PKR110_VM selected=erofs bytes={sizes['selected']} read_only=1")
     if expected - userspace:
         raise ValueError(f"missing guest reports: {sorted(expected - userspace)}")
-    problems = [line for line in console.splitlines() if BAD.search(line)]
+    if userspace - expected or len(reports) != len(expected):
+        raise ValueError("unexpected or repeated guest reports")
+    problems = list(diagnostics(console, gsi))
     if problems:
         raise ValueError(f"{len(problems)} init or kernel diagnostics, first: {problems[0]}")
     if not re.search(r"init: Service 'apexd-bootstrap' \(pid \d+\) exited with status 0\b", console):
         raise ValueError("APEX bootstrap did not exit successfully")
     if not memory and not re.search(r"apexd-bootstrap: Activated [1-9]\d* packages\.", console):
         raise ValueError("no bootstrap APEX activated")
+    build = re.findall(r"PKR110_INIT type=([^\r\n]*)", console)
+    if len(build) != 1 or not re.fullmatch(r"(user|userdebug|eng) tags=[a-z0-9,-]+ debug=[01]", build[0]):
+        raise ValueError(f"missing or malformed Android build properties: {build}")
+    if gsi:
+        print(f"GSI type={build[0]}")
+    if not gsi and console.count("PKR110_INIT model=PKR110 board=sun project=24811 hw=qcom") != 1:
+        raise ValueError("unexpected Hummer device properties")
     for key in ("init: Loading SELinux policy", "init: init second stage started!",
                 "init: Created socket '/dev/socket/property_service_for_system'",
                 "init: Created socket '/dev/socket/property_service'",
                 "init: Parsing file /init.environ.rc...",
                 "PKR110_INIT Android=17 sdk=37 first=35 abi=arm64-v8a",
-                "PKR110_INIT model=PKR110 board=sun project=24811 hw=qcom",
                 "PKR110_INIT late-init coldboot=true ueventd=running rc=/init.environ.rc",
                 "servicemanager: Starting sm instance on /dev/binder",
                 COLD, READY, REPORT, END, *(f"ueventd: Parsing file /{part}/etc/ueventd.rc..."
@@ -178,8 +252,12 @@ def check(console, release, sizes, *, power=False, memory=False):
     scripts = re.findall(r"\binit: Parsing file ([^\r\n]+)", console)
     if memory:
         init_memory.check(console, [s.removesuffix("...") for s in scripts])
-    elif scripts != ["/init.environ.rc..."]:
-        raise ValueError("unexpected boot script")
+    else:
+        allowed = [["/init.environ.rc..."]]
+        if gsi:
+            allowed.append(["/init.environ.rc...", *GSI_VIRT_RC])
+        if scripts not in allowed:
+            raise ValueError("unexpected boot script")
     services = re.findall(r"\binit: starting service '([^']+)'", console)
     expected_services = ["ueventd", "apexd-bootstrap", "servicemanager"]
     if power:
@@ -204,7 +282,7 @@ def check(console, release, sizes, *, power=False, memory=False):
 def main():
     os.umask(0o022)
     root = android_cc.kernel_root()
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("target", type=Path, help="unpacked target-files directory with IMAGES/")
     parser.add_argument("--dist", type=Path, default=root / "out/dist")
     parser.add_argument("--kout", type=Path, default=root / "out/ack-7.3")
@@ -212,30 +290,40 @@ def main():
     group.add_argument("--ndk", type=Path)
     group.add_argument("--prebuilts", type=Path)
     parser.add_argument("--log", type=Path, required=True, help="new guest console log")
+    parser.add_argument("--gsi", type=Path, help="raw Android 17 GSI with bundled product and system_ext")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--memory", type=Path, metavar="HOST_BIN",
                       help="test Android zram setup with the Android EROFS tools in HOST_BIN")
     mode.add_argument("--power", action="store_true", help="also exercise the packaged QTI Power HAL")
     args = parser.parse_args()
     args.dist, args.kout = args.dist.resolve(), args.kout.resolve()
-    parts = {p: args.target.resolve() / "IMAGES" / (p + ".img") for p in PARTS}
+    if args.gsi and (args.memory or args.gsi.is_symlink() or not args.gsi.is_file()):
+        parser.error("--gsi requires a regular image file and cannot be combined with --memory")
+    partitions = GSI_PARTS if args.gsi else PARTS
+    parts = {p: args.target.resolve() / "IMAGES" / (p + ".img") for p in partitions}
+    if args.gsi:
+        parts["system"] = args.gsi.resolve()
     image = args.dist / "Image"
     if not filecmp.cmp(str(image), str(args.kout / "arch/arm64/boot/Image"), shallow=False):
         raise ValueError("--kout does not match --dist")
     verify_dist.verify(args.dist)
     release = (args.dist / "kernel.release").read_text().strip()
-    sizes = {p: parts[p].stat().st_size for p in PARTS}
+    sizes = {p: path.stat().st_size for p, path in parts.items()}
     with tempfile.TemporaryDirectory(prefix="hummer-init-") as tmp:
         if args.memory:
             parts["selected"] = init_memory.prepare(parts, Path(tmp), args.memory.resolve())
             sizes["selected"] = parts["selected"].stat().st_size
-        cmd = command(image, build(args, Path(tmp)), parts)
+        cmd = command(image, build(args, Path(tmp)), parts, gsi=bool(args.gsi))
         with args.log.open("xb") as log:
             console = observe(cmd, log, power=args.power, memory=bool(args.memory))
-    check(console, release, sizes, power=args.power, memory=bool(args.memory))
+    check(console, release, sizes, power=args.power, memory=bool(args.memory), gsi=bool(args.gsi))
     if args.memory:
         print("Android mmd_setup: 4 GiB zram, priority 32758, MGLRU 0x0003 and service startup passed")
-    print(f"{release} PKR110 init: SELinux, properties, project 24811, coldboot, APEX and Binder passed")
+    if args.gsi:
+        print(f"{release} GSI early init: Hummer vendor and ODM, SELinux, properties, coldboot, APEX and Binder passed")
+        print("Check full framework and kernel VINTF compatibility separately.")
+    else:
+        print(f"{release} PKR110 init: SELinux, properties, project 24811, coldboot, APEX and Binder passed")
     if args.power:
         print("Power HAL process and device VINTF lookup passed")
 

@@ -29,6 +29,7 @@ on init
     copy /dev/cpuset/cpus /dev/cpuset/foreground/cpus
     copy /dev/cpuset/mems /dev/cpuset/foreground/mems
     write /dev/kmsg "PKR110_INIT Android=${ro.build.version.release} sdk=${ro.build.version.sdk} first=${ro.product.first_api_level} abi=${ro.product.cpu.abilist64}"
+    write /dev/kmsg "PKR110_INIT type=${ro.build.type} tags=${ro.build.tags} debug=${ro.debuggable}"
     write /dev/kmsg "PKR110_INIT model=${ro.product.model} board=${ro.board.platform} project=${ro.separate.soft:-unset} hw=${ro.hardware}"
 
 on late-init

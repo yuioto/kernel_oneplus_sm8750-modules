@@ -414,7 +414,10 @@ static void create_disks(void)
 	static const char *const parts[] = {
 		"system",
 #ifdef PKR110_VM_SECOND_STAGE
-		"vendor", "odm", "system_ext", "product",
+		"vendor", "odm",
+#ifndef PKR110_VM_GSI
+		"system_ext", "product",
+#endif
 #ifdef PKR110_VM_MEMORY
 		"selected",
 #endif
@@ -449,7 +452,7 @@ static void create_disks(void)
 	}
 }
 
-static void check_disk(const char *device, const char *target, const char *report)
+static const char *check_disk(const char *device, const char *target, const char *report)
 {
 	unsigned long flags = MS_RDONLY | MS_NOSUID | MS_NODEV;
 	unsigned long long bytes;
@@ -482,6 +485,7 @@ static void check_disk(const char *device, const char *target, const char *repor
 #endif
 	mount_fs(device, target, fs, flags, !strcmp(fs, "ext4") ? "noload" : "");
 	printf("PKR110_VM %s=%s bytes=%llu read_only=%d\n", report, fs, bytes, ro);
+	return fs;
 }
 
 #ifdef PKR110_VM_SECOND_STAGE
