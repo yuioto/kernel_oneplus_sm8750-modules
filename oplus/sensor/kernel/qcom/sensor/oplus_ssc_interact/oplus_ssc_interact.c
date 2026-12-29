@@ -40,37 +40,49 @@ extern int unregister_lcdinfo_notifier(struct notifier_block *nb);
 
 static struct ssc_interactive *g_ssc_cxt = NULL;
 
-static void ssc_interactive_set_fifo(uint8_t type, uint16_t data)
+static bool ssc_queue_frame(struct ssc_interactive *ssc, u8 type, u16 data)
 {
-	struct fifo_frame fifo_fm;
-	struct ssc_interactive *ssc_cxt = g_ssc_cxt;
-	int ret = 0;
-	/*pr_info("type= %u, data=%d\n", type, data);*/
-	memset(&fifo_fm, 0, sizeof(struct fifo_frame));
-	fifo_fm.type = type;
-	fifo_fm.data = data;
-	ret = kfifo_in_spinlocked(&ssc_cxt->fifo, &fifo_fm, 1, &ssc_cxt->fifo_lock);
-	if(ret != 1) {
-		pr_err("kfifo is full\n");
-	}
-	wake_up_interruptible(&ssc_cxt->wq);
+	struct fifo_frame frame;
+
+	memset(&frame, 0, sizeof(frame));
+	frame.type = type;
+	frame.data = data;
+	if (kfifo_in_spinlocked(&ssc->fifo, &frame, 1, &ssc->fifo_lock) == 1)
+		return true;
+
+	pr_err_ratelimited("kfifo is full\n");
+	return false;
 }
 
+static void ssc_interactive_set_fifo(uint8_t type, uint16_t data)
+{
+	struct ssc_interactive *ssc = g_ssc_cxt;
+
+	ssc_queue_frame(ssc, type, data);
+	wake_up_interruptible(&ssc->wq);
+}
+
+static bool ssc_update_dc_locked(struct ssc_interactive *ssc, u16 dc_mode)
+{
+	if (!ssc->dc_pending && dc_mode == ssc->a_info.dc_mode)
+		return false;
+
+	ssc->a_info.dc_mode = dc_mode;
+	ssc->dc_pending = !ssc_queue_frame(ssc, LCM_DC_MODE_TYPE, dc_mode);
+	return true;
+}
 
 static void ssc_interactive_set_dc_mode(uint16_t dc_mode)
 {
-	struct ssc_interactive *ssc_cxt = g_ssc_cxt;
-	spin_lock(&ssc_cxt->rw_lock);
-	if (dc_mode == ssc_cxt->a_info.dc_mode) {
-		spin_unlock(&ssc_cxt->rw_lock);
-		return;
-	} else {
-		pr_info("dc_mode change to %d\n", dc_mode);
-	}
-	ssc_cxt->a_info.dc_mode = dc_mode;
-	spin_unlock(&ssc_cxt->rw_lock);
+	struct ssc_interactive *ssc = g_ssc_cxt;
+	bool notify;
 
-	ssc_interactive_set_fifo(LCM_DC_MODE_TYPE, dc_mode);
+	spin_lock(&ssc->rw_lock);
+	notify = ssc_update_dc_locked(ssc, dc_mode);
+	spin_unlock(&ssc->rw_lock);
+
+	if (notify)
+		wake_up_interruptible(&ssc->wq);
 }
 
 static void ssc_interactive_set_pulse_mode(uint16_t pulse_mode)
@@ -89,6 +101,13 @@ static void ssc_interactive_set_pulse_mode(uint16_t pulse_mode)
 	ssc_interactive_set_fifo(LCM_PULSE_MODE_TYPE, pulse_mode);
 }
 
+
+static void ssc_resend_brightness_locked(struct ssc_interactive *ssc, u16 brightness)
+{
+	/* Keep the raw snapshot ordered with the mode, without changing the binned level. */
+	if (!ssc_queue_frame(ssc, LCM_BRIGHTNESS_TYPE, brightness))
+		ssc->brightness_pending = true;
+}
 
 static void ssc_interactive_set_blank_mode(enum panel_event_notifier_tag panel_tag, uint16_t blank_mode)
 {
@@ -127,20 +146,20 @@ static void ssc_interactive_set_blank_mode(enum panel_event_notifier_tag panel_t
 	pr_info("panel_tag:%d,blank_mode:%d,primary_blank_mode:%u,secondary_blank_mode:%u,last_primary_bri:%u,last_second_bri:%u,resend brightness:%d\n",
 			(int)panel_tag, (int)blank_mode, ssc_cxt->a_info.primary_blank_mode, ssc_cxt->a_info.secondary_blank_mode,
 				ssc_cxt->last_primary_bri, ssc_cxt->last_second_bri, brightness);
+	if (ssc_cxt->is_fold_dev && panel_tag == PANEL_EVENT_NOTIFICATION_SECONDARY)
+		ssc_queue_frame(ssc_cxt, LCM_BLANK_MODE_TYPE_SEC, blank_mode);
+	else
+		ssc_queue_frame(ssc_cxt, LCM_BLANK_MODE_TYPE, blank_mode);
+	ssc_resend_brightness_locked(ssc_cxt, brightness);
 	spin_unlock(&ssc_cxt->rw_lock);
 
-	if (g_ssc_cxt->is_fold_dev && (PANEL_EVENT_NOTIFICATION_SECONDARY == panel_tag)) {
-		ssc_interactive_set_fifo(LCM_BLANK_MODE_TYPE_SEC, blank_mode);
-	} else {
-		ssc_interactive_set_fifo(LCM_BLANK_MODE_TYPE, blank_mode);
-	}
-	ssc_interactive_set_fifo(LCM_BRIGHTNESS_TYPE, brightness);
+	wake_up_interruptible(&ssc_cxt->wq);
 }
 
 static void ssc_interactive_set_pwm_turbo_mode(int on)
 {
 	struct ssc_interactive *ssc_cxt = g_ssc_cxt;
-	uint16_t brigtness = 0;
+
 	spin_lock(&ssc_cxt->rw_lock);
 	if (ssc_cxt->pwm_turbo_on == on) {
 		spin_unlock(&ssc_cxt->rw_lock);
@@ -149,19 +168,18 @@ static void ssc_interactive_set_pwm_turbo_mode(int on)
 		pr_info("pwm_mode change to %d, bri %d\n", on, ssc_cxt->last_primary_bri);
 	}
 	ssc_cxt->pwm_turbo_on = on;
-	brigtness = ssc_cxt->last_primary_bri;
+	ssc_queue_frame(ssc_cxt, LCM_PWM_TURBO_TYPE, on);
+	if (!ssc_cxt->is_fold_dev)
+		ssc_resend_brightness_locked(ssc_cxt, ssc_cxt->last_primary_bri);
 	spin_unlock(&ssc_cxt->rw_lock);
 
-	ssc_interactive_set_fifo(LCM_PWM_TURBO_TYPE, on);
-	if (!g_ssc_cxt->is_fold_dev) {
-		ssc_interactive_set_fifo(LCM_BRIGHTNESS_TYPE, brigtness);
-	}
+	wake_up_interruptible(&ssc_cxt->wq);
 }
 
 static void ssc_interactive_set_hbm_mode(int on)
 {
 	struct ssc_interactive *ssc_cxt = g_ssc_cxt;
-	uint16_t brigtness = 0;
+
 	spin_lock(&ssc_cxt->rw_lock);
 	if (ssc_cxt->hbm_on == on) {
 		spin_unlock(&ssc_cxt->rw_lock);
@@ -170,17 +188,18 @@ static void ssc_interactive_set_hbm_mode(int on)
 		pr_info("hbm_mode change to %d, bri %d\n", on, ssc_cxt->last_primary_bri);
 	}
 	ssc_cxt->hbm_on = on;
-	brigtness = ssc_cxt->last_primary_bri;
+	if (ssc_cxt->sup_hbm_mode == HBM_MODE_LONG_INTE) {
+		ssc_queue_frame(ssc_cxt, LCM_HBM_LONG_INTE_TYPE, on);
+		ssc_resend_brightness_locked(ssc_cxt, ssc_cxt->last_primary_bri);
+	} else if (ssc_cxt->sup_hbm_mode == HBM_MODE_SHORT_INTE) {
+		ssc_queue_frame(ssc_cxt, LCM_HBM_SHORT_INTE_TYPE, on);
+	} else {
+		spin_unlock(&ssc_cxt->rw_lock);
+		return;
+	}
 	spin_unlock(&ssc_cxt->rw_lock);
 
-	if (ssc_cxt->sup_hbm_mode == HBM_MODE_LONG_INTE) {
-		ssc_interactive_set_fifo(LCM_HBM_LONG_INTE_TYPE, on);
-		ssc_interactive_set_fifo(LCM_BRIGHTNESS_TYPE, brigtness);
-	} else if (ssc_cxt->sup_hbm_mode == HBM_MODE_SHORT_INTE) {
-		ssc_interactive_set_fifo(LCM_HBM_SHORT_INTE_TYPE, on);
-	} else {
-		/* do nothing */
-	}
+	wake_up_interruptible(&ssc_cxt->wq);
 }
 
 #if IS_ENABLED(CONFIG_OPLUS_SENSOR_DRM_PANEL_ADFR_MIN_FPS)
@@ -195,10 +214,12 @@ static void ssc_interactive_set_flash_freq(enum panel_event_notifier_tag panel_t
 }
 #endif
 
-static void ssc_interactive_set_brightness(enum panel_event_notifier_tag panel_tag, uint16_t brigtness)
+static void ssc_interactive_set_brightness(enum panel_event_notifier_tag panel_tag,
+					   u16 brigtness, u32 dc_threshold)
 {
-	uint16_t cnt = 0;
 	struct ssc_interactive *ssc_cxt = g_ssc_cxt;
+	bool notify = false;
+	u16 cnt = 0;
 
 	if ((panel_tag <= PANEL_EVENT_NOTIFICATION_NONE) ||
 		(panel_tag >= PANEL_EVENT_NOTIFICATION_MAX)) {
@@ -216,6 +237,10 @@ static void ssc_interactive_set_brightness(enum panel_event_notifier_tag panel_t
 			spin_unlock(&ssc_cxt->rw_lock);
 			return;
 		}
+
+		/* The panel can omit a DC transition. Use the raw level before binning. */
+		if (dc_threshold > 1 && brigtness > 1)
+			notify = ssc_update_dc_locked(ssc_cxt, brigtness >= dc_threshold);
 
 		/* set brightness according to each segment */
 		for (cnt = 0; cnt < ssc_cxt->brl_info.pri_brl_num; cnt++) {
@@ -292,17 +317,16 @@ static void ssc_interactive_set_brightness(enum panel_event_notifier_tag panel_t
 		}
 	}
 
-	if (brigtness == ssc_cxt->a_info.brightness) {
-		/* pr_info("brigtness=%d is the same\n", brigtness); */
-		spin_unlock(&ssc_cxt->rw_lock);
-		return;
+	if (ssc_cxt->brightness_pending || brigtness != ssc_cxt->a_info.brightness) {
+		ssc_cxt->a_info.brightness = brigtness;
+		ssc_cxt->brightness_pending =
+			!ssc_queue_frame(ssc_cxt, LCM_BRIGHTNESS_TYPE, brigtness);
+		notify = true;
 	}
-	/*pr_info("new brigtness=%d, brightness=%d\n", brigtness, ssc_cxt->a_info.brightness);*/
-
-	ssc_cxt->a_info.brightness = brigtness;
 	spin_unlock(&ssc_cxt->rw_lock);
 
-	ssc_interactive_set_fifo(LCM_BRIGHTNESS_TYPE, brigtness);
+	if (notify)
+		wake_up_interruptible(&ssc_cxt->wq);
 }
 
 static ssize_t ssc_interactive_write(struct file *file, const char __user * buf,
@@ -472,7 +496,7 @@ static ssize_t brightness_store(struct device *dev,
 		return count;
 	}
 
-	ssc_interactive_set_brightness(panel, data);
+	ssc_interactive_set_brightness(panel, data, 0);
 
 	pr_info("brightness_store = %s, brightness =%d\n", buf, data);
 
@@ -560,7 +584,8 @@ static void lcdinfo_callback(enum panel_event_notifier_tag panel_tag,
 	switch (notification->notif_type) {
 	case DRM_PANEL_EVENT_BACKLIGHT:
 		if (g_ssc_cxt->need_lb_algo) {
-			ssc_interactive_set_brightness(panel_tag, notification->notif_data.data);
+			ssc_interactive_set_brightness(panel_tag, notification->notif_data.data,
+						       g_ssc_cxt->primary_dc_threshold);
 		}
 		break;
 	case DRM_PANEL_EVENT_DC_MODE:
@@ -647,7 +672,7 @@ static int lcdinfo_callback(struct notifier_block *nb, unsigned long event,
 		ssc_interactive_set_dc_mode(val);
 		break;
 	case LCM_BRIGHTNESS_TYPE:
-		ssc_interactive_set_brightness(1, val);
+		ssc_interactive_set_brightness(1, val, 0);
 		break;
 	default:
 		break;
@@ -681,6 +706,12 @@ static void ssc_register_backlight(struct ssc_interactive *ssc, struct device_no
 	}
 	if (!active)
 		return;
+
+	if (!secondary && !ssc->is_fold_dev && ssc->need_lb_algo) {
+		ssc->primary_dc_threshold = 0;
+		of_property_read_u32(active->dev->of_node, "oplus,dsi-dc-backlight-threshold",
+				     &ssc->primary_dc_threshold);
+	}
 
 	cookie = panel_event_notifier_register(
 		secondary ? PANEL_EVENT_NOTIFICATION_SECONDARY : PANEL_EVENT_NOTIFICATION_PRIMARY,

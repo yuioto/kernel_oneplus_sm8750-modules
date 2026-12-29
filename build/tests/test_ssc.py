@@ -31,8 +31,11 @@ static struct device_node devices[] = {
     { "oplus,dsi-display-dev", 0 }, { "primary", 0 }, { "secondary", 0 },
     { "ssc_interactive", 0 }, { "primary_lb_brl_info", 0 }, { "fallback", 0 }
 };
-struct drm_panel { unsigned id; };
-static struct drm_panel panels[] = { {0}, {1} };
+struct device { struct device_node *of_node; };
+static struct device devs[] = { {&devices[1]}, {&devices[2]} };
+struct drm_panel { unsigned id; struct device *dev; };
+static struct drm_panel panels[] = { {0, &devs[0]}, {1, &devs[1]} };
+static u32 threshold;
 enum panel_event_notifier_tag {
     PANEL_EVENT_NOTIFICATION_NONE, PANEL_EVENT_NOTIFICATION_PRIMARY,
     PANEL_EVENT_NOTIFICATION_SECONDARY, PANEL_EVENT_NOTIFICATION_MAX
@@ -47,6 +50,7 @@ struct ssc_interactive {
     bool notify_work_regiseted, notify_work_regiseted_second, is_fold_dev, receive_screenshot_info;
     bool sup_power_fb, report_blank_mode, need_lb_algo;
     int sup_hbm_mode, notify_work_retry;
+    u32 primary_dc_threshold;
     struct delayed_work regiseter_lcd_notify_work;
     struct drm_panel *active_panel, *active_panel_second;
     void *notifier_cookie, *notifier_cookie_second;
@@ -110,6 +114,12 @@ static void panel_event_notifier_unregister(void *p) {
 static u32 levels[] = {1, 3, 5, 7, 9, 11, 13}, count = 1, entries = 1, limit = 1;
 static int read_u32(struct device_node *n, const char *p, u32 *out) {
     assert(n);
+    if (!strcmp(p, "oplus,dsi-dc-backlight-threshold")) {
+        assert(n == &devices[1] && !fold && needs);
+        if (!threshold) return -EINVAL;
+        *out = threshold;
+        return 0;
+    }
     if (!strcmp(p,"brl_thrd_num")) *out=count;
     else if (!strcmp(p,"brl_l2h_thrd")) *out=limit;
     else if (!strcmp(p,"need_lb_algo")) *out=needs;
@@ -185,6 +195,19 @@ int main(void) {
     ssc_interactive_exit();
     clean();
 
+    ready[0] = 0;
+    failures[0] = 1;
+    threshold = 1960;
+    assert(!ssc_interactive_init());
+    tick();
+    assert(!registered[0] && g_ssc_cxt->primary_dc_threshold == threshold);
+    threshold = 0;
+    tick();
+    assert(registered[0] && !g_ssc_cxt->primary_dc_threshold);
+    ssc_interactive_exit();
+    clean();
+
+    threshold = 1960;
     int total = 0;
     for (int dual = 0; dual < 2; ++dual)
     for (int primary = 1; primary <= 13; ++primary)
@@ -201,6 +224,7 @@ int main(void) {
             assert(rounds < 11);
             tick();
         }
+        if (registered[0]) assert(g_ssc_cxt->primary_dc_threshold == (dual ? 0 : threshold));
         int last = primary + failures[0];
         if (dual && secondary + failures[1] > last) last = secondary + failures[1];
         assert(rounds == (last <= 11 ? last : 11) && scheduled == rounds);
@@ -318,7 +342,174 @@ int main(void) {
 """
 
 
+LEVELS = PRELUDE + r"""
+#include <pthread.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+#define pr_info(...) ((void)0)
+#define pr_err(...) ((void)0)
+#define pr_err_ratelimited(...) ((void)0)
+#define HBM_MODE_LONG_INTE 1
+#define CONFIG_OPLUS_SENSOR_DRM_PANEL_NOTIFY 1
+#define CONFIG_OPLUS_SENSOR_USE_SCREENSHOT_INFO 0
+#define CONFIG_OPLUS_SENSOR_DRM_PANEL_ADFR_MIN_FPS 0
+#define CONFIG_OPLUS_SENSOR_FB_QC 0
+#define pr_debug(...) ((void)0)
+#define HBM_MODE_SHORT_INTE 2
+enum { SCREEN_INIT, SCREEN_ON, SCREEN_OFF, SCREEN_LP };
+#define ssc_interactive_set_pulse_mode(x) ((void)0)
+enum panel_event_notifier_tag {
+    PANEL_EVENT_NOTIFICATION_NONE, PANEL_EVENT_NOTIFICATION_PRIMARY,
+    PANEL_EVENT_NOTIFICATION_SECONDARY, PANEL_EVENT_NOTIFICATION_MAX
+};
+enum { LCM_DC_MODE_TYPE = 1, LCM_BRIGHTNESS_TYPE, LCM_PWM_TURBO_TYPE,
+       LCM_HBM_LONG_INTE_TYPE, LCM_HBM_SHORT_INTE_TYPE,
+       LCM_BLANK_MODE_TYPE, LCM_BLANK_MODE_TYPE_SEC };
+enum { DRM_PANEL_EVENT_BACKLIGHT, DRM_PANEL_EVENT_DC_MODE, DRM_PANEL_EVENT_PWM_TURBO,
+       DRM_PANEL_EVENT_HBM_STATE, DRM_PANEL_EVENT_UNBLANK, DRM_PANEL_EVENT_BLANK,
+       DRM_PANEL_EVENT_BLANK_LP, DRM_PANEL_EVENT_PULSE_MODE };
+struct panel_event_notification { int notif_type; struct { u32 data; } notif_data; };
+struct fifo_frame { uint8_t type; uint16_t data; };
+struct ssc_interactive {
+    bool need_lb_algo, report_blank_mode, pwm_turbo_on, is_fold_dev;
+    bool dc_pending, brightness_pending;
+    int hbm_on, sup_hbm_mode, fifo, wq;
+    uint16_t last_primary_bri, last_second_bri;
+    u32 primary_dc_threshold;
+    struct { uint16_t dc_mode, brightness, primary_blank_mode, secondary_blank_mode; } a_info;
+    struct { u32 pri_brl_num, pri_brl_thrd[2], pri_brl_l2h_thrd,
+                 secd_brl_num, secd_brl_thrd[2], secd_brl_l2h_thrd; } brl_info;
+    pthread_mutex_t rw_lock, fifo_lock;
+};
+static struct ssc_interactive bridge = {
+    .rw_lock = PTHREAD_MUTEX_INITIALIZER, .fifo_lock = PTHREAD_MUTEX_INITIALIZER,
+    .need_lb_algo = true, .primary_dc_threshold = 1960,
+    .brl_info = { .pri_brl_num = 1, .pri_brl_thrd = {1}, .pri_brl_l2h_thrd = 1 }
+};
+static struct ssc_interactive *g_ssc_cxt = &bridge;
+static _Thread_local int depth;
+#define spin_lock(l) do { assert(depth++ == 0); assert(!pthread_mutex_lock(l)); } while (0)
+#define spin_unlock(l) do { assert(--depth == 0); assert(!pthread_mutex_unlock(l)); } while (0)
+static void level(unsigned int v);
+static int inject, observed;
+static void wake(void) {
+    assert(depth == 0);
+    if (inject && inject == observed) {
+        inject = 0;
+        level(1960);
+    }
+}
+#define wake_up_interruptible(x) wake()
+static int room = -1;
+static unsigned int last_dc, last_bl, dc, bl;
+static int push(int *fifo, struct fifo_frame *f, int count, pthread_mutex_t *lock) {
+    assert(fifo == &bridge.fifo && count == 1 && lock == &bridge.fifo_lock);
+    assert(!pthread_mutex_lock(lock));
+    int queued = room != 0;
+    if (queued) {
+        if (room > 0) --room;
+        if (f->type == LCM_DC_MODE_TYPE) {
+            last_dc = f->data;
+            ++dc;
+        } else if (f->type == LCM_BRIGHTNESS_TYPE) {
+            last_bl = f->data;
+            ++bl;
+        } else {
+            observed = f->type;
+        }
+    }
+    assert(!pthread_mutex_unlock(lock));
+    return queued;
+}
+#define kfifo_in_spinlocked push
+"""
+
+LEVEL_TEST = r"""
+static void event(int type, unsigned int data) {
+    struct panel_event_notification n = { type, { data } };
+    lcdinfo_callback(PANEL_EVENT_NOTIFICATION_PRIMARY, &n, NULL);
+}
+static void level(unsigned int v) {
+    event(DRM_PANEL_EVENT_BACKLIGHT, v);
+}
+static void *sweep(void *arg) {
+    for (int i = 0; i < 4096; i++)
+        level(1959 + ((i + (uintptr_t)arg) & 1));
+    return NULL;
+}
+int main(void) {
+    for (int v = 0; v <= 4094; v++) level(v);
+    for (int v = 4094; v >= 0; v--) level(v);
+    assert(dc == 2 && !last_dc);
+    event(DRM_PANEL_EVENT_DC_MODE, 0);
+    level(1960);
+    level(1959);
+    assert(dc == 4 && !last_dc && last_bl == 1959);
+    room = 0;
+    level(1960);
+    assert(!last_dc && last_bl == 1959);
+    room = 1;
+    level(1960);
+    assert(last_dc && last_bl == 1959);
+    room = -1;
+    level(1960);
+    assert(dc == 5 && last_bl == 1960);
+    unsigned int sent = bl;
+    level(1960);
+    assert(dc == 5 && bl == sent);
+    level(0);
+    level(1);
+    assert(last_dc && dc == 5);
+    bridge.primary_dc_threshold = 0;
+    level(1959);
+    assert(last_dc && dc == 5);
+    event(DRM_PANEL_EVENT_DC_MODE, 0);
+    level(4094);
+    assert(!last_dc && dc == 6);
+    bridge.primary_dc_threshold = 1960;
+    bridge.need_lb_algo = false;
+    level(2000);
+    assert(!last_dc && last_bl == 4094);
+    bridge.need_lb_algo = true;
+    bridge.report_blank_mode = true;
+    bridge.sup_hbm_mode = HBM_MODE_LONG_INTE;
+    const int events[] = {DRM_PANEL_EVENT_UNBLANK, DRM_PANEL_EVENT_PWM_TURBO, DRM_PANEL_EVENT_HBM_STATE};
+    const int modes[] = {LCM_BLANK_MODE_TYPE, LCM_PWM_TURBO_TYPE, LCM_HBM_LONG_INTE_TYPE};
+    for (unsigned int i = 0; i < 3; i++) {
+        level(1959);
+        observed = 0;
+        inject = modes[i];
+        event(events[i], 1);
+        assert(!inject && observed == modes[i]);
+        assert(last_bl == 1960 && last_dc == 1 && bridge.a_info.brightness == last_bl);
+    }
+    room = 1;
+    event(DRM_PANEL_EVENT_BLANK, 0);
+    assert(bridge.brightness_pending);
+    sent = bl;
+    room = -1;
+    level(1960);
+    assert(bl == sent + 1 && last_bl == 1960 && !bridge.brightness_pending);
+    pthread_t threads[2];
+    for (uintptr_t i = 0; i < 2; i++) assert(!pthread_create(&threads[i], NULL, sweep, (void *)i));
+    for (int i = 0; i < 2; i++) assert(!pthread_join(threads[i], NULL));
+    assert(last_bl == bridge.last_primary_bri && last_dc == (last_bl >= 1960));
+    assert(last_dc == bridge.a_info.dc_mode && last_bl == bridge.a_info.brightness);
+    puts("dc=2 sweeps=8190 pressure=ok parallel=8192");
+}
+"""
+
+
 class BacklightTests(unittest.TestCase):
+    def test_panel_levels(self):
+        source = functions(SSC, "ssc_queue_frame", "ssc_update_dc_locked", "ssc_interactive_set_dc_mode",
+                           "ssc_resend_brightness_locked", "ssc_interactive_set_blank_mode",
+                           "ssc_interactive_set_pwm_turbo_mode", "ssc_interactive_set_hbm_mode",
+                           "ssc_interactive_set_brightness", "lcdinfo_callback")
+        self.assertEqual(check(LEVELS + source + LEVEL_TEST, "-pthread", "-Wno-unused-parameter"),
+                         "dc=2 sweeps=8190 pressure=ok parallel=8192")
+
     def test_fifo(self):
         self.assertEqual(check(FIFO + functions(SSC, "ssc_interactive_read") + FIFO_TEST,
                                "-pthread", "-Wno-unused-parameter"), "sensor readers=4 frames=4096")

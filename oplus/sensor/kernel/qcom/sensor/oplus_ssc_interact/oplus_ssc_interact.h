@@ -104,6 +104,8 @@ struct ssc_interactive{
 	DECLARE_KFIFO_PTR(fifo, struct fifo_frame);
 	spinlock_t   fifo_lock;
 	spinlock_t   rw_lock;
+	bool dc_pending;
+	bool brightness_pending;
 	wait_queue_head_t wq;
 	struct notifier_block nb;
 	struct br_level_info brl_info;
@@ -119,6 +121,7 @@ struct ssc_interactive{
 	bool need_lb_algo;
 	bool pwm_turbo_on;
 	int hbm_on;
+	u32 primary_dc_threshold;
 	uint16_t last_primary_bri;
 	uint16_t last_second_bri;
 #if IS_ENABLED(CONFIG_OPLUS_SENSOR_DRM_PANEL_ADFR_MIN_FPS)
