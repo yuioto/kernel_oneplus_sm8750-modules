@@ -24,6 +24,7 @@
 #include <linux/usb/phy.h>
 #include <linux/usb/repeater.h>
 
+#include "../msm-eusb2-params.h"
 #include "../msm-eusb2-power.h"
 
 #define USB_PHY_UTMI_CTRL0		(0x3c)
@@ -215,7 +216,7 @@ struct m31_eusb2_phy {
 	struct msm_eusb2_supply	vdd;
 	struct msm_eusb2_supply	vdda12;
 	struct msm_eusb2_supply	vdd_refgen;
-	int			vdd_levels[3]; /* none, low, high */
+	u32			vdd_levels[3]; /* none, low, high */
 
 	struct mutex		lock;
 	bool			removing;
@@ -230,7 +231,7 @@ struct m31_eusb2_phy {
 	unsigned int		vbus_draw;
 	struct work_struct	vbus_draw_work;
 
-	int			*param_override_seq;
+	u32			*param_override_seq;
 	int			param_override_seq_cnt;
 
 	/* debugfs entries */
@@ -849,9 +850,9 @@ static int msm_m31_eusb2_phy_probe(struct platform_device *pdev)
 	}
 
 	ret = of_property_read_variable_u32_array(dev->of_node, "qcom,vdd-voltage-level",
-					 (u32 *) phy->vdd_levels, 0,
-					 ARRAY_SIZE(phy->vdd_levels));
-	if (ret < 2) {
+						  phy->vdd_levels, ARRAY_SIZE(phy->vdd_levels),
+						  ARRAY_SIZE(phy->vdd_levels));
+	if (ret < 0) {
 		dev_err(dev, "error reading qcom,vdd-voltage-level property\n");
 		goto err_ret;
 	}
@@ -877,35 +878,11 @@ static int msm_m31_eusb2_phy_probe(struct platform_device *pdev)
 		goto err_ret;
 	}
 
-	phy->param_override_seq_cnt = of_property_count_elems_of_size(
-					dev->of_node, "qcom,param-override-seq",
-					sizeof(*phy->param_override_seq));
-
-	if (phy->param_override_seq_cnt > 0) {
-		if (phy->param_override_seq_cnt % 2) {
-			dev_err(dev, "invalid param_override_seq_len\n");
-			ret = -EINVAL;
-			goto err_ret;
-		}
-
-		phy->param_override_seq = devm_kcalloc(dev,
-				phy->param_override_seq_cnt,
-				sizeof(*phy->param_override_seq),
-				GFP_KERNEL);
-		if (!phy->param_override_seq) {
-			ret = -ENOMEM;
-			goto err_ret;
-		}
-
-		ret = of_property_read_variable_u32_array(dev->of_node,
-				"qcom,param-override-seq",
-				phy->param_override_seq, 0,
-				phy->param_override_seq_cnt);
-		if (ret % 2) {
-			dev_err(dev, "qcom,param-override-seq read failed %d\n",
-				ret);
-			goto err_ret;
-		}
+	ret = msm_eusb2_read_overrides(dev, "qcom,param-override-seq",
+				       &phy->param_override_seq, &phy->param_override_seq_cnt);
+	if (ret) {
+		dev_err(dev, "failed to read qcom,param-override-seq: %d\n", ret);
+		goto err_ret;
 	}
 
 	phy->ur = ur;

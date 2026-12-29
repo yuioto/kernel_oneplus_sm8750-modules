@@ -139,15 +139,27 @@ static void *devm_kzalloc(void *d, size_t n, int f) { return &phy; }
 #define devm_clk_get_optional(d,n) (no_ref ? NULL : &ref)
 #define devm_reset_control_get(d,n) NULL
 #define devm_regulator_get(d,n) (&rails[!strcmp(n,"vdd") ? 1 : !strcmp(n,"vdda12") ? 2 : 0])
-#define of_property_count_elems_of_size(...) (-EINVAL)
-#define devm_kcalloc(...) NULL
+static int vdd_cells, tune_bytes, tune_error;
+static u32 tuning[260];
+static bool no_mem;
+#define of_property_count_u8_elems(node,name) tune_bytes
+#define devm_kcalloc(d,n,sz,g) (no_mem ? NULL : (void *)tuning)
 static int of_property_read_variable_u32_array(int node, const char *name,
                                                 void *buf, int min, int max)
 {
-    assert(!strcmp(name, "qcom,vdd-voltage-level") && max == 3);
-    u32 v[] = { 0, 880000, 880000 };
-    memcpy(buf, v, sizeof(v));
-    return 3;
+    if (!strcmp(name, "qcom,vdd-voltage-level")) {
+        const u32 levels[] = { 0, 880000, 880000 };
+        assert(max == 3);
+        if (vdd_cells < 0) return vdd_cells;
+        if (vdd_cells < min || vdd_cells > max) return -EOVERFLOW;
+        memcpy(buf, levels, vdd_cells * sizeof(u32));
+        return vdd_cells;
+    }
+    assert(!strcmp(name, "qcom,param-override-seq") || !strcmp(name, "qcom,host-param-override-seq"));
+    if (tune_error) return tune_error;
+    assert(tune_bytes == max * 4 && max <= 260);
+    for (int i = 0; i < max; ++i) ((u32 *)buf)[i] = i;
+    return max;
 }
 #define dev_name(dev) "88e3000.hsphy"
 #define debugfs_create_dir(n,p) (entry.live = true, &entry)
@@ -195,6 +207,9 @@ CASES = r"""
 static void setup(void)
 {
     start();
+    vdd_cells = 3;
+    tune_bytes = -EINVAL;
+    tune_error = no_mem = 0;
     src = ref = (struct clk){};
     pdev = (struct platform_device){};
     entry = (struct dentry){};
@@ -359,6 +374,49 @@ static void reset_paths(void)
         }
     }
     puts("8 M31 reset failure paths passed");
+}
+static void probe_properties(void)
+{
+    for (int cells = -1; cells <= 4; ++cells) {
+        setup();
+        vdd_cells = cells < 0 ? -ENODATA : cells;
+        if (cells == 3) {
+            bind_phy();
+            assert(phy.vdd_levels[1] == 880000 && phy.vdd_levels[2] == 880000);
+            assert(!phy.param_override_seq_cnt && !phy.param_override_seq);
+            unbind();
+        } else {
+            assert(msm_m31_eusb2_phy_probe(&pdev) == (cells < 0 ? -ENODATA : -EOVERFLOW));
+            assert(!entry.live && !published);
+        }
+    }
+    for (int bytes = 1; bytes <= 16; ++bytes) {
+        setup();
+        tune_bytes = bytes;
+        if (bytes % 8) {
+            assert(msm_m31_eusb2_phy_probe(&pdev) == -EINVAL);
+            assert(!published && !phy.param_override_seq);
+        } else {
+            bind_phy();
+            assert(phy.param_override_seq_cnt == bytes/4);
+            assert(phy.param_override_seq[bytes/4-1] == (u32)(bytes/4-1));
+            unbind();
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        setup();
+        tune_bytes = 8;
+        no_mem = i == 0;
+        tune_error = i == 1 ? -EINVAL : -EIO;
+        assert(msm_m31_eusb2_phy_probe(&pdev) == (no_mem ? -ENOMEM : tune_error));
+        assert(!published && !phy.param_override_seq_cnt && !phy.param_override_seq);
+    }
+    setup();
+    tune_bytes = 256 * 4;
+    assert(!msm_eusb2_read_overrides(&pdev.dev, "qcom,host-param-override-seq",
+                                     &er.host_param_override_seq, &er.host_param_override_seq_cnt));
+    assert(er.host_param_override_seq_cnt == 256 && er.host_param_override_seq[255] == 255);
+    puts("26 USB DT property cases passed");
 }
 static void supply_errors(void)
 {
@@ -535,6 +593,7 @@ int main(void)
     errors();
     reset_paths();
     supply_errors();
+    probe_properties();
     write_failure_lifecycle();
     suspended_detach();
     suspend_after_reinit();
@@ -560,7 +619,9 @@ def lifecycle(source, modules):
                  'phy_vbus_draw_work', 'phy_set_power', 'phy_create_debugfs',
                  'phy_probe', 'phy_remove']
     names = ['msm_m31_eusb2_' + fn for fn in callbacks if 'msm_m31_eusb2_' + fn + '(' in phy]
-    return '\n'.join([code, STUBS, functions(phy, *names), CASES])
+    params = (source / USB / 'msm-eusb2-params.h').read_text()
+    read_pairs = functions(params, 'msm_eusb2_read_overrides')
+    return '\n'.join([code, STUBS, read_pairs, functions(phy, *names), CASES])
 
 
 class M31Lifecycle(unittest.TestCase):
@@ -573,6 +634,7 @@ class M31Lifecycle(unittest.TestCase):
                                "-DSERIALIZED", "-pthread", *flags)
                 self.assertIn("128 init/remove races passed", result)
                 self.assertIn("8 M31 reset failure paths passed", result)
+                self.assertIn("26 USB DT property cases passed", result)
                 self.assertIn("45 release retries and 105 failed activation and rollback combinations passed", result)
                 self.assertIn("unready=0 bad_work=0 after_drain=0 unmatched_clock=0 "
                               "active_on_remove=0 bad_status=0 cold_leak=0 suspended_detach=0", result)

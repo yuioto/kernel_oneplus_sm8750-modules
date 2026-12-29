@@ -16,6 +16,7 @@
 #include <linux/proc_fs.h>
 #endif
 
+#include "../msm-eusb2-params.h"
 #include "../msm-eusb2-power.h"
 
 #define EUSB2_3P0_VOL_MIN			3075000 /* uV */
@@ -118,8 +119,8 @@ struct eusb2_repeater {
 
 	u32			*param_override_seq;
 	u32			*host_param_override_seq;
-	u8			param_override_seq_cnt;
-	u8			host_param_override_seq_cnt;
+	int			param_override_seq_cnt;
+	int			host_param_override_seq_cnt;
 };
 
 #ifdef OPLUS_FEATURE_CHG_BASIC
@@ -178,7 +179,7 @@ static int eusb2_repeater_masked_write(struct eusb2_repeater *er,
 }
 
 static int eusb2_repeater_update_seq(struct eusb2_repeater *er,
-				     const u32 *seq, u8 cnt)
+				     const u32 *seq, int cnt)
 {
 	int i, ret;
 
@@ -418,33 +419,6 @@ static int eusb2_repeater_powerdown(struct usb_repeater *ur)
 	return eusb2_repeater_power(er, false);
 }
 
-static int eusb2_repeater_read_overrides(struct device *dev, const char *prop,
-		u32 **seq, u8 *seq_cnt)
-{
-	int num_elem, ret;
-
-	num_elem = of_property_count_elems_of_size(dev->of_node, prop, sizeof(**seq));
-	if (num_elem > 0) {
-		if (num_elem % 2) {
-			dev_err(dev, "invalid len for %s\n", prop);
-			return -EINVAL;
-		}
-
-		*seq_cnt = num_elem;
-		*seq = devm_kcalloc(dev, num_elem, sizeof(**seq), GFP_KERNEL);
-		if (!*seq)
-			return -ENOMEM;
-
-		ret = of_property_read_u32_array(dev->of_node, prop, *seq, num_elem);
-		if (ret) {
-			dev_err(dev, "%s read failed %d\n", prop, ret);
-			return ret;
-		}
-	}
-
-	return 0;
-}
-
 #ifdef OPLUS_FEATURE_CHG_BASIC
 static ssize_t proc_repeater_parameters_read(struct file *filp, char __user *buf,
 				     size_t count, loff_t *ppos)
@@ -629,15 +603,21 @@ static int eusb2_repeater_probe(struct platform_device *pdev)
 		goto err_probe;
 	}
 
-	ret = eusb2_repeater_read_overrides(dev, "qcom,param-override-seq",
-			&er->param_override_seq, &er->param_override_seq_cnt);
-	if (ret < 0)
+	ret = msm_eusb2_read_overrides(dev, "qcom,param-override-seq",
+				       &er->param_override_seq,
+				       &er->param_override_seq_cnt);
+	if (ret) {
+		dev_err(dev, "failed to read qcom,param-override-seq: %d\n", ret);
 		goto err_probe;
+	}
 
-	ret = eusb2_repeater_read_overrides(dev, "qcom,host-param-override-seq",
-			&er->host_param_override_seq, &er->host_param_override_seq_cnt);
-	if (ret < 0)
+	ret = msm_eusb2_read_overrides(dev, "qcom,host-param-override-seq",
+				       &er->host_param_override_seq,
+				       &er->host_param_override_seq_cnt);
+	if (ret) {
+		dev_err(dev, "failed to read qcom,host-param-override-seq: %d\n", ret);
 		goto err_probe;
+	}
 
 	er->ur.dev = dev;
 	platform_set_drvdata(pdev, er);
