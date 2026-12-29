@@ -731,6 +731,70 @@ int main(void) {
 
 
 class HapticsTests(unittest.TestCase):
+    def test_vibrator_type(self):
+        self.assertIn("#else\nstatic CLASS_ATTR_RO(vibrator_type);\n#endif", HAP)
+        read = re.search(r'of_property_read_variable_u32_array\(node, "qcom,vibrator-type",[^;]*;', HAP)
+        self.assertIsNotNone(read)
+        groups = HAP[HAP.index("static struct attribute *hap_type_attrs[]"):].split("#endif", 1)[0]
+        probe = functions(HAP, "haptics_probe")
+        config = probe[probe.index("chip->hap_class.name ="):probe.index("rc = class_register(")]
+        code = PRELUDE + r"""
+#include <stddef.h>
+#include <sys/types.h>
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+#define PAGE_SIZE 4096
+#define scnprintf snprintf
+typedef uint32_t u32;
+struct attribute { int dummy; };
+struct class_attribute { struct attribute attr; };
+struct attribute_group { struct attribute **attrs; };
+struct class { const char *name; const struct attribute_group **class_groups; };
+struct haptics_hw_config { u32 vibrator_type; };
+struct haptics_chip { struct haptics_hw_config config; struct class hap_class; };
+static struct class_attribute class_attr_vibrator_type;
+static const struct attribute_group hap_class_group;
+static const struct attribute_group *hap_class_groups[] = {&hap_class_group, NULL};
+struct device_node { int cells; u32 value; };
+static int of_property_read_variable_u32_array(struct device_node *np, const char *name,
+                                              u32 *dst, int min, int max)
+{
+    assert(!strcmp(name, "qcom,vibrator-type") && min==1 && max==1);
+    if (np->cells != 1) return -EINVAL;
+    *dst = np->value;
+    return 1;
+}
+""" + groups + functions(HAP, "vibrator_type_show") + r"""
+static void test(int cells, u32 type, const char *expect)
+{
+    char buf[PAGE_SIZE];
+    struct device_node dt={cells, type}, *node=&dt;
+    struct haptics_chip c={}, *chip=&c;
+    struct haptics_hw_config *config=&chip->config;
+""" + read[0] + "\n" + config + r"""
+    const struct attribute_group **groups=chip->hap_class.class_groups;
+    assert(!strcmp(chip->hap_class.name, "qcom-haptics") && groups[0]==&hap_class_group);
+    if (!expect) {
+        assert(!groups[1]);
+        return;
+    }
+    assert(groups[1] && !groups[2]);
+    assert(groups[1]->attrs[0]==&class_attr_vibrator_type.attr && !groups[1]->attrs[1]);
+    assert(vibrator_type_show(&c.hap_class, &class_attr_vibrator_type, buf)==(ssize_t)strlen(expect));
+    assert(!strcmp(buf,expect));
+}
+int main(void)
+{
+    test(0,809,NULL);
+    test(2,809,NULL);
+    test(1,0,NULL);
+    test(1,809,"809\n");
+    test(1,815,"815\n");
+    test(1,9999,"9999\n");
+    puts("DT vibrator type OK");
+}
+"""
+        self.assertEqual(check(code, "-Wno-unused-parameter"), "DT vibrator type OK")
+
     def test_optional_richtap_buffers(self):
         code = PRELUDE + r"""
 #include <stdlib.h>

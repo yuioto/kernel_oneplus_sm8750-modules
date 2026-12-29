@@ -840,7 +840,9 @@ struct haptics_hw_config {
 	u32			cali_time;
 	u32			fifo_vmax_mv;
 	u32			old_steady_vmax_mv;
+#endif
 	u32			vibrator_type;
+#ifdef OPLUS_FEATURE_CHG_BASIC
 	u32			vbat_low_soc;
 	u32			vbat_low_soc_cold;
 	int			vbat_low_temp;
@@ -6019,6 +6021,9 @@ static int haptics_parse_dt(struct haptics_chip *chip)
 			}
 		}
 	}
+#else
+	of_property_read_variable_u32_array(node, "qcom,vibrator-type",
+					    &config->vibrator_type, 1, 1);
 #endif
 
 	config->fifo_empty_thresh = chip->fifo_info->fifo_empty_threshold;
@@ -8170,6 +8175,7 @@ static ssize_t lra_cal_cl_t_lra_us_show(const struct class *c,
 	return scnprintf(buf, PAGE_SIZE, "%d\n", chip->cal_data.cl_t_lra_us);
 }
 static CLASS_ATTR_RW(lra_cal_cl_t_lra_us);
+#endif
 
 static ssize_t vibrator_type_show(const struct class *c,
 		const struct class_attribute *attr, char *buf)
@@ -8180,6 +8186,7 @@ static ssize_t vibrator_type_show(const struct class *c,
 	return scnprintf(buf, PAGE_SIZE, "%u\n", chip->config.vibrator_type);
 }
 
+#ifdef OPLUS_FEATURE_CHG_BASIC
 static ssize_t vibrator_type_store(const struct class *c,
 		const struct class_attribute *attr, const char *buf, size_t count)
 {
@@ -8256,6 +8263,8 @@ static ssize_t trig_support_store(const struct class *c,
 	return count;
 }
 static CLASS_ATTR_RW(trig_support);
+#else
+static CLASS_ATTR_RO(vibrator_type);
 #endif
 
 static ssize_t primitive_duration_show(const struct class *c,
@@ -8395,6 +8404,23 @@ static struct attribute *hap_class_attrs[] = {
 	NULL,
 };
 ATTRIBUTE_GROUPS(hap_class);
+
+#ifndef OPLUS_FEATURE_CHG_BASIC
+static struct attribute *hap_type_attrs[] = {
+	&class_attr_vibrator_type.attr,
+	NULL,
+};
+
+static const struct attribute_group hap_type_group = {
+	.attrs = hap_type_attrs,
+};
+
+static const struct attribute_group *hap_typed_groups[] = {
+	&hap_class_group,
+	&hap_type_group,
+	NULL,
+};
+#endif
 
 #ifdef OPLUS_FEATURE_CHG_BASIC
 static int haptic_test_duration_show(struct seq_file *seq_filp, void *v)
@@ -9006,6 +9032,10 @@ static int haptics_probe(struct platform_device *pdev)
 
 	chip->hap_class.name = "qcom-haptics";
 	chip->hap_class.class_groups = hap_class_groups;
+#ifndef OPLUS_FEATURE_CHG_BASIC
+	if (chip->config.vibrator_type)
+		chip->hap_class.class_groups = hap_typed_groups;
+#endif
 	rc = class_register(&chip->hap_class);
 	if (rc < 0) {
 		dev_err(chip->dev, "register hap_class failed, rc=%d\n", rc);
