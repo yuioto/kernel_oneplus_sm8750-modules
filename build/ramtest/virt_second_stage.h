@@ -83,6 +83,16 @@ int main(void)
 	character("/dev/ptmx", 5, 2, 0666);
 	character("/dev/console", 5, 1, 0600);
 	load_virtio();
+#ifdef PKR110_VM_PERFORMANCE
+	load_driver("/msm_performance.ko");
+	load_driver("/virt_policy.ko");
+	if (access("/sys/kernel/msm_performance/parameters/cpu_min_freq", F_OK) ||
+	    access("/sys/kernel/msm_performance/parameters/cpu_max_freq", F_OK) ||
+	    access("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", F_OK) ||
+	    access("/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq", F_OK))
+		fail("performance vote interfaces");
+	puts("PKR110_VM cpufreq=0,6 votes=min,max");
+#endif
 #ifdef PKR110_VM_MEMORY
 	load_driver("/zsmalloc.ko");
 	load_driver("/zram.ko");
@@ -103,6 +113,9 @@ int main(void)
 	make_dir("/image/mnt/product");
 	mount_fs("tmpfs", "/image/debug_ramdisk", "tmpfs", nx, "mode=0755");
 	mount_fs("tmpfs", "/image/second_stage_resources", "tmpfs", nx, "mode=0755");
+#ifdef PKR110_VM_PERFORMANCE
+	mount_fs("tmpfs", "/image/data", "tmpfs", nx, "mode=0771,size=8m");
+#endif
 #ifdef PKR110_VM_MEMORY
 	mount_fs("tmpfs", "/image/data", "tmpfs", nx, "mode=0771,size=4m");
 	make_dir("/image/data/per_boot");

@@ -216,6 +216,40 @@ This skips the phone's first stage, normal boot scripts, userdata,
 other hardware services and Android framework. It does not test storage setup,
 device firmware, phone bootability or the full APEX set.
 
+### Performance services
+
+Use `--performance` on a complete Hummer target with the matching
+`VENDOR/` tree. Keep the kernel build and its distribution together.
+
+```sh
+umask 022
+export ANDROID_NDK_HOME=/opt/android-ndk
+python3 -B build/ramtest/check_init.py /path/to/target-files \
+    --performance --kout out/ack-7.3 --dist out/dist --log performance.log
+```
+
+Both this test and the standalone CPUFreq test compile the same
+disposable policy driver. Select the Clang and pahole used for the
+kernel. For an Android build, set `CLANG_BIN` to its compiler directory
+and prepend that directory and `prebuilts/kernel-build-tools/linux-x86/bin`
+from the Android checkout to `PATH`. Kbuild tool mismatches fail the test.
+
+The eight-CPU VM loads the distributed `msm_performance.ko` and creates
+two virtual policies. The log must contain exactly one expected vendor
+module signature notice. Keep these tests separate from signed phone
+diagnostics. Neither the probe nor its policy driver belongs in a phone
+image or a USB module set.
+
+The guest uses five read-only disks and an 8 MiB tmpfs for /data.
+It starts Snapdragon Services, Power and perf2 after Binder is ready.
+A fixed one-shot check runs as the Android shell user and queries all
+three instances twice, three seconds apart. The host validates service
+identities, lookup order, exit status and two more seconds of logs.
+There is no interactive shell or network. Use separate runs for GSI,
+memory setup and the single Power service. This tests registration and
+availability. Hardware clocks, frame timing and energy need device data.
+
+
 ### GSI init
 
 `--vm-init` runs the GSI's Android init with three read-only disks in

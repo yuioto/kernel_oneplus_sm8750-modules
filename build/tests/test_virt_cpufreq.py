@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Regression tests for the CPUFreq QEMU transcript."""
+import io
+import subprocess
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -17,6 +22,16 @@ class VirtCpuFreqTests(unittest.TestCase):
             *vm.STEPS[3:],
         ]
         self.log = "\n".join(self.events)
+
+    def test_reject_mismatched_policy_tools(self):
+        for name in ("the compiler", "pahole version"):
+            warning = f"warning: {name} differs from the one used to build the kernel"
+            result = subprocess.CompletedProcess(["make"], 0, stderr=warning)
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with patch.object(vm.subprocess, "run", return_value=result), redirect_stderr(io.StringIO()):
+                    with self.assertRaisesRegex(ValueError, "Clang and pahole"):
+                        vm.prepare_policy(root, root, root, "test")
 
     def test_complete(self):
         vm.check_result(self.log, "kernel")

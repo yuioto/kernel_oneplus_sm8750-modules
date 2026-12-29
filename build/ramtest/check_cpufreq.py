@@ -71,21 +71,30 @@ def verify_inputs(dist, kout):
     return report["vermagic"]
 
 
-def make_ramdisk(work, kout, dist, ndk, vermagic):
-    android_cc.build(BASE / "virt_cpufreq.c", work / "init", ndk=ndk)
+def prepare_policy(work, kout, dist, vermagic):
     (work / "virt_policy.c").symlink_to(BASE / "virt_policy.c")
     (work / "Kbuild").write_text("obj-m := virt_policy.o\n")
-    subprocess.run(["bash", "-euc", """
+    build = subprocess.run(["bash", "-euc", """
 umask 022
 source "$1"
 make -j1 -C "$2" M="$PWD" ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="$CLANG" KCFLAGS=-Werror modules
-""", "virt-policy", BASE.parent / "common.sh", kout], cwd=work, timeout=90, check=True)
+""", "virt-policy", BASE.parent / "common.sh", kout], cwd=work, timeout=90,
+                           stderr=subprocess.PIPE, text=True, errors="replace")
+    sys.stderr.write(build.stderr)
+    build.check_returncode()
+    if "differs from the one used to build the kernel" in build.stderr:
+        raise ValueError("use the kernel's Clang and pahole for virt_policy.ko")
     policy = verify_dist.read_module(work / "virt_policy.ko")
     symbols = verify_dist.kernel_exports(kout / "Module.symvers")
     if (policy.name != "virt_policy" or policy.vermagic != vermagic or policy.exports or
             any(symbols.get(name) != crc for name, crc in policy.imports.items())):
         raise ValueError("test policy module does not match the ACK build")
     (work / "msm_performance.ko").symlink_to(dist / DRIVER)
+
+
+def make_ramdisk(work, kout, dist, ndk, vermagic):
+    android_cc.build(BASE / "virt_cpufreq.c", work / "init", ndk=ndk)
+    prepare_policy(work, kout, dist, vermagic)
     entries = ["file /init init 755 0 0", "dir /dev 755 0 0", "dir /sys 755 0 0", "dir /proc 755 0 0",
                "nod /dev/console 600 0 0 c 5 1", "file /virt_policy.ko virt_policy.ko 400 0 0",
                "file /msm_performance.ko msm_performance.ko 400 0 0"]

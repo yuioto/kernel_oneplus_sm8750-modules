@@ -15,7 +15,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE.parent))
 import verify_dist
-from ramtest import android_cc, init_memory
+from ramtest import android_cc, check_cpufreq, init_memory, init_performance
 from ramtest import check_image as vm
 
 GSI_PARTS = ("system", "vendor", "odm")
@@ -41,9 +41,9 @@ BAD = re.compile(
 )
 
 
-def init_script(target, power):
+def init_script(target, power, *, performance=False):
     text = (BASE / "virt_second_stage.rc").read_text()
-    if not power:
+    if not power and not performance:
         return text
     etc = target / "VENDOR/etc"
     service = (etc / "init/android.hardware.power-service-qti.rc").read_text()
@@ -53,12 +53,14 @@ def init_script(target, power):
     if [row[:4] for row in entries if row[1:3] == ["/vendor", "erofs"]] != [
             ["vendor", "/vendor", "erofs", "ro"]]:
         raise ValueError("expected read-only vendor EROFS entry")
-    return (text + "\non property:servicemanager.ready=true && property:init.svc.servicemanager=running\n"
-            "    start vendor.power\n\n" + POWER_SERVICE)
+    text += "\non property:servicemanager.ready=true && property:init.svc.servicemanager=running\n"
+    if performance:
+        return text + init_performance.script(etc / "init", POWER_SERVICE)
+    return text + "    start vendor.power\n\n" + POWER_SERVICE
 
 
-def build(args, work):
-    script = init_script(args.target, args.power)
+def build(args, work, *, policy_vermagic=None):
+    script = init_script(args.target, args.power, performance=bool(policy_vermagic))
     if args.memory:
         script = script.replace("/system/bin/apexd --bootstrap", "/system/bin/apexd --vm")
         script += "\n" + (BASE / "virt_memory.rc").read_text()
@@ -66,8 +68,10 @@ def build(args, work):
     flags = ["-DPKR110_VM_SECOND_STAGE"]
     if args.gsi:
         flags.append("-DPKR110_VM_GSI")
-    if args.power:
+    if args.power or policy_vermagic:
         flags.append("-DPKR110_VM_POWER")
+    if policy_vermagic:
+        flags.append("-DPKR110_VM_PERFORMANCE")
     if args.memory:
         flags.append("-DPKR110_VM_MEMORY")
     android_cc.build(BASE / "virt_init.c", work / "init", ndk=args.ndk, prebuilts=args.prebuilts,
@@ -79,6 +83,10 @@ def build(args, work):
     if args.memory:
         modules.extend(["zsmalloc", "zram"])
         entries.extend(["file /board.rc board.rc 444 0 0", "file /hummer.rc hummer.rc 444 0 0"])
+    if policy_vermagic:
+        check_cpufreq.prepare_policy(work, args.kout, args.dist, policy_vermagic)
+        entries.extend(["file /virt_policy.ko virt_policy.ko 400 0 0",
+                        "file /msm_performance.ko msm_performance.ko 400 0 0"])
     for module in modules:
         name = module + ".ko"
         (work / name).symlink_to(args.dist / "system_dlkm/lib/modules" / name)
@@ -89,14 +97,16 @@ def build(args, work):
     return work / "init.cpio"
 
 
-def command(image, ramdisk, parts, *, gsi=False):
+def command(image, ramdisk, parts, *, gsi=False, performance=False):
     cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=3,highmem=off",
            "-nodefaults", "-no-user-config", "-cpu", "max", "-accel", "tcg", "-m", "1024",
-           "-smp", "2", "-kernel", image, "-initrd", ramdisk, "-append",
+           "-smp", "8" if performance else "2", "-kernel", image, "-initrd", ramdisk, "-append",
            ("console=ttyAMA0 loglevel=7 printk.devkmsg=on panic=-1 enforcing=1 "
             "androidboot.selinux=enforcing androidboot.hardware=qcom "
             "androidboot.slot_suffix=_a androidboot.init_rc=/init.environ.rc"),
            "-display", "none", "-nic", "none", "-no-reboot", "-serial", "stdio", "-monitor", "none"]
+    if performance and (gsi or "selected" in parts):
+        raise ValueError("performance mode requires the five product images")
     disks = GSI_PARTS if gsi else PARTS
     if "selected" in parts and not gsi:
         disks += ("selected",)
@@ -107,7 +117,7 @@ def command(image, ramdisk, parts, *, gsi=False):
     return cmd
 
 
-def observe(cmd, log, timeout=120, *, power=False, memory=False):
+def observe(cmd, log, timeout=120, *, power=False, memory=False, performance=False):
     # Allow a short interval for a vendor process exit or registration error.
     data = bytearray()
     deadline = time.monotonic() + timeout
@@ -136,6 +146,10 @@ def observe(cmd, log, timeout=120, *, power=False, memory=False):
                             init_memory.DONE.encode(), b"PKR110_MEM disabled", b"exited with status 1 ",
                             b"init: Service 'mmd' (pid ", b"init: Service 'statsd' (pid ")):
                         settle = time.monotonic() + 3
+                    continue
+                if performance:
+                    if settle is None and init_performance.FINISHED.encode() in data:
+                        settle = time.monotonic() + 2
                     continue
                 if power:
                     if settle is None and (POWER_READY.encode() in data or
@@ -206,10 +220,16 @@ def diagnostics(console, gsi):
         yield "incomplete policy load"
 
 
-def check(console, release, sizes, *, power=False, memory=False, gsi=False):
+def check(console, release, sizes, *, power=False, memory=False, gsi=False, performance=False):
+    if performance:
+        init_performance.check(console, END)
+        console = console.replace(check_cpufreq.NOTICE, "", 1)
+        power = True
     reports = [line for line in vm.guest_lines(console) if line.startswith("PKR110_VM ")]
     userspace = set(reports)
     expected = {f"PKR110_VM kernel={release} enforcing=1", "PKR110_VM drivers=modules"}
+    if performance:
+        expected.add(init_performance.POLICIES)
     partitions = PARTS
     if gsi:
         expected.update(check_gsi(console, userspace, sizes))
@@ -260,7 +280,9 @@ def check(console, release, sizes, *, power=False, memory=False, gsi=False):
             raise ValueError("unexpected boot script")
     services = re.findall(r"\binit: starting service '([^']+)'", console)
     expected_services = ["ueventd", "apexd-bootstrap", "servicemanager"]
-    if power:
+    if performance:
+        expected_services.extend(init_performance.SERVICES)
+    elif power:
         expected_services.append("vendor.power")
     if memory:
         expected_services.extend(init_memory.SERVICES)
@@ -274,6 +296,8 @@ def check(console, release, sizes, *, power=False, memory=False, gsi=False):
                  + POWER_READY)
         if console.count(event) != 1 or console.index(event) < console.index("init: starting service 'vendor.power'"):
             raise ValueError("Power HAL did not reach the device VINTF lookup")
+        if performance and console.index(event) > console.index(init_performance.FINISHED):
+            raise ValueError("Power HAL lookup followed the Binder probe result")
         if re.search(r"init: Service 'vendor\.power' \(pid |CANNOT LINK|Fatal signal|Could not register"
                      r"|NULL VINTF|Ignoring <transport>|Could not linkToDeath", console):
             raise ValueError("Power HAL or manifest diagnostic")
@@ -295,7 +319,10 @@ def main():
     mode.add_argument("--memory", type=Path, metavar="HOST_BIN",
                       help="test Android zram setup with the Android EROFS tools in HOST_BIN")
     mode.add_argument("--power", action="store_true", help="also exercise the packaged QTI Power HAL")
+    mode.add_argument("--performance", action="store_true", help="check perf2, Snapdragon Services and Power over Binder")
     args = parser.parse_args()
+    if args.performance and args.gsi:
+        parser.error("--performance requires the complete Hummer target")
     args.dist, args.kout = args.dist.resolve(), args.kout.resolve()
     if args.gsi and (args.memory or args.gsi.is_symlink() or not args.gsi.is_file()):
         parser.error("--gsi requires a regular image file and cannot be combined with --memory")
@@ -306,17 +333,23 @@ def main():
     image = args.dist / "Image"
     if not filecmp.cmp(str(image), str(args.kout / "arch/arm64/boot/Image"), shallow=False):
         raise ValueError("--kout does not match --dist")
-    verify_dist.verify(args.dist)
+    policy_vermagic = None
+    if args.performance:
+        policy_vermagic = check_cpufreq.verify_inputs(args.dist, args.kout)
+    else:
+        verify_dist.verify(args.dist)
     release = (args.dist / "kernel.release").read_text().strip()
     sizes = {p: path.stat().st_size for p, path in parts.items()}
     with tempfile.TemporaryDirectory(prefix="hummer-init-") as tmp:
         if args.memory:
             parts["selected"] = init_memory.prepare(parts, Path(tmp), args.memory.resolve())
             sizes["selected"] = parts["selected"].stat().st_size
-        cmd = command(image, build(args, Path(tmp)), parts, gsi=bool(args.gsi))
+        ramdisk = build(args, Path(tmp), policy_vermagic=policy_vermagic)
+        cmd = command(image, ramdisk, parts, gsi=bool(args.gsi), performance=args.performance)
         with args.log.open("xb") as log:
-            console = observe(cmd, log, power=args.power, memory=bool(args.memory))
-    check(console, release, sizes, power=args.power, memory=bool(args.memory), gsi=bool(args.gsi))
+            console = observe(cmd, log, power=args.power, memory=bool(args.memory), performance=args.performance)
+    check(console, release, sizes, power=args.power, memory=bool(args.memory), gsi=bool(args.gsi),
+          performance=args.performance)
     if args.memory:
         print("Android mmd_setup: 4 GiB zram, priority 32758, MGLRU 0x0003 and service startup passed")
     if args.gsi:
@@ -324,6 +357,8 @@ def main():
         print("Check full framework and kernel VINTF compatibility separately.")
     else:
         print(f"{release} PKR110 init: SELinux, properties, project 24811, coldboot, APEX and Binder passed")
+    if args.performance:
+        print("Virtual CPUFreq policies and two Binder checks for Power, Snapdragon Services and perf2 passed")
     if args.power:
         print("Power HAL process and device VINTF lookup passed")
 

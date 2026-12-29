@@ -92,6 +92,97 @@ class AndroidInitTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "EROFS"):
                     init.init_script(root, True)
 
+    def test_performance_providers(self):
+        from ramtest import check_cpufreq as cpu, init_performance as perf
+
+        def verify(lines):
+            init.check("\n".join(lines) + "\n", "test", self.sizes, performance=True)
+
+        events = self.events + [cpu.NOTICE, perf.POLICIES]
+        for pid, name in enumerate(perf.SERVICES, 141):
+            events.extend([f"init: starting service '{name}'...",
+                           f"init: ... started service '{name}' has pid {pid}"])
+        for pid, uid, sid, instance in (
+                (141, 1000, "vendor_hal_snapx_default", perf.INSTANCE),
+                (142, 1000, "hal_power_default", "android.hardware.power.IPower/default"),
+                (143, 0, "vendor_hal_perf_default", perf.PERF_INSTANCE)):
+            events.append(f"servicemanager: Caller(pid={pid},uid={uid},sid=u:r:{sid}:s0) "
+                          f"Found {instance} in device VINTF manifest.")
+        events.append(perf.FINISHED + "144) exited with status 0")
+        verify(events)
+        for i in range(len(self.events), len(events)):
+            with self.subTest(line=events[i]), self.assertRaises(ValueError):
+                verify(events[:i] + events[i + 1:])
+            with self.subTest(duplicate=events[i]), self.assertRaises(ValueError):
+                verify(events + [events[i]])
+        for text in (perf.FINISHED + "144) exited with status 1",
+                     "init: Service 'perf2-hal-1-0' (pid 143) exited with status 0",
+                     "init: Control message: Could not find 'aidl/" + perf.INSTANCE + "'",
+                     "vendor: module verification failed", "avc: denied", "Fatal signal 6"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                verify(events + [text])
+        for change in ("pid=141", "uid=0", "vendor_hal_perf_default", "144) exited with status 0"):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify([line.replace(change, "other") for line in events])
+
+        for old, new in (("141", "142"), ("143", "0"), ("144", "143")):
+            with self.subTest(pid=old), self.assertRaises(ValueError):
+                verify([line.replace(old, new) for line in events])
+        for i in range(1, 5):
+            with self.subTest(early_finish=i), self.assertRaises(ValueError):
+                verify(events[:-1-i] + [events[-1]] + events[-1-i:-1])
+        early_start = events.copy()
+        pos = early_start.index("init: starting service '" + perf.SNAP + "'...")
+        early_start.insert(0, early_start.pop(pos))
+        with self.assertRaises(ValueError):
+            verify(early_start)
+
+    def test_performance_inputs(self):
+        from ramtest import init_performance as perf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "VENDOR/etc/init"
+            directory.mkdir(parents=True)
+            (directory / "android.hardware.power-service-qti.rc").write_text(init.POWER_SERVICE)
+            (directory.parent / "fstab.qcom").write_text("vendor /vendor erofs ro wait,logical\n")
+            snap = directory / "snapdragon_services.rc"
+            provider = ("service vendor.qti.snapdragonServices /vendor/bin/snapdragon_services\n"
+                        "    class hal\n    interface aidl " + perf.INSTANCE + "\n    user system\n    group system\n")
+            snap.write_text(provider)
+            client = directory / "vendor.qti.hardware.perf2-hal-service.rc"
+            body = ("service perf2-hal-1-0 /vendor/bin/hw/vendor.qti.hardware.perf2-hal-service\n"
+                    "    class hal\n    user root\n    group root system readproc oem_2907\n"
+                    "    interface aidl vendor.qti.hardware.perf2\n")
+            client.write_text(body + "\non late-init\n    start other\n")
+            rc = init.init_script(root, False, performance=True)
+            self.assertNotIn("start other", rc)
+            self.assertIn("    user shell\n", rc)
+            for name in (perf.INSTANCE, "android.hardware.power.IPower/default", perf.PERF_INSTANCE):
+                self.assertEqual(rc.count("/system/bin/service check " + name + " |"), 2)
+            for changed in (provider.replace("user system", "user root"), provider * 2, "",
+                            provider.replace("class hal", "class main"), provider + "    disabled\n"):
+                snap.write_text(changed)
+                with self.assertRaises(ValueError):
+                    init.init_script(root, False, performance=True)
+            snap.write_text(provider)
+            client.write_text(body.replace("oem_2907", "other"))
+            with self.assertRaises(ValueError):
+                init.init_script(root, False, performance=True)
+
+    def test_performance_guest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parts = {name: Path(tmp) / (name + ".img") for name in init.PARTS}
+            for path in parts.values():
+                path.write_bytes(bytes(4096))
+            cmd = init.command("kernel", "ramdisk", parts, performance=True)
+            self.assertEqual(cmd[cmd.index("-smp") + 1], "8")
+            self.assertEqual(cmd[cmd.index("-nic") + 1], "none")
+            for arguments in ({"gsi": True}, {}):
+                with self.assertRaises(ValueError):
+                    init.command("kernel", "ramdisk", {**parts, "selected": parts["vendor"]},
+                                 performance=True, **arguments)
+
     def test_gsi_init(self):
         sizes = {key: self.sizes[key] for key in init.GSI_PARTS}
         events = ["PKR110_VM gsi=bundled product=system/product system_ext=system/system_ext"]
