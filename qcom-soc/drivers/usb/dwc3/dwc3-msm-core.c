@@ -4889,6 +4889,18 @@ static irqreturn_t msm_dwc3_pwr_irq(int irq, void *data)
 
 static void dwc3_otg_sm_work(struct work_struct *w);
 
+static struct clk *dwc3_msm_get_optional_clk(struct device *dev, const char *name)
+{
+	struct clk *clk = devm_clk_get(dev, name);
+
+	/* A clock named by the board may still be waiting for its provider. */
+	if (IS_ERR(clk) && PTR_ERR(clk) != -EPROBE_DEFER &&
+	    of_property_match_string(dev->of_node, "clock-names", name) < 0)
+		return NULL;
+
+	return clk;
+}
+
 static int dwc3_msm_get_clk_gdsc(struct dwc3_msm *mdwc)
 {
 	int ret;
@@ -4897,15 +4909,12 @@ static int dwc3_msm_get_clk_gdsc(struct dwc3_msm *mdwc)
 		return 0;
 
 	mdwc->dwc3_gdsc = devm_regulator_get(mdwc->dev, "USB3_GDSC");
-	if (IS_ERR(mdwc->dwc3_gdsc)) {
-		if (PTR_ERR(mdwc->dwc3_gdsc) == -EPROBE_DEFER)
-			return PTR_ERR(mdwc->dwc3_gdsc);
-		mdwc->dwc3_gdsc = NULL;
-	}
+	if (IS_ERR(mdwc->dwc3_gdsc))
+		return PTR_ERR(mdwc->dwc3_gdsc);
 
-	mdwc->xo_clk = devm_clk_get(mdwc->dev, "xo");
+	mdwc->xo_clk = dwc3_msm_get_optional_clk(mdwc->dev, "xo");
 	if (IS_ERR(mdwc->xo_clk))
-		mdwc->xo_clk = NULL;
+		return PTR_ERR(mdwc->xo_clk);
 	clk_set_rate(mdwc->xo_clk, 19200000);
 
 	mdwc->iface_clk = devm_clk_get(mdwc->dev, "iface_clk");
@@ -4941,6 +4950,9 @@ static int dwc3_msm_get_clk_gdsc(struct dwc3_msm *mdwc)
 
 	mdwc->core_clk_rate = clk_round_rate(mdwc->core_clk,
 							mdwc->core_clk_rate);
+	if (mdwc->core_clk_rate < 0)
+		return mdwc->core_clk_rate;
+
 	dev_dbg(mdwc->dev, "USB core frequency = %ld\n",
 						mdwc->core_clk_rate);
 
@@ -4957,8 +4969,10 @@ static int dwc3_msm_get_clk_gdsc(struct dwc3_msm *mdwc)
 	}
 
 	ret = clk_set_rate(mdwc->core_clk, mdwc->core_clk_rate_disconnected);
-	if (ret)
+	if (ret) {
 		dev_err(mdwc->dev, "fail to set core_clk freq:%d\n", ret);
+		return ret;
+	}
 
 	mdwc->sleep_clk = devm_clk_get(mdwc->dev, "sleep_clk");
 	if (IS_ERR(mdwc->sleep_clk)) {
@@ -4977,13 +4991,13 @@ static int dwc3_msm_get_clk_gdsc(struct dwc3_msm *mdwc)
 	}
 
 	clk_set_rate(mdwc->utmi_clk, mdwc->utmi_clk_rate);
-	mdwc->bus_aggr_clk = devm_clk_get(mdwc->dev, "bus_aggr_clk");
+	mdwc->bus_aggr_clk = dwc3_msm_get_optional_clk(mdwc->dev, "bus_aggr_clk");
 	if (IS_ERR(mdwc->bus_aggr_clk))
-		mdwc->bus_aggr_clk = NULL;
+		return PTR_ERR(mdwc->bus_aggr_clk);
 
-	mdwc->noc_aggr_clk = devm_clk_get(mdwc->dev, "noc_aggr_clk");
+	mdwc->noc_aggr_clk = dwc3_msm_get_optional_clk(mdwc->dev, "noc_aggr_clk");
 	if (IS_ERR(mdwc->noc_aggr_clk))
-		mdwc->noc_aggr_clk = NULL;
+		return PTR_ERR(mdwc->noc_aggr_clk);
 
 	if (of_property_match_string(mdwc->dev->of_node,
 				"clock-names", "cfg_ahb_clk") >= 0) {
