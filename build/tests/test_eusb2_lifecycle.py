@@ -63,7 +63,7 @@ static struct resource resource;
 static struct power_supply psy;
 static struct dentry entry;
 static u32 mmio[0x29c / 4];
-static int configs, fail_at, mismatches, ref_hz;
+static int configs, fail_at, mismatches, ref_hz, gate_drops;
 static bool after_write;
 #define clk_get_rate(c) ((c) == &src ? (unsigned long)ref_hz : 0UL)
 #define pr_err(...) (++mismatches)
@@ -99,7 +99,7 @@ static void clk_disable_unprepare(struct clk *c)
 {
     if (!c) return;
     if (!c->refs) ++clk_bad;
-    else --c->refs;
+    else if (!--c->refs && c == &ref) ++gate_drops;
 }
 static void init_work(struct work_struct *w, void (*fn)(struct work_struct *))
 {
@@ -330,11 +330,13 @@ static void clk_paths(void)
     struct usb_phy *u = bind_phy();
     assert(!u->init(u));
     u->notify_connect(u, SPEED_HIGH);
+    gate_drops = 0;
     fail_clk = clk_calls + 1;
     if (u->set_suspend(u, 1) != -EIO || phy.ref_clk_enable ||
         src.refs != 1 || ref.refs != 1 || !phy.clocks_enabled) ++wrong_ret;
     fail_clk = 0;
     if (u->set_suspend(u, 1) || ref.refs != 1 || !phy.ref_clk_enable) ++wrong_ret;
+    assert(!gate_drops && !src.refs && ref.refs == 1);
     fail_clk = clk_calls + 2;
     if (u->set_suspend(u, 0) != -EIO || src.refs || ref.refs != 1) ++wrong_ret;
     unbind();

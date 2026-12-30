@@ -680,9 +680,6 @@ static int msm_m31_eusb2_phy_set_suspend(struct usb_phy *uphy, int suspend)
 	if (suspend) {
 		/* Bus suspend handling */
 		if (bus_suspend) {
-			bool was_enabled = phy->clocks_enabled;
-
-			msm_m31_eusb2_phy_clocks(phy, false);
 			/*
 			 * Keep the ref_clk for PHY on to detect resume signalling in bus
 			 * suspend case. As this vote is suppressible, this will allow XO
@@ -690,15 +687,12 @@ static int msm_m31_eusb2_phy_set_suspend(struct usb_phy *uphy, int suspend)
 			 */
 			if (phy->ref_clk && !phy->ref_clk_enable) {
 				ret = clk_prepare_enable(phy->ref_clk);
-				if (ret) {
-					if (was_enabled)
-						msm_m31_eusb2_phy_clocks(phy, true);
+				if (ret)
 					return ret;
-				}
 				phy->ref_clk_enable = true;
 			}
 
-			return 0;
+			return msm_m31_eusb2_phy_clocks(phy, false);
 		}
 
 		/* Cable disconnect handling */

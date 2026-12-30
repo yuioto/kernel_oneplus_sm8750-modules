@@ -81,8 +81,9 @@ PMIC writes and rates if the board or clock driver changes.
 
 Two QEMU boots cover the 38.4 MHz board rate and the alternate 19.2 MHz
 setting. Each checks the FSEL bits in both USB roles against the requested
-rate. The two virtual clocks expose independent prepare and enable failures
-during initialization, suspend and resume. Both roles also retry after
+rate. Check prepare and enable failures during initialization and
+resume. During bus suspend the gate stays enabled while the source
+is released. Both roles also retry after
 three unsupported rates on cold and repeated initialization. These tests
 exercise the Linux clock framework with simulated hardware. The provider uses
 a reserved 8 KiB RAM window, five virtual regulators, a reset controller

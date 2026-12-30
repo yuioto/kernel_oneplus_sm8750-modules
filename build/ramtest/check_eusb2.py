@@ -33,7 +33,7 @@ def kernel_events(rate=BOARD_HZ):
     yield "providers bound"
     yield f"PASS M31 FSEL={REF_FSEL[rate]:x} in both roles"
     yield "PASS device and host, repeated init, bus suspend and detach"
-    yield "PASS eight clock failures and retries"
+    yield "PASS six clock failures and two uninterrupted gate holds"
     yield "PASS twelve unsupported rates and retries"
     yield "PASS 34 PMIC write failures and retries"
     yield "PASS 14 status read outcomes and retries"

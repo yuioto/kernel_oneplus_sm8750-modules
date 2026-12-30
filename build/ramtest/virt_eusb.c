@@ -427,15 +427,14 @@ static int clock_errors(struct usb_phy *phy)
 			if (!EXPECT(!usb_phy_notify_connect(phy, USB_SPEED_HIGH)))
 				return -EINVAL;
 			clocks[i].fail = step;
-			if (i == 1) {
-				if (!EXPECT(usb_phy_set_suspend(phy, 1) == -EREMOTEIO))
-					return -EINVAL;
-				if (!EXPECT(!clocks[i].fail && clock_votes(true, true)))
-					return -EINVAL;
-			}
 			if (!EXPECT(!usb_phy_set_suspend(phy, 1) && clock_votes(false, true)))
 				return -EINVAL;
-			if (i == 0) {
+			if (i == 1) {
+				/* The gate must stay enabled throughout the handoff. */
+				if (!EXPECT(clocks[i].fail == step))
+					return -EINVAL;
+				clocks[i].fail = 0;
+			} else {
 				if (!EXPECT(usb_phy_set_suspend(phy, 0) == -EREMOTEIO))
 					return -EINVAL;
 				if (!EXPECT(!clocks[i].fail && clock_votes(false, true)))
@@ -453,7 +452,7 @@ static int clock_errors(struct usb_phy *phy)
 				return -EINVAL;
 		}
 	}
-	pr_info("VIRT_EUSB PASS eight clock failures and retries\n");
+	pr_info("VIRT_EUSB PASS six clock failures and two uninterrupted gate holds\n");
 	return 0;
 }
 

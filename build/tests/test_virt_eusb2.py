@@ -45,7 +45,7 @@ class VirtEusbTests(unittest.TestCase):
                 vm.check_result(trace, "test", rate)
 
     def test_clock_retries(self):
-        for label in ("eight clock failures", "twelve unsupported rates"):
+        for label in ("six clock failures", "two uninterrupted gate holds", "twelve unsupported rates"):
             with self.subTest(label=label), self.assertRaisesRegex(ValueError, "sequence"):
                 vm.check_result(self.log.replace(label, "no failures", 1), "test")
 
