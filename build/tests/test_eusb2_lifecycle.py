@@ -65,7 +65,7 @@ static struct dentry entry;
 static u32 mmio[0x29c / 4];
 static int configs, fail_at, mismatches, ref_hz;
 static bool after_write;
-#define clk_get_rate(c) ((unsigned long)ref_hz)
+#define clk_get_rate(c) ((c) == &src ? (unsigned long)ref_hz : 0UL)
 #define pr_err(...) (++mismatches)
 static u32 readl_relaxed(void *addr)
 {

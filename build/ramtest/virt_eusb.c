@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Test-only power, reset and register providers for a diskless linux,dummy-virt guest. */
+#include <linux/clk-provider.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -38,6 +39,99 @@ static int ready_at = 1, read_errors;
 static bool attached;
 static void __iomem *window;
 static struct reset_controller_dev rc;
+
+struct test_clk {
+	struct clk_hw hw;
+	int fail;
+	bool prepared;
+	bool enabled;
+};
+
+static struct test_clk clocks[2];
+static unsigned long source_hz;
+
+static struct test_clk *to_test_clk(struct clk_hw *hw)
+{
+	return container_of(hw, struct test_clk, hw);
+}
+
+static int test_prepare(struct clk_hw *hw)
+{
+	struct test_clk *c = to_test_clk(hw);
+
+	if (c->fail == 1) {
+		c->fail = 0;
+		return -EREMOTEIO;
+	}
+	c->prepared = true;
+	return 0;
+}
+
+static void test_unprepare(struct clk_hw *hw)
+{
+	to_test_clk(hw)->prepared = false;
+}
+
+static int test_enable(struct clk_hw *hw)
+{
+	struct test_clk *c = to_test_clk(hw);
+
+	if (c->fail == 2) {
+		c->fail = 0;
+		return -EREMOTEIO;
+	}
+	c->enabled = true;
+	return 0;
+}
+
+static void test_disable(struct clk_hw *hw)
+{
+	to_test_clk(hw)->enabled = false;
+}
+
+static unsigned long test_rate(struct clk_hw *hw, unsigned long parent_rate)
+{
+	return hw == &clocks[0].hw ? source_hz : 0;
+}
+
+static const struct clk_ops clock_ops = {
+	.prepare = test_prepare,
+	.unprepare = test_unprepare,
+	.enable = test_enable,
+	.disable = test_disable,
+	.recalc_rate = test_rate,
+};
+
+static int setup_clocks(struct device *dev)
+{
+	static const char * const labels[] = { "virt-ref-clock", "virt-ref-gate" };
+	struct clk_hw_onecell_data *data;
+	int i, ret;
+	u32 hz;
+
+	ret = of_property_read_u32(dev->of_node, "clock-frequency", &hz);
+	if (ret)
+		return ret;
+	source_hz = hz;
+	data = devm_kzalloc(dev, struct_size(data, hws, ARRAY_SIZE(clocks)), GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+	data->num = ARRAY_SIZE(clocks);
+	for (i = 0; i < data->num; i++) {
+		struct clk_init_data init = {
+			.name = labels[i],
+			.ops = &clock_ops,
+			.flags = CLK_GET_RATE_NOCACHE,
+		};
+
+		data->hws[i] = &clocks[i].hw;
+		data->hws[i]->init = &init;
+		ret = devm_clk_hw_register(dev, data->hws[i]);
+		if (ret)
+			return ret;
+	}
+	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
+}
 
 static int mock_enable(struct regulator_dev *r)
 {
@@ -239,6 +333,9 @@ static int virt_eusb_probe(struct platform_device *pdev)
 	map = devm_regmap_init(dev, NULL, NULL, &map_cfg);
 	if (IS_ERR(map))
 		return PTR_ERR(map);
+	err = setup_clocks(dev);
+	if (err)
+		return err;
 	err = setup_supplies(dev);
 	if (err)
 		return err;
@@ -307,6 +404,99 @@ static bool check_step(bool ok, int line)
 }
 
 #define EXPECT(expr) check_step(!!(expr), __LINE__)
+
+static bool clock_votes(bool src, bool gate)
+{
+	return clocks[0].prepared == src && clocks[0].enabled == src &&
+		clocks[1].prepared == gate && clocks[1].enabled == gate;
+}
+
+static int clock_errors(struct usb_phy *phy)
+{
+	int i, step;
+
+	for (i = 0; i < ARRAY_SIZE(clocks); i++) {
+		for (step = 1; step <= 2; step++) {
+			clocks[i].fail = step;
+			if (!EXPECT(start_phy(phy) == -EREMOTEIO && !clocks[i].fail))
+				return -EINVAL;
+			if (!EXPECT(votes(false) && clock_votes(false, false)))
+				return -EINVAL;
+			if (!EXPECT(!start_phy(phy) && votes(true) && clock_votes(true, true)))
+				return -EINVAL;
+			if (!EXPECT(!usb_phy_notify_connect(phy, USB_SPEED_HIGH)))
+				return -EINVAL;
+			clocks[i].fail = step;
+			if (i == 1) {
+				if (!EXPECT(usb_phy_set_suspend(phy, 1) == -EREMOTEIO))
+					return -EINVAL;
+				if (!EXPECT(!clocks[i].fail && clock_votes(true, true)))
+					return -EINVAL;
+			}
+			if (!EXPECT(!usb_phy_set_suspend(phy, 1) && clock_votes(false, true)))
+				return -EINVAL;
+			if (i == 0) {
+				if (!EXPECT(usb_phy_set_suspend(phy, 0) == -EREMOTEIO))
+					return -EINVAL;
+				if (!EXPECT(!clocks[i].fail && clock_votes(false, true)))
+					return -EINVAL;
+			}
+			if (!EXPECT(votes(true) && !usb_phy_set_suspend(phy, 0)))
+				return -EINVAL;
+			if (!EXPECT(clock_votes(true, true)))
+				return -EINVAL;
+			if (!EXPECT(!usb_phy_notify_disconnect(phy, USB_SPEED_HIGH)))
+				return -EINVAL;
+			if (!EXPECT(!usb_phy_set_suspend(phy, 1) && votes(false)))
+				return -EINVAL;
+			if (!EXPECT(clock_votes(false, false)))
+				return -EINVAL;
+		}
+	}
+	pr_info("VIRT_EUSB PASS eight clock failures and retries\n");
+	return 0;
+}
+
+static int reference_rates(struct usb_phy *phy)
+{
+	static const unsigned long invalid[] = { 0, 24000000, 76800000 };
+	unsigned long saved = source_hz;
+	u32 fsel = saved == 38400000 ? 0x60 : 0x40;
+	int role, hot, i;
+
+	for (role = 0; role < 2; role++) {
+		for (hot = 0; hot < 2; hot++) {
+			for (i = 0; i < ARRAY_SIZE(invalid); i++) {
+				int ret;
+
+				phy->flags = role ? USB_HOST : 0;
+				if (hot && !EXPECT(!start_phy(phy)))
+					return -EINVAL;
+				writel(0x10, window + 0x54);
+				source_hz = invalid[i];
+				ret = start_phy(phy);
+				source_hz = saved;
+				if (!EXPECT(ret == -EINVAL && votes(hot) && clock_votes(hot, hot)))
+					return -EINVAL;
+				if (!EXPECT((readl(window + 0x54) & GENMASK(6, 4)) == 0x10))
+					return -EINVAL;
+				if (!EXPECT(!start_phy(phy) && votes(true)))
+					return -EINVAL;
+				if (!EXPECT(clock_votes(true, true)))
+					return -EINVAL;
+				if (!EXPECT((readl(window + 0x54) & GENMASK(6, 4)) == fsel))
+					return -EINVAL;
+				phy->flags = 0;
+				if (!EXPECT(!usb_phy_set_suspend(phy, 1) && votes(false)))
+					return -EINVAL;
+				if (!EXPECT(clock_votes(false, false)))
+					return -EINVAL;
+			}
+		}
+	}
+	pr_info("VIRT_EUSB PASS twelve unsupported rates and retries\n");
+	return 0;
+}
 
 static int basic(struct usb_phy *phy)
 {
@@ -628,6 +818,10 @@ static int run_test(struct usb_phy *phy, const char *value)
 {
 	if (sysfs_streq(value, "basic"))
 		return basic(phy);
+	if (sysfs_streq(value, "clocks"))
+		return clock_errors(phy);
+	if (sysfs_streq(value, "rates"))
+		return reference_rates(phy);
 	if (sysfs_streq(value, "writes"))
 		return writes(phy);
 	if (sysfs_streq(value, "reads"))

@@ -20,7 +20,7 @@ DRIVERS = ("qcom-scm", "repeater", "repeater-qti-pmic-eusb2", "phy-msm-m31-eusb2
 NOTICE = ("qcom_scm: module verification failed: signature and/or required key missing "
           "- tainting kernel")
 SUPPLIES = ("refgen", "core", "analog", "low", "high")
-CASES = ("basic", "writes", "reads", "tuned", "default", "default", "reset", "enable",
+CASES = ("basic", "clocks", "rates", "writes", "reads", "tuned", "default", "default", "reset", "enable",
          "load", "disable", "shared")
 MACHINE = "virt,gic-version=3,highmem=off,mte=on"
 
@@ -33,6 +33,8 @@ def kernel_events(rate=BOARD_HZ):
     yield "providers bound"
     yield f"PASS M31 FSEL={REF_FSEL[rate]:x} in both roles"
     yield "PASS device and host, repeated init, bus suspend and detach"
+    yield "PASS eight clock failures and retries"
+    yield "PASS twelve unsupported rates and retries"
     yield "PASS 34 PMIC write failures and retries"
     yield "PASS 14 status read outcomes and retries"
     for changed in (1, 0, 0):
@@ -73,7 +75,7 @@ def check_result(console, release, rate=BOARD_HZ):
     kernel = [m.group().split("] ", 1)[1].rstrip() for m in check_image.PRINTK.finditer(console)]
     want = [f"VIRT_EUSB {msg}" for msg in kernel_events(rate)] * 3
     if [row for row in kernel if row.startswith("VIRT_EUSB ")] != want:
-        raise ValueError("unexpected regulator, reset or PMIC test sequence")
+        raise ValueError("unexpected regulator, clock, reset or PMIC test sequence")
     if not kernel or kernel[-1] != "reboot: Power down":
         raise ValueError("incomplete guest shutdown")
 
@@ -167,7 +169,7 @@ def make_guest_tree(fdt, blob, settings, rate=BOARD_HZ):
     add("/", "virt-pmic", {
         "compatible": "test,hummer-eusb2-virt", "phandle": cells(0xa00), "test,ram-only": b"",
         "#address-cells": cells(1), "#size-cells": cells(0), "#reset-cells": cells(1),
-        "memory-region": cells(0xa08),
+        "memory-region": cells(0xa08), "#clock-cells": cells(1), "clock-frequency": cells(rate),
     })
     for index, name in enumerate(SUPPLIES):
         add("/virt-pmic", name, {"phandle": cells(0xa01 + index)})
@@ -176,16 +178,11 @@ def make_guest_tree(fdt, blob, settings, rate=BOARD_HZ):
         "vdd18-supply": cells(0xa04), "vdd3-supply": cells(0xa05),
         "qcom,param-override-seq": device, "qcom,host-param-override-seq": host,
     })
-    for name, handle in (("virt-ref-clock", 0xa07), ("virt-ref-gate", 0xa09)):
-        add("/", name, {
-            "compatible": "fixed-clock", "phandle": cells(handle), "#clock-cells": cells(0),
-            "clock-frequency": cells(rate),
-        })
     add("/", "hsphy@68000000", {
         "compatible": "qcom,usb-m31-eusb2-phy", "reg": cells(0, 0x68000000, 0, 0x29c,
                                                            0, 0x68001000, 0, 4),
         "reg-names": "eusb2_phy_base\0eud_detect_reg", "test,ram-only": b"",
-        "clocks": cells(0xa07, 0xa09), "clock-names": "ref_clk_src\0ref_clk",
+        "clocks": cells(0xa00, 0, 0xa00, 1), "clock-names": "ref_clk_src\0ref_clk",
         "resets": cells(0xa00, 0), "reset-names": "phy_reset", "vdd_refgen-supply": cells(0xa01),
         "vdd-supply": cells(0xa02), "vdda12-supply": cells(0xa03),
         "qcom,vdd-voltage-level": vdd, "usb-repeater": cells(0xa06),

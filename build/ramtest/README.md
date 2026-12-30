@@ -81,8 +81,10 @@ PMIC writes and rates if the board or clock driver changes.
 
 Two QEMU boots cover the 38.4 MHz board rate and the alternate 19.2 MHz
 setting. Each checks the FSEL bits in both USB roles against the requested
-rate. Two separate fixed clocks stand in for the source and gate. This
-does not exercise the physical clock controller. The test provider uses
+rate. The two virtual clocks expose independent prepare and enable failures
+during initialization, suspend and resume. Both roles also retry after
+three unsupported rates on cold and repeated initialization. These tests
+exercise the Linux clock framework with simulated hardware. The provider uses
 a reserved 8 KiB RAM window, five virtual regulators, a reset controller
 and a PMIC register map. No disks, networking or physical devices are
 attached. The guest has no SCM device node.

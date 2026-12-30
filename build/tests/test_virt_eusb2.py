@@ -44,6 +44,11 @@ class VirtEusbTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "sequence"):
                 vm.check_result(trace, "test", rate)
 
+    def test_clock_retries(self):
+        for label in ("eight clock failures", "twelve unsupported rates"):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "sequence"):
+                vm.check_result(self.log.replace(label, "no failures", 1), "test")
+
     def test_missing_step(self):
         for i in range(len(self.lines)):
             with self.subTest(line=i), self.assertRaises(ValueError):
@@ -118,10 +123,10 @@ class VirtEusbTreeTests(unittest.TestCase):
         for rate in (38400000, 19200000):
             tree = libfdt.Fdt(vm.make_guest_tree(libfdt, self.tree.as_bytearray(), self.settings, rate))
             phy = tree.path_offset("/hsphy@68000000")
-            self.assertEqual(tree.getprop(phy, "clocks"), vm.cells(0xa07, 0xa09))
-            for name in ("virt-ref-clock", "virt-ref-gate"):
-                clock = tree.path_offset("/" + name)
-                self.assertEqual(tree.getprop(clock, "clock-frequency"), vm.cells(rate))
+            self.assertEqual(tree.getprop(phy, "clocks"), vm.cells(0xa00, 0, 0xa00, 1))
+            clock = tree.path_offset("/virt-pmic")
+            self.assertEqual(tree.getprop(clock, "#clock-cells"), vm.cells(1))
+            self.assertEqual(tree.getprop(clock, "clock-frequency"), vm.cells(rate))
         with self.assertRaisesRegex(ValueError, "reference rate"):
             vm.make_guest_tree(libfdt, self.tree.as_bytearray(), self.settings, 24000000)
 

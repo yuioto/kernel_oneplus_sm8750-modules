@@ -145,6 +145,8 @@ int main(void)
 		for (i = 0; names[i]; i++)
 			change_module(names[i], true);
 		scenario("basic");
+		scenario("clocks");
+		scenario("rates");
 		scenario("writes");
 		scenario("reads");
 		tune(NULL);
