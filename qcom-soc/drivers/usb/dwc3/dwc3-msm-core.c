@@ -685,6 +685,7 @@ void *dwc_trace_ipc_log_ctxt;
 static struct dload_struct __iomem *diag_dload;
 
 static void dwc3_pwr_event_handler(struct dwc3_msm *mdwc);
+static bool is_m31_eusb2_present(struct dwc3_msm *mdwc);
 
 static inline void dwc3_msm_set_usbphy_flags(struct usb_phy *phy,
 					     unsigned int flags)
@@ -3670,7 +3671,8 @@ static int dwc3_msm_power_collapse_por(struct dwc3_msm *mdwc)
 	return 0;
 }
 
-static int dwc3_msm_prepare_suspend(struct dwc3_msm *mdwc, bool ignore_p3_state)
+static int dwc3_msm_prepare_suspend(struct dwc3_msm *mdwc, bool ignore_p3_state,
+				    u32 *added)
 {
 	unsigned long timeout;
 	u32 reg = 0;
@@ -3704,6 +3706,7 @@ static int dwc3_msm_prepare_suspend(struct dwc3_msm *mdwc, bool ignore_p3_state)
 
 	/* Prepare HSPHY for suspend */
 	reg = dwc3_msm_read_reg(mdwc->base, DWC3_GUSB2PHYCFG(0));
+	*added = ~reg & (DWC3_GUSB2PHYCFG_ENBLSLPM | DWC3_GUSB2PHYCFG_SUSPHY);
 	dwc3_msm_write_reg(mdwc->base, DWC3_GUSB2PHYCFG(0),
 		reg | DWC3_GUSB2PHYCFG_ENBLSLPM | DWC3_GUSB2PHYCFG_SUSPHY);
 
@@ -4217,6 +4220,10 @@ static int dwc3_msm_suspend(struct dwc3_msm *mdwc, bool force_power_collapse)
 	struct usb_irq *uirq;
 	struct dwc3 *dwc = NULL;
 	bool can_suspend_ssphy, no_active_ss;
+	const unsigned int speed_mask = PHY_HSFS_MODE | PHY_LS_MODE;
+	unsigned int hs_flags, speed_flags;
+	bool irq_disabled = false, disconnected;
+	u32 added = 0;
 
 	mutex_lock(&mdwc->suspend_resume_mutex);
 	if (atomic_read(&mdwc->in_lpm)) {
@@ -4228,28 +4235,44 @@ static int dwc3_msm_suspend(struct dwc3_msm *mdwc, bool force_power_collapse)
 	if (mdwc->dwc3)
 		dwc = platform_get_drvdata(mdwc->dwc3);
 
-	msm_dwc3_perf_vote_enable(mdwc, false);
-
 	ret = dwc3_msm_check_suspend(mdwc);
 	if (ret < 0) {
 		mutex_unlock(&mdwc->suspend_resume_mutex);
 		return ret;
 	}
 
-	ret = dwc3_msm_prepare_suspend(mdwc, force_power_collapse);
-	if (ret) {
-		mutex_unlock(&mdwc->suspend_resume_mutex);
-		if (mdwc->in_host_mode && dwc && dwc->xhci)
-			pm_request_resume(&dwc->xhci->dev);
-		return ret;
-	}
+	ret = dwc3_msm_prepare_suspend(mdwc, force_power_collapse, &added);
+	if (ret)
+		goto abort_suspend;
 
 	/* disable power event irq, hs and ss phy irq is used as wake up src */
 	disable_irq(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
+	irq_disabled = true;
 
+	hs_flags = dwc3_msm_get_usbphy_flags(mdwc->hs_phy) & speed_mask;
+	speed_flags = mdwc->phy_flags & speed_mask;
 	dwc3_set_phy_speed_flags(mdwc);
-	/* Suspend HS PHY */
-	usb_phy_set_suspend(mdwc->hs_phy, 1);
+	disconnected = !mdwc->in_device_mode && (!mdwc->in_host_mode ||
+			(force_power_collapse && mdwc->host_poweroff_in_pm_suspend));
+	ret = usb_phy_set_suspend(mdwc->hs_phy, 1);
+	if (ret < 0 && ret != -ENODEV && disconnected && mdwc->hs_phy &&
+	    is_m31_eusb2_present(mdwc)) {
+		/* M31 already stopped both clocks. Retry cleanup without blocking reattach. */
+		dev_err(mdwc->dev, "M31 power-off failed: %d, retrying\n", ret);
+		ret = usb_phy_set_suspend(mdwc->hs_phy, 1);
+		if (ret < 0)
+			dev_err(mdwc->dev, "M31 power-off retry failed: %d\n", ret);
+	} else if (ret < 0) {
+		dev_err(mdwc->dev, "HS PHY suspend failed: %d\n", ret);
+		dwc3_msm_clear_usbphy_flags(mdwc->hs_phy, speed_mask);
+		dwc3_msm_set_usbphy_flags(mdwc->hs_phy, hs_flags);
+		mdwc->phy_flags = (mdwc->phy_flags & ~speed_mask) | speed_flags;
+		/* Keep runtime PM active so it can retry the transition. */
+		ret = -EBUSY;
+		goto abort_suspend;
+	}
+
+	msm_dwc3_perf_vote_enable(mdwc, false);
 
 	/*
 	 * Synopsys Superspeed PHY does not support ss_phy_irq, so to detect
@@ -4360,6 +4383,20 @@ static int dwc3_msm_suspend(struct dwc3_msm *mdwc, bool force_power_collapse)
 	mutex_unlock(&mdwc->suspend_resume_mutex);
 
 	return 0;
+
+abort_suspend:
+	if (added) {
+		u32 reg = dwc3_msm_read_reg(mdwc->base, DWC3_GUSB2PHYCFG(0));
+
+		dwc3_msm_write_reg(mdwc->base, DWC3_GUSB2PHYCFG(0), reg & ~added);
+	}
+	if (irq_disabled)
+		enable_irq(mdwc->wakeup_irq[PWR_EVNT_IRQ].irq);
+	mutex_unlock(&mdwc->suspend_resume_mutex);
+	if (mdwc->in_host_mode && dwc && dwc->xhci)
+		pm_request_resume(&dwc->xhci->dev);
+
+	return ret;
 }
 
 static int __dwc3_msm_resume(struct dwc3_msm *mdwc)
@@ -7189,7 +7226,7 @@ static void msm_dwc3_perf_vote_enable(struct dwc3_msm *mdwc, bool enable)
 			      msecs_to_jiffies(PM_QOS_DEFAULT_SAMPLE_MS));
 }
 
-static bool is_m31eUSB2_present(struct dwc3_msm *mdwc)
+static bool is_m31_eusb2_present(struct dwc3_msm *mdwc)
 {
 	struct device *dev;
 
@@ -7287,7 +7324,7 @@ static int dwc3_otg_start_host(struct dwc3_msm *mdwc, int on)
 		 * based, or M31 PHY.  Check for the USB PHY label to determine what
 		 * is being registered to the hs_phy before modifying the registers.
 		 */
-		if (is_m31eUSB2_present(mdwc))
+		if (is_m31_eusb2_present(mdwc))
 			dwc3_msm_write_reg_field(mdwc->base, DWC3_GUCTL1,
 						DWC3_GUCTL1_RESUME_OPMODE_HS_HOST, 1);
 
