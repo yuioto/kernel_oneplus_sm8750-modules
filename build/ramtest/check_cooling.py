@@ -120,7 +120,7 @@ def build_peer(work, kout, modules):
     subprocess.run(["bash", "-euc", """
 umask 022
 source "$1"
-make -j2 -C "$2" M="$PWD" ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="$CLANG" \
+make -j2 -C "$2" O="$2" M="$PWD" MO="$PWD" ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="$CLANG" \
     KBUILD_EXTRA_SYMBOLS="$3" modules
 """, "thermal-peer", BASE.parent / "common.sh", kout, modules.resolve() / "Module.symvers"],
                    cwd=work, timeout=90, check=True)

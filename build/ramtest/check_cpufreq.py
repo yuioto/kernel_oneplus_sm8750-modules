@@ -77,7 +77,7 @@ def prepare_policy(work, kout, dist, vermagic):
     build = subprocess.run(["bash", "-euc", """
 umask 022
 source "$1"
-make -j1 -C "$2" M="$PWD" ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="$CLANG" KCFLAGS=-Werror modules
+make -j1 -C "$2" O="$2" M="$PWD" MO="$PWD" ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="$CLANG" KCFLAGS=-Werror modules
 """, "virt-policy", BASE.parent / "common.sh", kout], cwd=work, timeout=90,
                            stderr=subprocess.PIPE, text=True, errors="replace")
     sys.stderr.write(build.stderr)
