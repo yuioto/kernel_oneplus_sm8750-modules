@@ -33,6 +33,8 @@ class Tests(unittest.TestCase):
                       ["--kernel-only", "--verify-only", "--preflight", "--probe-dir", "p"],
                       ["--prep-only", "--packet", "m", "system.img"],
                       ["--vm", "--packet", "m", "system.img"],
+                      ["--vm", "--abl", "17.0.0.101", "system.img"],
+                      ["--kernel-only", "--probe-dir", "p", "--abl", "17.0.0.102", "--verify-only"],
                       ["--kernel-only", "--probe-dir", "p", "--packet", "/dev/null"],
                       ["--kernel-only", "--packet", "m", "--probe-dir", "p", "system.img"],
                       ["--kernel-only", "--art", "--probe-dir", "p"], ["--vm", "--probe-dir", "p", "f"]]:
@@ -59,7 +61,7 @@ class Tests(unittest.TestCase):
 
             for options in (["--kernel-only", "--probe-dir", tmp], ["--vm"], ["--prep-only"],
                             ["--preflight"], ["--verify-only"], ["--packet", str(image)],
-                            ["--probe-dir", tmp], ["--art"], [str(image)]):
+                            ["--probe-dir", tmp], ["--abl", "17.0.0.101"], ["--art"], [str(image)]):
                 with self.subTest(opts=options), patch.object(sys, "stderr"), \
                         patch.object(sys, "argv", [*prefix, "--log", str(log), str(image), *options]), \
                         patch.object(boot_gsi_ram.subprocess, "run") as run:
@@ -75,8 +77,11 @@ class Tests(unittest.TestCase):
             packet.write_bytes(b"mock")
             prefix = ["boot_gsi_ram.py", "--kernel-only", "--probe-dir", tmp,
                       "--dist", tmp, "--packet", str(packet)]
+            abl = ["--abl", "17.0.0.101"]
             for options, action in [(["--verify-only"], []), (["--preflight"], ["--preflight"]),
-                                    ([], ["--boot"])]:
+                                    ([], ["--boot"]), (["--verify-only", *abl], abl),
+                                    (["--preflight", *abl], ["--preflight", *abl]),
+                                    (abl, ["--boot", *abl])]:
                 with self.subTest(options=options), patch.object(sys, "argv", prefix + options), \
                         patch.object(boot_gsi_ram.subprocess, "run") as run:
                     run.return_value.returncode = 7

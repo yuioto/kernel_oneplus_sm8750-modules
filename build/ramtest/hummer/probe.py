@@ -18,7 +18,11 @@ sys.path.insert(0, str(HERE.parents[1]))
 from ramtest.hummer import check_archive, ram_sign, smoke_check, smoke_stage, transfer
 from verify_dist import check_embedded_config, require
 
-ABL_B = "7309be791157270f68fd203211e8e3dc5bf6cb63c62e8a25d91518763c919d86"
+DEFAULT_ABL = "16.0.10.500"
+ABL_B = {
+    DEFAULT_ABL: "7309be791157270f68fd203211e8e3dc5bf6cb63c62e8a25d91518763c919d86",
+    "17.0.0.101": "6f8ad551ab9075da35ea22eceb232d38cf12b280f164b9129e0a922144b242d6",
+}
 ANDROID = ("22d9", "2769")
 BOOTLOADER = ("18d1", "d00d")
 PROBE = ("1d6b", "0104")
@@ -144,7 +148,7 @@ def service(serial, tx):
     return int(match[1], 16)
 
 
-def android(port, serial, before=True, console=False):
+def android(port, serial, before=True, console=False, *, abl=DEFAULT_ABL):
     require(identity(port) == ANDROID and field(port, "serial") == serial and
             command("adb", "-d", "get-serialno") == serial, "phone or port changed")
     def read(cmd):
@@ -156,7 +160,12 @@ def android(port, serial, before=True, console=False):
     require(len(props) == 5 and props[:3] == ["PKR110", "_b", "1"] and
             props[4] == "Qualcomm Technologies, Inc. Sun MTP,hummer", "unexpected board or boot state")
     require(re.fullmatch(r"6\.6\.118-android15-8[-.\w]+-4k", props[3]), "unrecognized daily kernel")
-    require(read("su -c 'sha256sum /dev/block/by-name/abl_b'").split()[:1] == [ABL_B],
+    require(abl in ABL_B, "unsupported B bootloader")
+    if abl == "17.0.0.101":
+        require(read("getprop ro.build.version.ota") == "PKR110_11.F.11_2110_202610310143",
+                "unexpected ColorOS release for stock ABL")
+    require(read("su -c 'sha256sum /dev/block/by-name/abl_b'").split() ==
+            [ABL_B[abl], "/dev/block/by-name/abl_b"],
             "unrecognized B bootloader")
     require(service(serial, "16777215") == 1, "unexpected BootControl version")
     require([service(serial, x) for x in ("1", "2", "4", "6 i32 1", "7 i32 1")] == [1, 1, 0, 1, 1],
@@ -177,7 +186,7 @@ def android(port, serial, before=True, console=False):
         level, temp = map(int, read("cmd battery get level; cmd battery get temp").splitlines())
         require(40 < level <= 100 and 50 <= temp < 400, "charge or temperature out of range")
         print(f"Battery {level}% {temp / 10:.1f} C, update engine idle, console check={console}", flush=True)
-    print("Daily kernel", props[3], "slot B successful, no merge, ABL matched", flush=True)
+    print("Daily kernel", props[3], "slot B successful, no merge, ABL matched", abl, flush=True)
     return props[3]
 
 
@@ -279,9 +288,9 @@ def read_console(serial, key):
     return True
 
 
-def run(image, key, release, count, console=False, entries=()):
+def run(image, key, release, count, console=False, entries=(), *, abl=DEFAULT_ABL):
     port, serial = locate()
-    original = android(port, serial, console=console)
+    original = android(port, serial, console=console, abl=abl)
     require(locate() == (port, serial), "device changed before reboot")
     print("Restarting PKR110 in hardware Fastboot", flush=True)
     command("adb", "-s", serial, "reboot", "bootloader", timeout=15)
@@ -320,7 +329,7 @@ def run(image, key, release, count, console=False, entries=()):
             return False
 
     wait_for(ready, 110, "Android did not finish booting or ADB was not authorized")
-    require(android(port, serial, before=False) == original, "daily kernel changed")
+    require(android(port, serial, before=False, abl=abl) == original, "daily kernel changed")
     if console and not captured and not read_console(serial, key):
         print("No matching kernel console survived this restart.")
     print("User 0 CE available:", shell("getprop sys.user.0.ce_available", serial) == "true")
@@ -334,6 +343,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--dist", type=Path, required=True, help="the same verified release used by build.sh")
     parser.add_argument("--packet", type=Path, help="signed post-USB module batch")
+    parser.add_argument("--abl", choices=tuple(ABL_B), default=DEFAULT_ABL,
+                        help="installed B-slot bootloader to verify before and after the test")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--preflight", action="store_true", help="check the connected phone without rebooting")
     action.add_argument("--boot", action="store_true", help="reboot the connected PKR110 once for the kernel check")
@@ -343,9 +354,9 @@ def main():
         arguments = check_files(args.directory.resolve(strict=True), args.dist.resolve(strict=True),
                                 Path(tmp), args.packet)
         if args.preflight:
-            android(*locate(), console=arguments[4])
+            android(*locate(), console=arguments[4], abl=args.abl)
         elif args.boot:
-            run(*arguments)
+            run(*arguments, abl=args.abl)
 
 
 if __name__ == "__main__":

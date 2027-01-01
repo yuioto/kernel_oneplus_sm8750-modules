@@ -1,7 +1,7 @@
 # One-shot PKR110 RAM kernel check
 
-This diagnostic is for the connected Hummer with the verified COS16 500
-bootloader on its successful B slot, running the 6.6.118-4k daily kernel.
+This diagnostic is for the connected Hummer with a verified bootloader
+on its successful B slot, running the 6.6.118-4k daily kernel.
 It reboots the phone. Keep the cable connected and save open work first.
 A kernel fault can require a manual restart. Successful transfer alone
 says nothing about whether the test kernel started.
@@ -215,6 +215,14 @@ a warm restart request did not return to Android automatically. Do not
 retry a stalled boot unattended.
 
 ## Connected checks
+
+The default expects the previously tested 16.0.10.500 bootloader. For the
+PKR110 running the matching ColorOS 17.0.0.101 build with confirmed hardware
+Fastboot access, add `--abl 17.0.0.101` to both connected commands. This
+selects the expected SHA-256 of the entire installed B partition, including
+padding. The tool reads it again after returning to ColorOS. It never
+installs a bootloader. Confirm hardware Fastboot access on the particular
+phone before using this diagnostic.
 
 ```sh
 python3 -B "$tools/probe.py" --dist "$DIST" --preflight "$probe"

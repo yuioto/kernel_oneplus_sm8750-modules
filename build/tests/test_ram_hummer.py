@@ -40,7 +40,8 @@ class TestRAMBoot(unittest.TestCase):
         self.battery = "100\n325"
         self.layout = "36507222016\n2359296\n262144\n2097152\n0\n0"
         self.reserved = "880000000-88023ffff : reserved"
-        self.abl = p.ABL_B
+        self.abl = p.ABL_B["16.0.10.500"]
+        self.ota = "PKR110_11.F.11_2110_202610310143"
         self.update = "onStatusUpdate(UPDATE_STATUS_IDLE (0), 0)"
         self.calls = []
         self.descriptor = LABEL
@@ -99,6 +100,8 @@ class TestRAMBoot(unittest.TestCase):
             return self.props
         if "/base/model" in cmd:
             return self.board
+        if cmd == "getprop ro.build.version.ota":
+            return self.ota
         if cmd == "su -c 'sha256sum /dev/block/by-name/abl_b'":
             return self.abl + "  /dev/block/by-name/abl_b"
         if "/sys/module/ramoops" in cmd:
@@ -130,6 +133,34 @@ class TestRAMBoot(unittest.TestCase):
         self.assertEqual(sum("reboot" in a for a in self.calls), 1)
         self.assertEqual(sum("getvar" in a for a in self.calls), len(p.VARS) + 1)
         self.assertEqual(sum("abl_b" in str(a) for a in self.calls), 2)
+
+    def test_stock_abl_requires_explicit_version_and_matching_release(self):
+        self.abl = p.ABL_B["17.0.0.101"]
+        with self.assertRaisesRegex(ValueError, "unrecognized B bootloader"):
+            self.run_probe()
+        with mock.patch.object(self, "ota", "different"), self.assertRaisesRegex(ValueError, "ColorOS"):
+            p.run(self.image, ID, KERNEL, 72, abl="17.0.0.101")
+        with mock.patch.object(self, "abl", p.ABL_B[p.DEFAULT_ABL]), self.assertRaisesRegex(ValueError, "bootloader"):
+            p.run(self.image, ID, KERNEL, 72, abl="17.0.0.101")
+        self.assertFalse(any("reboot" in a for a in self.calls))
+        self.calls.clear()
+        p.run(self.image, ID, KERNEL, 72, abl="17.0.0.101")
+        self.assertTrue(self.boot_seen)
+        self.assertEqual(sum("abl_b" in str(a) for a in self.calls), 2)
+        self.assertEqual(sum("getprop ro.build.version.ota" in a for a in self.calls), 2)
+
+    def test_stock_abl_change_after_restart(self):
+        self.abl = p.ABL_B["17.0.0.101"]
+        step = self.step
+
+        def changed(delay):
+            step(delay)
+            if self.boot_seen:
+                self.abl = p.ABL_B[p.DEFAULT_ABL]
+
+        with mock.patch.object(p.time, "sleep", changed), self.assertRaisesRegex(ValueError, "bootloader"):
+            p.run(self.image, ID, KERNEL, 72, abl="17.0.0.101")
+        self.assertTrue(self.boot_seen)
 
     def test_android_rejection(self):
         for attr, bad in (("props", self.props.replace("PKR110", "PKR100")),

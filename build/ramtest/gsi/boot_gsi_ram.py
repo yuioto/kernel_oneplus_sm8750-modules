@@ -29,6 +29,8 @@ def main():
     action.add_argument("--preflight", action="store_true", help="read-only phone checks, no reboot")
     action.add_argument("--verify-only", action="store_true", help="validate the RAM build on the host only")
     parser.add_argument("--probe-dir", type=Path, help="isolated output of build/ramtest/hummer/build.sh")
+    parser.add_argument("--abl", choices=("16.0.10.500", "17.0.0.101"),
+                        help="installed bootloader to verify in --kernel-only mode")
     parser.add_argument("--packet", type=Path,
                         help="signed USB module batch for a matching --kernel-only stream diagnostic")
     parser.add_argument("--art", action="store_true", help="also test the image's ART and Java libraries in QEMU")
@@ -44,6 +46,8 @@ def main():
         if args.image or not args.probe_dir:
             parser.error("--kernel-only requires --probe-dir and does not accept Android images")
         flags = ["--preflight"] if args.preflight else [] if args.verify_only else ["--boot"]
+        if args.abl:
+            flags.extend(["--abl", args.abl])
         if args.packet:
             if args.packet.is_symlink() or not args.packet.is_file():
                 parser.error("expected a regular signed packet file")
@@ -51,7 +55,7 @@ def main():
         return subprocess.run([sys.executable, "-B", ROOT / "build/ramtest/hummer/probe.py",
                                "--dist", args.dist.resolve(), *flags, args.probe_dir.resolve()],
                               check=False).returncode
-    if args.probe_dir or args.packet or args.preflight or args.verify_only or not args.image:
+    if args.probe_dir or args.abl or args.packet or args.preflight or args.verify_only or not args.image:
         parser.error("pass one or more images without kernel-only options")
     images = [path.absolute() for path in args.image]
     for image in images:
