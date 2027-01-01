@@ -34,9 +34,11 @@ python3 -B out/gsi-tools/boot_gsi_ram.py --kernel-only --verify-only \
     --dist "$DIST" --probe-dir "$probe" --packet "$packet"
 ```
 
-**Keep `--verify-only` for offline use.** With `--kernel-only`, `--preflight`
-queries a connected phone. Omitting both switches requests a reboot into
-the temporary kernel. This mode rejects Android system images.
+New installations verify the kernel on the host by default. Use
+`--verify-only` explicitly with older installations, which may otherwise
+reboot the phone. With `--kernel-only`, `--preflight` queries a connected
+phone and only `--boot` requests a temporary boot. This mode rejects Android
+system images.
 For a PKR110 with the verified ColorOS 17.0.0.101 bootloader and confirmed
 hardware Fastboot access, include `--abl 17.0.0.101` in both connected
 commands. The default still verifies 16.0.10.500. See the

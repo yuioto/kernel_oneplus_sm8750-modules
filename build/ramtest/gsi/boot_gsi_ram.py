@@ -8,7 +8,12 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
+if HERE.parts[-3:] == ("build", "ramtest", "gsi"):
+    sys.path.insert(0, str(HERE.parent))
+    import android_cc
+    ROOT = android_cc.kernel_root()
+else:
+    ROOT = HERE.parents[1]
 CHECK = ROOT / "build/ramtest/check_image.py"
 
 
@@ -24,10 +29,11 @@ def main():
                       help="boot Android 17 GSI init with vendor and ODM from target-files on QEMU virt")
     parser.add_argument("--log", type=Path, help="new console log for --vm-init")
     mode.add_argument("--kernel-only", action="store_true",
-                      help="reboot into the RAM kernel unless --verify-only or --preflight is set")
+                      help="verify a RAM kernel offline by default")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--preflight", action="store_true", help="read-only phone checks, no reboot")
     action.add_argument("--verify-only", action="store_true", help="validate the RAM build on the host only")
+    action.add_argument("--boot", action="store_true", help="explicitly boot the temporary kernel once")
     parser.add_argument("--probe-dir", type=Path, help="isolated output of build/ramtest/hummer/build.sh")
     parser.add_argument("--abl", choices=("16.0.10.500", "17.0.0.101"),
                         help="installed bootloader to verify in --kernel-only mode")
@@ -45,7 +51,7 @@ def main():
     if args.kernel_only:
         if args.image or not args.probe_dir:
             parser.error("--kernel-only requires --probe-dir and does not accept Android images")
-        flags = ["--preflight"] if args.preflight else [] if args.verify_only else ["--boot"]
+        flags = ["--preflight"] if args.preflight else ["--boot"] if args.boot else []
         if args.abl:
             flags.extend(["--abl", args.abl])
         if args.packet:
@@ -55,8 +61,10 @@ def main():
         return subprocess.run([sys.executable, "-B", ROOT / "build/ramtest/hummer/probe.py",
                                "--dist", args.dist.resolve(), *flags, args.probe_dir.resolve()],
                               check=False).returncode
-    if args.probe_dir or args.abl or args.packet or args.preflight or args.verify_only or not args.image:
+    if args.probe_dir or args.abl or args.packet or args.preflight or args.verify_only or args.boot or not args.image:
         parser.error("pass one or more images without kernel-only options")
+    if not (HERE / "gsi_boot").is_file():
+        parser.error("install the ARM64 inspector from the ACK root with build/ramtest/gsi/install.sh")
     images = [path.absolute() for path in args.image]
     for image in images:
         if image.is_symlink() or not image.is_file():

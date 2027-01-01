@@ -16,11 +16,24 @@ if [[ -e $target || -L $target ]]; then
 fi
 mkdir -p out
 stage=$(mktemp -d "$PWD/out/.gsi-tools.XXXXXXXX")
-install -m 0644 "$here/gsi_boot.c" "$stage/"
+cleanup() {
+    if [[ -d $stage && ! -L $stage ]]; then
+        local file
+        for file in gsi_boot gsi_boot.c android_image.h boot_gsi_ram.py test_gsi_tools.py; do
+            if [[ -f $stage/$file ]]; then
+                unlink "$stage/$file"
+            fi
+        done
+        rmdir "$stage"
+    fi
+}
+trap cleanup EXIT
+install -m 0644 "$here/gsi_boot.c" "$here/../android_image.h" "$stage/"
 install -m 0755 "$here/boot_gsi_ram.py" "$here/test_gsi_tools.py" "$stage/"
 python3 -B build/ramtest/android_cc.py "$stage/gsi_boot.c" "$stage/gsi_boot"
 qemu-aarch64 "$stage/gsi_boot" --selftest
 python3 -BO "$stage/test_gsi_tools.py"
 mv -T --no-clobber "$stage" "$target"
-[[ ! -d $stage ]] || { echo "Result still in $stage" >&2; exit 1; }
+[[ ! -d $stage ]] || { echo "Destination appeared during installation" >&2; exit 1; }
+trap - EXIT
 echo "Installed $target/boot_gsi_ram.py"

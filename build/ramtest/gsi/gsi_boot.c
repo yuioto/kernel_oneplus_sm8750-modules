@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <unistd.h>
-#include "../../build/ramtest/android_image.h"
+#include "android_image.h"
 
 static int inspect(const char *path, int require_ram)
 {

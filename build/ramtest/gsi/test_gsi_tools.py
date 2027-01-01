@@ -31,6 +31,9 @@ class Tests(unittest.TestCase):
                       ["--kernel-only", "--probe-dir", "p", "system.img"],
                       ["--kernel-only", "--probe-dir", "p", "--vm"], ["--preflight", "--vm", "file"],
                       ["--kernel-only", "--verify-only", "--preflight", "--probe-dir", "p"],
+                      ["--kernel-only", "--boot", "--preflight", "--probe-dir", "p"],
+                      ["--kernel-only", "--boot", "--verify-only", "--probe-dir", "p"],
+                      ["--prep-only", "--boot", "file"], ["--vm", "--boot", "file"],
                       ["--prep-only", "--packet", "m", "system.img"],
                       ["--vm", "--packet", "m", "system.img"],
                       ["--vm", "--abl", "17.0.0.101", "system.img"],
@@ -79,9 +82,9 @@ class Tests(unittest.TestCase):
                       "--dist", tmp, "--packet", str(packet)]
             abl = ["--abl", "17.0.0.101"]
             for options, action in [(["--verify-only"], []), (["--preflight"], ["--preflight"]),
-                                    ([], ["--boot"]), (["--verify-only", *abl], abl),
+                                    ([], []), (["--boot"], ["--boot"]), (["--verify-only", *abl], abl),
                                     (["--preflight", *abl], ["--preflight", *abl]),
-                                    (abl, ["--boot", *abl])]:
+                                    (abl, abl), (["--boot", *abl], ["--boot", *abl])]:
                 with self.subTest(options=options), patch.object(sys, "argv", prefix + options), \
                         patch.object(boot_gsi_ram.subprocess, "run") as run:
                     run.return_value.returncode = 7
