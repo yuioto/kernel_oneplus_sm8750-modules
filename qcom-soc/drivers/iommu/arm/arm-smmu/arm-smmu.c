@@ -2761,6 +2761,49 @@ static void arm_smmu_of_get_resv_regions(struct device *dev, struct list_head *l
 	}
 }
 
+static void arm_smmu_reserve_dma_addr_pool(struct device *dev,
+					   struct device_node *np,
+					   struct list_head *head)
+{
+	const __be32 *p;
+	int len, naddr, nsize;
+	u64 start, length, end;
+	struct iommu_resv_region *region;
+
+	p = of_get_property(np, "qcom,iommu-dma-addr-pool", &len);
+	if (!p || len < 2 * sizeof(u32))
+		return;
+
+	len /= sizeof(u32);
+	naddr = of_n_addr_cells(np);
+	nsize = of_n_size_cells(np);
+	if (!naddr || !nsize || len < naddr + nsize) {
+		naddr = 1;
+		nsize = 1;
+	}
+
+	start = of_read_number(p, naddr);
+	length = of_read_number(p + naddr, nsize);
+	if (!length || U64_MAX - start < length - 1)
+		return;
+
+	end = start + length;
+	if (start > 0) {
+		region = iommu_alloc_resv_region(0, start, 0,
+						 IOMMU_RESV_RESERVED, GFP_KERNEL);
+		if (region)
+			list_add_tail(&region->list, head);
+	}
+	if (end > start && U64_MAX - start > length) {
+		region = iommu_alloc_resv_region(end, -end, 0,
+						 IOMMU_RESV_RESERVED, GFP_KERNEL);
+		if (region)
+			list_add_tail(&region->list, head);
+	}
+	dev_info(dev, "honoring qcom,iommu-dma-addr-pool [0x%llx..0x%llx)\n",
+		 start, end);
+}
+
 static void arm_smmu_get_resv_regions(struct device *dev,
 				      struct list_head *head)
 {
@@ -2774,8 +2817,7 @@ static void arm_smmu_get_resv_regions(struct device *dev,
 			np = dev->of_node;
 
 		if (of_property_present(np, "qcom,iommu-dma-addr-pool"))
-			WARN(1, "%s: qcom,iommu-dma-addr-pool is deprecated. Switch to using iommu-addresses.",
-				dev_name(dev));
+			arm_smmu_reserve_dma_addr_pool(dev, np, head);
 		if (np != dev->of_node)
 			of_node_put(np);
 	}
